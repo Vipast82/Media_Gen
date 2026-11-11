@@ -1866,6 +1866,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def models_dl_retry(request: Request):
         return await _mcall(lambda m: m.retry_download, request.path_params["did"])
 
+    @api("/api/models/downloads/{did}", methods=("DELETE",))
+    async def models_dl_remove(request: Request):
+        return await _mcall(lambda m: m.remove_download, request.path_params["did"])
+
     @api("/api/models/downloads/clear", methods=("POST",))
     async def models_dl_clear(request: Request):
         return await _mcall(lambda m: m.clear_downloads)

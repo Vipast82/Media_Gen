@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.19.1 (2026-11-11)
+- Models, Downloads: every finished or stopped download has a Remove button. Removing a stopped one deletes the part that was downloaded; "Clear list" does the same for all of them. Finished files stay installed.
+- Civitai links for Wan and Krea 2 models default to `diffusion_models` (Civitai files them as checkpoints).
+- Preset suggestions cover Krea 2 both ways: the stock model with the Krea 2 LoRAs found in `loras`, and a merged model on its own with the settings from its page.
+
 ## 5.19.0 (2026-11-11)
 - Console: one way to select many things in every list. Tick boxes on Uploads, Voices, Characters and reference pictures (Files and Jobs already had them), "Select all", Shift-click for a range, a click on a row's empty space, Ctrl/Cmd+A for all and Esc to clear. The actions sit in a bar that stays in view while scrolling.
 - Uploads: search by name, filter by pictures / video / audio / not in use, delete or copy the references of the selection in one go. Files in use by a job cannot be ticked.

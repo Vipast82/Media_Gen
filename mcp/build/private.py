@@ -357,9 +357,27 @@ def suggest_presets() -> list[dict]:
                 {"kind": "image", "engine": "checkpoint", "model": f, "description": f"{Path(f).stem} (say what it is for)",
                  "note": "Not a file name I recognise: engine defaults. Check the model's page for its settings."})
     for f in model_files("diffusion_models", "unet"):
+        low = Path(f).name.lower()
+        if "krea" in low:
+            # Krea 2 two ways: a merged model that needs nothing else, or the stock model with LoRAs made for it
+            base = {"kind": "image", "engine": "krea", "model": f, "prompt_style": "sentences", "steps": 8, "cfg": 1, "sampler": "euler"}
+            if any(w in low for w in ("sat-", "dirty", "uncut", "nsfw")):
+                if f not in used_models:
+                    add("krea_merged", {**base, "scheduler": "sgm_uniform", "aspect_ratio": "3:4",
+                                        "description": "realistic photos of adults, no LoRAs needed (merged Krea 2 model)",
+                                        "note": "Its page: 8 steps, CFG 1, Euler with SGM Uniform, 896x1152."})
+            else:
+                kl, mine = krea_loras(), [p for p in have if p.get("model") == f]
+                if kl and not any(p.get("loras") for p in mine):
+                    add("krea_loras", {**base, "scheduler": "simple", "loras": [f"{n}:1" for n in kl],
+                                       "description": "realistic photos of adults (Krea 2 with its LoRAs)",
+                                       "note": "LoRAs at strength 1, as their pages say; raise the main one toward 1.2 if results are too tame."})
+                elif not kl and not mine:
+                    add("krea", {**base, "scheduler": "simple", "description": "photos and realistic styles from a plain description (Krea 2, fast)",
+                                 "note": "Krea 2 needs LoRAs made for it for adult content: put them in loras, then press Suggest again."})
+            continue
         if f in used_models:
             continue
-        low = Path(f).name.lower()
         if "anima" in low:
             turbo = "turbo" in low
             add("anime_fast" if turbo else "anime", {
@@ -370,10 +388,7 @@ def suggest_presets() -> list[dict]:
         elif "chroma" in low:
             add("chroma", {"kind": "image", "engine": "chroma", "model": f, "prompt_style": "sentences",
                            "description": "any style or photo from a plain description (Chroma)"})
-        elif "krea" in low:
-            add("krea", {"kind": "image", "engine": "krea", "model": f, "prompt_style": "sentences",
-                         "description": "photos and realistic styles from a plain description (Krea 2, fast)",
-                         "note": "Krea 2 needs LoRAs made for it for adult content: put them in loras and add them to this preset."})
+
     stock = ""
     try:
         stock = json.loads((S.WORKFLOW_DIR / S.LTX25_FILE).read_text())["398:387"]["inputs"]["clip_name"]
@@ -558,6 +573,15 @@ WAN_PROMPT_SYSTEM = """You write the prompt for the Wan 2.2 video model from a u
 tense: who or what is on screen in a few words, then what moves and how, in order, then the camera (static, slow push in,
 pan, handheld) and the light. Keep everything the user asked for and add only motion and camera detail that fits.
 The model makes no sound, so describe none. Every person is an adult. Answer with the prompt only."""
+
+
+def krea_loras() -> list[str]:
+    """Installed LoRAs made for Krea 2 that a preset should carry: one main one and the refusal-reduction helper."""
+    files = model_files("loras")
+    find = lambda rx: next((f for f in files if re.search(rx, Path(f).name, re.I)), None)      # noqa: E731
+    main = find(r"verite") or find(r"nsfw[-_ ]?master.*krea") or find(r"krea[-_ ]?2?.*nsfw|^knp")
+    helper = find(r"textfusion|refusal")
+    return [f for f in (main, helper) if f]
 
 
 def wan_models() -> list[str]:

@@ -382,6 +382,8 @@ def civitai_resolve(version: Optional[str], model: Optional[str]) -> dict:
     kind = (d.get("model") or {}).get("type", "")
     folder = {"Checkpoint": "checkpoints", "LORA": "loras", "LoCon": "loras", "DoRA": "loras", "TextualInversion": "embeddings",
               "VAE": "vae", "Controlnet": "controlnet", "Upscaler": "upscale_models"}.get(kind)
+    if kind == "Checkpoint" and re.match(r"(?i)\s*(wan video|krea)", str(d.get("baseModel") or "")):
+        folder = "diffusion_models"       # Civitai files these under checkpoints, but they are loaded as diffusion models
     return {"url": f"https://civitai.com/api/download/models/{version}", "filename": f.get("name"),
             "size": int((f.get("sizeKB") or 0) * 1024), "sha256": ((f.get("hashes") or {}).get("SHA256") or "").lower() or None,
             "folder": folder, "title": f"{(d.get('model') or {}).get('name', '')} {d.get('name', '')}".strip()}
@@ -615,13 +617,44 @@ def retry_download(did: str) -> dict:
     return dict(it)
 
 
+def _drop_partial(it) -> int:
+    """Delete what a stopped download left behind. Returns the bytes freed."""
+    if it["status"] not in ("failed", "cancelled"):
+        return 0
+    try:
+        part = _part(it)
+        size = part.stat().st_size if part.is_file() else 0
+        part.unlink(missing_ok=True)
+        return size
+    except (OSError, ModelError):
+        return 0
+
+
 def clear_downloads() -> dict:
+    """Empty the list of everything that is not running or waiting. Stopped downloads lose their partial files too:
+    without their entry there is nothing left to continue them from."""
     with _lock:
         keep = [i for i in _items if i["status"] in ("queued", "downloading", "checking")]
-        gone = len(_items) - len(keep)
+        gone = [i for i in _items if i not in keep]
+        freed = sum(_drop_partial(i) for i in gone)
         _items[:] = keep
     _persist()
-    return {"cleared": gone}
+    return {"cleared": len(gone), "freed": freed}
+
+
+def remove_download(did: str) -> dict:
+    """Take one finished, failed or cancelled download off the list. A stopped one's partial file is deleted;
+    a finished one's file stays (delete that under Installed)."""
+    with _lock:
+        it = next((i for i in _items if i["id"] == did), None)
+        if not it:
+            raise ModelError("download not found")
+        if it["status"] in ("queued", "downloading", "checking"):
+            raise ModelError("stop the download first")
+        freed = _drop_partial(it)
+        _items.remove(it)
+    _persist()
+    return {"removed": did, "freed": freed}
 
 
 def _part(it) -> Path:

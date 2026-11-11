@@ -2580,19 +2580,21 @@ function drawDownloads(el) {
   const live = x => ["queued", "downloading", "checking"].includes(x.status);
   const eta = x => x.speed && x.size ? fmtDur((x.size - x.done) / x.speed) + " left" : "";
   el.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><span class="muted">One download at a time; a stopped download continues where it left off when you retry it.</span>
-    ${ds.some(x => !live(x)) ? '<button class="btn ghost sm" id="dlclr">Clear finished</button>' : ""}</div>
+    ${ds.some(x => !live(x)) ? '<button class="btn ghost sm" id="dlclr" title="Empties the list of finished and stopped downloads. Stopped ones lose their partial files; finished files stay installed.">Clear list</button>' : ""}</div>
     ${ds.length ? ds.map(x => { const pc = x.size ? Math.min(100, 100 * x.done / x.size) : 0; return `<div class="dl">
       <div class="top"><div><b>${esc(x.filename)}</b><div class="muted" style="font-size:13px">${esc(x.dest)}</div></div>
         <div class="row" style="gap:8px">${pill(x.status === "downloading" ? "running" : x.status === "checking" ? "running" : x.status)}
           ${live(x) ? `<button class="btn ghost sm" data-dlc="${x.id}">${x.status === "queued" ? "Remove" : "Stop"}</button>` : ""}
-          ${["failed", "cancelled"].includes(x.status) ? `<button class="btn sm" data-dlr="${x.id}">${x.done ? "Continue" : "Retry"}</button>` : ""}</div></div>
+          ${["failed", "cancelled"].includes(x.status) ? `<button class="btn sm" data-dlr="${x.id}">${x.done ? "Continue" : "Retry"}</button>` : ""}
+          ${!live(x) ? `<button class="btn ghost sm" data-dlx="${x.id}" title="${x.status === "done" ? "Take it off this list. The file stays installed." : "Take it off this list and delete the part that was downloaded"}">Remove</button>` : ""}</div></div>
       ${x.status !== "queued" && x.status !== "done" ? `<div class="bar ${x.status === "failed" ? "full" : "hot"}"><i style="width:${pc.toFixed(1)}%"></i></div>` : ""}
       <div class="muted" style="font-size:13px">${x.status === "checking" ? "Checking the file against its checksum" : x.status === "done" ? `${fmtBytes(x.size)} · finished ${ago(x.finished)}` : `${fmtBytes(x.done)}${x.size ? " of " + fmtBytes(x.size) + ` (${pc.toFixed(0)}%)` : ""}${x.speed ? " · " + fmtBytes(x.speed) + "/s · " + eta(x) : ""}`}</div>
       ${x.error ? `<div class="err" style="margin-top:8px">${esc(x.error)}</div>` : ""}${x.warning ? `<div class="help" style="color:var(--molten);margin-top:6px">${esc(x.warning)}</div>` : ""}</div>`; }).join("")
       : `<div class="panel"><div class="empty">No downloads yet. Start one under Add models.</div></div>`}`;
   $$("[data-dlc]", el).forEach(b => b.onclick = async () => { try { await api(`/api/models/downloads/${b.dataset.dlc}/cancel`, {method: "POST", body: {}}); } catch (err) { toast(err.message, true); } refreshDl(); });
   $$("[data-dlr]", el).forEach(b => b.onclick = async () => { try { await api(`/api/models/downloads/${b.dataset.dlr}/retry`, {method: "POST", body: {}}); } catch (err) { toast(err.message, true); } refreshDl(); });
-  const c = $("#dlclr"); c && (c.onclick = async () => { await api("/api/models/downloads/clear", {method: "POST", body: {}}); refreshDl(); });
+  $$("[data-dlx]", el).forEach(b => b.onclick = async () => { try { const r = await api(`/api/models/downloads/${b.dataset.dlx}`, {method: "DELETE", body: {}}); toast(r.freed ? `Removed, ${fmtBytes(r.freed)} freed` : "Removed"); } catch (err) { toast(err.message, true); } refreshDl(); });
+  const c = $("#dlclr"); c && (c.onclick = async () => { const r = await api("/api/models/downloads/clear", {method: "POST", body: {}}); toast(`Cleared ${r.cleared}` + (r.freed ? `, ${fmtBytes(r.freed)} of partial files freed` : "")); refreshDl(); });
 }
 async function refreshDl() { const x = await api("/api/models/downloads"); modelsState.data.downloads = x.downloads; if (modelsState.tab === "downloads") drawDownloads($("#mt")); }
 function drawTokens(el) {
