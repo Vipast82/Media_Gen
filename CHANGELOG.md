@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.19.2 (2026-11-11)
+- Suggested presets: the line under each one names the LoRAs it found with their strengths (it always said "1 LoRA"), and plain notes are grey; only "Still needs" is highlighted.
+
 ## 5.19.1 (2026-11-11)
 - Models, Downloads: every finished or stopped download has a Remove button. Removing a stopped one deletes the part that was downloaded; "Clear list" does the same for all of them. Finished files stay installed.
 - Civitai links for Wan and Krea 2 models default to `diffusion_models` (Civitai files them as checkpoints).

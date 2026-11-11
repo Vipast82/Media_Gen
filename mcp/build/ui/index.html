@@ -2198,13 +2198,13 @@ async function suggestModal(o, done) {
   try { list = (await api("/api/private/presets/suggest")).suggestions; } catch (err) { toast(err.message, true); return; }
   if (!list.length) { toast(o.mounted ? "Every installed model already has a preset" : "ComfyUI's models folder isn't connected, so installed files can't be listed", !o.mounted); return; }
   const line = p => p.kind === "video" ? (p.engine === "wan" ? `Wan 2.2 · ${p.steps} steps · CFG ${p.cfg} · no sound` : `CFG ${p.cfg || 1}${p.text_encoder ? " · own text encoder" : " · stock text encoder"}`)
-    : [p.steps ? p.steps + " steps" : "engine defaults", p.cfg !== undefined ? "CFG " + p.cfg : "", p.sampler || "", (p.loras || []).length ? "1 LoRA" : "", p.prefix ? "quality tags" : ""].filter(Boolean).join(" · ");
+    : [p.steps ? p.steps + " steps" : "engine defaults", p.cfg !== undefined ? "CFG " + p.cfg : "", p.sampler || "", (p.loras || []).length ? `${p.loras.length} LoRA${p.loras.length > 1 ? "s" : ""}: ${p.loras.map(l => l.replace(/\.safetensors(?=:|$)/, "").replace(/:([\d.]+)$/, " at $1")).join(", ")}` : "", p.prefix ? "quality tags" : ""].filter(Boolean).join(" · ");
   modal({title: "Suggested presets", body: `<p class="muted" style="margin-top:0">One for each installed model that has no preset yet, with its maker's usual settings. Untick what you don't want; rename or adjust any of them with Edit afterwards.</p>
     <div class="vlist">${list.map((p, i) => `<label class="checkline" style="margin-bottom:8px"><input type="checkbox" data-i="${i}" checked>
       <span style="min-width:0"><b>${esc(p.name)}</b> <span class="tag">${p.kind === "video" ? "video" : esc((o.engines.find(e => e.key === p.engine) || {}).title || p.engine)}</span>
         <span class="muted" style="display:block;font-size:14px">${esc(p.description)}</span>
         <span class="faint" style="display:block;font-size:12.5px;word-break:break-all">${esc(p.model)} · ${esc(line(p))}</span>
-        ${p.note ? `<span style="display:block;font-size:13px;color:var(--molten)">${esc(p.note)}</span>` : ""}</span></label>`).join("")}</div>`,
+        ${p.note ? `<span style="display:block;font-size:13px;color:${/^Still needs/.test(p.note) ? "var(--molten)" : "var(--muted)"}">${/^Still needs/.test(p.note) ? "" : "Note: "}${esc(p.note)}</span>` : ""}</span></label>`).join("")}</div>`,
     foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="sgo">Create presets</button>`,
     onOpen: (el, close) => {
       $("#sgo", el).onclick = async () => {
