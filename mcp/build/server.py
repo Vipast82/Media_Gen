@@ -49,7 +49,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.14.1"
+SERVER_VERSION = "5.15.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -993,13 +993,14 @@ def capture_job(tool_name: str, **kwargs) -> dict:
     if t is None:
         raise ValueError(f"tool {tool_name} is not available")
     fn = getattr(t.fn, "__wrapped__", t.fn)
+    before = getattr(_CAPTURE, "on", False)          # a pipeline tool may validate through another tool while captured
     _CAPTURE.on = True
     try:
         fn(**kwargs)
     except _Captured as cap:
         return cap.job
     finally:
-        _CAPTURE.on = False
+        _CAPTURE.on = before
     raise RuntimeError(f"{tool_name} did not create a job")
 
 
@@ -3869,7 +3870,7 @@ def _job_ref(job_id: Optional[str], allow_latest: bool) -> tuple[Optional[dict],
         with _lock:
             jobs = sorted(_jobs.values(), key=lambda j: (j["created"], j.get("seq", 0)), reverse=True)
         hide = set() if private_open() else private_names()
-        jobs = [j for j in jobs if j.get("library") not in hide]
+        jobs = [j for j in jobs if j.get("library") not in hide and not j.get("parent")]    # not a pipeline's own steps
         return (_get(jobs[0]["id"]) if jobs else None), "latest"
     job = _get(raw)
     return (None if job and _hidden(job.get("library")) else job), raw
@@ -3899,7 +3900,7 @@ def media_list_jobs(limit: int = 10) -> str:
     limit: 1-50 (default 10)."""
     hide = set() if private_open() else private_names()
     with _lock:
-        jobs = sorted((j for j in _jobs.values() if j.get("library") not in hide),
+        jobs = sorted((j for j in _jobs.values() if j.get("library") not in hide and not j.get("parent")),
                       key=lambda j: j["created"], reverse=True)[: max(1, min(limit, 50))]
     if not jobs:
         return "No jobs yet."

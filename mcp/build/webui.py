@@ -48,7 +48,7 @@ COOKIE = "mg_console"
 SESSION_DAYS = 30
 JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
-HIDDEN_SUFFIXES = (".json", ".tmp", ".work.wav", ".norm.wav", ".trim.flac", ".part", "_contact.jpg", "_unbranded.mp4",
+HIDDEN_SUFFIXES = (".json", ".tmp", ".work.wav", ".norm.wav", ".trim.flac", ".part", "_contact.jpg", "_candidates.jpg", "_prompt.txt", "_unbranded.mp4",
                    "_branding.mp4")
 EXT_KIND = {
     **{e: "image" for e in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")},
@@ -672,7 +672,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             tools = await mcp.list_tools()
             full = getattr(sys.modules.get("mcp_compat"), "FULL_DOCS", {}), getattr(sys.modules.get("mcp_compat"), "FULL_SCHEMAS", {})
             # the console's forms read the original help text and Optional (anyOf) schema
-            _tools_cache["tools"] = [{"name": t.name, "description": t.description or "",
+            own = getattr(sys.modules.get("private"), "CONSOLE_DOC", {})     # the private tools' listing for chat is shorter
+            _tools_cache["tools"] = [{"name": t.name, "description": own.get(t.name) or t.description or "",
                                       "schema": full[1].get(t.name, t.inputSchema)} for t in tools]
         return {"tools": _tools_cache["tools"], "libraries": _libs_for_view(), "public_base_url": S.PUBLIC_BASE_URL}
 

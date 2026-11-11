@@ -56,7 +56,10 @@ from typing import Literal, Optional
 log = logging.getLogger("media-mcp.private")
 
 S = None                                   # the server module
-PRIVATE_TOOLS = ("private_image", "private_video")
+PRIVATE_TOOLS = ("create_private_image", "create_private_video", "private_image", "private_video")
+RAW_TOOLS = ("private_image", "private_video")           # single renders; chat clients are offered the pipelines
+# Always part of the negative prompt of the private tools: the people these models draw are adults.
+ADULT_NEGATIVE = "child, children, kid, toddler, baby, loli, shota, teen, teenager, underage, minor"
 WEIGHTS = (".safetensors", ".sft", ".gguf", ".ckpt")
 SAMPLERS = ("euler", "euler_ancestral", "er_sde", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_sde",
             "dpmpp_3m_sde", "ddim", "uni_pc", "res_multistep", "lcm")
@@ -70,6 +73,8 @@ ENGINE_DEFAULTS = {
 ENGINE_TITLES = {"checkpoint": "Checkpoint", "chroma": "Chroma", "anima": "Anima"}
 # over MCP a chat model picks a preset; the settings a preset carries are left out of the listing
 MCP_KEEP = {
+    "create_private_image": ("prompt", "library", "preset", "reference", "aspect_ratio", "candidates", "name"),
+    "create_private_video": ("prompt", "library", "preset", "image", "duration_seconds", "resolution", "name"),
     "private_image": ("prompt", "library", "preset", "negative_prompt", "reference", "aspect_ratio", "variations", "seed", "name"),
     "private_video": ("prompt", "library", "preset", "image", "duration_seconds", "resolution", "seed", "name"),
 }
@@ -392,15 +397,18 @@ def refresh_listing() -> None:
     for tool in S.mcp._tool_manager.list_tools():
         if tool.name not in PRIVATE_TOOLS:
             continue
-        kind = "image" if tool.name == "private_image" else "video"
+        kind = "image" if tool.name.endswith("_image") else "video"
         ps = presets(kind)
         names = [p["name"] for p in ps]
+        styled = kind == "image" and tool.name in RAW_TOOLS       # the pipelines write the prompt in the style themselves
         text = "; ".join(f'"{p["name"]}": {p.get("description") or p["model"]}'
-                         + (f' ({PROMPT_STYLES[p.get("prompt_style", "either")]})' if kind == "image" else "") for p in ps)
+                         + (f' ({PROMPT_STYLES[p.get("prompt_style", "either")]})' if styled else "") for p in ps)
         full = mc.FULL_SCHEMAS.get(tool.name, {}).get("properties", {})
         if "preset" in full:
             full["preset"] = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "x-presets": names,
-                              "description": "A saved model with its settings. " + (text or "None saved yet: add them on the Private page.")}
+                              "description": "" if names else "None saved yet: add them on the Private page."}
+        if "picture_preset" in full:
+            full["picture_preset"]["x-presets"] = [p["name"] for p in presets("image")]
         if "library" in full:
             full["library"]["x-libraries"] = priv
         props = (tool.parameters or {}).get("properties", {})
@@ -412,7 +420,7 @@ def refresh_listing() -> None:
                 props["preset"]["enum"] = names
         if "library" in props:
             props["library"] = {"type": "string", **({"enum": priv} if priv else {})}
-        for key, short in (("prompt", None), ("variations", "1-4."), ("seed", None), ("name", None), ("duration_seconds", "2-10."),
+        for key, short in (("prompt", None), ("variations", "1-4."), ("candidates", "1-6 (default 3): pictures to choose the best from."), ("seed", None), ("name", None), ("duration_seconds", "2-10."),
                            ("resolution", None), ("negative_prompt", None),
                            ("reference", "Start picture: ref:<name> or a private-library job id."),
                            ("image", "First frame: ref:<name> or a private-library job id."),
@@ -747,6 +755,14 @@ seed, name: optional."""
 
 
 MCP_DOC = {
+    "create_private_image": "Finished picture from one of the user's own models, saved in a private library: the "
+                            "server renders several candidates, keeps the best and refines it. Use it when they ask "
+                            "for a private-library picture or name a preset. prompt: what they want, in plain words "
+                            "or the preset's style.\n\nQueues a job (media_check_job for the result).",
+    "create_private_video": "Finished video clip with sound from the user's own video model, saved in a private "
+                            "library: the server first makes a good opening picture, then animates it. prompt: what "
+                            "happens, what is heard, and any spoken words in quotes.\n\n"
+                            "Queues a job (media_check_job for the result).",
     "private_image": "Picture from one of the user's own models, saved in a private library. Use it when they ask for "
                      "a private-library picture or name a preset. Write the prompt in the preset's style; it reaches "
                      "the model as written.\n\nQueues a job (media_check_job for the result).",
@@ -754,6 +770,14 @@ MCP_DOC = {
                      "camera and sound in one paragraph; dialogue in quotes is spoken.\n\n"
                      "Queues a job (media_check_job for the result).",
 }
+
+
+def _negative(text: Optional[str]) -> str:
+    """The negative prompt with the adults-only terms added (once)."""
+    text = (text or "").strip().rstrip(",")
+    have = {t.strip().lower() for t in text.split(",")}
+    extra = [t for t in (x.strip() for x in ADULT_NEGATIVE.split(",")) if t not in have]
+    return ", ".join(x for x in (text, ", ".join(extra)) if x)
 
 
 def _private_library(library: str) -> str:
@@ -782,6 +806,429 @@ def _loras(loras, have: list[str]) -> list[list]:
     if len(out) > 8:
         raise ValueError("at most 8 LoRAs")
     return out
+
+
+# ================================================================== pipelines: idea in, finished picture or clip out
+# create_private_image: write the prompt -> render candidates -> grade them -> (second round if all are weak) ->
+#                       refine the best at a higher resolution -> picture + candidates sheet + the prompt used
+# create_private_video: make the opening picture with the pipeline above (unless one is given) -> write the motion
+#                       and sound prompt -> render the clip -> check it (black, frozen, silent) -> one retake if needed
+# The prompt LLM (PROMPT_LLM_*) writes and grades; without it the idea is used as the prompt and candidates are
+# compared on sharpness alone. Each step is a child job, so a restart resumes where it stopped.
+MIN_SCORE = float(os.environ.get("PRIVATE_MIN_SCORE", "6.5"))      # below this, one more round of candidates
+STYLE_RULES = {
+    "tags": "Write comma-separated Danbooru-style tags, no sentences: the subject count first (1girl, 2boys, 1other...), "
+            "then appearance, clothing, pose and action, expression, setting, lighting, camera angle. 15 to 40 tags.",
+    "sentences": "Write one paragraph of 40 to 90 words in plain sentences: who or what, appearance, clothing, pose and "
+                 "action, setting, lighting, camera and lens, overall style.",
+}
+WRITER_SYSTEM = """You write the prompt for an image generation model from a user's idea.
+{style}
+Keep everything the user asked for. Add only concrete visual detail that fits the idea. Do not add quality words
+(masterpiece, best quality and so on), text, logos or watermarks. Do not explain or comment.
+Every person in the picture is an adult, and the prompt says so (an adult age, or tags such as "adult", "mature female",
+"mature male"). If the idea describes anyone under 18, or anyone childlike, do not write a prompt.
+Answer with JSON only: {{"prompt": "...", "refuse": false}} or {{"prompt": "", "refuse": true}}."""
+GRADER_SYSTEM = """You grade a generated picture against the prompt it was made from. Be strict and brief.
+Answer with JSON only:
+{"match": 0-10 (does it show what the prompt asks for), "anatomy": 0-10 (bodies, faces, hands, limbs: 10 = nothing
+wrong, 0 = badly deformed; 10 if there are no people or creatures), "quality": 0-10 (sharpness, lighting, composition,
+artifacts), "problems": ["short phrase", ...] (at most 4, the worst first; [] if none),
+"minor": true or false (true if any person or character looks under 18 or childlike)}"""
+REVISER_SYSTEM = """You improve an image generation prompt. The pictures it produced had the listed problems.
+Rewrite the prompt in the same style and with the same content so those problems are less likely: be more specific
+about pose, hands, framing or whatever went wrong. Do not add or remove subject matter.
+Answer with JSON only: {"prompt": "..."}"""
+MOTION_SYSTEM = """You check a user's idea for a short video. Every person in it must be an adult.
+Answer with JSON only: {"refuse": true} if the idea describes anyone under 18 or anyone childlike, else {"refuse": false}."""
+
+
+class Refused(ValueError):
+    pass
+
+
+def _llm(system: str, content, max_tokens: int = 1200, temperature: float = 0.5) -> dict:
+    """One JSON answer from the prompt LLM. content is text, or a list of OpenAI content parts (text + image)."""
+    import httpx
+    body = {"model": S.PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+    try:
+        body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+    except json.JSONDecodeError:
+        pass
+    headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
+    resp = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(S.PROMPT_LLM_TIMEOUT, 180))
+    if resp.status_code != 200:
+        raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:160]}")
+    out = resp.json()["choices"][0]["message"].get("content") or ""
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+    m = re.search(r"\{.*\}", out, re.S)
+    if not m:
+        raise RuntimeError("the prompt LLM did not answer with JSON")
+    return json.loads(m.group(0))
+
+
+def write_prompt(idea: str, style: str, from_reference: bool = False) -> str:
+    """The idea as a prompt in the model's style. Raises Refused when the idea involves a minor."""
+    system = WRITER_SYSTEM.format(style=STYLE_RULES["tags" if style == "tags" else "sentences"])
+    user = f"Idea: {idea}" + ("\n(The picture starts from an existing picture of the subject; describe the result wanted.)" if from_reference else "")
+    ans = _llm(system, user, 900, 0.6)
+    if ans.get("refuse") is True:
+        raise Refused("the prompt writer stopped: the idea reads as involving someone under 18. Everyone depicted must be an adult.")
+    text = re.sub(r"\s+", " ", str(ans.get("prompt") or "")).strip()
+    if len(text) < 8:
+        raise RuntimeError("the prompt LLM returned an empty prompt")
+    return text[:3000]
+
+
+def _jpeg_b64(path: Path, side: int = 1024) -> tuple[str, str]:
+    import base64
+    try:
+        import cv2
+        img = cv2.imread(str(path))
+        h, w = img.shape[:2]
+        k = side / max(h, w)
+        if k < 1:
+            img = cv2.resize(img, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        if ok:
+            return "image/jpeg", base64.b64encode(buf.tobytes()).decode()
+    except Exception:  # noqa: BLE001
+        pass
+    return "image/png", base64.b64encode(Path(path).read_bytes()).decode()
+
+
+def _technical(path: Path) -> dict:
+    """Sharpness and exposure without a model: catches blank, flat and blurred renders."""
+    try:
+        import cv2
+        g = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        h, w = g.shape[:2]
+        k = 768 / max(h, w)
+        if k < 1:
+            g = cv2.resize(g, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
+        mean, std = float(g.mean()), float(g.std())
+        sharp = float(cv2.Laplacian(g, cv2.CV_64F).var())
+    except Exception:  # noqa: BLE001
+        return {"tech": 5.0, "blank": False}
+    blank = std < 6 or mean < 12 or mean > 245
+    return {"tech": 0.0 if blank else round(max(0.0, min(10.0, 5 * (math.log10(sharp + 1) - 1))), 2), "blank": blank,
+            "sharpness": round(sharp, 1)}
+
+
+def grade(path: Path, prompt: str) -> dict:
+    """Score one candidate 0-10. With a vision LLM: prompt match, anatomy, quality, and whether anyone looks under 18."""
+    out = _technical(path)
+    out["score"] = out["tech"]
+    if out["blank"]:
+        out["problems"] = ["blank or flat picture"]
+        return out
+    if S._llm_ready() and S.PROMPT_LLM_VISION:
+        try:
+            mime, b64 = _jpeg_b64(path)
+            ans = _llm(GRADER_SYSTEM, [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                       {"type": "text", "text": f"Prompt: {prompt[:1500]}"}], 500, 0.1)
+            num = lambda k: max(0.0, min(10.0, float(ans.get(k, 5))))      # noqa: E731
+            out.update(match=num("match"), anatomy=num("anatomy"), quality=num("quality"), graded=True,
+                       problems=[str(x)[:80] for x in (ans.get("problems") or [])][:4], minor=ans.get("minor") is True)
+            out["score"] = round(0.4 * out["match"] + 0.35 * out["anatomy"] + 0.25 * out["quality"], 2)
+        except Exception as exc:  # noqa: BLE001
+            out["grader_error"] = str(exc)[:120]
+    return out
+
+
+def _cancelled(jid: str) -> None:
+    if (S._get(jid) or {}).get("status") == "cancelled":
+        raise S.JobCancelled()
+
+
+def _child(jid: str, prod: dict, key: str, tool: str, **kwargs) -> str:
+    """The child job for one step (created once; the id is kept in prod[key])."""
+    if not prod.get(key):
+        prod[key] = S.create_child(jid, S.capture_job(tool, **kwargs))
+        kids = list((S._get(jid) or {}).get("children") or [])
+        S._update(jid, prod=prod, children=kids + [prod[key]])
+    return prod[key]
+
+
+def _file_of(cjid: str, key: str) -> Path:
+    job = S._get(cjid) or {}
+    path = S._url_to_path((job.get("files") or {}).get(key) or "")
+    if not path or not path.is_file():
+        raise RuntimeError(f"step {cjid} left no {key} file")
+    return path
+
+
+def _discard(cjid: str) -> None:
+    """Delete what a step rendered (a candidate the check set aside is not kept on disk)."""
+    job = S._get(cjid) or {}
+    for url in (job.get("files") or {}).values():
+        path = S._url_to_path(url or "")
+        if path and path.is_file():
+            path.unlink(missing_ok=True)
+            path.with_suffix(".json").unlink(missing_ok=True)
+    S._update(cjid, files={}, discarded=True)
+
+
+def run_picture(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    prod = dict(job.get("prod") or {})
+    notes: list = prod.setdefault("notes", [])
+    warn: list = prod.setdefault("warn", [])
+    prog = lambda msg: S._update(jid, progress=msg)       # noqa: E731
+    lib, name, n = job["library"], job["name"], int(p["candidates"])
+    # 1. the prompt
+    if not prod.get("prompt"):
+        prompt = p["idea"]
+        if p.get("write_prompt") and S._llm_ready():
+            prog("writing the prompt")
+            try:
+                prompt = write_prompt(p["idea"], p.get("style") or "either", bool(p.get("reference")))
+            except Refused:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                warn.append(f"the prompt writer was unavailable ({str(exc)[:80]}); your words were used as the prompt")
+        prod["prompt"] = prompt
+        S._update(jid, prod=prod)
+
+    def common(prompt: str) -> dict:
+        return dict(prompt=prompt, library=lib, preset=p["preset"], negative_prompt=p.get("negative"),
+                    aspect_ratio=p.get("aspect_ratio"), megapixels=p.get("megapixels"))
+
+    # 2. candidates, graded; one more round when the best of them is weak
+    scores: dict = prod.setdefault("scores", {})
+    rounds: list = prod.setdefault("rounds", [])
+    for rnd in range(2):
+        if len(rounds) <= rnd:
+            if rnd == 1:
+                best = max(scores.values(), key=lambda s: s["score"]) if scores else None
+                graded = any(s.get("graded") for s in scores.values())
+                usable = [s for s in scores.values() if not s.get("minor") and not s.get("blank")]
+                if usable and (not graded or best["score"] >= MIN_SCORE):
+                    break
+                if p.get("write_prompt") and graded and S._llm_ready():
+                    problems = sorted({x for s in scores.values() for x in s.get("problems", [])})[:6]
+                    try:
+                        ans = _llm(REVISER_SYSTEM, f"Prompt: {prod['prompt']}\nProblems: {'; '.join(problems) or 'weak overall'}", 900, 0.5)
+                        if len(str(ans.get("prompt") or "")) > 8:
+                            prod["prompt"] = re.sub(r"\s+", " ", str(ans["prompt"])).strip()[:3000]
+                            notes.append("The first candidates were weak (" + ("; ".join(problems[:3]) or "low scores") + "), so the prompt was revised for a second round.")
+                    except Exception:  # noqa: BLE001
+                        pass
+            rounds.append({"prompt": prod["prompt"], "jobs": []})
+            S._update(jid, prod=prod)
+        rd = rounds[rnd]
+        for i in range(n):
+            _cancelled(jid)
+            key = f"cand_{rnd}_{i}"
+            cid = _child(jid, prod, key, "private_image", **common(rd["prompt"]), reference=p.get("reference"),
+                         reference_change=p.get("change", 0.6), seed=p["seed"] + rnd * 50 + i, name=f"{name}_take{rnd * n + i + 1}")
+            if cid not in rd["jobs"]:
+                rd["jobs"].append(cid)
+            prog(f"candidate {rnd * n + i + 1} of {(rnd + 1) * n}")
+            S.run_child(client, cid, f"candidate {rnd * n + i + 1}")
+        for i, cid in enumerate(rd["jobs"]):
+            if cid not in scores:
+                _cancelled(jid)
+                prog(f"checking candidate {rnd * n + i + 1}")
+                scores[cid] = grade(_file_of(cid, "png"), rd["prompt"])
+                if scores[cid].get("minor"):
+                    _discard(cid)
+                S._update(jid, prod=prod)
+    usable = {c: s for c, s in scores.items() if not s.get("minor") and not s.get("blank")}
+    if not usable:
+        if any(s.get("minor") for s in scores.values()):
+            raise RuntimeError("every candidate was set aside by the check because someone in it looked under 18. "
+                               "Describe the people as adults (an age, 'adult', 'mature') and try again.")
+        raise RuntimeError("every candidate came out blank or flat. Check the preset's settings (steps, CFG, sampler).")
+    order = [c for r in rounds for c in r["jobs"]]
+    best = max(usable, key=lambda c: (usable[c]["score"], -order.index(c)))
+    final, final_job = _file_of(best, "png"), best
+    dropped = len(scores) - len(usable)
+    notes.append(f"Kept take {order.index(best) + 1} of {len(order)} (score {usable[best]['score']:.1f} of 10"
+                 + (", graded by the vision model" if usable[best].get("graded") else ", by sharpness only") + ")."
+                 + (f" {dropped} set aside by the check." if dropped else ""))
+    # 3. refine: the best candidate again at a higher resolution, changed only slightly
+    base_mp = float((S._get(best) or {}).get("params", {}).get("width", 1024) * (S._get(best) or {}).get("params", {}).get("height", 1024)) / 1e6
+    if p.get("refine") and base_mp < 1.85:
+        _cancelled(jid)
+        prompt_used = next(r["prompt"] for r in rounds if best in r["jobs"])
+        rid = _child(jid, prod, "refine", "private_image", **{**common(prompt_used), "megapixels": min(2.0, max(1.5, round(base_mp * 1.7, 2)))},
+                     reference=best, reference_change=0.3, seed=p["seed"] + 500, name=f"{name}_refined")
+        prog("refining the best one at a higher resolution")
+        try:
+            S.run_child(client, rid, "the refining pass")
+            rpath = _file_of(rid, "png")
+            if "refined" not in scores:
+                scores["refined"] = grade(rpath, prompt_used)
+                if scores["refined"].get("minor"):
+                    _discard(rid)
+                S._update(jid, prod=prod)
+            r = scores["refined"]
+            if r.get("minor") or r.get("blank") or (r.get("graded") and usable[best].get("graded") and r["score"] < usable[best]["score"] - 1.0):
+                notes.append("The refined version graded worse than the candidate, so the candidate was kept as it is.")
+            else:
+                final, final_job = rpath, rid
+                notes.append("Refined at a higher resolution.")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            warn.append(f"the refining pass failed ({str(exc)[:100]}); the unrefined candidate was kept")
+    # 4. the result
+    dest_dir = S._dest(lib, "image")
+    base = f"{name}_{jid[:8]}"
+    out = dest_dir / f"{base}.png"
+    shutil.copy2(final, out)
+    files = {"png": S._url(out)}
+    takes = [_file_of(c, "png") for c in order if c in usable]
+    if len(takes) > 1:
+        sheet = dest_dir / f"{base}_candidates.jpg"
+        args = []
+        for t in takes:
+            args += ["-i", str(t)]
+        flt = "".join(f"[{i}:v]scale=-2:512[v{i}];" for i in range(len(takes))) + "".join(f"[v{i}]" for i in range(len(takes))) + f"hstack=inputs={len(takes)}"
+        if S._ffmpeg("-y", *args, "-filter_complex", flt, "-frames:v", "1", "-q:v", "4", str(sheet), timeout=120).returncode == 0 and sheet.is_file():
+            files["candidates_jpg"] = S._url(sheet)
+    used = (S._get(final_job) or {}).get("params", {}).get("prompt") or prod["prompt"]
+    txt = dest_dir / f"{base}_prompt.txt"
+    txt.write_text(f"Idea: {p['idea']}\n\nPrompt: {used}\n\nNegative: {(S._get(final_job) or {}).get('params', {}).get('negative') or ''}\n")
+    files["prompt_txt"] = S._url(txt)
+    info = S._probe(out)
+    notes.insert(0, "Prompt: " + used[:400])
+    S._sidecar(out, S._get(jid), size=[info.get("width"), info.get("height")], prompt_used=used, scores=scores)
+    S._update(jid, status="done", finished=S.now(), files=files, size=[info.get("width"), info.get("height")], notes=notes,
+              warning="; ".join(warn) or None, progress=None, prod=prod)
+    log.info("job %s done", jid)
+
+
+def run_clip(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    prod = dict(job.get("prod") or {})
+    notes: list = prod.setdefault("notes", [])
+    warn: list = prod.setdefault("warn", [])
+    prog = lambda msg: S._update(jid, progress=msg)       # noqa: E731
+    lib, name = job["library"], job["name"]
+    # 1. everyone in it is an adult (the picture pipeline checks this itself when it writes the prompt)
+    if not prod.get("checked"):
+        if S._llm_ready() and (p.get("image") or not p.get("picture_preset")):
+            try:
+                if _llm(MOTION_SYSTEM, f"Idea: {p['idea']}", 200, 0.0).get("refuse") is True:
+                    raise Refused("stopped: the idea reads as involving someone under 18. Everyone depicted must be an adult.")
+            except Refused:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+        prod["checked"] = True
+        S._update(jid, prod=prod)
+    # 2. the opening picture
+    start = p.get("image")
+    if not start and p.get("picture_preset"):
+        sid = _child(jid, prod, "still", "create_private_image", prompt=p["idea"], library=lib, preset=p["picture_preset"],
+                     aspect_ratio=p["still_aspect"], candidates=p["candidates"], refine=True, write_prompt=p.get("write_prompt", True),
+                     seed=p["seed"], name=f"{name}_start")
+        prog("making the opening picture")
+        S.run_child(client, sid, "the opening picture")
+        start = sid
+        notes.append("Opening picture made first, then animated.")
+    elif not start and p.get("first_frame"):
+        notes.append("No picture preset is saved, so the clip was made from text alone.")
+    # 3. the clip, with one retake when the check finds it black, frozen or silent
+    fin = sys.modules.get("finish")
+    chosen, problems = None, []
+    for take in range(2):
+        _cancelled(jid)
+        vid = _child(jid, prod, f"clip_{take}", "private_video", prompt=p["idea"], library=lib, preset=p["preset"], image=start,
+                     duration_seconds=p["duration"], resolution=p["resolution"], enhance_prompt=bool(p.get("write_prompt")),
+                     seed=p["seed"] + take * 17, name=f"{name}_take{take + 1}")
+        prog("rendering the clip" if take == 0 else "rendering a second take")
+        S.run_child(client, vid, "the clip")
+        path = _file_of(vid, "mp4")
+        problems = []
+        if fin is not None:
+            try:
+                info = S._probe(path)
+                scan = fin._scan_av(path, {"has_video": True, "has_audio": bool(info.get("has_audio", True)), "duration": info.get("duration")}, True)
+                dur = float(info.get("duration") or p["duration"])
+                if sum(b - a for a, b in scan.get("black", [])) > dur * 0.5:
+                    problems.append("mostly black")
+                if sum(b - a for a, b in scan.get("freeze", [])) > dur * 0.6:
+                    problems.append("mostly a frozen picture")
+                if sum(scan.get("silence", [])) > dur * 0.9:
+                    problems.append("silent")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("clip check failed: %s", exc)
+        chosen = vid
+        if not problems:
+            break
+        if take == 0:
+            notes.append("The first take was " + " and ".join(problems) + ", so a second take was rendered.")
+    if problems:
+        warn.append("the second take is also " + " and ".join(problems) + "; try a different prompt or preset")
+    # 4. the result
+    dest_dir = S._dest(lib, "video")
+    base = f"{name}_{jid[:8]}"
+    out = dest_dir / f"{base}.mp4"
+    shutil.copy2(_file_of(chosen, "mp4"), out)
+    files = {"mp4": S._url(out)}
+    if prod.get("still"):
+        still = S._dest(lib, "image") / f"{base}_start.png"
+        shutil.copy2(_file_of(prod["still"], "png"), still)
+        files["start_png"] = S._url(still)
+    cj = S._get(chosen) or {}
+    used = (cj.get("llm_prompts") or {}).get("prompt") or next(iter((cj.get("llm_prompts") or {}).values()), None) or p["idea"]
+    notes.insert(0, "Prompt: " + str(used)[:400])
+    info = S._probe(out)
+    S._sidecar(out, S._get(jid), duration=info.get("duration"), prompt_used=used)
+    S._update(jid, status="done", finished=S.now(), files=files, duration=info.get("duration"), notes=notes,
+              warning="; ".join(warn) or cj.get("warning"), progress=None, prod=prod)
+    log.info("job %s done", jid)
+
+
+DOC_PIPE_IMAGE = """Make a finished picture from an idea with one of your own models. The server writes the prompt in the
+preset's style, renders several candidates, grades them (prompt match, anatomy, quality), keeps the best, and refines
+it at a higher resolution. Private libraries only.
+
+prompt: what you want, in your own words (or a full prompt of your own with write_prompt off).
+library: a private library.
+preset: the saved model to use (Private page). Empty = the default picture preset.
+reference: a picture to start from: "ref:name" for a saved reference, or the id of a job made in a private library.
+reference_change: 0.1-1.0 (default 0.6): how far the result may move from the reference.
+aspect_ratio: "1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9" (empty = the preset's; ignored with a reference).
+candidates: 1-6 (default 3): how many to render and choose from. A second round follows when all of them grade low.
+refine: render the best one again at a higher resolution with small changes (default on).
+write_prompt: let the prompt LLM turn your words into a prompt in the preset's style (default on). Off = your words
+  are the prompt, as written.
+negative_prompt: what to avoid, added to the preset's own.
+seed, name: optional."""
+
+DOC_PIPE_VIDEO = """Make a finished video clip with sound from an idea with your own video model. The server first makes
+a good opening picture (candidates, best one, refined), then animates it, checks the clip and renders a second take
+when the first comes out black, frozen or silent. Private libraries only.
+
+prompt: what happens and what is heard, in your own words. Spoken words go in quotes.
+library: a private library.
+preset: the saved video model to use (Private page). Empty = the default video preset.
+picture_preset: the picture preset for the opening picture. Empty = the default picture preset. With no picture
+  preset saved, the clip is made from text alone.
+image: your own opening picture instead: "ref:name" for a saved reference, or the id of a job made in a private library.
+duration_seconds: 2-10 (default 5).
+resolution: "720p" (1280x704, default), "720p_vertical", "square" (960x960), "480p", "480p_vertical".
+candidates: 1-6 (default 3): how many opening pictures to choose from.
+first_frame: make an opening picture first (default on). Off = text to video.
+write_prompt: let the prompt LLM write the picture prompt and the motion and sound prompt (default on).
+seed, name: optional."""
+
+
+# what the console's forms show above the fields (chat clients get the shorter MCP_DOC)
+CONSOLE_DOC = {name: " ".join(doc.split("\n\n")[0].split()) for name, doc in (
+    ("create_private_image", DOC_PIPE_IMAGE), ("create_private_video", DOC_PIPE_VIDEO),
+    ("private_image", DOC_IMAGE), ("private_video", DOC_VIDEO))}
 
 
 def register(server) -> None:
@@ -834,7 +1281,7 @@ def register(server) -> None:
             prompt = prefix.rstrip(", ") + ", " + prompt
         params = {
             "engine": engine, "prompt": prompt,
-            "negative": S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 3000, required=False) or None,
+            "negative": _negative(S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 3000, required=False)),
             "steps": int(S._check_range("steps", pick(steps, "steps", d_steps), 1, 80)),
             "cfg": round(S._check_range("cfg", pick(cfg, "cfg", d_cfg), 0, 20), 2),
             "sampler": str(pick(sampler, "sampler", d_sampler)).strip(), "scheduler": str(pick(scheduler, "scheduler", d_sched)).strip(),
@@ -929,7 +1376,7 @@ def register(server) -> None:
         mode = "i2v" if image else "t2v"
         params = {"mode": mode, "prompt": prompt, "duration": duration, "resolution": resolution, "fps": int(fps),
                   "enhance": bool(enhance_prompt) and S._llm_ready(),
-                  "negative": S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 2000, required=False) or None,
+                  "negative": _negative(S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 2000, required=False)),
                   "seed": S._seed(seed), "inputs": inputs, "engine": "ltx2.5", "ltx_model": ltx_model}
         if P:
             params["preset"] = P["name"]
@@ -943,9 +1390,89 @@ def register(server) -> None:
                         name=S.slug(name or prompt, "video"), params=params, model_label=label, variations=variations,
                         eta="a few minutes per clip (longer the first time the model loads)")
 
+
+    @mcp.tool(description=DOC_PIPE_IMAGE)
+    def create_private_image(
+        prompt: str,
+        library: str,
+        preset: Optional[str] = None,
+        reference: Optional[str] = None,
+        reference_change: float = 0.6,
+        aspect_ratio: Optional[str] = None,
+        candidates: int = 3,
+        refine: bool = True,
+        write_prompt: bool = True,
+        negative_prompt: Optional[str] = None,
+        seed: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> str:
+        lib = _private_library(library)
+        idea = S._check_text("prompt", prompt, 4000)
+        P = _use_preset(preset, "image", False)
+        if not P:
+            raise ValueError("this needs a picture preset: add one on the Private page (Suggest from installed models)")
+        candidates = int(S._check_range("candidates", candidates, 1, 6))
+        seed = S._seed(seed)
+        # the single-render tool validates the rest (model installed, reference usable, shape)
+        spec = S.capture_job("private_image", prompt=idea, library=lib, preset=P["name"], reference=reference,
+                             reference_change=reference_change, aspect_ratio=aspect_ratio, negative_prompt=negative_prompt, seed=seed)
+        params = {"idea": idea, "preset": P["name"], "style": P.get("prompt_style") or "either", "reference": reference or None,
+                  "change": spec["params"].get("change", 0.6), "aspect_ratio": aspect_ratio or None,
+                  "candidates": candidates, "refine": bool(refine), "write_prompt": bool(write_prompt),
+                  "negative": (negative_prompt or "").strip() or None, "seed": seed}
+        n = candidates + (1 if refine else 0)
+        return S.submit(tool="create_private_image", workflow="private_picture", kind="image", library=lib,
+                        name=S.slug(name or idea, "image"), params=params,
+                        model_label=spec["model_label"].split(", from a reference")[0] + f", best of {candidates}" + (", refined" if refine else ""),
+                        eta=f"{n} renders plus checks: a few minutes (more if a second round is needed)")
+
+    @mcp.tool(description=DOC_PIPE_VIDEO)
+    def create_private_video(
+        prompt: str,
+        library: str,
+        preset: Optional[str] = None,
+        picture_preset: Optional[str] = None,
+        image: Optional[str] = None,
+        duration_seconds: float = 5.0,
+        resolution: Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"] = "720p",
+        candidates: int = 3,
+        first_frame: bool = True,
+        write_prompt: bool = True,
+        seed: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> str:
+        lib = _private_library(library)
+        idea = S._check_text("prompt", prompt, 4000)
+        V = _use_preset(preset, "video", False)
+        if not V:
+            raise ValueError("this needs a video preset: add one on the Private page (Suggest from installed models)")
+        candidates = int(S._check_range("candidates", candidates, 1, 6))
+        seed = S._seed(seed)
+        spec = S.capture_job("private_video", prompt=idea, library=lib, preset=V["name"], image=image,
+                             duration_seconds=duration_seconds, resolution=resolution, seed=seed)
+        pic = None
+        if not image and first_frame:
+            pic = _use_preset(picture_preset, "image", False)
+            if picture_preset and not pic:
+                raise ValueError(f"picture_preset: no picture preset called {picture_preset}")
+        still_aspect = S.VIDEO_ASPECT.get(resolution, "16:9")
+        params = {"idea": idea, "preset": V["name"], "picture_preset": pic["name"] if pic else None, "image": image or None,
+                  "duration": spec["params"]["duration"], "resolution": resolution, "candidates": candidates,
+                  "still_aspect": still_aspect, "write_prompt": bool(write_prompt), "first_frame": bool(first_frame), "seed": seed}
+        return S.submit(tool="create_private_video", workflow="private_clip", kind="video", library=lib,
+                        name=S.slug(name or idea, "video"), params=params,
+                        model_label=f"{V['name']}: LTX-2.5 fine-tune" + (f", opening picture by {pic['name']}" if pic else (", from your picture" if image else ", text to video")),
+                        eta="the opening picture, then the clip: several minutes")
+
+    S.LOCAL_RUNNERS.update({"private_picture": run_picture, "private_clip": run_clip})
+    fin = sys.modules.get("finish")
+    if fin is not None:
+        fin.MOTION_TOOLS.update({"private_video", "create_private_video"})
+
     S.BUILDERS["private_image"] = build_private_image
     # the MCP tool list shows the private tools only while chat access is on (the console lists tools itself)
     async def public_tools():
-        return [t for t in await mcp.list_tools() if chat_on() or t.name not in PRIVATE_TOOLS]
+        hide = RAW_TOOLS if chat_on() else PRIVATE_TOOLS       # chat gets the two pipelines; single renders stay callable
+        return [t for t in await mcp.list_tools() if t.name not in hide]
     mcp._mcp_server.list_tools()(public_tools)
     log.info("private libraries: %s; chat access %s", ", ".join(sorted(S.private_names())) or "none yet", "on" if chat_on() else "off")

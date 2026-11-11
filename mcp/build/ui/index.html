@@ -546,7 +546,8 @@ const TOOL_LABEL = {
   create_presenter_video:"Talking presenter", create_short_film:"Short film",
   make_graphic:"Graphic or animated graphic", add_captions:"Captions", edit_video:"Edit a video (timeline)",
   reformat_video:"Reformat (vertical, square)", check_text:"Check text in an image",
-  private_image:"Picture (your own models)", private_video:"Video (LTX-2.5 fine-tune)", private_job:"Private",
+  create_private_image:"Picture (best of several, refined)", create_private_video:"Video (opening picture, then animated)",
+  private_image:"Picture, single render", private_video:"Video, single render", private_job:"Private",
 };
 const toolName = t => TOOL_LABEL[t] || t;
 const GROUPS = [
@@ -556,9 +557,10 @@ const GROUPS = [
   ["Voice", ["generate_speech","generate_dialogue","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
-  ["Private library", ["private_image","private_video"]],
+  ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
-const PRIVATE_TOOLS = new Set(["private_image", "private_video"]);
+const PRIVATE_TOOLS = new Set(["create_private_image", "create_private_video", "private_image", "private_video"]);
+const PRIVATE_RAW = new Set(["private_image", "private_video"]);
 // the private tools are only offered once a private library exists and is open
 const groupsNow = () => GROUPS.filter(([g]) => g !== "Private library" || privateLibs().length);
 const ICON = {
@@ -883,7 +885,7 @@ async function pgCreate(main, [toolArg]) {
   $(".toolsel").onchange = e => location.hash = "#/create/" + e.target.value;
   const order = Object.keys(props);
   const main1 = PRIVATE_TOOLS.has(name)
-    ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution"].includes(k))].filter(k => props[k])
+    ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
     "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
@@ -909,7 +911,7 @@ async function pgCreate(main, [toolArg]) {
     ctl.model.setEngine(ctl.engine.get() || "checkpoint");
   }
   const grab = keys => { const out = {}; for (const k of keys) { try { const v = ctl[k] && ctl[k].get(); if (v !== undefined) out[k] = v; } catch {} } return out; };
-  if (PRIVATE_TOOLS.has(name) && ctl.preset) {
+  if (PRIVATE_RAW.has(name) && ctl.preset) {
     // picking a preset fills the form with its settings; what you typed (prompt, start picture, length) stays
     ctl.preset.onChange = pn => {
       const keep = grab(["prompt", "reference", "image", "duration_seconds", "resolution", "variations", "name", "reference_change", "fps"]);
@@ -919,7 +921,7 @@ async function pgCreate(main, [toolArg]) {
     };
     const sv = document.createElement("button");
     sv.type = "button"; sv.className = "btn ghost"; sv.textContent = "Save these settings as a preset";
-    sv.onclick = () => { const a = grab(order); presetModal({kind: name === "private_image" ? "image" : "video", ...argsPreset(a)}, state.popt, async () => { state.popt = await api("/api/private/options?library=" + encodeURIComponent(state.plib)); toast("Preset saved"); }); };
+    sv.onclick = () => { const a = grab(order); presetModal({kind: name.endsWith("_image") ? "image" : "video", ...argsPreset(a)}, state.popt, async () => { state.popt = await api("/api/private/options?library=" + encodeURIComponent(state.plib)); toast("Preset saved"); }); };
     $(".actions", main).append(sv);
   }
   if (ctl.project && ctl.library && ctl.library.set) {
@@ -1621,6 +1623,8 @@ function prefillFrom(j) {
   if (props.duration_seconds && p.duration !== undefined && out.duration_seconds === undefined) out.duration_seconds = p.duration;
   if (props.shots && Array.isArray(p.shots)) out.shots = p.shots.map(s => ({start: s.start, end: s.end, type: s.type, scene: s.scene, motion: s.motion || ""}));
   if (PRIVATE_TOOLS.has(j.tool)) {
+    if (p.idea) out.prompt = p.idea;
+    if (p.duration) out.duration_seconds = p.duration;
     if (p.negative) out.negative_prompt = p.negative;
     if (Array.isArray(p.loras) && p.loras.length) out.loras = p.loras.map(([n, st]) => `${n}:${st}`);
     if (p.change !== undefined) out.reference_change = p.change;
@@ -1968,11 +1972,12 @@ async function pgPrivate(main) {
       ${o.presets.length ? `<div class="pgrid">${o.presets.map(p => `<div class="bcard"><div class="row" style="justify-content:space-between;flex-wrap:nowrap"><b style="font-size:16.5px">${esc(p.name)}</b><span><span class="tag">${p.kind === "video" ? "video" : esc((o.engines.find(e => e.key === p.engine) || {}).title || p.engine)}</span>${p.default ? '<span class="tag ok">default</span>' : ""}</span></div>
           <div class="muted" style="font-size:14px">${esc(p.description || "No description")}</div>
           <div class="faint" style="font-size:12.5px;word-break:break-all">${esc(p.model)}${(p.loras || []).length ? ` + ${p.loras.length} LoRA` : ""}${p.kind === "image" ? ` · ${p.steps || o.defaults[p.engine].steps} steps · CFG ${p.cfg ?? o.defaults[p.engine].cfg} · ${esc(p.sampler || o.defaults[p.engine].sampler)}` : p.cfg ? ` · CFG ${p.cfg}` : ""}</div>
-          <div class="row" style="margin-top:auto;gap:6px"><a class="btn sm" href="#/create/${p.kind === "video" ? "private_video" : "private_image"}" data-usep="${esc(p.name)}">Use</a><button class="btn ghost sm" data-edp="${esc(p.name)}">Edit</button><button class="btn ghost sm" data-delp="${esc(p.name)}">Delete</button></div></div>`).join("")}</div>`
+          <div class="row" style="margin-top:auto;gap:6px"><a class="btn sm" href="#/create/${p.kind === "video" ? "create_private_video" : "create_private_image"}" data-usep="${esc(p.name)}">Use</a><button class="btn ghost sm" data-edp="${esc(p.name)}">Edit</button><button class="btn ghost sm" data-delp="${esc(p.name)}">Delete</button></div></div>`).join("")}</div>`
         : `<div class="empty">A preset is a model with its settings saved under a name: pick it and the form fills itself in. Chat picks a model by the preset's description.<br>None are made for you. <b>Suggest from installed models</b> proposes one for each model file it finds.</div>`}</section>
     <div class="grid2" style="align-items:start">
       <section class="panel"><h2 style="margin-top:0">Make something</h2>
-        <div class="row" style="margin-bottom:14px"><a class="btn primary" href="#/create/private_image">Picture</a><a class="btn primary" href="#/create/private_video">Video with sound</a></div>
+        <div class="row" style="margin-bottom:6px"><a class="btn primary" href="#/create/create_private_image">Picture</a><a class="btn primary" href="#/create/create_private_video">Video with sound</a></div>
+        <p class="help" style="margin:0 0 14px">Type an idea and pick a preset. The server writes the prompt, renders a few candidates, keeps the best and refines it. Single renders with every setting by hand are under Create, Private library.</p>
         <ul class="needs">
           ${yes(o.checkpoints.length, `Checkpoints: ${o.checkpoints.length ? o.checkpoints.length + " installed" : "none yet. Put an SDXL-class .safetensors file in models/checkpoints."}`)}
           ${yes(o.loras.length, `LoRAs: ${o.loras.length ? o.loras.length + " installed" : "none (optional)"}`)}
@@ -2002,7 +2007,7 @@ async function pgPrivate(main) {
   $$("[data-newp]").forEach(b => b.onclick = () => presetModal({kind: b.dataset.newp}, o, again));
   $("#psug").onclick = () => suggestModal(o, again);
   $$("[data-edp]").forEach(b => b.onclick = () => presetModal(o.presets.find(p => p.name === b.dataset.edp), o, again, true));
-  $$("[data-usep]").forEach(a => a.onclick = () => { const p = o.presets.find(x => x.name === a.dataset.usep); state.plib = lib; sessionStorage.setItem("mg_prefill", JSON.stringify({tool: p.kind === "video" ? "private_video" : "private_image", args: presetArgs(p)})); });
+  $$("[data-usep]").forEach(a => a.onclick = () => { const p = o.presets.find(x => x.name === a.dataset.usep); state.plib = lib; sessionStorage.setItem("mg_prefill", JSON.stringify({tool: p.kind === "video" ? "create_private_video" : "create_private_image", args: {preset: p.name}})); });
   $$("[data-delp]").forEach(b => b.onclick = async () => {
     if (!(await confirmBox("Delete preset", `Delete the preset <b>${esc(b.dataset.delp)}</b>? The model file stays installed.`))) return;
     await api("/api/private/presets/" + b.dataset.delp, {method: "DELETE"}); state.tools = null; toast("Deleted"); again();
@@ -2141,7 +2146,7 @@ function privateControl(k, s, preVal, tool) {
   }
   if (k === "model") {
     let val = preVal || "";
-    const video = tool === "private_video";
+    const video = tool.endsWith("_video");
     const lists = eng => video ? (o.ltx || []) : modelList(o, eng);
     const draw = eng => {
       const list = lists(eng);
@@ -2155,16 +2160,18 @@ function privateControl(k, s, preVal, tool) {
     draw("checkpoint");
     return {el: box, get: () => val || undefined, setEngine: draw};
   }
-  if (k === "preset") {
-    const kind = tool === "private_video" ? "video" : "image";
+  if (k === "preset" || k === "picture_preset") {
+    const kind = k === "picture_preset" || tool.endsWith("_image") ? "image" : "video";
+    const raw = PRIVATE_RAW.has(tool);
     const list = (o.presets || []).filter(p => p.kind === kind);
+    const dflt = list.find(p => p.default) || list[0];
     let val = list.some(p => p.name === preVal) ? preVal : "";
-    const note = () => { const p = list.find(x => x.name === val); return p ? (p.description || p.model) : list.length ? "Pick one to fill in its model and settings. You can still change anything below." : ""; };
-    box.innerHTML = list.length ? `<select><option value="">no preset: set everything by hand</option>${list.map(p => `<option value="${esc(p.name)}" ${p.name === val ? "selected" : ""}>${esc(p.name)}${p.default ? " (default)" : ""}</option>`).join("")}</select><div class="help" data-pn>${esc(note())}</div>`
+    const note = () => { const p = list.find(x => x.name === val) || (!raw && dflt); return p ? (p.description || p.model) : list.length ? "Pick one to fill in its model and settings. You can still change anything below." : ""; };
+    box.innerHTML = list.length ? `<select><option value="">${raw ? "no preset: set everything by hand" : `default (${esc(dflt.name)})`}</option>${list.map(p => `<option value="${esc(p.name)}" ${p.name === val ? "selected" : ""}>${esc(p.name)}${p.default ? " (default)" : ""}</option>`).join("")}</select><div class="help" data-pn>${esc(note())}</div>`
       : `<div class="help" style="margin:0">No presets yet. Set a model up below, then use "Save these settings as a preset", or add one on the <a href="#/private">Private</a> page.</div>`;
     const ctrl = {el: box, get: () => val || undefined, onChange: null};
     const sel = $("select", box);
-    sel && (sel.onchange = () => { val = sel.value; ctrl.onChange && ctrl.onChange(val); });
+    sel && (sel.onchange = () => { val = sel.value; const pn = $("[data-pn]", box); pn && (pn.textContent = note()); ctrl.onChange && ctrl.onChange(val); });
     return ctrl;
   }
   if (k === "text_encoder" || k === "vae") {
@@ -2817,7 +2824,7 @@ How they work:
 - When the user asks about it ("is it done?", "show me"), call media_check_job once (job_id "last" checks the newest job) and give the download links exactly as listed. If it is still running, say so and stop.
 - media_list_jobs finds the job the user means. Use media_cancel_job only when asked.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
-- Private libraries: private_image and private_video run the user's own models. Pick the preset whose description fits the request and write the prompt in that preset's style (tags or sentences). They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}
+- Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}
 - Image, audio and video inputs take a job_id from an earlier job, an "upload:..." reference or a URL. For their own files, users upload at ${d.upload_url} and paste the upload: reference.
 - Write prompts, captions and lyrics yourself, in detail. Leave optional settings out unless the user asks for them.
 - One job per request unless the user asks for more; jobs run one at a time.

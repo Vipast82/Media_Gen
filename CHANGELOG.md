@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.15.0 (2026-11-11)
+- Two pipelines for private libraries, built like the other "create" tools: `create_private_image` and `create_private_video`. Give an idea and a preset; the server does the rest.
+- `create_private_image`: the prompt LLM writes the prompt in the preset's style (tags or sentences), the server renders several candidates, grades each one (prompt match, anatomy, quality, plus a sharpness and blank-frame check), renders a second round with a revised prompt when the best scores under `PRIVATE_MIN_SCORE` (default 6.5), and refines the winner at a higher resolution. Saves the picture, a sheet of the candidates and the prompt used.
+- `create_private_video`: makes an opening picture with the picture pipeline (or takes one you give), animates it with the video preset, checks the clip for black, frozen or silent output, and renders one retake when it finds any.
+- Everyone depicted must be an adult: an adults-only negative prompt is always added by the private tools, the prompt writer refuses ideas that describe anyone under 18, and a candidate the grader flags as looking under 18 is deleted.
+- With chat access on, MCP clients are offered the two pipelines; the single-render tools stay in the console.
+- A pipeline's steps no longer show up as "latest job" in `media_check_job` or in `media_list_jobs`.
+
 ## 5.14.1 (2026-11-11)
 - "Suggest from installed models" on the Private page: proposes a preset for each installed model file that has none, with the usual settings for the families it recognises by file name (NoobAI, Illustrious, Pony, common SDXL photo checkpoints, Anima, Chroma, LTX fine-tunes). Unrecognised files get engine defaults and a note.
 
