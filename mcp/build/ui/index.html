@@ -231,6 +231,25 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .pick .pv{position:relative}
 /* misc */
 .empty{padding:34px;text-align:center;color:var(--muted);border:1px dashed var(--line2);border-radius:var(--r-m)}
+/* multi-select: tick boxes on rows and cards, a "select all" line above the list, the actions in a bar that stays in view */
+.pk{width:17px;height:17px;margin:0;flex:none;cursor:pointer;accent-color:var(--molten)}
+.pickable{position:relative;padding-left:40px!important;cursor:default}
+.pickable>.pk{position:absolute;left:12px;top:50%;transform:translateY(-50%)}
+.pickable.sel{background:color-mix(in srgb,var(--molten) 9%,transparent)}
+.pickcard{position:relative}
+.pickcard>.pk{position:absolute;left:10px;top:10px;z-index:2;width:19px;height:19px;box-shadow:0 0 0 2px rgba(0,0,0,.45);border-radius:4px}
+.pickcard.sel{border-color:var(--molten);box-shadow:0 0 0 1px var(--molten)}
+.pickall{display:inline-flex;align-items:center;gap:9px;margin:2px 0 8px;font-size:14px;color:var(--muted);cursor:pointer;user-select:none}
+.pickall .hint{color:var(--faint,var(--muted));font-size:12.5px;margin-left:8px}
+.selbar{position:sticky;bottom:14px;z-index:30;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;margin-top:14px;padding:10px 14px;
+  background:var(--panel2);border:1px solid var(--molten);border-radius:var(--r-m);box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.selbar[hidden],.pickable[hidden],.pickcard[hidden],.urow[hidden],.vrow[hidden]{display:none!important}
+.panel[style*="padding:0"]>.pickall{margin:12px 16px 6px}
+.panel[style*="padding:0"]>.selbar{margin:12px}
+.selbar b{font-size:15px}
+.listtools{display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center;margin-bottom:10px}
+.listtools input[type=search]{flex:1;min-width:170px}
+.empty[hidden]{display:none}
 .err{background:#2e1c1a;border:1px solid #6b3a33;color:#f4b3a7;border-radius:var(--r-s);padding:10px 12px;white-space:pre-wrap;word-break:break-word}
 .warn{background:#2d2617;border:1px solid #5d4a22;color:#f1d08d;border-radius:var(--r-s);padding:10px 12px}
 pre.json{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-s);padding:12px;overflow:auto;max-height:420px;font-size:12.5px;margin:0}
@@ -720,6 +739,8 @@ document.addEventListener("keydown", e => {
   if (!state.session || !state.session.ok || !$("#app")) return;
   if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") || (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey)) { e.preventDefault(); jumpOpen(); }
   else if (e.key === "Escape" && $("#app").classList.contains("menu")) $("#app").classList.remove("menu");
+  else if (state.pick && !$(".scrim") && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && (!typing || e.target.type === "checkbox")) { e.preventDefault(); state.pick.all(); }
+  else if (state.pick && !$(".scrim") && e.key === "Escape" && state.pick.any()) state.pick.clear();
 });
 function showLogin() {
   stopTimer();
@@ -736,6 +757,7 @@ function showLogin() {
 }
 async function route() {
   stopTimer();
+  state.pick = null;
   $$(".scrim").forEach(m => m.remove());   // a dialog belongs to the page it was opened on
   state.navId++;
   const h = location.hash.replace(/^#\/?/, "") || "dashboard";
@@ -768,6 +790,87 @@ function setQueueBadge(n) {
 }
 
 /* ------------------------------------------------------------------ dashboard */
+/* ------------------------------------------------------------------ selecting many things at once
+   One behaviour for every list: tick a box or click a row's empty space, Shift-click for everything in between,
+   Ctrl/Cmd+A for all, Esc to clear. The actions sit in a bar that stays in view while you scroll.
+   rows: selector of the rows or cards; id(el): what an action gets for that row; actions: [{label, danger, run(ids)}]. */
+function pickList(root, {rows, id, disabled, card = false, actions, before}) {
+  const items = $$(rows, root);
+  if (!items.length) { state.pick = null; return null; }
+  let last = null;
+  const head = document.createElement("label");
+  head.className = "pickall";
+  head.innerHTML = `<input type="checkbox" class="pk" aria-label="Select all"><span></span><span class="hint">Shift-click selects a range</span>`;
+  (before || items[0].parentElement).before(head);
+  const bar = document.createElement("div");
+  bar.className = "selbar"; bar.hidden = true; bar.setAttribute("role", "toolbar");
+  items[0].parentElement.after(bar);
+  const box = el => el.querySelector(":scope > .pk");
+  items.forEach(el => {
+    el.classList.add(card ? "pickcard" : "pickable");
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.className = "pk"; cb.setAttribute("aria-label", "Select");
+    if (disabled && disabled(el)) { cb.disabled = true; cb.title = "In use by a job"; }
+    el.prepend(cb);
+  });
+  const live = () => items.filter(el => !el.hidden && !box(el).disabled);
+  const picked = () => items.filter(el => !el.hidden && box(el).checked);
+  const draw = () => {
+    const p = picked(), n = live().length, all = head.querySelector("input");
+    items.forEach(el => el.classList.toggle("sel", box(el).checked && !el.hidden));
+    all.checked = p.length > 0 && p.length === n; all.indeterminate = p.length > 0 && p.length < n; all.disabled = !n;
+    head.children[1].textContent = p.length ? `${p.length} of ${n} selected` : `Select all ${n}`;
+    bar.hidden = !p.length;
+    if (!p.length) return;
+    bar.innerHTML = `<b>${p.length} selected</b><span class="grow"></span>` + actions.map((a, i) => `<button class="btn sm ${a.danger ? "danger" : ""}" data-a="${i}">${esc(a.label)}</button>`).join("")
+      + `<button class="btn ghost sm" data-a="x" title="Esc">Clear</button>`;
+    $$("[data-a]", bar).forEach(b => b.onclick = () => b.dataset.a === "x" ? set(false) : actions[+b.dataset.a].run(p.map(id)));
+  };
+  const set = on => { items.forEach(el => { box(el).checked = on && !el.hidden && !box(el).disabled; }); draw(); };
+  const flip = (el, e, byRow) => {
+    const cb = box(el);
+    if (byRow) cb.checked = !cb.checked;
+    const all = live();
+    if (e.shiftKey && last && all.includes(last) && all.includes(el)) {
+      const a = all.indexOf(last), z = all.indexOf(el);
+      all.slice(Math.min(a, z), Math.max(a, z) + 1).forEach(x => { box(x).checked = cb.checked; });
+    }
+    last = el; draw();
+  };
+  items.forEach(el => {
+    const cb = box(el);
+    cb.addEventListener("click", e => { e.stopPropagation(); flip(el, e, false); });
+    el.addEventListener("mousedown", e => { if (e.shiftKey) e.preventDefault(); });          // no text selection while Shift-clicking
+    el.addEventListener("click", e => {
+      if (cb.disabled || e.target.closest("button, a, input, audio, video, select, textarea, code, [data-lb], .clamp")) return;
+      flip(el, e, true);
+    });
+  });
+  head.querySelector("input").onchange = e => set(e.target.checked);
+  state.pick = {all: () => set(true), clear: () => set(false), any: () => picked().length > 0, redraw: () => { items.forEach(el => { if (el.hidden) box(el).checked = false; }); draw(); }};
+  draw();
+  return state.pick;
+}
+/* Shift-click ranges for lists that already have their own tick boxes (Jobs, Files). */
+function rangeClicks(boxes) {
+  let last = null;
+  boxes.forEach(cb => cb.addEventListener("click", e => {
+    if (e.shiftKey && last && boxes.includes(last)) {
+      const a = boxes.indexOf(last), z = boxes.indexOf(cb);
+      boxes.slice(Math.min(a, z), Math.max(a, z) + 1).forEach(x => { if (x !== cb && !x.disabled && x.checked !== cb.checked) { x.checked = cb.checked; x.dispatchEvent(new Event("change")); } });
+    }
+    last = cb;
+  }));
+}
+/* Delete the picked items one after another and say how it went. */
+async function bulkDelete(what, ids, one, after, note = "") {
+  if (!ids.length || !(await confirmBox(`Delete ${ids.length} ${what}`, `Delete the ${ids.length} selected ${what}? ${note}`))) return;
+  let ok = 0; const bad = [];
+  for (const i of ids) { try { await one(i); ok++; } catch (err) { bad.push(err.message); } }
+  toast(`Deleted ${ok}` + (bad.length ? `, ${bad.length} could not be deleted: ${bad[0]}` : ""), !!bad.length);
+  after();
+}
+
 async function pgDashboard(main) {
   const draw = async () => {
     const d = await api("/api/overview");
@@ -1507,6 +1610,9 @@ async function pgJobs(main) {
     $("#next").onclick = () => { S.offset += 50; load(); };
     $$("tr[data-id]").forEach(tr => tr.onclick = e => { if (e.target.closest("input")) return; location.hash = "#/job/" + tr.dataset.id; });
     $$("[data-ck]").forEach(cb => cb.onchange = () => { cb.checked ? S.sel.add(cb.dataset.ck) : S.sel.delete(cb.dataset.ck); bulk(); });
+    rangeClicks($$("[data-ck]"));
+    state.pick = {all: () => { $$("[data-ck]").forEach(cb => { cb.checked = true; S.sel.add(cb.dataset.ck); }); bulk(); },
+                  clear: () => { S.sel.clear(); $$("[data-ck]").forEach(cb => { cb.checked = false; }); const a = $("#all"); a && (a.checked = false); bulk(); }, any: () => S.sel.size > 0};
     const all = $("#all");
     all && (all.onchange = () => { $$("[data-ck]").forEach(cb => { cb.checked = all.checked; all.checked ? S.sel.add(cb.dataset.ck) : S.sel.delete(cb.dataset.ck); }); bulk(); });
     setQueueBadge(null);
@@ -1689,11 +1795,28 @@ async function pgFiles(main) {
     $("#fl").innerHTML = d.files.length ? `<p class="muted" style="margin-top:0">${groups.length} result(s) in ${d.files.length} file(s)${d.total > d.files.length ? ` (newest ${d.files.length} of ${d.total})` : ""} · ${fmtBytes(d.total_bytes)}</p><div class="cards">${groups.map(f => fileCard(f)).join("")}</div>`
       : `<div class="empty">No files here yet. Results land in the library their job used.${S.parts ? "" : " Pieces of results (shots, keyframes, lines) show with \"show parts\"."}</div>`;
     bindCards($("#fl"), sel);
+    const cks = $$(".card .ck, .card .ck2", $("#fl"));
+    rangeClicks(cks);
+    if (cks.length) {
+      const head = document.createElement("label");
+      head.className = "pickall"; head.id = "fall";
+      head.innerHTML = `<input type="checkbox" class="pk" aria-label="Select all"><span></span><span class="hint">Shift-click selects a range</span>`;
+      $(".cards", $("#fl")).before(head);
+      const bar = document.createElement("div"); bar.className = "selbar"; bar.id = "fbar"; bar.hidden = true; $(".cards", $("#fl")).after(bar);
+      const setAll = on => { cks.forEach(c => { c.checked = on; c.closest(".card").classList.toggle("sel", on); }); sel(); };
+      head.querySelector("input").onchange = e => setAll(e.target.checked);
+      state.pick = {all: () => setAll(true), clear: () => setAll(false), any: () => cks.some(c => c.checked)};
+    }
     sel();
   };
   const sel = () => {
-    const picked = $$(".card .ck:checked, .card .ck2:checked").flatMap(c => c.closest(".card").dataset.path.split("|"));
-    $("#fsel").innerHTML = picked.length ? `<span class="muted">${picked.length} selected</span><button class="btn danger sm" id="fdel">Delete</button>` : "";
+    const boxes = $$(".card .ck, .card .ck2"), on = boxes.filter(c => c.checked);
+    const picked = on.flatMap(c => c.closest(".card").dataset.path.split("|"));
+    const head = $("#fall"), bar = $("#fbar");
+    if (head) { const all = head.querySelector("input"); all.checked = on.length > 0 && on.length === boxes.length; all.indeterminate = on.length > 0 && on.length < boxes.length; head.children[1].textContent = on.length ? `${on.length} of ${boxes.length} selected` : `Select all ${boxes.length}`; }
+    if (bar) { bar.hidden = !on.length; bar.innerHTML = on.length ? `<b>${on.length} selected</b><span class="muted">${picked.length} file(s) with every format</span><span class="grow"></span><button class="btn danger sm" id="fdel">Delete</button><button class="btn ghost sm" id="fclr" title="Esc">Clear</button>` : ""; }
+    $("#fsel").innerHTML = "";
+    const clr = $("#fclr"); clr && (clr.onclick = () => state.pick && state.pick.clear());
     const b = $("#fdel");
     b && (b.onclick = async () => {
       if (!(await confirmBox("Delete files", `Delete ${picked.length} file(s) from the library (every format of the selected results)? Jobs that made them keep their records, but their links stop working.`))) return;
@@ -1712,20 +1835,43 @@ async function pgFiles(main) {
 }
 
 /* ------------------------------------------------------------------ uploads */
+const upState = {q: "", kind: ""};
 async function pgUploads(main) {
   main.innerHTML = `<div class="head"><div><h1>Uploads</h1><p class="sub">Photos, clips and audio for tools to use. Pass the <code>upload:</code> reference in chat or pick it in Create.</p></div></div>
     <div class="drop" id="drop">Drop files here or click to upload</div><input type="file" id="ufile" hidden>
     <div class="grid2" style="margin-top:18px"><section class="panel" style="grid-column:1/-1" id="ul"></section><section class="panel" id="ci"></section></div>`;
   const load = async () => {
     const d = await api("/api/uploads");
+    if (upState.q && !d.uploads.some(u => u.name.toLowerCase().includes(upState.q.trim().toLowerCase()))) upState.q = "";   // nothing left that matches
     $("#ul").innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Uploaded files</h2><span class="muted">${d.uploads.length} · ${fmtBytes(d.total_bytes)} · max ${d.max_mb} MB each</span></div>`
-      + (d.uploads.length ? `<div class="vlist ulist">${d.uploads.map(u => `<div class="urow">
+      + (d.uploads.length > 6 ? `<div class="listtools"><input type="search" id="uq" placeholder="Search names" value="${esc(upState.q)}">
+          <div class="chips" id="uk">${[["", "all"], ["image", "pictures"], ["video", "video"], ["audio", "audio"], ["unused", "not in use"]].map(([v, l]) => `<button class="chip ${upState.kind === v ? "on" : ""}" data-k="${v}">${l}</button>`).join("")}</div></div>` : "")
+      + (d.uploads.length ? `<div class="vlist ulist">${d.uploads.map(u => `<div class="urow" data-n="${esc(u.name)}" data-ref="${esc(u.ref)}" data-kind="${esc(u.kind)}" data-use="${u.in_use ? 1 : 0}">
         <div class="pvw">${u.kind === "audio" ? `<audio controls preload="none" src="${esc(u.url)}"></audio>` : preview({kind: u.kind, url: u.url})}</div>
         <div class="who"><b>${esc(u.name.replace(/^[0-9a-f]{8}_/, ""))}</b>${u.in_use ? ' <span class="pill s-running">in use</span>' : ""}<code title="The reference tools take for this file">${esc(u.ref)}</code></div>
         <div class="muted nowrap meta" title="${esc(fullTime(u.mtime))}">${fmtBytes(u.size)} · ${ago(u.mtime)}</div>
         <div class="act"><button class="btn sm" data-copy="${esc(u.ref)}" title="Copy ${esc(u.ref)}">Copy reference</button><button class="btn ghost sm" data-del="${esc(u.name)}" ${u.in_use ? "disabled" : ""}>Delete</button></div></div>`).join("")}</div>`
       : `<div class="empty">Nothing uploaded yet.</div>`);
     $$("[data-copy]").forEach(b => b.onclick = () => { navigator.clipboard?.writeText(b.dataset.copy); toast("Copied " + b.dataset.copy); });
+    const pick = pickList($("#ul"), {rows: ".urow", id: el => el.dataset.n, disabled: el => el.dataset.use === "1", actions: [
+      {label: "Copy references", run: ids => { const refs = $$(".urow", $("#ul")).filter(el => ids.includes(el.dataset.n)).map(el => el.dataset.ref); navigator.clipboard?.writeText(refs.join("\n")); toast(`Copied ${refs.length} reference(s)`); }},
+      {label: "Delete", danger: true, run: async ids => {
+        if (!(await confirmBox(`Delete ${ids.length} upload(s)`, `Delete the ${ids.length} selected upload(s)? Jobs that already used them are not affected.`))) return;
+        const r = await api("/api/uploads/delete", {method: "POST", body: {names: ids}});
+        toast(`Deleted ${ids.length - r.errors.length}` + (r.errors.length ? `, ${r.errors.length} kept: ${r.errors[0]}` : ""), !!r.errors.length);
+        load();
+      }}]});
+    const filter = () => {
+      const q = upState.q.trim().toLowerCase(), k = upState.kind;
+      const rowsAll = $$(".urow", $("#ul"));
+      rowsAll.forEach(el => { el.hidden = !!((q && !el.dataset.n.toLowerCase().includes(q)) || (k === "unused" ? el.dataset.use === "1" : k && el.dataset.kind !== k)); });
+      let none = $("#unone");
+      if (!none) { none = document.createElement("div"); none.id = "unone"; none.className = "empty"; none.textContent = "No uploads match. Clear the search or pick another type."; $(".ulist", $("#ul")).after(none); }
+      none.hidden = rowsAll.some(el => !el.hidden);
+      pick && pick.redraw();
+    };
+    const uq = $("#uq");
+    if (uq) { uq.oninput = () => { upState.q = uq.value; filter(); }; $$("#uk .chip").forEach(c => c.onclick = () => { upState.kind = c.dataset.k; $$("#uk .chip").forEach(x => x.classList.toggle("on", x === c)); filter(); }); filter(); }
     $$("[data-del]").forEach(b => b.onclick = async () => {
       if (!(await confirmBox("Delete upload", `Delete ${esc(b.dataset.del)}? Jobs that already used it are not affected.`))) return;
       const r = await api("/api/uploads/delete", {method: "POST", body: {names: [b.dataset.del]}});
@@ -1761,6 +1907,8 @@ async function pgVoices(main) {
       : `<div class="empty" style="margin:16px">No voices yet. Register one from a clean 3–30 s clip or a good speech take.</div>`}</div>`;
   $$(".clamp", main).forEach(c => c.onclick = () => c.classList.toggle("open"));
   $$("[data-use]").forEach(a => a.onclick = () => sessionStorage.setItem("mg_prefill", JSON.stringify({tool: "generate_speech", args: {voice: a.dataset.use, library: a.dataset.lib}})));
+  pickList(main, {rows: ".vrow", id: el => el.querySelector("[data-del]").dataset.del, actions: [{label: "Delete", danger: true,
+    run: ids => bulkDelete("voice(s)", ids, i => api("/api/voices/" + i, {method: "DELETE"}), () => pgVoices(main), "Lines already made keep their audio.")}]});
   $$("[data-del]").forEach(b => b.onclick = async () => {
     if (!(await confirmBox("Delete voice", `Delete the voice ${esc(b.dataset.del.split("/")[1])}? Lines already made keep their audio.`))) return;
     await api("/api/voices/" + b.dataset.del, {method: "DELETE"}); toast("Deleted"); pgVoices(main);
@@ -1782,6 +1930,8 @@ async function pgCharacters(main) {
         <div class="row" style="margin-top:auto;gap:6px"><button class="btn sm" data-edit="${esc(c.library)}/${esc(c.key)}">Edit</button><button class="btn ghost sm" data-del="${esc(c.library)}/${esc(c.key)}">Delete</button></div></div></div>`).join("")}</div>`
       : `<div class="panel"><div class="empty">No characters${state.lib ? " in " + esc(state.lib) : ""} yet. Add one with a clear picture (face visible, plain background works best), a short description of their look, and a voice.</div></div>`}`;
   $("#addc").onclick = () => charModal(null, () => pgCharacters(main));
+  pickList(main, {rows: ".char", card: true, id: el => el.querySelector("[data-del]").dataset.del, actions: [{label: "Delete", danger: true,
+    run: ids => bulkDelete("character(s)", ids, i => api("/api/characters/" + i, {method: "DELETE"}), () => pgCharacters(main), "Results already made are not changed.")}]});
   $$("[data-edit]").forEach(b => b.onclick = () => { const [lib, key] = b.dataset.edit.split("/"); charModal(all.find(c => c.library === lib && c.key === key), () => pgCharacters(main)); });
   $$("[data-del]").forEach(b => b.onclick = async () => {
     const [lib, key] = b.dataset.del.split("/");
@@ -2020,6 +2170,8 @@ async function pgPrivate(main) {
     try { await api("/api/private/chat", {method: "POST", body: {on}}); state.tools = null; toast(on ? "Chat access is on. Press test in Foundry Router." : "Chat access is off"); await loadLibs(); again(); }
     catch (err) { toast(err.message, true); e.target.checked = !on; }
   };
+  $(".refgrid", main) && pickList($(".refgrid", main).parentElement, {rows: ".refcard", card: true, id: el => el.querySelector("[data-rdel]").dataset.rdel, actions: [{label: "Delete", danger: true,
+    run: ids => bulkDelete("reference picture(s)", ids, i => api(`/api/private/refs/${lib}/${i}`, {method: "DELETE"}), again, "Results already made from them are not changed.")}]});
   $$("[data-rdel]").forEach(b => b.onclick = async () => {
     if (!(await confirmBox("Delete reference", `Delete <b>${esc(b.dataset.rdel)}</b>? Results already made from it are not changed.`))) return;
     await api(`/api/private/refs/${lib}/${b.dataset.rdel}`, {method: "DELETE"}); toast("Deleted"); again();

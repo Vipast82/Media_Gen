@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.19.0 (2026-11-11)
+- Console: one way to select many things in every list. Tick boxes on Uploads, Voices, Characters and reference pictures (Files and Jobs already had them), "Select all", Shift-click for a range, a click on a row's empty space, Ctrl/Cmd+A for all and Esc to clear. The actions sit in a bar that stays in view while scrolling.
+- Uploads: search by name, filter by pictures / video / audio / not in use, delete or copy the references of the selection in one go. Files in use by a job cannot be ticked.
+- Files: "Select all" and Shift-click on the result cards; Jobs: Shift-click and the same keys.
+
 ## 5.18.0 (2026-11-11)
 - Wan 2.2 (14B) is a second engine for `private_video`, video presets and `create_private_video`. The graph is ComfyUI's own two-model one: the high-noise model does the first part of the steps and hands over to its low-noise partner (found by name). Image to video from a start picture, or text to video with a t2v pair; 16 fps, 480p by default, no sound.
 - One Wan clip is up to 5 s (81 frames); longer videos are chained from the last frame like LTX ones, in clips of about 4.5 s. Silent clips are not treated as a fault for this engine.
