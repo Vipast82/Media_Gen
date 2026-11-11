@@ -1984,6 +1984,7 @@ async function pgPrivate(main) {
           ${yes(chroma.length && t5.length && ae.length, `Chroma: ${chroma.length && t5.length && ae.length ? "ready" : "needs " + [!chroma.length && "a Chroma model in diffusion_models", !t5.length && "a T5-XXL text encoder", !ae.length && "the FLUX VAE (ae.safetensors)"].filter(Boolean).join(", ")}`)}
           ${yes(modelList(o, "anima").length && o.text_encoders.some(f => /qwen_3_06b/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)), `Anima: ${modelList(o, "anima").length && o.text_encoders.some(f => /qwen_3_06b/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)) ? "ready" : "needs " + [!modelList(o, "anima").length && "an Anima model in diffusion_models", !o.text_encoders.some(f => /qwen_3_06b/i.test(f)) && "qwen_3_06b_base in text_encoders", !o.vae.some(f => /qwen_image_vae/i.test(f)) && "qwen_image_vae in vae"].filter(Boolean).join(", ")}`)}
           ${yes(modelList(o, "krea").length && o.text_encoders.some(f => /qwen3vl/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)), `Krea 2: ${modelList(o, "krea").length && o.text_encoders.some(f => /qwen3vl/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)) ? "ready (add LoRAs made for Krea 2 to a preset)" : "needs " + [!modelList(o, "krea").length && "a Krea 2 model in diffusion_models", !o.text_encoders.some(f => /qwen3vl/i.test(f)) && "qwen3vl_4b in text_encoders", !o.vae.some(f => /qwen_image_vae/i.test(f)) && "qwen_image_vae in vae"].filter(Boolean).join(", ")}`)}
+          ${yes((o.wan || []).length && o.text_encoders.some(f => /umt5/i.test(f)) && o.vae.some(f => /wan.?2.?1/i.test(f)), `Wan 2.2 video (no sound): ${(o.wan || []).length && o.text_encoders.some(f => /umt5/i.test(f)) && o.vae.some(f => /wan.?2.?1/i.test(f)) ? o.wan.length + " high-noise model(s), each with its low-noise partner" : "needs " + [!(o.wan || []).length && "a Wan 2.2 high and low model pair in diffusion_models", !o.text_encoders.some(f => /umt5/i.test(f)) && "umt5_xxl in text_encoders", !o.vae.some(f => /wan.?2.?1/i.test(f)) && "wan_2.1_vae in vae"].filter(Boolean).join(", ")}`)}
           ${yes(o.ltx25 && o.ltx.length, `Video: ${!o.ltx25 ? "the LTX-2.5 graph isn't set up on this server" : o.ltx.length ? o.ltx.length + " LTX fine-tune(s) installed" : "no LTX-2.5 fine-tune in diffusion_models yet"}`)}
         </ul>
         ${o.mounted ? "" : `<div class="help" style="margin-top:10px">ComfyUI's models folder isn't connected to the console, so installed files can't be listed. Type file names by hand, or connect it (see Models).</div>`}
@@ -2029,7 +2030,7 @@ const modelList = (o, eng) => eng === "checkpoint" ? (o.checkpoints || []) : (o.
 function presetArgs(p) {
   const a = {preset: p.name, model: p.model};
   if (p.kind === "image") for (const k of ["engine", "loras", "steps", "cfg", "sampler", "scheduler", "clip_skip", "v_prediction", "text_encoder", "vae", "aspect_ratio", "megapixels"]) { if (p[k] !== undefined) a[k] = p[k]; }
-  else for (const k of ["text_encoder", "cfg"]) { if (p[k] !== undefined) a[k] = p[k]; }
+  else for (const k of ["text_encoder", "cfg", "model_low", "steps", "shift", "resolution"]) { if (p[k] !== undefined) a[k] = p[k]; }
   if (p.negative) a.negative_prompt = p.negative;
   return a;
 }
@@ -2044,7 +2045,7 @@ async function suggestModal(o, done) {
   let list = [];
   try { list = (await api("/api/private/presets/suggest")).suggestions; } catch (err) { toast(err.message, true); return; }
   if (!list.length) { toast(o.mounted ? "Every installed model already has a preset" : "ComfyUI's models folder isn't connected, so installed files can't be listed", !o.mounted); return; }
-  const line = p => p.kind === "video" ? `CFG ${p.cfg || 1}${p.text_encoder ? " · own text encoder" : " · stock text encoder"}`
+  const line = p => p.kind === "video" ? (p.engine === "wan" ? `Wan 2.2 · ${p.steps} steps · CFG ${p.cfg} · no sound` : `CFG ${p.cfg || 1}${p.text_encoder ? " · own text encoder" : " · stock text encoder"}`)
     : [p.steps ? p.steps + " steps" : "engine defaults", p.cfg !== undefined ? "CFG " + p.cfg : "", p.sampler || "", (p.loras || []).length ? "1 LoRA" : "", p.prefix ? "quality tags" : ""].filter(Boolean).join(" · ");
   modal({title: "Suggested presets", body: `<p class="muted" style="margin-top:0">One for each installed model that has no preset yet, with its maker's usual settings. Untick what you don't want; rename or adjust any of them with Edit afterwards.</p>
     <div class="vlist">${list.map((p, i) => `<label class="checkline" style="margin-bottom:8px"><input type="checkbox" data-i="${i}" checked>
@@ -2082,7 +2083,14 @@ function presetModal(p0, o, done, editing = false) {
     <label class="f"><span class="l">Model file</span><span id="pmw"></span></label>
     ${video ? `<div class="fields2">
       <label class="f"><span class="l">Text encoder</span><select id="pte">${opt(o.text_encoders, p.text_encoder, "the stock LTX-2.5 encoder")}</select><div class="help">The one the model's page lists, if any.</div></label>
-      <label class="f"><span class="l">CFG<span class="t">default 1</span></span><input type="number" id="pcfg" step="0.1" min="1" max="5" value="${esc(p.cfg ?? "")}" placeholder="1"><div class="help">Above 1 follows the prompt harder and takes about twice as long.</div></label></div>`
+      <label class="f"><span class="l">CFG<span class="t">default 1</span></span><input type="number" id="pcfg" step="0.1" min="1" max="10" value="${esc(p.cfg ?? "")}" placeholder="1"><div class="help">Above 1 follows the prompt harder and takes about twice as long.</div></label></div>
+    <details class="more" ${/wan/i.test(p.model || "") ? "open" : ""}><summary>Wan 2.2 models only</summary><div class="fields2">
+      <label class="f"><span class="l">Low-noise model</span><select id="pml">${opt(o.diffusion_models || [], p.model_low, "the partner file, found by name")}</select><div class="help">Wan 2.2 runs two files: the one above (high noise), then this one.</div></label>
+      <label class="f"><span class="l">VAE</span><select id="pva">${opt(o.vae, p.vae, "automatic (wan_2.1_vae)")}</select></label>
+      <label class="f"><span class="l">Steps</span><input type="number" id="pst" min="2" max="60" value="${esc(p.steps ?? "")}" placeholder="6 fast / 20"></label>
+      <label class="f"><span class="l">Shift</span><input type="number" id="psh" step="0.5" min="1" max="12" value="${esc(p.shift ?? "")}" placeholder="5 fast / 8"></label>
+      <label class="f"><span class="l">Resolution</span><select id="prs">${opt(["480p", "480p_vertical", "720p", "720p_vertical", "square"], p.resolution, "480p")}</select></label>
+    </div></details>`
     : `<div class="f"><span class="l">LoRAs</span><span id="plw"></span></div>
     <div class="fields2">
       <label class="f"><span class="l">Steps</span><input type="number" id="pst" min="1" max="80" value="${esc(p.steps ?? "")}"></label>
@@ -2105,7 +2113,7 @@ function presetModal(p0, o, done, editing = false) {
     onOpen: (el, close) => {
       let engine = p.engine || "checkpoint", model = p.model || "";
       const drawModel = () => {
-        const list = video ? o.ltx : modelList(o, engine);
+        const list = video ? (o.ltx || []).concat(o.wan || []) : modelList(o, engine);
         $("#pmw", el).innerHTML = o.mounted ? `<select id="pm">${opt(list, model, list.length ? "choose a model" : "nothing installed for this engine yet")}</select>` : `<input type="text" id="pm" value="${esc(model)}" placeholder="file name">`;
         $("#pm", el).onchange = e => { model = e.target.value.trim(); };
         if (!video) { const d = o.defaults[engine]; $("#pst", el).placeholder = d.steps; $("#pcfg", el).placeholder = d.cfg; }
@@ -2121,6 +2129,8 @@ function presetModal(p0, o, done, editing = false) {
           text_encoder: val("pte"), cfg: val("pcfg"), default: $("#pdf", el).checked};
         if (!video) Object.assign(body, {engine, loras: loras.get() || [], steps: val("pst"), sampler: val("psa"), scheduler: val("psc"), clip_skip: val("pcs"),
           prompt_style: val("pps"), aspect_ratio: val("par"), megapixels: val("pmp"), prefix: val("ppx"), vae: val("pva"), v_prediction: $("#pvp", el).checked});
+        if (video && /wan/i.test(body.model)) Object.assign(body, {engine: "wan", model_low: val("pml"), vae: val("pva"), steps: val("pst"), shift: val("psh"),
+          resolution: val("prs"), sampler: p.sampler, scheduler: p.scheduler, loras: p.loras || []});
         try { await api("/api/private/presets", {method: "POST", body}); state.tools = null; close(); await done(); }
         catch (err) { toast(err.message, true); }
       };
@@ -2148,7 +2158,7 @@ function privateControl(k, s, preVal, tool) {
   if (k === "model") {
     let val = preVal || "";
     const video = tool.endsWith("_video");
-    const lists = eng => video ? (o.ltx || []) : modelList(o, eng);
+    const lists = eng => video ? (o.ltx || []).concat(o.wan || []) : modelList(o, eng);
     const draw = eng => {
       const list = lists(eng);
       if (!o.mounted) { box.innerHTML = `<input type="text" value="${esc(val)}" placeholder="file name in ComfyUI's ${video || eng !== "checkpoint" ? "diffusion_models" : "checkpoints"} folder">`; $("input", box).oninput = e => { val = e.target.value.trim(); }; return; }

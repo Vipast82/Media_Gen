@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.18.0 (2026-11-11)
+- Wan 2.2 (14B) is a second engine for `private_video`, video presets and `create_private_video`. The graph is ComfyUI's own two-model one: the high-noise model does the first part of the steps and hands over to its low-noise partner (found by name). Image to video from a start picture, or text to video with a t2v pair; 16 fps, 480p by default, no sound.
+- One Wan clip is up to 5 s (81 frames); longer videos are chained from the last frame like LTX ones, in clips of about 4.5 s. Silent clips are not treated as a fault for this engine.
+- "Suggest from installed models" offers a Wan preset with fast settings (6 steps, CFG 1, shift 5) for merged lightning models and standard ones (20 steps, CFG 3.5, shift 8) otherwise, and says which support file is missing.
+- The prompt LLM writes Wan prompts as motion, camera and light (no sound), and a rewrite that comes back as anything but plain text is ignored.
+
 ## 5.17.0 (2026-11-11)
 - Krea 2 is a fourth engine for `private_image` and picture presets (`engine: "krea"`): the stock Krea 2 Turbo graph (8 steps, CFG 1, euler / simple, its qwen3vl text encoder and the Qwen-Image VAE) with a LoRA chain and reference pictures. "Suggest from installed models" offers a preset for it.
 - The model downloader accepts civitai.red links as well as civitai.com.

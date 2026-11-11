@@ -244,7 +244,24 @@ def save_preset(rec: dict) -> dict:
                    vae=str(rec.get("vae") or "").strip() or None, aspect_ratio=aspect,
                    megapixels=_num(rec, "megapixels", 0.5, 2.0))
     else:
-        out["cfg"] = _num(rec, "cfg", 1, 5)
+        engine = rec.get("engine") or ("wan" if "wan" in Path(model).name.lower() else "ltx")
+        if engine not in ("ltx", "wan"):
+            raise ValueError('a video preset\'s engine is "ltx" or "wan"')
+        out["engine"] = engine
+        if engine == "wan":
+            loras = rec.get("loras") or []
+            if isinstance(loras, str):
+                loras = [x.strip() for x in re.split(r"[\n,]", loras) if x.strip()]
+            res = str(rec.get("resolution") or "").strip() or None
+            if res and res not in WAN_SIZES:
+                raise ValueError(f"resolution must be one of: {', '.join(WAN_SIZES)}")
+            out.update(cfg=_num(rec, "cfg", 1, 10), model_low=str(rec.get("model_low") or "").strip() or None,
+                       vae=str(rec.get("vae") or "").strip() or None, steps=_num(rec, "steps", 2, 60, True),
+                       shift=_num(rec, "shift", 1, 12), sampler=str(rec.get("sampler") or "").strip() or None,
+                       scheduler=str(rec.get("scheduler") or "").strip() or None, resolution=res,
+                       loras=[f"{n}:{st:g}" for n, st in _loras(loras, model_files("loras"))][:8])
+        else:
+            out["cfg"] = _num(rec, "cfg", 1, 5)
     out = {k: v for k, v in out.items() if v not in (None, "", [])}
     out["updated"] = S.now()
     items = [p for p in presets() if p["name"] != name]
@@ -363,6 +380,28 @@ def suggest_presets() -> list[dict]:
     except Exception:  # noqa: BLE001
         pass
     encoders = [e for e in model_files("text_encoders", "clip") if "gemma" in e.lower() and "ltx" in e.lower() and Path(e).name != stock]
+    umt5 = [e for e in model_files("text_encoders", "clip") if "umt5" in e.lower()]
+    wvae = [v for v in model_files("vae") if "wan" in Path(v).name.lower() and "2.1" in Path(v).name.lower().replace("_", ".")]
+    for f in wan_models():
+        if f in used_models:
+            continue
+        low, name = wan_partner(f), Path(f).name.lower()
+        fast = any(w in name for w in WAN_FAST)
+        missing = [x for x in (not low and "its low-noise partner file", not umt5 and "the umt5_xxl text encoder",
+                               not wvae and "wan_2.1_vae") if x]
+        rec = {"kind": "video", "engine": "wan", "model": f, "resolution": "480p",
+               "description": ("a start picture brought to life" if "i2v" in name else "video from text") + " (Wan 2.2, no sound)",
+               **(dict(steps=6, cfg=1, shift=5) if fast else dict(steps=20, cfg=3.5, shift=8)), "sampler": "euler", "scheduler": "simple",
+               "note": ("Still needs: " + ", ".join(missing) + ". " if missing else "")
+                       + ("Fast settings (6 steps, CFG 1) for a merged lightning model." if fast else "Standard settings (20 steps, CFG 3.5).")
+                       + " Check the model's page."}
+        if low:
+            rec["model_low"] = low
+        if len(umt5) >= 1:
+            rec["text_encoder"] = next((e for e in umt5 if "fp8" in e.lower()), umt5[0])
+        if wvae:
+            rec["vae"] = wvae[0]
+        add("wan_i2v" if "i2v" in name else "wan_t2v", rec)
     for f in ltx_finetunes():
         if f in used_models:
             continue
@@ -507,6 +546,105 @@ def ltx_finetunes() -> list[str]:
     """LTX model files that are not the stock ones the built-in engines load."""
     return [f for f in model_files("diffusion_models", "unet")
             if "ltx" in f.lower() and not Path(f).name.startswith(("ltx-2.5", "ltx-2.3"))]
+
+
+# ---------------------------------------------------------------- Wan 2.2 (14B, two models: high noise then low noise)
+WAN_FPS = 16
+WAN_MAX_SECONDS = 5.0            # 81 frames: what the model is trained on; longer runs are chained
+WAN_SEGMENT_SECONDS = 4.5
+WAN_SIZES = {"720p": (1280, 720), "720p_vertical": (720, 1280), "square": (960, 960), "480p": (832, 480), "480p_vertical": (480, 832)}
+WAN_FAST = ("light", "lightning", "lightx2v", "lightspeed", "turbo", "4step", "4-step")
+WAN_PROMPT_SYSTEM = """You write the prompt for the Wan 2.2 video model from a user's idea. One paragraph, 50 to 100 words, present
+tense: who or what is on screen in a few words, then what moves and how, in order, then the camera (static, slow push in,
+pan, handheld) and the light. Keep everything the user asked for and add only motion and camera detail that fits.
+The model makes no sound, so describe none. Every person is an adult. Answer with the prompt only."""
+
+
+def wan_models() -> list[str]:
+    """Wan high-noise model files (each needs its low-noise partner)."""
+    return [f for f in model_files("diffusion_models", "unet") if "wan" in Path(f).name.lower() and "high" in Path(f).name.lower()]
+
+
+def wan_partner(high: str) -> Optional[str]:
+    """The low-noise file that belongs to a high-noise file: the same name with high -> low."""
+    files = model_files("diffusion_models", "unet")
+    want = re.sub("high", "low", Path(high).name, flags=re.I).lower()
+    return next((f for f in files if Path(f).name.lower() == want), None)
+
+
+def wan_frames(seconds: float) -> int:
+    return max(17, 4 * round(seconds * WAN_FPS / 4) + 1)          # 4n+1 frames at 16 fps (81 = 5 s)
+
+
+def wan_prompt(prompt: str, image: Optional[str] = None) -> str:
+    import httpx
+    content = f"Idea: {prompt}"
+    if image and S.PROMPT_LLM_VISION and Path(image).is_file():
+        mime, b64 = _jpeg_b64(Path(image))
+        content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                   {"type": "text", "text": content + "\nThe attached picture is the first frame."}]
+    body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.6, "max_tokens": 500,
+            "messages": [{"role": "system", "content": WAN_PROMPT_SYSTEM}, {"role": "user", "content": content}]}
+    try:
+        body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+    except json.JSONDecodeError:
+        pass
+    headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
+    resp = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(S.PROMPT_LLM_TIMEOUT, 120))
+    resp.raise_for_status()
+    text = re.sub(r"<think>.*?</think>", "", resp.json()["choices"][0]["message"].get("content") or "", flags=re.S)
+    text = re.sub(r"\s+", " ", text).strip().strip('"')
+    if len(text) < 20 or text[:1] in "{[`":
+        raise RuntimeError("the answer was not a plain prompt")
+    return text[:3000]
+
+
+def build_private_wan(p: dict, prefix: str, names: dict) -> dict:
+    """Wan 2.2 14B as in ComfyUI's own template: the high-noise model does the first part of the steps and hands its
+    unfinished latent to the low-noise model. Image to video with a start picture, text to video without."""
+    w, h = WAN_SIZES[p["resolution"]]
+    frames = wan_frames(float(p["duration"]))
+    steps = int(p["steps"])
+    split = max(1, min(steps - 1, int(p.get("split") or steps // 2)))
+    g: dict = {}
+
+    def branch(key: str, file: str) -> list:
+        gguf = file.lower().endswith(".gguf")
+        g[key] = ({"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": file}} if gguf else
+                  {"class_type": "UNETLoader", "inputs": {"unet_name": file, "weight_dtype": "default"}})
+        model = [key, 0]
+        for i, (name, strength) in enumerate(p.get("loras") or []):
+            nid = f"{key}{i}"
+            g[nid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": name, "strength_model": strength}}
+            model = [nid, 0]
+        g[key + "s"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": model, "shift": float(p["shift"])}}
+        return [key + "s", 0]
+
+    high, low = branch("1", p["wan_high"]), branch("2", p["wan_low"])
+    te = p["text_encoder"]
+    g["3"] = ({"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": te, "type": "wan"}} if te.lower().endswith(".gguf") else
+              {"class_type": "CLIPLoader", "inputs": {"clip_name": te, "type": "wan", "device": "default"}})
+    g["4"] = {"class_type": "VAELoader", "inputs": {"vae_name": p["vae"]}}
+    g["30"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": p["prompt"]}}
+    g["31"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": p.get("negative") or ""}}
+    if names.get("image"):
+        g["40"] = {"class_type": "LoadImage", "inputs": {"image": names["image"]}}
+        g["41"] = {"class_type": "ImageScale", "inputs": {"image": ["40", 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"}}
+        g["45"] = {"class_type": "WanImageToVideo", "inputs": {"positive": ["30", 0], "negative": ["31", 0], "vae": ["4", 0], "width": w,
+                                                                 "height": h, "length": frames, "batch_size": 1, "start_image": ["41", 0]}}
+        pos, neg, latent = ["45", 0], ["45", 1], ["45", 2]
+    else:
+        g["45"] = {"class_type": "EmptyHunyuanLatentVideo", "inputs": {"width": w, "height": h, "length": frames, "batch_size": 1}}
+        pos, neg, latent = ["30", 0], ["31", 0], ["45", 0]
+    common = {"steps": steps, "cfg": float(p["cfg"]), "sampler_name": p["sampler"], "scheduler": p["scheduler"], "positive": pos, "negative": neg}
+    g["50"] = {"class_type": "KSamplerAdvanced", "inputs": dict(common, model=high, add_noise="enable", noise_seed=int(p["seed"]),
+               latent_image=latent, start_at_step=0, end_at_step=split, return_with_leftover_noise="enable")}
+    g["51"] = {"class_type": "KSamplerAdvanced", "inputs": dict(common, model=low, add_noise="disable", noise_seed=0,
+               latent_image=["50", 0], start_at_step=split, end_at_step=10000, return_with_leftover_noise="disable")}
+    g["60"] = {"class_type": "VAEDecode", "inputs": {"samples": ["51", 0], "vae": ["4", 0]}}
+    g["61"] = {"class_type": "CreateVideo", "inputs": {"images": ["60", 0], "fps": float(WAN_FPS)}}
+    g["9"] = {"class_type": "SaveVideo", "inputs": {"video": ["61", 0], "filename_prefix": prefix, "format": "auto", "codec": "auto"}}
+    return g
 
 
 # ================================================================== saved references
@@ -718,6 +856,7 @@ def options(library: Optional[str] = None) -> dict:
         "loras": picture_loras(),
         "diffusion_models": model_files("diffusion_models", "unet"),
         "ltx": ltx_finetunes(),
+        "wan": wan_models(),
         "text_encoders": model_files("text_encoders", "clip"),
         "vae": model_files("vae"),
         "ltx25": S.ltx25_installed(),
@@ -764,9 +903,9 @@ text_encoder, vae: Chroma and Anima: the text encoder and VAE files (found autom
 variations: 1-4 versions with different seeds.
 seed, name: optional."""
 
-DOC_VIDEO = """Make a video clip with sound using an LTX-2.5 fine-tune you installed yourself. It runs on the server's
-LTX-2.5 graph with the model file swapped. Private libraries only. The prompt goes to the model exactly as written
-unless enhance_prompt is on.
+DOC_VIDEO = """Make a video clip with a video model you installed yourself: an LTX-2.5 fine-tune (with sound; it runs on the
+server's LTX-2.5 graph with the model file swapped) or a Wan 2.2 14B pair (no sound, 16 fps, 480p by default). Private
+libraries only. The prompt goes to the model exactly as written unless enhance_prompt is on.
 
 prompt: the action, camera and sound in one flowing paragraph, present tense. Dialogue in quotes is spoken.
 library: a private library.
@@ -784,6 +923,9 @@ fps: 24 (default) or 25.
 cfg: 1-5 (default 1). Above 1 follows the prompt harder and takes about twice as long.
 negative_prompt: what to avoid (only has an effect when cfg is above 1).
 enhance_prompt: let the server's prompt LLM expand the prompt first (default off; it may reword or refuse).
+Wan 2.2 only (the model's file name has "wan" in it; the preset normally carries these): model = the high-noise file,
+  model_low = its low-noise partner (found by name when empty), steps (6 for merged lightning models, else 20),
+  shift (5 or 8). One Wan clip is up to 5 s; longer is chained and needs an image-to-video pair and a start picture.
 variations: 1-4 versions with different seeds.
 seed, name: optional."""
 
@@ -1244,17 +1386,18 @@ def run_clip(client, jid: str) -> None:
         notes.append("No picture preset is saved, so the clip was made from text alone.")
     # 3. the clip, with one retake when the check finds it black, frozen or silent
     #    (a chained long video checks and retakes each of its clips itself, so it is rendered once)
-    chained = float(p["duration"]) > S.LTX_MAX_SECONDS
-    chosen, problems = None, []
-    for take in range(1 if chained else 2):
+    chosen, problems, chained = None, [], False
+    for take in range(2):
         _cancelled(jid)
         vid = _child(jid, prod, f"clip_{take}", "private_video", prompt=p["idea"], library=lib, preset=p["preset"], image=start,
                      duration_seconds=p["duration"], resolution=p["resolution"], enhance_prompt=bool(p.get("write_prompt")),
                      seed=p["seed"] + take * 17, name=f"{name}_take{take + 1}")
+        made = S._get(vid) or {}
+        chained = made.get("workflow") == "long_video"
         prog(("rendering the clips" if chained else "rendering the clip") if take == 0 else "rendering a second take")
         S.run_child(client, vid, "the clip")
         path = _file_of(vid, "mp4")
-        problems = [] if chained else S.clip_problems(path)
+        problems = [] if chained else S.clip_problems(path, not (made.get("params") or {}).get("silent_ok"))
         chosen = vid
         if not problems:
             break
@@ -1454,7 +1597,7 @@ def register(server) -> None:
         text_encoder: Optional[str] = None,
         image: Optional[str] = None,
         duration_seconds: float = 5.0,
-        resolution: Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"] = "720p",
+        resolution: Optional[Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"]] = None,
         fps: int = 24,
         cfg: Optional[float] = None,
         negative_prompt: Optional[str] = None,
@@ -1462,16 +1605,74 @@ def register(server) -> None:
         variations: int = 1,
         seed: Optional[int] = None,
         name: Optional[str] = None,
+        model_low: Optional[str] = None,
+        steps: Optional[int] = None,
+        shift: Optional[float] = None,
     ) -> str:
         lib = _private_library(library)
         prompt = S._check_text("prompt", prompt, 6000)
-        if not S.ltx25_installed():
-            raise ValueError(f"the LTX-2.5 graph isn't set up on this server (workflow {S.LTX25_FILE} missing)")
         P = _use_preset(preset, "video", bool(model))
         pick = lambda given, key, default=None: given if given not in (None, "") else P.get(key, default)   # noqa: E731
         duration = round(S._check_range("duration_seconds", duration_seconds, 2.0, S.LONG_MAX_SECONDS), 2)
         if minor_words(prompt):
             raise ValueError(str(_refuse(minor_words(prompt))))
+        named = Path(str(pick(model, "model") or "")).name.lower()
+        if P.get("engine") == "wan" or "wan" in named or (not named and not ltx_finetunes() and wan_models()):
+            # ---- Wan 2.2: two models, 16 fps, no sound, clips of up to 5 s
+            dm = model_files("diffusion_models", "unet")
+            high = _pick("model", pick(model, "model"), [f for f in wan_models() if ("i2v" in f.lower()) == bool(image)] or wan_models()
+                         if not pick(model, "model") else dm, "Wan 2.2 high-noise model", "diffusion_models")
+            low = pick(model_low, "model_low") or wan_partner(high)
+            if not low:
+                raise ValueError(f"model_low: Wan 2.2 needs the low-noise partner of {Path(high).name} in diffusion_models "
+                                 "(the same name with low instead of high), or name it in model_low")
+            low = _pick("model_low", low, dm, "that low-noise model", "diffusion_models")
+            i2v = "t2v" not in Path(high).name.lower()
+            if i2v and not image:
+                raise ValueError("image: this Wan model animates a start picture. Give one (a saved reference or a private job id), "
+                                 "or use create_private_video, which makes the opening picture first.")
+            if image and not i2v:
+                raise ValueError("image: this is a text-to-video Wan model; a start picture needs the image-to-video pair (i2v in the file name)")
+            if duration > WAN_MAX_SECONDS and not i2v:
+                raise ValueError(f"duration_seconds: a text-to-video Wan clip is up to {WAN_MAX_SECONDS:g} s; longer videos are chained "
+                                 "from a start picture and need the image-to-video pair")
+            fast = any(w in Path(high).name.lower() for w in WAN_FAST)
+            res = resolution or P.get("resolution") or "480p"
+            if res not in WAN_SIZES:
+                raise ValueError(f"resolution must be one of: {', '.join(WAN_SIZES)}")
+            encs, vaes = model_files("text_encoders", "clip"), model_files("vae")
+            te = pick(text_encoder, "text_encoder")
+            if not te:
+                mine = [e for e in encs if "umt5" in e.lower()]
+                te = next((e for e in mine if "fp8" in e.lower()), mine[0] if mine else None)
+            n_steps = int(S._check_range("steps", pick(steps, "steps", 6 if fast else 20), 2, 60))
+            params = {"mode": "i2v" if image else "t2v", "prompt": prompt, "duration": min(duration, WAN_MAX_SECONDS) if duration <= WAN_MAX_SECONDS else duration,
+                      "resolution": res, "fps": WAN_FPS, "enhance": bool(enhance_prompt) and S._llm_ready(),
+                      "negative": _negative(S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 2000, required=False)),
+                      "seed": S._seed(seed), "inputs": {"image": _reference(image, lib, "image")} if image else {},
+                      "engine": "wan", "wan_high": high, "wan_low": low, "silent_ok": True,
+                      "text_encoder": _pick("text_encoder", te, [e for e in encs if "umt5" in e.lower()] if not te else encs,
+                                            "Wan text encoder (umt5_xxl_fp8_e4m3fn_scaled.safetensors)", "text_encoders"),
+                      "vae": _pick("vae", P.get("vae"), [v for v in vaes if "wan" in Path(v).name.lower() and "2.2" not in Path(v).name.lower()]
+                                   if not P.get("vae") else vaes, "Wan VAE (wan_2.1_vae.safetensors)", "vae"),
+                      "steps": n_steps, "cfg": round(S._check_range("cfg", pick(cfg, "cfg", 1.0 if fast else 3.5), 1.0, 10.0), 2),
+                      "shift": round(S._check_range("shift", pick(shift, "shift", 5.0 if fast else 8.0), 1.0, 12.0), 2),
+                      "sampler": P.get("sampler") or "euler", "scheduler": P.get("scheduler") or "simple",
+                      "loras": _loras(P.get("loras"), model_files("loras"))}
+            if P:
+                params["preset"] = P["name"]
+            label = (f"{P['name']}: " if P else "") + f"Wan 2.2 ({Path(high).stem[:40]}) " + ("image to video" if image else "text to video") + ", no sound"
+            job = dict(tool="private_video", workflow="wan", kind="video", library=lib,
+                       name=S.slug(name or prompt, "video"), params=params, model_label=label)
+            if duration > WAN_MAX_SECONDS:
+                return S.long_submit(job, duration, variations, rule=ADULT_PLAN_RULE, segment=WAN_SEGMENT_SECONDS,
+                                     clip_max=wan_frames(WAN_MAX_SECONDS) / WAN_FPS)
+            return S.submit(**job, variations=variations,
+                            eta="several minutes per clip: two large models are loaded one after the other")
+        # ---- LTX-2.5 fine-tune
+        if not S.ltx25_installed():
+            raise ValueError(f"the LTX-2.5 graph isn't set up on this server (workflow {S.LTX25_FILE} missing)")
+        resolution = resolution or "720p"
         if resolution not in S.VIDEO_SIZES:
             raise ValueError(f"resolution must be one of: {', '.join(S.VIDEO_SIZES)}")
         if int(fps) not in (24, 25):
@@ -1547,7 +1748,7 @@ def register(server) -> None:
         picture_preset: Optional[str] = None,
         image: Optional[str] = None,
         duration_seconds: float = 5.0,
-        resolution: Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"] = "720p",
+        resolution: Optional[Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"]] = None,
         candidates: int = 3,
         first_frame: bool = True,
         write_prompt: bool = True,
@@ -1561,23 +1762,37 @@ def register(server) -> None:
             raise ValueError("this needs a video preset: add one on the Private page (Suggest from installed models)")
         candidates = int(S._check_range("candidates", candidates, 1, 6))
         seed = S._seed(seed)
-        spec = S.capture_job("private_video", prompt=idea, library=lib, preset=V["name"], image=image,
-                             duration_seconds=duration_seconds, resolution=resolution, seed=seed)
+        wan = V.get("engine") == "wan" or "wan" in Path(V["model"]).name.lower()
+        needs_picture = wan and "t2v" not in Path(V["model"]).name.lower()
+        resolution = resolution or (V.get("resolution") or "480p" if wan else "720p")
         pic = None
-        if not image and first_frame:
+        if not image and (first_frame or needs_picture):
             pic = _use_preset(picture_preset, "image", False)
             if picture_preset and not pic:
                 raise ValueError(f"picture_preset: no picture preset called {picture_preset}")
+            if needs_picture and not pic:
+                raise ValueError("this Wan preset animates a start picture: give image, or save a picture preset so the "
+                                 "opening picture can be made first")
+        if needs_picture and not image:       # the clip step is checked when it runs, once the opening picture exists
+            if minor_words(idea):
+                raise ValueError(str(_refuse(minor_words(idea))))
+            duration = round(S._check_range("duration_seconds", duration_seconds, 2.0, S.LONG_MAX_SECONDS), 2)
+        else:
+            spec = S.capture_job("private_video", prompt=idea, library=lib, preset=V["name"], image=image,
+                                 duration_seconds=duration_seconds, resolution=resolution, seed=seed)
+            duration = spec["params"]["duration"]
         still_aspect = S.VIDEO_ASPECT.get(resolution, "16:9")
         params = {"idea": idea, "preset": V["name"], "picture_preset": pic["name"] if pic else None, "image": image or None,
-                  "duration": spec["params"]["duration"], "resolution": resolution, "candidates": candidates,
+                  "duration": duration, "resolution": resolution, "candidates": candidates,
                   "still_aspect": still_aspect, "write_prompt": bool(write_prompt), "first_frame": bool(first_frame), "seed": seed}
         return S.submit(tool="create_private_video", workflow="private_clip", kind="video", library=lib,
                         name=S.slug(name or idea, "video"), params=params,
-                        model_label=f"{V['name']}: LTX-2.5 fine-tune" + (f", opening picture by {pic['name']}" if pic else (", from your picture" if image else ", text to video")),
+                        model_label=f"{V['name']}: " + ("Wan 2.2, no sound" if wan else "LTX-2.5 fine-tune") + (f", opening picture by {pic['name']}" if pic else (", from your picture" if image else ", text to video")),
                         eta="the opening picture, then the clip: several minutes")
 
     S.LOCAL_RUNNERS.update({"private_picture": run_picture, "private_clip": run_clip})
+    S.BUILDERS["wan"] = build_private_wan
+    S.PROMPT_REWRITERS["wan"] = wan_prompt
     S.PLAN_CHECKS["private_video"] = adult_check          # a chained private video: the idea is checked before it is planned
     fin = sys.modules.get("finish")
     if fin is not None:

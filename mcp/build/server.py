@@ -49,7 +49,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.17.0"
+SERVER_VERSION = "5.18.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -618,6 +618,7 @@ BUILDERS = {
     "seedvr2": build_seedvr2, "film": build_film, "ltx": build_ltx,
 }
 AUDIO_KINDS = ("music", "bgm", "sfx")
+PROMPT_REWRITERS: dict = {}      # workflow name -> function(prompt, start picture path or None) -> prompt (other video engines)
 
 # ---------------------------------------------------------------- job store
 _lock = threading.Lock()
@@ -1439,7 +1440,7 @@ def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
 
 def _run_timeout(job: dict) -> int:
     """Seconds one ComfyUI run may take. A video clip longer than 10 s gets proportionally more."""
-    if job.get("workflow") == "ltx":
+    if job.get("workflow") in ("ltx", "wan"):
         try:
             return int(JOB_TIMEOUT * max(1.0, float((job.get("params") or {}).get("duration") or 0) / 10.0))
         except (TypeError, ValueError):
@@ -1649,6 +1650,14 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
         params = dict(params, prompt=text, enhance=False)       # LTX's own Gemma enhancer stays off
         if warning:
             _update(jid, warning=warning)
+    if job["workflow"] in PROMPT_REWRITERS and params.get("enhance") and _llm_ready():
+        try:
+            text = PROMPT_REWRITERS[job["workflow"]](params["prompt"], (params.get("inputs") or {}).get("image"))
+            params = dict(params, prompt=text, enhance=False)
+            _update(jid, llm_prompts={"main": text})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: prompt rewrite failed (%s)", jid, exc)
+            _update(jid, warning=f"the prompt rewrite failed ({str(exc)[:80]}); the prompt was used as written")
     job = dict(job, params=params)
 
     def make_graph() -> dict:
@@ -2560,8 +2569,9 @@ def plan_long_video(prompt: str, n: int, secs: float, image: Optional[str] = Non
     return [c[:4000] for c in clips]
 
 
-def clip_problems(path: Path) -> list[str]:
-    """What is plainly wrong with a rendered clip: mostly black, mostly a frozen picture, or silent. [] = fine."""
+def clip_problems(path: Path, sound: bool = True) -> list[str]:
+    """What is plainly wrong with a rendered clip: mostly black, mostly a frozen picture, or silent. [] = fine.
+    sound=False for an engine that makes no sound."""
     if finisher is None:
         return []
     try:
@@ -2575,7 +2585,7 @@ def clip_problems(path: Path) -> list[str]:
             out.append("mostly black")
         if sum(b - a for a, b in scan.get("freeze", [])) > dur * 0.6:
             out.append("mostly a frozen picture")
-        if not info.get("has_audio") or sum(scan.get("silence", [])) > dur * 0.9:
+        if sound and (not info.get("has_audio") or sum(scan.get("silence", [])) > dur * 0.9):
             out.append("silent")
         return out
     except Exception as exc:  # noqa: BLE001
@@ -2639,13 +2649,15 @@ def _join_chain(segs: list, fps: float, out: Path, total: float) -> None:
                "-movflags", "+faststart", str(out), what="joining the clips")
 
 
-def long_submit(job: dict, duration: float, variations: int = 1, rule: str = "") -> str:
-    """Queue a video longer than one clip. job is what submit() would get for a single clip of it."""
+def long_submit(job: dict, duration: float, variations: int = 1, rule: str = "", segment: Optional[float] = None,
+                clip_max: Optional[float] = None) -> str:
+    """Queue a video longer than one clip. job is what submit() would get for a single clip of it.
+    segment / clip_max: the longest clip to plan with and the engine's hard limit, when they are not LTX's."""
     fps = int(job["params"]["fps"])
-    n = max(2, math.ceil(duration / LONG_SEGMENT_SECONDS - 1e-9))
-    seg = min(LTX_MAX_SECONDS, round(duration / n + 9 / fps, 2))     # a little extra: the hand-over frame is picked near the end
+    n = max(2, math.ceil(duration / (segment or LONG_SEGMENT_SECONDS) - 1e-9))
+    seg = min(clip_max or LTX_MAX_SECONDS, round(duration / n + 9 / fps, 2))   # a little extra: the hand-over frame is picked near the end
     params = dict(job["params"], duration=duration, segments=n, segment_seconds=seg, step_label=job["model_label"],
-                  plan=bool(job["params"].get("enhance")))
+                  step_workflow=job["workflow"], plan=bool(job["params"].get("enhance")))
     if rule:
         params["plan_rule"] = rule
     mins = n * (6 if job["params"].get("resolution", "720p").startswith("720") or job["params"].get("resolution") == "square" else 3)
@@ -2661,7 +2673,8 @@ def run_long_video(client: httpx.Client, jid: str) -> None:
         _update(jid, status="running", started=now())
     prod = dict(job.get("prod") or {})
     n, fps = int(p["segments"]), int(p["fps"])
-    step = {k: v for k, v in p.items() if k not in ("segments", "segment_seconds", "step_label", "plan", "plan_rule")}
+    step = {k: v for k, v in p.items() if k not in ("segments", "segment_seconds", "step_label", "step_workflow", "plan", "plan_rule")}
+    sound = not p.get("silent_ok")
     start = (p.get("inputs") or {}).get("image")
     work = STATE_DIR / "work" / jid
     work.mkdir(parents=True, exist_ok=True)
@@ -2705,7 +2718,7 @@ def run_long_video(client: httpx.Client, jid: str) -> None:
                 if k:
                     params.update(mode="i2v", inputs={"image": str(hand)})
                     params.pop("audio_start", None)
-                prod[key] = create_child(jid, {"tool": job["tool"], "workflow": "ltx", "kind": "video", "library": job["library"],
+                prod[key] = create_child(jid, {"tool": job["tool"], "workflow": p.get("step_workflow") or "ltx", "kind": "video", "library": job["library"],
                                                 "name": f"{job['name']}_part{k + 1}", "model_label": p.get("step_label") or job["model"],
                                                 "params": params})
                 kids = list((_get(jid) or {}).get("children") or [])
@@ -2715,7 +2728,7 @@ def run_long_video(client: httpx.Client, jid: str) -> None:
             path = _url_to_path((cj.get("files") or {}).get("mp4") or "")
             if not path or not path.is_file():
                 raise RuntimeError(f"clip {k + 1} left no video file")
-            problems = clip_problems(path)
+            problems = clip_problems(path, sound)
             if not problems:
                 break
             if attempt == 0:
