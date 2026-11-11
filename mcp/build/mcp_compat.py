@@ -1,0 +1,406 @@
+"""
+What MCP clients see and send: make media-gen easy for local chat models (Foundry Router, AnythingLLM, Open WebUI,
+Cline / Kilo) without changing any tool's name, parameters or result text.
+
+Listing (tools/list), done once at startup:
+  * each tool's long help is split: the parameter lines ("prompt: ...") move into that parameter's "description"
+    in the JSON schema, where every client and model looks for them; the tool description keeps the summary
+  * the notes repeated on nearly every tool (remote server, media inputs) become one short footer line
+  * schemas are flattened: no "title" on every field, Optional[x] is plain x instead of anyOf [x, null]
+    (small models and some clients handle anyOf badly) and null defaults are dropped
+  * MCP annotations (read-only / destructive) so clients can auto-approve the safe tools
+  The console keeps the full original help and schema (FULL_DOCS / FULL_SCHEMAS) for its forms.
+
+Calls (tools/call):
+  * arguments are loosened before validation: "", "null", "none", "auto", "default" for an optional field mean
+    "leave it out"; "true"/"false" strings become booleans, "32" or 32.0 become 32, a JSON string becomes the
+    list/object it spells, enum values match without regard to case, and {"args": {...}} wrappers are unwrapped
+  * a client prefix on the tool name (Media_Gen-generate_image, media_gen__generate_image) is ignored
+  * validation errors come back as one short line per field ("seed: must be a whole number") instead of
+    pydantic's report, and an unknown tool name suggests the closest real one
+HTTP:
+  * /mcp/ works like /mcp (no 307 a client may not follow), and a POST without the Accept header the spec asks
+    for still gets an answer.
+"""
+from __future__ import annotations
+
+import copy
+import difflib
+import sys
+import json
+import re
+from typing import Any
+
+FULL_DOCS: dict[str, str] = {}
+FULL_SCHEMAS: dict[str, dict] = {}
+
+# "name: help", "a, b: help", "a / b: help", "lyrics (parody): help", at a line start or after a sentence end
+_SEG_RE = re.compile(r"(?:^|(?<=[.;] ))([a-z_]+(?:\s*[,/]\s*[a-z_]+)*)(?:\s*\([^)]*\))?:\s+")
+# parameters whose help isn't written as "name: ..." in the tool text
+EXTRA_HELP = {
+    "name": "optional file name.",
+    "seed": "optional; same seed = same result.",
+    "library": '"game" = assets for the Animal Uprising game, "personal" = anything else.',
+    "style_strength": "0.3-1.5 (default 1.0): how strongly style_reference is copied.",
+    "image": "one image reference.",
+    "reverb": "light room reverb on the new vocal (default true).",
+    "voice_has_music": "true if the voice clip has music under the voice (it is separated first).",
+    "language": "language of the sung words.",
+}
+# per tool, for parameters the text above doesn't cover well
+TOOL_HELP = {
+    ("register_voice", "name"): 'the voice\'s name; later tools use it as voice="<name>".',
+    ("generate_video", "audio"): "a song or speech the person in image sings/speaks (performance / lip-sync; needs image).",
+    ("generate_video", "audio_start_seconds"): "where in the audio the clip starts (default 0).",
+    ("stitch_videos", "transition_seconds"): "crossfade length in seconds (default 0.5).",
+    ("stitch_videos", "audio_volume"): "0-2, soundtrack volume (default 1).",
+    ("stitch_videos", "audio_start_seconds"): "skip this far into the soundtrack (default 0).",
+    ("generate_parody_song", "steps"): "8-64 (default 32): more steps are slower and a little cleaner.",
+    ("generate_parody_song", "cfg"): "1-6 (default 3): how closely the voice clip is followed.",
+}
+_BLANK = {"", "null", "none", "nil", "undefined", "auto", "automatic", "default", "n/a", "na"}
+_TRUE = {"true", "yes", "on", "1", "y"}
+_FALSE = {"false", "no", "off", "0", "n"}
+_WRAPPERS = ("args", "arguments", "params", "parameters", "input", "kwargs", "tool_input")
+READ_ONLY = {"media_check_job", "media_list_jobs", "list_voices", "check_text"}
+NO_JOB = READ_ONLY | {"media_cancel_job", "register_voice"}
+DESTRUCTIVE = {"media_cancel_job"}
+
+
+# ------------------------------------------------------------------ listing
+def split_doc(desc: str, params: dict, drop_starts: tuple[str, ...]) -> tuple[str, dict[str, str]]:
+    """(summary text, {param: help}) from a description written as intro paragraphs + "param: help" lines
+    (continuation lines indented). Lines starting with one of drop_starts are left out."""
+    intro: list[str] = []
+    helps: dict[str, str] = {}
+    cur: list[str] | None = None
+    open_sentence = False             # the last help text didn't end a sentence: the next line continues it
+
+    def add(keys, text):
+        for k in keys:
+            helps[k] = (helps.get(k, "") + " " + text).strip()
+
+    for raw in (desc or "").split("\n"):
+        s = raw.strip()
+        if drop_starts and s.startswith(drop_starts):
+            cur = None
+            continue
+        if not s:
+            cur = None
+            intro.append("")
+            continue
+        indented = raw.startswith(" ")
+        starts = []
+        for m in _SEG_RE.finditer(s):
+            keys = [k.strip() for k in re.split(r"[,/]", m.group(1))]
+            if all(k in params for k in keys) and not (indented and m.start() == 0 and cur is None):
+                starts.append((m.start(), m.end(), keys))
+        head = s[: starts[0][0]].strip() if starts else s
+        if head:
+            if cur and (indented or open_sentence):
+                add(cur, head)
+            else:
+                cur = None
+                intro.append(raw.rstrip() if not starts else head)
+        for i, (_a, b, keys) in enumerate(starts):
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(s)
+            add(keys, s[b:end].strip())
+            cur = keys
+        open_sentence = bool(cur) and not s.endswith((".", ")", '"', "!", "?"))
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(intro)).strip()
+    return text, helps
+
+
+def flat_schema(s: Any, props: bool = False) -> Any:
+    """props=True: s is a "properties" map, whose keys are parameter names (a parameter may be called "title")."""
+    if isinstance(s, dict):
+        s = {k: flat_schema(v, k == "properties" and not props) for k, v in s.items() if props or k != "title"}
+        if "anyOf" in s:
+            alts = [a for a in s["anyOf"] if a.get("type") != "null"]
+            if len(alts) == 1:
+                rest = {k: v for k, v in s.items() if k != "anyOf"}
+                s = {**alts[0], **rest}
+        if "default" in s and s["default"] is None:
+            del s["default"]
+        return s
+    if isinstance(s, list):
+        return [flat_schema(v) for v in s]
+    return s
+
+
+def _base(prop: dict) -> dict:
+    """The non-null alternative of an Optional field (original schema)."""
+    if "anyOf" in prop:
+        alts = [a for a in prop["anyOf"] if a.get("type") != "null"]
+        if len(alts) == 1:
+            return {**alts[0], **{k: v for k, v in prop.items() if k != "anyOf"}}
+    return prop
+
+
+def tidy(S) -> None:
+    from mcp.types import ToolAnnotations
+    mcp = S.mcp
+    # every queued job's own answer says "job_id ... call media_check_job later", and the server instructions explain
+    # media references in full, so each tool only carries a short reminder (saves ~1k tokens in the listing)
+    job_footer = "Queues a job (media_check_job for the result)."
+    media_footer = "Media inputs: a job_id ('id#1' = 2nd file), upload:... or a URL."
+    drop = (S.REMOTE_NOTE[:24], S.MEDIA_NOTE[:24])
+    for tool in mcp._tool_manager.list_tools():
+        desc = tool.description or ""
+        FULL_DOCS[tool.name] = desc
+        FULL_SCHEMAS[tool.name] = copy.deepcopy(tool.parameters)
+        schema = flat_schema(tool.parameters)
+        props = schema.get("properties", {})
+        text, helps = split_doc(desc, props, drop)
+        for k, h in helps.items():
+            props[k]["description"] = h
+        required = set(schema.get("required", []))
+        for k, p in props.items():
+            if (tool.name, k) in TOOL_HELP:
+                p["description"] = TOOL_HELP[(tool.name, k)]
+            elif not p.get("description") and k in EXTRA_HELP and k not in required:
+                p["description"] = EXTRA_HELP[k]
+        footer = []
+        if tool.name not in NO_JOB:
+            footer.append(job_footer)
+        if S.MEDIA_NOTE[:24] in desc:
+            footer.append(media_footer)
+        tool.description = text + ("\n\n" + " ".join(footer) if footer else "")
+        tool.parameters = schema
+        # the console's forms: original (Optional = anyOf) schema, with the per-field help added
+        for k, p in FULL_SCHEMAS[tool.name].get("properties", {}).items():
+            if props.get(k, {}).get("description"):
+                p["description"] = props[k]["description"]
+        tool.annotations = ToolAnnotations(
+            title=tool.name.replace("_", " ").capitalize(),
+            readOnlyHint=tool.name in READ_ONLY,
+            destructiveHint=tool.name in DESTRUCTIVE,
+            idempotentHint=tool.name in READ_ONLY or tool.name in DESTRUCTIVE,
+            openWorldHint=False,
+        )
+
+
+# ------------------------------------------------------------------ calls
+def loosen(name: str, args: Any) -> Any:
+    schema = FULL_SCHEMAS.get(name)
+    if not isinstance(args, dict) or not schema:
+        return args
+    props = schema.get("properties", {})
+    required = set(schema.get("required", []))
+    if len(args) == 1:
+        (k, v), = args.items()
+        if k not in props and k in _WRAPPERS:
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    pass
+            if isinstance(v, dict):
+                args = v
+    out: dict = {}
+    for k, v in args.items():
+        p = _base(props.get(k) or {})
+        if k not in props:
+            out[k] = v                         # pydantic ignores it; kept so nothing surprising happens
+            continue
+        t = p.get("type")
+        enum = p.get("enum")
+        if v is None and k not in required:
+            continue
+        if isinstance(v, str):
+            st = v.strip()
+            low = st.lower()
+            if enum:
+                hit = next((e for e in enum if str(e).lower() == low), None)
+                if hit is not None:
+                    out[k] = hit
+                    continue
+            meaningful = t == "string" and isinstance((props.get(k) or {}).get("default", p.get("default")), str)
+            if low in _BLANK and k not in required and not meaningful:   # a word like "none" can be a real value
+                continue
+            if t == "boolean" and low in _TRUE | _FALSE:
+                v = low in _TRUE
+            elif t in ("array", "object") and st[:1] in "[{":
+                try:
+                    v = json.loads(st)
+                except ValueError:
+                    pass
+            elif t == "array" and st and (p.get("items") or {}).get("type", "string") == "string":
+                v = [x.strip() for x in st.split(",") if x.strip()] if "," in st else [st]
+            elif t == "integer":
+                try:
+                    f = float(st)
+                    if f.is_integer():
+                        v = int(f)
+                except ValueError:
+                    pass
+            elif t == "number":
+                try:
+                    v = float(st)
+                except ValueError:
+                    pass
+        elif isinstance(v, float) and t == "integer" and v.is_integer():
+            v = int(v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and t == "string" and not enum:
+            v = str(v)
+        elif isinstance(v, dict) and t == "array":
+            v = [v]                                   # one timeline entry sent without the list around it
+        elif isinstance(v, (list, dict)) and t == "string":
+            # lyrics / a script sent as a list of lines, or a dialogue script as JSON objects
+            v = "\n".join(v) if isinstance(v, list) and all(isinstance(x, str) for x in v) else json.dumps(v, ensure_ascii=False)
+        out[k] = v
+    return out
+
+
+def _short_validation(exc) -> str:
+    parts = []
+    for e in exc.errors():
+        field = ".".join(str(x) for x in e.get("loc", ()) if x != "__root__") or "arguments"
+        typ = e.get("type", "")
+        got = e.get("input")
+        if typ == "missing":
+            msg = "is required"
+        elif typ.startswith("int"):
+            msg = "must be a whole number"
+        elif typ.startswith("float"):
+            msg = "must be a number"
+        elif typ.startswith("bool"):
+            msg = "must be true or false"
+        elif typ == "literal_error":
+            msg = "must be one of " + (e.get("ctx", {}).get("expected") or "the listed values")
+        elif typ.startswith(("list", "dict", "model")):
+            msg = "has the wrong shape: " + e.get("msg", "")
+        else:
+            msg = e.get("msg", "is not valid")
+        if got is not None and typ != "missing" and not isinstance(got, (dict, list)):
+            msg += f" (got {json.dumps(got)[:60]})"
+        parts.append(f"{field} {msg}")
+    return "; ".join(parts)
+
+
+def install_call_layer(S) -> None:
+    from mcp.server.fastmcp.exceptions import ToolError
+    from pydantic import ValidationError
+    tm = S.mcp._tool_manager
+    orig = tm.call_tool
+
+    def resolve(name: str) -> str:
+        if tm.get_tool(name):
+            return name
+        names = [t.name for t in tm.list_tools()]
+        for n in sorted(names, key=len, reverse=True):     # a client's prefix: Media_Gen-x, media_gen__x, Media_Gen_x
+            if name.endswith(n) and (len(name) == len(n) or name[-len(n) - 1] in "-_.:/"):
+                return n
+        close = difflib.get_close_matches(name, names, n=1)
+        raise ToolError(f"Unknown tool '{name}'." + (f" Did you mean '{close[0]}'?" if close else "")
+                        + " media_list_jobs and media_check_job handle jobs.")
+
+    async def call_tool(name, arguments, context=None, convert_result=False):
+        real = resolve(name)
+        args = loosen(real, arguments or {})
+        token = None
+        if isinstance(args, dict) and "project" in args:
+            proj = args.pop("project")
+            fin = sys.modules.get("finish")
+            if proj not in (None, "", "none") and fin is not None and real in fin.PROJECT_TOOLS:
+                pr = fin.project(str(proj).strip().lower())
+                if not pr:
+                    names = [p["name"] for p in fin.projects()]
+                    raise ToolError(f"{real}: no project called {proj}." + (f" Projects: {', '.join(names)}." if names else ""))
+                props = ((tm.get_tool(real).parameters or {}).get("properties") or {})
+                if "library" in props:
+                    if args.get("library") in (None, ""):
+                        args["library"] = pr["library"]
+                    elif args["library"] != pr["library"]:
+                        raise ToolError(f"{real}: project {pr['name']} is in library {pr['library']}, not {args['library']}")
+                brand = fin.get_brand(pr.get("brand"))
+                if brand:
+                    args.update(fin.brand_defaults(real, props, args, brand))
+                token = S.PROJECT_CTX.set(pr["name"])
+        if isinstance(args, dict) and args.get("library") not in (None, ""):
+            try:                                    # libraries can be added at any time, so they are checked here
+                args["library"] = S._check_library(args["library"])
+            except ValueError as exc:
+                raise ToolError(f"{real}: {exc}") from None
+        try:
+            return await orig(real, args, context=context, convert_result=convert_result)
+        except ToolError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, ValidationError):
+                raise ToolError(f"{real}: {_short_validation(cause)}. Fix these arguments and call it again.") from None
+            raise
+        finally:
+            if token is not None:
+                S.PROJECT_CTX.reset(token)
+
+    tm.call_tool = call_tool
+
+
+# ------------------------------------------------------------------ HTTP
+class McpPathFix:
+    """ASGI wrapper: /mcp/ is /mcp, and a POST to /mcp without 'Accept: application/json, text/event-stream'
+    (some simple clients send none) gets that header instead of a 406."""
+
+    def __init__(self, app, path: str = "/mcp"):
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") in (self.path, self.path + "/"):
+            scope = dict(scope, path=self.path, raw_path=self.path.encode())
+            if scope.get("method") == "POST":
+                headers = [(k, v) for k, v in scope.get("headers", []) if k.lower() != b"accept"]
+                accept = next((v for k, v in scope.get("headers", []) if k.lower() == b"accept"), b"")
+                if b"application/json" not in accept or b"text/event-stream" not in accept:
+                    headers.append((b"accept", b"application/json, text/event-stream"))
+                    scope["headers"] = headers
+        await self.app(scope, receive, send)
+
+
+def set_libraries(S) -> None:
+    """Put the current libraries into every tool's library field (called at start and after a library change)."""
+    libs = S.libraries()
+    names = [l["name"] for l in libs]
+    commercial = [l["name"] for l in libs if l["type"] == "commercial"]
+    short = "Where to save." + (f" Commercial, licensed models only: {', '.join(commercial)}." if commercial else "")
+    long = "Library to save into. " + "; ".join(
+        f'"{l["name"]}": {l.get("description") or l["name"]} ({"commercial, licensed models only" if l["type"] == "commercial" else "personal, all models"})'
+        for l in libs) + "."
+    for tool in S.mcp._tool_manager.list_tools():
+        p = (tool.parameters or {}).get("properties", {}).get("library")
+        if p is not None:
+            p["enum"] = names
+            p["description"] = short + (f' Default "{p["default"]}".' if p.get("default") else "")
+        fp = FULL_SCHEMAS.get(tool.name, {}).get("properties", {}).get("library")
+        if fp is not None:
+            fp["description"] = long
+            fp["x-libraries"] = names
+
+
+def set_projects(S) -> None:
+    """Offer the current projects as an optional "project" field on the tools that make deliverables. With no
+    projects the field isn't listed at all (it costs nothing in the tool listing)."""
+    fin = sys.modules.get("finish")
+    if fin is None:
+        return
+    projs = fin.projects()
+    names = [p["name"] for p in projs]
+    desc = "Optional; applies its brand kit."
+    long = "Optional project (groups jobs and files; its brand kit sets colours, fonts, logo, intro and outro). " + "; ".join(
+        f'"{p["name"]}": {p.get("title") or p["name"]} (library {p["library"]})' for p in projs)
+    for tool in S.mcp._tool_manager.list_tools():
+        if tool.name not in fin.PROJECT_TOOLS:
+            continue
+        for schema, text in (((tool.parameters or {}), desc), (FULL_SCHEMAS.get(tool.name) or {}, long)):
+            props = schema.setdefault("properties", {}) if schema is not None else {}
+            if names:
+                props["project"] = {"type": "string", "enum": names, "description": text}
+            else:
+                props.pop("project", None)
+
+
+def register(S) -> None:
+    tidy(S)
+    set_libraries(S)
+    set_projects(S)
+    install_call_layer(S)

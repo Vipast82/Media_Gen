@@ -1,0 +1,113 @@
+# Media_Gen
+
+A self-hosted, one-stop media generator: one MCP server and web console that make music, sound, speech, images and video on a single 16 GB NVIDIA GPU, and assemble them into finished pieces (music videos, explainers, tutorials, Shorts and Reels, short films, comics, parody songs).
+
+Any MCP client can drive it (it was built for a local LLM router with AnythingLLM and Open WebUI in front), and everything can also be done by hand in the console.
+
+## What it makes
+
+| | Tools |
+|---|---|
+| Finished videos | `create_explainer_video`, `create_tutorial_video`, `create_presenter_video`, `create_short_film`, `create_music_video`, `create_parody_music_video`, `create_comic` |
+| Pictures and graphics | `generate_image`, `edit_image`, `make_graphic` (title cards, thumbnails, infographics, memes with exact text), `remove_background`, `upscale_image`, `check_text` |
+| Video clips and editing | `generate_video`, `edit_video` (timeline), `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video` |
+| Voice | `generate_speech`, `generate_dialogue`, `register_voice`, `convert_voice`, `list_voices` |
+| Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
+| Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
+| Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
+
+Every generation tool queues a job and returns a job id at once; the result is fetched later. One GPU job runs at a time, and editing, captions and graphics run on the CPU beside it.
+
+Around the tools:
+
+- **Libraries** keep files, voices and characters apart. A *commercial* library only uses models whose licence allows commercial use; a *personal* library can use everything.
+- **Projects and brand kits** group a series and put its colours, fonts, caption style, logo, intro and outro on everything made in it.
+- **Saved characters** keep the same face and voice across comics, films and presenter videos.
+- **Quality checks** run on every result: a key-frame contact sheet, loudness, peaks, black or frozen picture, silence, an OCR read-back of text in pictures, and a check that the narration says the script. AI images that should contain text are re-rendered when the text reads back wrong.
+- **Console**: forms for every tool, the live queue, job history, files, uploads, voices, characters, projects, brand kits, a ComfyUI model manager (downloads from Hugging Face and Civitai with saved tokens), stats, health and logs.
+
+The design rule for readable text: AI makes the pictures, a layout engine (headless Chromium over HTML templates) writes the words.
+
+## How it fits together
+
+```
+MCP clients / console
+        |
+   media-mcp  (this repo: MCP server, console, editing, captions, graphics, checks; CPU only)
+        |
+        +-- ComfyUI     models for audio, images, video, voices
+        +-- levo        LeVo 2 songs (LeVo2.cpp)
+        +-- singer      SoulX-Singer for parody / cover vocals
+        +-- an OpenAI-compatible LLM (optional): writes scripts, shot plans and video prompts
+```
+
+| Folder | What it is |
+|---|---|
+| `mcp/build/` | The MCP server and console (`server.py`, `webui.py`, `studio.py`, `producer.py`, `kit.py`, `story.py`, `finish.py`, `models.py`, `mcp_compat.py`, `ui/`, fonts) and its Dockerfile |
+| `mcp/workflows/` | ComfyUI graphs in API format, one per model |
+| `comfyui/` | A thin ComfyUI image: the code, venv, models and node packs live on a data volume |
+| `levo/`, `singer/` | The two helper services |
+| `compose/media-gen.example.yaml` | An example compose file (written for a TrueNAS SCALE custom app) |
+| `docs/` | Tool reference, roadmap, and the prompt used to add chat-attachment support to a router |
+
+## Models
+
+No model weights are in this repo. ComfyUI downloads or you fetch them (the console's Models page can do it): ACE-Step 1.5 XL, Stable Audio 3.0, FLUX 3 Klein, Krea 2, BiRefNet, SeedVR2, LTX-2.3 and LTX-2.5, VoxCPM2, Breeze TTS 2, Chatterbox VC, LeVo 2, SoulX-Singer.
+
+Each model has its own licence, and several are non-commercial (Breeze TTS 2, LeVo 2, SoulX-Singer). The server refuses those in commercial libraries. Check the licences yourself before publishing or selling anything.
+
+## Setup
+
+Requirements: Docker with the NVIDIA runtime, one NVIDIA GPU with 16 GB of VRAM, about 64 GB of RAM (the largest video models keep roughly 16 GB in system RAM while they render), and a few hundred GB of disk for models.
+
+1. Build the images:
+
+   ```
+   docker build -t foundry/comfyui:local comfyui
+   docker build -t foundry/media-mcp:local mcp/build
+   docker build -t foundry/levo:local levo
+   docker build -t foundry/singer:local singer
+   ```
+
+2. Copy `compose/media-gen.example.yaml`, replace `SERVER_IP`, the `/mnt/POOL/...` paths and the LLM settings, and start it. The compose file mounts `mcp/workflows` read-only at `/workflows` and a state folder at `/state`.
+3. Open `http://SERVER_IP:8190/`. The Health page shows what is reachable; Models fetches model files; Connect has copy-ready setup for MCP clients and a live self-test.
+4. Point your MCP client at `http://SERVER_IP:8190/mcp` (streamable HTTP; `/sse` for older clients).
+
+To update: pull, rebuild `foundry/media-mcp:local`, and recreate the `media-mcp` container.
+
+### Main settings (environment variables of `media-mcp`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PUBLIC_BASE_URL` | `http://localhost:8190` | The address clients use; download links are built from it |
+| `COMFY_URL` | `http://comfyui:8188` | ComfyUI |
+| `LEVO_URL`, `SINGER_URL` | empty | The helper services (their tools are off when empty) |
+| `PROMPT_LLM_URL`, `PROMPT_LLM_MODEL`, `PROMPT_LLM_KEY` | empty | OpenAI-compatible LLM for scripts, plans and prompt rewriting |
+| `GUI_PASSWORD` | empty | Console password. Empty means anyone who can reach the port can use the console |
+| `UI_HOSTS` | empty | Extra host names the console answers on (for a reverse proxy) |
+| `VIDEO_ENGINE` | `auto` | `auto`, `ltx2.5` or `ltx2.3` for shots without lip-sync |
+| `QUALITY_CHECKS`, `QUALITY_VOICE_CHECK` | `on` | Turn the checks off |
+| `IMAGE_TEXT_RETRIES` | `2` | Extra takes when text in an AI image reads back wrong |
+| `COMFY_MODELS_DIR` | `/comfy-models` | ComfyUI's models folder, mounted for the Models page |
+| `COMFY_UI_URL`, `COMFY_HOST_DIR` | empty | A link to ComfyUI and its host folder, for the console's hints |
+| `MAX_QUEUE`, `JOB_TIMEOUT_SECONDS`, `MAX_UPLOAD_MB` | 20, 1800, 500 | Limits |
+
+## Security
+
+This is built for a trusted home or lab network.
+
+- `/mcp`, `/upload` and `/files` have no authentication. Do not expose the port to the internet.
+- Set `GUI_PASSWORD` if other people share the network: the console can delete files and models and holds your Hugging Face token.
+- The console never needs the Docker socket. Mounting it (for the log viewer and restart buttons) gives the container root-equivalent access to the host; leave it out unless you want that.
+- Saved tokens live in `state/secrets/` (mode 600) and are never shown again or logged.
+- ComfyUI itself has no login. Keep it on the LAN.
+
+## Using it responsibly
+
+Voice cloning, face-driven video and parody are powerful. Only clone the voices and likenesses of people who have agreed, label AI-made media when you publish it, and follow each model's licence (LTX, for one, forbids impersonating people without consent).
+
+## Status
+
+Version 5.12. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
+
+No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`).

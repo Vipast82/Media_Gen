@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.tar.gz
+state/
+outputs/
+.env
+*.local.yaml

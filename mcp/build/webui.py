@@ -1,0 +1,1657 @@
+"""
+Web console for media-mcp: a single-page app at / (and /ui) plus a JSON API at /api/*.
+
+Create (every MCP tool, through the same validation as chat), jobs (live queue, history, cancel, retry, delete),
+files (browse, preview, download, delete), uploads, voices, ComfyUI input cleanup, job statistics, service health
+and container logs. Optional password: set GUI_PASSWORD. The MCP endpoint, /upload and /files are not affected.
+
+server.py calls register(<server module>) at import time; everything here reads the server's own job store.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import hmac
+from glob import escape as glob_escape
+import json
+import logging
+import os
+import platform
+import random
+import re
+import sys
+import secrets
+import shutil
+import statistics
+import struct
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+
+UI_DIR = Path(os.environ.get("UI_DIR", Path(__file__).parent / "ui"))
+GUI_PASSWORD = os.environ.get("GUI_PASSWORD", "")
+COMFY_INPUT_DIR = Path(os.environ.get("COMFY_INPUT_DIR", "/comfy-input"))
+DOCKER_SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
+LOG_CONTAINERS = [c.strip() for c in os.environ.get("LOG_CONTAINERS", "media-mcp,media-comfyui,media-levo").split(",") if c.strip()]
+RESTART_CONTAINERS = [c.strip() for c in os.environ.get("RESTART_CONTAINERS", "media-comfyui,media-levo").split(",") if c.strip()]
+SELF_CONTAINER = os.environ.get("SELF_CONTAINER", "media-mcp")
+COMFY_HOST_DIR = os.environ.get("COMFY_HOST_DIR", "").rstrip("/")
+COMFY_UI_URL = os.environ.get("COMFY_UI_URL", "").rstrip("/")     # where people open ComfyUI in a browser (a link only)
+COOKIE = "mg_console"
+SESSION_DAYS = 30
+JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
+HIDDEN_SUFFIXES = (".json", ".tmp", ".work.wav", ".norm.wav", ".trim.flac", ".part", "_contact.jpg", "_unbranded.mp4",
+                   "_branding.mp4")
+EXT_KIND = {
+    **{e: "image" for e in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")},
+    **{e: "audio" for e in (".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac")},
+    **{e: "video" for e in (".mp4", ".webm", ".mov", ".mkv")},
+}
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _epoch(ts: Optional[str]) -> Optional[float]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts).timestamp()
+    except ValueError:
+        return None
+
+
+def _kind_of(path: Path) -> str:
+    return EXT_KIND.get(path.suffix.lower(), "other")
+
+
+class _QuietPolls(logging.Filter):
+    """Drop the log lines produced by the console's own polling (health probes, GET /api/*), so the log viewer
+    shows job activity instead of a wall of status checks."""
+    PROBES = re.compile(r'(GET (\S+)?/(system_stats|object_info/\S+|health|queue|models) )|("GET /api/\S* HTTP/1\.\d" 200)')
+
+    def filter(self, record):
+        try:
+            return not self.PROBES.search(record.getMessage())
+        except Exception:  # noqa: BLE001
+            return True
+
+
+def _clean_error(msg: str) -> str:
+    """Turn pydantic's multi-line validation report into 'field: problem' lines."""
+    msg = re.sub(r"^Error executing tool \w+: ", "", msg)
+    if "validation error" not in msg:
+        return msg
+    lines = msg.splitlines()[1:]
+    out, field = [], None
+    for ln in lines:
+        if ln.startswith("    For further"):
+            continue
+        if not ln.startswith(" "):
+            field = ln.strip()
+        else:
+            out.append(f"{field}: {re.sub(r' \[type=.*$', '', ln.strip())}")
+    return "; ".join(out) or msg
+
+
+def register(S) -> None:  # noqa: C901 - one closure over the server module keeps this file self-contained
+    mcp = S.mcp
+    for name in ("httpx", "uvicorn.access"):
+        logging.getLogger(name).addFilter(_QuietPolls())
+    out_root = S.OUTPUT_ROOT
+
+    class _LiveLibraries:
+        """The current library names (they can change while the server runs)."""
+        def __iter__(self):
+            return iter(S.library_names())
+
+        def __contains__(self, name):
+            return name in S.library_names()
+
+    libraries = _LiveLibraries()
+
+    # ------------------------------------------------------------ auth
+    secret_path = S.STATE_DIR / "ui_secret"
+
+    def _secret() -> bytes:
+        try:
+            raw = secret_path.read_bytes()
+            if len(raw) >= 32:
+                return raw
+        except OSError:
+            pass
+        raw = secrets.token_bytes(32)
+        try:
+            secret_path.parent.mkdir(parents=True, exist_ok=True)
+            secret_path.write_bytes(raw)
+        except OSError:
+            pass
+        return raw
+
+    def _key() -> bytes:
+        return hashlib.sha256(_secret() + GUI_PASSWORD.encode()).digest()   # changing the password logs everyone out
+
+    def _token() -> str:
+        exp = str(int(time.time()) + SESSION_DAYS * 86400)
+        return exp + "." + hmac.new(_key(), exp.encode(), hashlib.sha256).hexdigest()
+
+    def _authed(request: Request) -> bool:
+        if not GUI_PASSWORD:
+            return True
+        tok = request.cookies.get(COOKIE, "")
+        exp, _, sig = tok.partition(".")
+        if not (exp.isascii() and exp.isdigit()) or int(exp) < time.time():
+            return False
+        good = hmac.new(_key(), exp.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, good)
+
+    _login_fail: dict[str, list[float]] = {}
+
+    # DNS-rebinding guard: a hostile web page can point its own domain at this server and then call the API as if it
+    # were same-origin. Accept only IP-address hosts, localhost, the PUBLIC_BASE_URL host and names listed in UI_HOSTS.
+    from urllib.parse import urlparse
+    import ipaddress
+    ok_names = {"localhost", (urlparse(S.PUBLIC_BASE_URL).hostname or "").lower()}
+    ok_names |= {h.strip().lower() for h in os.environ.get("UI_HOSTS", "").split(",") if h.strip()}
+    allowed_env = os.environ.get("ALLOWED_HOSTS", "*").strip()
+    if allowed_env not in ("", "*", "off"):
+        ok_names |= {h.split(":")[0].strip().lower() for h in allowed_env.split(",") if h.strip()}
+
+    def _host_ok(hostport: str) -> bool:
+        host = (urlparse("//" + (hostport or "")).hostname or "").lower()
+        if not host:
+            return False
+        if host in ok_names:
+            return True
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+
+    def api(path: str, methods=("GET",), auth: bool = True):
+        """Register a JSON API route. Mutating calls need the X-MG header (a cross-site page can't send it)."""
+        def deco(fn):
+            async def handler(request: Request):
+                if not _host_ok(request.headers.get("host", "")):
+                    return JSONResponse({"error": "unknown host name; add it to UI_HOSTS"}, status_code=403)
+                origin = request.headers.get("origin")
+                if request.method not in ("GET", "HEAD") and origin and origin != "null" and \
+                        urlparse(origin).netloc.lower() != request.headers.get("host", "").lower():
+                    return JSONResponse({"error": "cross-origin request refused"}, status_code=403)
+                if auth and not _authed(request):
+                    return JSONResponse({"error": "login required"}, status_code=401)
+                if request.method not in ("GET", "HEAD") and request.headers.get("x-mg") != "1":
+                    return JSONResponse({"error": "missing X-MG header"}, status_code=403)
+                try:
+                    res = await fn(request)
+                except ApiError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=exc.status)
+                except Exception as exc:  # noqa: BLE001
+                    S.log.exception("web console %s failed", path)
+                    return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+                resp = res if isinstance(res, Response) else JSONResponse(res)
+                if isinstance(resp, JSONResponse):
+                    resp.headers["Cache-Control"] = "no-store"
+                return resp
+            mcp.custom_route(path, methods=list(methods))(handler)
+            return fn
+        return deco
+
+    async def _json(request: Request) -> dict:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            raise ApiError("the request body must be JSON")
+        if not isinstance(body, dict):
+            raise ApiError("the request body must be a JSON object")
+        return body
+
+    def _thread(fn, *args, **kwargs):
+        return asyncio.to_thread(fn, *args, **kwargs)
+
+    # ------------------------------------------------------------ static UI
+    async def ui_index(request: Request):
+        f = UI_DIR / "index.html"
+        if not f.is_file():
+            return PlainTextResponse("web console files are missing (ui/index.html)", status_code=500)
+        return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+    # the console is the site's front page (http://<host>/); /ui keeps working for old bookmarks
+    mcp.custom_route("/", methods=["GET"])(ui_index)
+    mcp.custom_route("/ui", methods=["GET"])(ui_index)
+    mcp.custom_route("/ui/", methods=["GET"])(ui_index)
+
+    @api("/api/session", auth=False)
+    async def session(request: Request):
+        ok = _authed(request)
+        return {"auth_required": bool(GUI_PASSWORD), "ok": ok, "version": S.SERVER_VERSION,
+                # where ComfyUI's folder is on the host, only so the console's setup hints can show real paths
+                "host_comfy_dir": COMFY_HOST_DIR if ok else ""}
+
+    @api("/api/login", methods=("POST",), auth=False)
+    async def login(request: Request):
+        ip = request.client.host if request.client else "?"
+        recent = [t for t in _login_fail.get(ip, []) if t > time.time() - 300]
+        if len(recent) >= 8:
+            raise ApiError("too many wrong passwords; wait 5 minutes", 429)
+        body = await _json(request)
+        if not GUI_PASSWORD:
+            return {"ok": True}
+        if not hmac.compare_digest(str(body.get("password", "")).encode(), GUI_PASSWORD.encode()):
+            _login_fail[ip] = recent + [time.time()]
+            await asyncio.sleep(1)
+            raise ApiError("wrong password", 401)
+        _login_fail.pop(ip, None)
+        resp = JSONResponse({"ok": True})
+        resp.set_cookie(COOKIE, _token(), max_age=SESSION_DAYS * 86400, httponly=True, samesite="strict")
+        return resp
+
+    @api("/api/logout", methods=("POST",), auth=False)
+    async def logout(request: Request):
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(COOKIE)
+        return resp
+
+    # ------------------------------------------------------------ job helpers
+    def _rel(url: Any) -> Any:
+        if isinstance(url, str) and "/files/" in url:
+            return "/files/" + url.split("/files/", 1)[1]
+        return url
+
+    def _all_file_urls(obj: Any) -> list[str]:
+        found: list[str] = []
+        if isinstance(obj, dict):
+            for v in obj.values():
+                found += _all_file_urls(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                found += _all_file_urls(v)
+        elif isinstance(obj, str) and "/files/" in obj and len(obj) < 1000:
+            found.append(_rel(obj))
+        return list(dict.fromkeys(found))
+
+    def _timing(j: dict) -> dict:
+        c, s, f = _epoch(j.get("created")), _epoch(j.get("started")), _epoch(j.get("finished"))
+        nowt = time.time()
+        wait = ((s or f or nowt) - c) if c else None    # queued jobs: still waiting; never started: until it ended
+        run = None
+        if s:
+            run = (f or nowt) - s
+        return {"wait_s": round(wait, 1) if wait is not None and wait >= 0 else None,
+                "run_s": round(run, 1) if run is not None and run >= 0 else None}
+
+    def _thumb(j: dict) -> Optional[dict]:
+        th = _thumb_pick(j)
+        if th:
+            p = S._url_to_path(th["url"])
+            if not p or not p.is_file():     # its files were deleted from the Files page
+                return None
+        return th
+
+    def _thumb_pick(j: dict) -> Optional[dict]:
+        files = j.get("files") or {}
+        for key in ("png", "mp4"):
+            if isinstance(files.get(key), str):
+                return {"kind": "image" if key == "png" else "video", "url": _rel(files[key])}
+        for key in ("mp3", "ogg", "flac", "scene_mp3", "scene_ogg"):
+            if isinstance(files.get(key), str):
+                return {"kind": "audio", "url": _rel(files[key])}
+        for u in _all_file_urls(files):
+            k = _kind_of(Path(u))
+            if k != "other":
+                return {"kind": k, "url": u}
+        return None
+
+    def _summary(j: dict) -> dict:
+        p = j.get("params") or {}
+        text = ""
+        for key in ("prompt", "caption", "text", "style", "concept", "script", "lyrics"):
+            if isinstance(p.get(key), str) and p[key].strip():
+                text = p[key].strip()
+                break
+        if not text and isinstance(p.get("lines"), list) and p["lines"]:
+            text = str(p["lines"][0].get("text", ""))
+        out = {k: j.get(k) for k in ("id", "tool", "model", "library", "name", "status", "created", "started",
+                                     "finished", "progress", "kind")}
+        out.update(_timing(j))
+        out["error"] = (j.get("error") or "")[:300] or None
+        out["warning"] = j.get("warning")
+        out["prompt"] = text[:240]
+        out["seed"] = p.get("seed")
+        out["thumb"] = _thumb(j)
+        out["file_count"] = len(_all_file_urls(j.get("files") or {}))
+        out["retry_of"] = j.get("retry_of")
+        out["parent"] = j.get("parent")
+        out["steps"] = len(j.get("children") or [])
+        out["project"] = j.get("project")
+        out["checks"] = (j.get("checks") or {}).get("summary")
+        if j["status"] == "queued":
+            out["position"] = S._position(j["id"])
+        return out
+
+    def _jobs_snapshot() -> list[dict]:
+        with S._lock:
+            return [json.loads(json.dumps(j)) for j in S._jobs.values()]
+
+    def _job_or_404(jid: str) -> dict:
+        if not JOB_ID_RE.match(jid or ""):
+            raise ApiError("not a job id", 404)
+        j = S._get(jid)
+        if not j:
+            raise ApiError(f"no job {jid}", 404)
+        return j
+
+    def _sidecars(p: Path) -> list[Path]:
+        """JSON sidecars that may describe this file: name.json, and base.json for dialogue files base_line01 / base_scene."""
+        out = [p.with_suffix(".json")]
+        base = re.sub(r"_(line\d+|scene)$", "", p.stem)
+        if base != p.stem:
+            out.append(p.with_name(base + ".json"))
+        return out
+
+    def _sidecar_owner(side: Path) -> Optional[str]:
+        try:
+            return json.loads(side.read_text()).get("job_id")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return None
+
+    def _media_left(side: Path) -> bool:
+        """Is any media file still described by this sidecar?"""
+        stem = side.stem
+        for q in side.parent.glob(glob_escape(stem) + "*"):
+            if q == side or q.suffix == ".json" or q.name.endswith(HIDDEN_SUFFIXES):
+                continue
+            rest = q.name[len(stem):]
+            if rest.startswith(".") or re.match(r"^_(line\d+|scene)\.", rest):
+                return True
+        return False
+
+    def _inside_library(path: Path) -> bool:
+        try:
+            rp = path.resolve()
+        except OSError:
+            return False
+        return any(rp.is_relative_to((out_root / lib).resolve()) and rp != (out_root / lib).resolve() for lib in libraries)
+
+    # ------------------------------------------------------------ overview + jobs
+    _health_cache: dict = {"t": 0.0, "data": None}
+
+    async def _health_summary(force: bool = False) -> dict:
+        if force or not _health_cache["data"] or time.time() - _health_cache["t"] > 15:
+            info, healthy = await S.health_info()
+            _health_cache.update(t=time.time(), data={"healthy": healthy, **info})
+        return _health_cache["data"]
+
+    @api("/api/overview")
+    async def overview(request: Request):
+        jobs = _jobs_snapshot()
+        counts = {s: 0 for s in ("queued", "running", "done", "failed", "cancelled")}
+        for j in jobs:
+            counts[j["status"]] = counts.get(j["status"], 0) + 1
+        active = sorted((j for j in jobs if j["status"] in ("queued", "running")),
+                        key=lambda j: (j["status"] != "running", j["created"], j.get("seq", 0)))
+        day_ago = time.time() - 86400
+        last24 = [j for j in jobs if (_epoch(j.get("created")) or 0) > day_ago]
+        recent = sorted((j for j in jobs if j["status"] == "done" and not j.get("parent")),
+                        key=lambda j: j.get("finished") or "", reverse=True)[:12]
+        try:
+            hs = await asyncio.wait_for(_health_summary(), timeout=6)
+        except Exception as exc:  # noqa: BLE001
+            hs = {"healthy": False, "error": str(exc)}
+        return {
+            "version": S.SERVER_VERSION, "paused": S.QUEUE_PAUSED.is_set(), "counts": counts,
+            "last24": {s: sum(1 for j in last24 if j["status"] == s) for s in counts},
+            "active": [_summary(j) for j in active], "recent": [_summary(j) for j in recent],
+            "health": {k: hs.get(k) for k in ("healthy", "comfyui", "levo", "voice_nodes", "prompt_llm", "error")},
+            "max_queue": S.MAX_QUEUE, "worker_alive": any(t.name == "job-worker" and t.is_alive() for t in threading.enumerate()),
+        }
+
+    @api("/api/jobs")
+    async def jobs_list(request: Request):
+        q = request.query_params
+        status, tool, lib = q.get("status", ""), q.get("tool", ""), q.get("library", "")
+        text = q.get("q", "").strip().lower()
+        try:
+            limit = max(1, min(int(q.get("limit", 50)), 500))
+            offset = max(0, int(q.get("offset", 0)))
+        except ValueError:
+            raise ApiError("limit and offset must be numbers")
+        jobs = _jobs_snapshot()
+        if status:
+            wanted = set(status.split(","))
+            jobs = [j for j in jobs if j["status"] in wanted]
+        if tool:
+            jobs = [j for j in jobs if j["tool"] == tool]
+        if lib:
+            jobs = [j for j in jobs if j.get("library") == lib]
+        if q.get("project"):
+            jobs = [j for j in jobs if j.get("project") == q.get("project")]
+        if text:
+            jobs = [j for j in jobs if text in json.dumps({k: j.get(k) for k in ("id", "name", "model", "tool", "params", "error")}).lower()]
+        if q.get("steps", "") not in ("1", "true"):        # steps of a pipeline job are shown on its own page
+            jobs = [j for j in jobs if not j.get("parent")]
+        jobs.sort(key=lambda j: j["created"], reverse=True)
+        tools = sorted({j["tool"] for j in _jobs_snapshot()})
+        return {"total": len(jobs), "offset": offset, "jobs": [_summary(j) for j in jobs[offset:offset + limit]], "tools": tools}
+
+    @api("/api/jobs/{jid}")
+    async def job_detail(request: Request):
+        j = _job_or_404(request.path_params["jid"])
+        files = []
+        for u in _all_file_urls(j.get("files") or {}) + [u for u in _all_file_urls(j.get("lines") or []) if u]:
+            p = S._url_to_path(u)
+            exists = bool(p and p.is_file())
+            files.append({"url": u, "name": Path(u).name, "kind": _kind_of(Path(u)), "exists": exists,
+                          "size": p.stat().st_size if exists else None})
+        files = list({f["url"]: f for f in files}.values())
+        clean = copy.deepcopy(j)
+        for k in ("files",):
+            clean[k] = {kk: _rel(v) for kk, v in (clean.get(k) or {}).items()}
+        kids = [S._get(c) for c in j.get("children") or []]
+        par = S._get(j["parent"]) if j.get("parent") else None
+        return {"job": clean, "summary": _summary(j), "files": files,
+                "retries": [x["id"] for x in _jobs_snapshot() if x.get("retry_of") == j["id"]],
+                "steps": [_summary(k) for k in kids if k],
+                "parent": {"id": par["id"], "name": par["name"], "tool": par["tool"], "status": par["status"]} if par else None}
+
+    @api("/api/jobs/{jid}/cancel", methods=("POST",))
+    async def job_cancel(request: Request):
+        j = _job_or_404(request.path_params["jid"])
+        msg = await _thread(S.media_cancel_job, j["id"])
+        return {"ok": True, "message": msg}
+
+    def _paths_in(obj: Any) -> list[str]:
+        roots = (str(S.STATE_DIR), str(out_root))
+        if isinstance(obj, dict):
+            return [x for v in obj.values() for x in _paths_in(v)]
+        if isinstance(obj, list):
+            return [x for v in obj for x in _paths_in(v)]
+        if isinstance(obj, str) and obj.startswith(roots):
+            return [obj]
+        return []
+
+    def _retry(jid: str, new_seed: bool) -> str:
+        j = _job_or_404(jid)
+        if j["status"] in ("queued", "running"):
+            raise ApiError("the job is still queued or running")
+        if j["workflow"] == "transcribe":
+            raise ApiError("voice transcripts can't be retried; register the voice again instead")
+        params = copy.deepcopy(j["params"])
+        missing = [str(v) for v in _paths_in(params.get("inputs")) if not Path(v).exists()]
+        if missing:
+            raise ApiError("an input of this job is gone (deleted upload, voice or result): " + ", ".join(Path(m).name for m in missing[:3]))
+        if new_seed and "seed" in params:
+            params["seed"] = random.randint(0, 2**31 - 1)
+        fin = getattr(S, "finisher", None)
+        keep_project = j.get("project") if fin and fin.project(j.get("project")) else None
+        token = S.PROJECT_CTX.set(keep_project)
+        try:
+            nid = S._enqueue(tool=j["tool"], workflow=j["workflow"], kind=j["kind"], library=j["library"],
+                             name=j["name"], params=params, model_label=j["model"])
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        finally:
+            S.PROJECT_CTX.reset(token)
+        S._update(nid, retry_of=j["id"])
+        return nid
+
+    @api("/api/jobs/{jid}/retry", methods=("POST",))
+    async def job_retry(request: Request):
+        body = await _json(request)
+        nid = _retry(request.path_params["jid"], bool(body.get("new_seed")))
+        return {"ok": True, "job_id": nid}
+
+    def _delete_job(jid: str, with_files: bool) -> dict:
+        j = _job_or_404(jid)
+        if j["status"] in ("queued", "running") or j["id"] in (S.CURRENT_JOB.get("id"), S.CURRENT_JOB.get("light")):
+            raise ApiError("the job is still queued or running (a cancelled job stops at its next step); try again shortly")
+        removed = 0
+        if with_files:
+            for u in _all_file_urls(j.get("files") or {}):      # only its own outputs, never URLs quoted in a prompt
+                p = S._url_to_path(u)
+                if not p or not _inside_library(p):
+                    continue
+                if p.is_file():
+                    p.unlink()
+                    removed += 1
+                for side in _sidecars(p):
+                    if side.is_file() and _sidecar_owner(side) in (j["id"], None) and not _media_left(side):
+                        side.unlink()
+                # the folders a pipeline keeps beside its result: <name>_<id>/ (shots) and <name>_<id>_parts/
+                for folder in (p.with_suffix(""), p.parent / f"{j['name']}_{j['id'][:8]}_parts"):
+                    if folder.is_dir() and j["id"][:8] in folder.name and _inside_library(folder):
+                        removed += sum(1 for _ in folder.rglob("*") if _.is_file())
+                        shutil.rmtree(folder, ignore_errors=True)
+        if with_files and j.get("library") and re.fullmatch(r"[\w.-]+", j.get("name") or ""):
+            # a failed or cancelled pipeline has no result file, but may have left its shots / parts folders
+            for folder in (S.OUTPUT_ROOT / j["library"]).glob(f"*/{j['name']}_{j['id'][:8]}*"):
+                if folder.is_dir() and _inside_library(folder):
+                    removed += sum(1 for _ in folder.rglob("*") if _.is_file())
+                    shutil.rmtree(folder, ignore_errors=True)
+        if j.get("workflow") == "singer" and S.SINGER_URL:     # its working folder in the singer container
+            try:
+                httpx.delete(f"{S.SINGER_URL}/job/{j['id']}", timeout=20)
+            except Exception:  # noqa: BLE001
+                pass
+        with S._lock:
+            for cid in j.get("children") or []:               # its pipeline steps are records of their own
+                if S._jobs.pop(cid, None) is not None:
+                    S._job_file(cid).unlink(missing_ok=True)
+            S._jobs.pop(j["id"], None)
+        S._job_file(j["id"]).unlink(missing_ok=True)
+        return {"ok": True, "files_removed": removed}
+
+    @api("/api/jobs/{jid}", methods=("DELETE",))
+    async def job_delete(request: Request):
+        with_files = request.query_params.get("files", "1") != "0"
+        return await _thread(_delete_job, request.path_params["jid"], with_files)
+
+    @api("/api/jobs/bulk", methods=("POST",))
+    async def jobs_bulk(request: Request):
+        body = await _json(request)
+        ids, action = body.get("ids") or [], body.get("action")
+        if not isinstance(ids, list) or not ids or len(ids) > 500:
+            raise ApiError("ids must be a list of 1-500 job ids")
+        results = {}
+        for jid in ids:
+            try:
+                if action == "cancel":
+                    msg = await _thread(S.media_cancel_job, str(jid))
+                    results[jid] = msg if msg.endswith("cancelled.") else f"error: {msg}"
+                elif action == "delete":
+                    results[jid] = (await _thread(_delete_job, str(jid), bool(body.get("files", True))))["ok"]
+                elif action == "retry":
+                    results[jid] = _retry(str(jid), bool(body.get("new_seed")))
+                else:
+                    raise ApiError("action must be cancel, delete or retry")
+            except ApiError as exc:
+                if str(exc).startswith("action must"):
+                    raise
+                results[jid] = f"error: {exc}"
+        return {"ok": True, "results": results}
+
+    @api("/api/queue/pause", methods=("POST",))
+    async def queue_pause(request: Request):
+        body = await _json(request)
+        if body.get("paused"):
+            S.QUEUE_PAUSED.set()
+        else:
+            S.QUEUE_PAUSED.clear()
+        S.log.info("queue %s from the web console", "paused" if S.QUEUE_PAUSED.is_set() else "resumed")
+        return {"ok": True, "paused": S.QUEUE_PAUSED.is_set()}
+
+    # ------------------------------------------------------------ tools (create)
+    _tools_cache: dict = {}
+
+    @api("/api/tools")
+    async def tools_list(request: Request):
+        if not _tools_cache:
+            tools = await mcp.list_tools()
+            full = getattr(sys.modules.get("mcp_compat"), "FULL_DOCS", {}), getattr(sys.modules.get("mcp_compat"), "FULL_SCHEMAS", {})
+            # the console's forms read the original help text and Optional (anyOf) schema
+            _tools_cache["tools"] = [{"name": t.name, "description": t.description or "",
+                                      "schema": full[1].get(t.name, t.inputSchema)} for t in tools]
+        return {"tools": _tools_cache["tools"], "libraries": S.libraries(), "public_base_url": S.PUBLIC_BASE_URL}
+
+    def _content_text(res: Any) -> str:
+        if isinstance(res, tuple):
+            res = res[0]
+        if isinstance(res, dict):
+            return json.dumps(res)
+        parts = []
+        for c in res or []:
+            parts.append(getattr(c, "text", "") or "")
+        return "\n".join(parts)
+
+    @api("/api/tools/{name}", methods=("POST",))
+    async def tool_call(request: Request):
+        name = request.path_params["name"]
+        body = await _json(request)
+        args = body.get("args", {})
+        if not isinstance(args, dict):
+            raise ApiError("args must be an object")
+        known = {t.name for t in await mcp.list_tools()}
+        if name not in known:
+            raise ApiError(f"unknown tool {name}", 404)
+        try:
+            res = await mcp.call_tool(name, args)
+        except Exception as exc:  # noqa: BLE001  (ToolError: validation or the tool's own ValueError)
+            raise ApiError(_clean_error(str(exc)))
+        text = _content_text(res)
+        if text.startswith("Error executing tool"):
+            raise ApiError(_clean_error(text))
+        S.log.info("web console ran %s", name)
+        return {"ok": True, "text": text, "job_ids": list(dict.fromkeys(re.findall(r"job_id: ([0-9a-f]{12})", text)))}
+
+    @api("/api/refs")
+    async def refs(request: Request):
+        """Things a media field can point at: recent finished jobs and uploads, filtered by kind."""
+        kind = request.query_params.get("kind", "")
+        jobs = sorted((j for j in _jobs_snapshot() if j["status"] == "done"), key=lambda j: j.get("finished") or "", reverse=True)
+        items = []
+        for j in jobs:
+            urls = _all_file_urls(j.get("files") or {})
+            kinds = {_kind_of(Path(u)) for u in urls}
+            if kind and kind not in kinds:
+                continue
+            th = _thumb(j)
+            items.append({"ref": j["id"], "label": j["name"], "tool": j["tool"], "library": j.get("library"),
+                          "kinds": sorted(kinds - {"other"}), "thumb": th, "when": j.get("finished")})
+            if len(items) >= 60:
+                break
+        ups = await _thread(_uploads_list)
+        if kind:
+            ups = [u for u in ups if u["kind"] == kind]
+        return {"jobs": items, "uploads": ups[:60]}
+
+    # ------------------------------------------------------------ thumbnails
+    thumb_dir = S.STATE_DIR / "thumbs"
+
+    def _thumb_source(u: str) -> Optional[Path]:
+        if u.startswith("upload:"):
+            name = Path(u[7:]).name
+            return S.UPLOAD_DIR / name if SAFE_NAME.match(name) else None
+        return S._url_to_path(u)
+
+    def _make_thumb(src: Path) -> Optional[Path]:
+        st = src.stat()
+        key = hashlib.sha1(f"{src}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:24]
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        for ext in (".webp", ".jpg"):
+            if (thumb_dir / (key + ext)).is_file():
+                return thumb_dir / (key + ext)
+        video = _kind_of(src) == "video"
+        vf = "scale='min(420,iw)':-2"
+        for ext, codec in ((".webp", ["-c:v", "libwebp", "-quality", "72"]), (".jpg", ["-q:v", "4"])):
+            out = thumb_dir / (key + ext)
+            tmp = thumb_dir / (key + ".tmp" + ext)
+            for seek in ((["-ss", "0.6"] if video else []), []):
+                res = S._ffmpeg("-y", "-loglevel", "error", *seek, "-i", str(src), "-frames:v", "1", "-vf", vf, *codec, str(tmp), timeout=60)
+                if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    tmp.replace(out)
+                    return out
+                if not video:
+                    break
+            tmp.unlink(missing_ok=True)
+        return None
+
+    @api("/api/thumb")
+    async def thumb(request: Request):
+        """Small preview of an image or the first frame of a video, made once with ffmpeg and cached in /state/thumbs."""
+        src = _thumb_source(request.query_params.get("u", ""))
+        if not src or not src.is_file() or _kind_of(src) not in ("image", "video"):
+            raise ApiError("not found", 404)
+        out = await _thread(_make_thumb, src)
+        if not out:
+            if _kind_of(src) == "image":
+                return FileResponse(src)
+            raise ApiError("no preview", 404)
+        return FileResponse(out, headers={"Cache-Control": "private, max-age=604800"})
+
+    # ------------------------------------------------------------ files
+    def _sidecar_job(path: Path) -> Optional[str]:
+        for cand in (*_sidecars(path), path.parent.with_suffix(".json")):
+            try:
+                if cand.is_file():
+                    return json.loads(cand.read_text()).get("job_id")
+            except (OSError, json.JSONDecodeError):
+                pass
+        return None
+
+    def _project_paths(name: str) -> set:
+        urls = set()
+        for j in _jobs_snapshot():
+            if j.get("project") == name and not j.get("parent"):
+                urls.update(_all_file_urls(j.get("files") or {}))
+        return {u.split("/files/", 1)[-1] for u in urls}
+
+    def _files_list(lib: str, typ: str, text: str, limit: int, parts: bool = False, project: str = "") -> dict:
+        only = _project_paths(project) if project else None
+        roots = []
+        for l in ([lib] if lib else libraries):
+            base = out_root / l
+            if not base.is_dir():
+                continue
+            for d in sorted(base.iterdir()):
+                if d.is_dir() and (not typ or d.name == typ):
+                    roots.append((l, d))
+        items = []
+        for l, d in roots:
+            for p in d.rglob("*"):
+                if not p.is_file() or p.name.endswith(HIDDEN_SUFFIXES) or p.name.startswith("."):
+                    continue
+                rel = p.relative_to(out_root).as_posix()
+                if only is not None and rel not in only:
+                    continue
+                if text and text not in rel.lower():
+                    continue
+                if not parts and p.parent != d:          # shots, keyframes and _parts folders: the pieces of a result
+                    continue
+                st = p.stat()
+                items.append({"path": rel, "url": "/files/" + rel, "name": p.name, "library": l, "type": d.name,
+                              "folder": p.parent.name if p.parent != d else None, "size": st.st_size,
+                              "mtime": st.st_mtime, "kind": _kind_of(p)})
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+        total = len(items)
+        items = items[:limit]
+        for it in items:
+            it["job_id"] = _sidecar_job(out_root / it["path"])
+        types = sorted({d.name for l in libraries if (out_root / l).is_dir() for d in (out_root / l).iterdir() if d.is_dir()})
+        return {"total": total, "files": items, "types": types, "total_bytes": sum(i["size"] for i in items)}
+
+    @api("/api/files")
+    async def files_list(request: Request):
+        q = request.query_params
+        lib = q.get("library", "")
+        if lib and lib not in libraries:
+            raise ApiError("unknown library")
+        try:
+            limit = max(1, min(int(q.get("limit", 300)), 3000))
+        except ValueError:
+            raise ApiError("limit must be a number")
+        return await _thread(_files_list, lib, q.get("type", ""), q.get("q", "").strip().lower(), limit,
+                             q.get("parts", "") in ("1", "true"), q.get("project", ""))
+
+    def _delete_files(paths: list) -> dict:
+        removed, errors = 0, []
+        for rel in paths:
+            p = out_root / str(rel)
+            if ".." in Path(str(rel)).parts or not _inside_library(p):
+                errors.append(f"{rel}: outside the libraries")
+                continue
+            if p.is_dir():
+                removed += sum(1 for _ in p.rglob("*") if _.is_file())
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.is_file():
+                p.unlink()
+                removed += 1
+                for side in _sidecars(p):
+                    if side.is_file() and not _media_left(side):
+                        side.unlink()
+            else:
+                errors.append(f"{rel}: not found")
+        return {"ok": not errors, "removed": removed, "errors": errors}
+
+    @api("/api/files/delete", methods=("POST",))
+    async def files_delete(request: Request):
+        body = await _json(request)
+        paths = body.get("paths") or []
+        if not isinstance(paths, list) or not paths or len(paths) > 1000:
+            raise ApiError("paths must be a list of 1-1000 library paths")
+        return await _thread(_delete_files, paths)
+
+    # ------------------------------------------------------------ uploads
+    def _active_text() -> str:
+        return json.dumps([j.get("params") for j in _jobs_snapshot() if j["status"] in ("queued", "running")])
+
+    def _uploads_list() -> list[dict]:
+        d = S.UPLOAD_DIR
+        if not d.is_dir():
+            return []
+        active = _active_text()
+        items = []
+        for p in d.iterdir():
+            if not p.is_file() or re.match(r"^[0-9a-f]{12}_.*padded", p.name):
+                continue
+            if p.name.startswith(("brand-", "mcp_ltx25_blank")):     # brand kit assets and internal files
+                continue
+            st = p.stat()
+            items.append({"name": p.name, "ref": f"upload:{p.name}", "kind": _kind_of(p), "size": st.st_size,
+                          "mtime": st.st_mtime, "url": f"/api/uploads/file/{p.name}", "in_use": p.name in active})
+        items.sort(key=lambda x: x["mtime"], reverse=True)
+        return items
+
+    @api("/api/uploads")
+    async def uploads(request: Request):
+        items = await _thread(_uploads_list)
+        return {"uploads": items, "total_bytes": sum(i["size"] for i in items), "max_mb": S.MAX_UPLOAD_MB}
+
+    @api("/api/uploads/file/{name}")
+    async def upload_file(request: Request):
+        name = request.path_params["name"]
+        p = S.UPLOAD_DIR / name
+        if not SAFE_NAME.match(name) or not p.is_file():
+            raise ApiError("not found", 404)
+        return FileResponse(p)
+
+    @api("/api/uploads/delete", methods=("POST",))
+    async def uploads_delete(request: Request):
+        body = await _json(request)
+        names = body.get("names") or []
+        if not isinstance(names, list) or not names:
+            raise ApiError("names must be a list")
+        active = _active_text()
+        removed, errors = 0, []
+        for n in names:
+            p = S.UPLOAD_DIR / str(n)
+            if not SAFE_NAME.match(str(n)) or not p.is_file():
+                errors.append(f"{n}: not found")
+            elif str(n) in active:
+                errors.append(f"{n}: used by a queued or running job")
+            else:
+                p.unlink()
+                removed += 1
+        return {"ok": not errors, "removed": removed, "errors": errors}
+
+    # ------------------------------------------------------------ ComfyUI input folder
+    def _comfy_inputs() -> list[Path]:
+        if not COMFY_INPUT_DIR.is_dir():
+            return []
+        return [p for p in COMFY_INPUT_DIR.iterdir() if p.is_file() and p.name.startswith("mcp_")]
+
+    @api("/api/comfy-input")
+    async def comfy_input(request: Request):
+        files = await _thread(_comfy_inputs)
+        return {"available": COMFY_INPUT_DIR.is_dir(), "dir": str(COMFY_INPUT_DIR), "count": len(files),
+                "bytes": sum(p.stat().st_size for p in files),
+                "oldest": min((p.stat().st_mtime for p in files), default=None)}
+
+    @api("/api/comfy-input/clean", methods=("POST",))
+    async def comfy_input_clean(request: Request):
+        body = await _json(request)
+        try:
+            hours = float(body.get("older_than_hours", 24))
+        except (TypeError, ValueError):
+            raise ApiError("older_than_hours must be a number")
+        if not COMFY_INPUT_DIR.is_dir():
+            raise ApiError(f"{COMFY_INPUT_DIR} is not mounted in this container (see the YAML)")
+        active_ids = [j["id"] for j in _jobs_snapshot() if j["status"] in ("queued", "running")]
+
+        def clean():
+            removed, freed = 0, 0
+            cutoff = time.time() - hours * 3600
+            for p in _comfy_inputs():
+                if any(a in p.name for a in active_ids) or p.stat().st_mtime > cutoff:
+                    continue
+                freed += p.stat().st_size
+                p.unlink()
+                removed += 1
+            return {"ok": True, "removed": removed, "freed_bytes": freed}
+        return await _thread(clean)
+
+    # ------------------------------------------------------------ parody studio
+    drafts_dir = S.STATE_DIR / "parody_drafts"
+
+    def _analysis_job(jid: str) -> dict:
+        j = _job_or_404(jid)
+        if j.get("tool") != "analyze_song":
+            raise ApiError("not a song analysis", 404)
+        return j
+
+    @api("/api/parody/{jid}")
+    async def parody_get(request: Request):
+        j = _analysis_job(request.path_params["jid"])
+        draft = {}
+        f = drafts_dir / f"{j['id']}.json"
+        if f.is_file():
+            try:
+                draft = json.loads(f.read_text())
+            except json.JSONDecodeError:
+                draft = {}
+        files = {k: _rel(v) for k, v in (j.get("files") or {}).items()}
+        renders = [_summary(x) for x in sorted(_jobs_snapshot(), key=lambda x: x["created"], reverse=True)
+                   if x.get("tool") == "generate_parody_song" and (x.get("params") or {}).get("analysis") == j["id"]][:20]
+        return {"job": _summary(j), "status": j["status"], "analysis": j.get("analysis"), "files": files,
+                "draft": draft, "renders": renders, "llm": bool(S._llm_ready())}
+
+    @api("/api/parody/{jid}/draft", methods=("POST",))
+    async def parody_save(request: Request):
+        j = _analysis_job(request.path_params["jid"])
+        body = await _json(request)
+        keep = {k: body.get(k) for k in ("lines", "topic", "style", "voice", "mode", "pitch_shift", "section", "options")}
+        raw = json.dumps(keep)
+        if len(raw) > 200_000:
+            raise ApiError("the draft is too large")
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+        tmp = drafts_dir / f"{j['id']}.tmp"
+        tmp.write_text(raw)
+        tmp.replace(drafts_dir / f"{j['id']}.json")
+        return {"ok": True, "saved": time.time()}
+
+    def _suggest(lines: list[dict], topic: str, style: str, only: Optional[list[int]]) -> dict:
+        todo = [ln for ln in lines if not only or ln["n"] in only]
+        sheet = "\n".join(f'{ln["n"]} | {ln["syllables"]} syllables | {ln["text"]}' for ln in todo)
+        system = ("You write parody song lyrics that are sung on an existing melody. For every numbered line you get "
+                  "its syllable count and the words sung there now. Write a NEW line for each number about the new "
+                  "topic, with EXACTLY the same number of syllables (stress on the same beats when you can), keeping "
+                  "the rhyme pattern of the line endings. Do not reuse the original lines. Answer with JSON only: "
+                  '{"lines": {"<number>": "<new line>", ...}}')
+        user = f"New topic: {topic}\n" + (f"Style / tone: {style}\n" if style else "") + f"Lines:\n{sheet}"
+        body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.8, "max_tokens": 6000,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        try:
+            body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+        except json.JSONDecodeError:
+            pass
+        headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
+        try:
+            r = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=180)
+        except httpx.HTTPError as exc:
+            raise ApiError(f"could not reach Strata at {S.PROMPT_LLM_URL} ({type(exc).__name__}); is it running?", 502)
+        if r.status_code != 200:
+            raise ApiError(f"Strata answered HTTP {r.status_code}: {r.text[:200]}", 502)
+        text = r.json()["choices"][0]["message"].get("content") or ""
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+        m = re.search(r"\{.*\}", text, flags=re.S)
+        if not m:
+            raise ApiError("Strata did not return the lines as JSON; try again", 502)
+        try:
+            data = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            raise ApiError("Strata returned broken JSON; try again", 502)
+        got = data.get("lines", data)
+        wanted = {ln["n"] for ln in todo}
+        out = {}
+        for k, v in got.items():
+            if str(k).isdigit() and int(k) in wanted and isinstance(v, str) and v.strip():
+                out[int(k)] = v.strip()[:300]
+        return {"lines": out, "missing": sorted(wanted - set(out))}
+
+    @api("/api/parody/{jid}/suggest", methods=("POST",))
+    async def parody_suggest(request: Request):
+        j = _analysis_job(request.path_params["jid"])
+        if not S._llm_ready():
+            raise ApiError("no local LLM is configured (PROMPT_LLM_URL / PROMPT_LLM_MODEL)")
+        body = await _json(request)
+        topic = str(body.get("topic", "")).strip()
+        if not topic:
+            raise ApiError("describe the new topic first")
+        lines = (j.get("analysis") or {}).get("lines") or []
+        only = [int(x) for x in body.get("only") or [] if str(x).isdigit()] or None
+        return await _thread(_suggest, lines, topic[:500], str(body.get("style", ""))[:300], only)
+
+    # ------------------------------------------------------------ voices
+    def _voices() -> list[dict]:
+        out = []
+        for lib in libraries:
+            for p in sorted((S.VOICE_DIR / lib).glob("*.json")):
+                try:
+                    r = json.loads(p.read_text())
+                except (OSError, json.JSONDecodeError):
+                    continue
+                r["library"] = lib
+                r["audio_url"] = f"/api/voices/{lib}/{r.get('key', p.stem)}/audio"
+                r.pop("audio", None)
+                out.append(r)
+        return out
+
+    # ------------------------------------------------------------ libraries
+    def _lib_stats(name: str) -> dict:
+        d = out_root / name
+        files = size = 0
+        if d.is_dir():
+            for f in d.rglob("*"):
+                if f.is_file() and not f.name.endswith(".json"):
+                    files += 1
+                    try:
+                        size += f.stat().st_size
+                    except OSError:
+                        pass
+        jobs = [j for j in _jobs_snapshot() if j.get("library") == name]
+        return {"files": files, "bytes": size, "jobs": len(jobs),
+                "active": sum(1 for j in jobs if j["status"] in ("queued", "running")),
+                "voices": len(list((S.VOICE_DIR / name).glob("*.json"))) if (S.VOICE_DIR / name).is_dir() else 0}
+
+    @api("/api/libraries")
+    async def libraries_list(request: Request):
+        libs = S.libraries()
+        stats = await _thread(lambda: {l["name"]: _lib_stats(l["name"]) for l in libs})
+        return {"libraries": [dict(l, **stats[l["name"]]) for l in libs]}
+
+    @api("/api/libraries", methods=("POST",))
+    async def libraries_create(request: Request):
+        body = await _json(request)
+        try:
+            rec = await _thread(S.create_library, str(body.get("name") or ""), str(body.get("type") or ""),
+                                str(body.get("description") or ""))
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        _tools_cache.clear()
+        return {"ok": True, "library": rec}
+
+    @api("/api/libraries/{name}", methods=("PATCH",))
+    async def libraries_update(request: Request):
+        body = await _json(request)
+        try:
+            rec = await _thread(S.update_library, request.path_params["name"], body.get("description"), body.get("type"))
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        _tools_cache.clear()
+        return {"ok": True, "library": rec}
+
+    @api("/api/libraries/{name}", methods=("DELETE",))
+    async def libraries_delete(request: Request):
+        name = request.path_params["name"]
+        body = await _json(request)
+        if body.get("confirm") != name:
+            raise ApiError("type the library's name to confirm")
+        try:
+            removed = await _thread(S.delete_library, name, bool(body.get("delete_files")))
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        _tools_cache.clear()
+        return {"ok": True, "removed": removed}
+
+    # ------------------------------------------------------------ characters
+    def _story():
+        import story
+        return story
+
+    @api("/api/characters")
+    async def characters_list(request: Request):
+        lib = request.query_params.get("library") or None
+        if lib and lib not in libraries:
+            raise ApiError("unknown library")
+        chars = await _thread(_story().list_characters, lib)
+        for c in chars:
+            c["has_image"] = bool(c.get("image")) and Path(c["image"]).is_file()
+            c.pop("image", None)
+        return {"characters": chars}
+
+    @api("/api/characters", methods=("POST",))
+    async def characters_save(request: Request):
+        body = await _json(request)
+        try:
+            rec = await _thread(_story().save_character, str(body.get("library") or ""), str(body.get("name") or ""),
+                                str(body.get("description") or ""), body.get("image") or None,
+                                body.get("voice") if body.get("voice") is not None else None,
+                                body.get("voice_description"))
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        rec.pop("image", None)
+        return {"ok": True, "character": rec}
+
+    def _char_path(request: Request) -> tuple[str, str]:
+        lib, key = request.path_params["lib"], request.path_params["key"]
+        if lib not in libraries or not SAFE_NAME.match(key):
+            raise ApiError("not found", 404)
+        return lib, key
+
+    @api("/api/characters/{lib}/{key}/image")
+    async def character_image(request: Request):
+        lib, key = _char_path(request)
+        rec = _story().load_character(lib, key)
+        if not rec or not rec.get("image") or not Path(rec["image"]).is_file():
+            raise ApiError("no picture", 404)
+        return FileResponse(rec["image"])
+
+    @api("/api/characters/{lib}/{key}", methods=("DELETE",))
+    async def character_delete(request: Request):
+        lib, key = _char_path(request)
+        if not await _thread(_story().delete_character, lib, key):
+            raise ApiError("not found", 404)
+        return {"ok": True}
+
+    @api("/api/voices")
+    async def voices(request: Request):
+        return {"voices": await _thread(_voices)}
+
+    def _voice_paths(request: Request) -> tuple[Path, Path]:
+        lib, key = request.path_params["lib"], request.path_params["key"]
+        if lib not in libraries or not SAFE_NAME.match(key):
+            raise ApiError("not found", 404)
+        return S.VOICE_DIR / lib / f"{key}.json", S.VOICE_DIR / lib / f"{key}.wav"
+
+    @api("/api/voices/{lib}/{key}/audio")
+    async def voice_audio(request: Request):
+        _, wav = _voice_paths(request)
+        if not wav.is_file():
+            raise ApiError("no clip", 404)
+        return FileResponse(wav)
+
+    @api("/api/voices/{lib}/{key}", methods=("DELETE",))
+    async def voice_delete(request: Request):
+        rec, wav = _voice_paths(request)
+        if not rec.is_file():
+            raise ApiError("not found", 404)
+        if str(wav) in _active_text():
+            raise ApiError("a queued or running job uses this voice; delete it after that job ends")
+        rec.unlink()
+        wav.unlink(missing_ok=True)
+        return {"ok": True}
+
+    # ------------------------------------------------------------ stats
+    def _pct(vals: list[float], q: float) -> Optional[float]:
+        if not vals:
+            return None
+        vals = sorted(vals)
+        k = (len(vals) - 1) * q
+        lo, hi = int(k), min(int(k) + 1, len(vals) - 1)
+        return round(vals[lo] + (vals[hi] - vals[lo]) * (k - lo), 1)
+
+    def _stats(days: int) -> dict:
+        cutoff = time.time() - days * 86400
+        jobs = [j for j in _jobs_snapshot() if (_epoch(j.get("created")) or 0) >= cutoff]
+        records = []
+        for j in jobs:
+            t = _timing(j)
+            records.append({"id": j["id"], "tool": j["tool"], "model": j["model"], "library": j.get("library"),
+                            "status": j["status"], "created": j["created"], **t})
+
+        def group(key: str) -> list[dict]:
+            groups: dict[str, list[dict]] = {}
+            for r in records:
+                groups.setdefault(r[key], []).append(r)
+            rows = []
+            for name, rs in groups.items():
+                done = [r for r in rs if r["status"] == "done"]
+                runs = [r["run_s"] for r in done if r["run_s"] is not None]
+                waits = [r["wait_s"] for r in rs if r["wait_s"] is not None and r["status"] != "queued"]
+                finished = [r for r in rs if r["status"] in ("done", "failed")]
+                rows.append({
+                    "name": name, "jobs": len(rs), "done": len(done),
+                    "failed": sum(1 for r in rs if r["status"] == "failed"),
+                    "cancelled": sum(1 for r in rs if r["status"] == "cancelled"),
+                    "fail_rate": round(sum(1 for r in finished if r["status"] == "failed") / len(finished), 3) if finished else None,
+                    "run_median_s": round(statistics.median(runs), 1) if runs else None,
+                    "run_p90_s": _pct(runs, 0.9), "run_mean_s": round(statistics.fmean(runs), 1) if runs else None,
+                    "wait_median_s": round(statistics.median(waits), 1) if waits else None,
+                    "gpu_hours": round(sum(runs) / 3600, 2),
+                })
+            rows.sort(key=lambda r: r["jobs"], reverse=True)
+            return rows
+
+        errors: dict[str, int] = {}
+        for j in jobs:
+            if j["status"] == "failed" and j.get("error"):
+                key = re.sub(r"[0-9a-f]{8,}", "…", j["error"])[:140]
+                errors[key] = errors.get(key, 0) + 1
+        runs_all = [r["run_s"] for r in records if r["status"] == "done" and r["run_s"] is not None]
+        return {
+            "days": days, "records": records, "by_tool": group("tool"), "by_model": group("model"),
+            "top_errors": sorted(({"error": k, "count": v} for k, v in errors.items()), key=lambda x: -x["count"])[:8],
+            "totals": {"jobs": len(records), "done": sum(1 for r in records if r["status"] == "done"),
+                       "failed": sum(1 for r in records if r["status"] == "failed"),
+                       "gpu_hours": round(sum(runs_all) / 3600, 2)},
+        }
+
+    @api("/api/stats")
+    async def stats(request: Request):
+        try:
+            days = max(1, min(int(request.query_params.get("days", 30)), 3650))
+        except ValueError:
+            raise ApiError("days must be a number")
+        return await _thread(_stats, days)
+
+    # ------------------------------------------------------------ health
+    async def _probe_get(url: str, timeout: float = 5, headers: Optional[dict] = None) -> tuple[Optional[httpx.Response], Optional[float], Optional[str]]:
+        t0 = time.time()
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as c:
+                r = await c.get(url, headers=headers or {})
+            return r, round((time.time() - t0) * 1000), None
+        except Exception as exc:  # noqa: BLE001
+            return None, None, str(exc)[:200]
+
+    def _disk(path: Path) -> Optional[dict]:
+        try:
+            u = shutil.disk_usage(path)
+            return {"path": str(path), "total": u.total, "used": u.used, "free": u.free}
+        except OSError:
+            return None
+
+    def _dir_size(path: Path) -> int:
+        total = 0
+        try:
+            for p in path.rglob("*"):
+                if p.is_file():
+                    total += p.stat().st_size
+        except OSError:
+            pass
+        return total
+
+    _size_cache: dict = {"t": 0.0, "data": {}}
+
+    def _library_sizes() -> dict:
+        if time.time() - _size_cache["t"] > 300:
+            _size_cache.update(t=time.time(), data={
+                **{lib: _dir_size(out_root / lib) for lib in libraries},
+                "uploads": _dir_size(S.UPLOAD_DIR)})
+        return _size_cache["data"]
+
+    def _host_memory() -> dict:
+        """RAM of the machine (a container sees the host's /proc/meminfo) and the ZFS cache when it is readable."""
+        out: dict = {}
+        try:
+            mi = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                k, _, v = line.partition(":")
+                mi[k] = int(v.split()[0]) * 1024
+            out = {"total": mi.get("MemTotal"), "available": mi.get("MemAvailable"), "shared": mi.get("Shmem"),
+                   "locked": mi.get("Mlocked")}
+        except (OSError, ValueError, IndexError):
+            return {}
+        try:
+            arc = {}
+            for line in Path("/proc/spl/kstat/zfs/arcstats").read_text().splitlines():
+                parts = line.split()
+                if len(parts) == 3 and parts[0] in ("size", "c_max", "c_min"):
+                    arc[parts[0]] = int(parts[2])
+            if arc:
+                out["zfs_cache"] = arc
+        except (OSError, ValueError):
+            pass
+        return out
+
+    @api("/api/health")
+    async def health_full(request: Request):
+        base = await _health_summary(force=True)
+        comfy: dict = {}
+        r, ms, err = await _probe_get(f"{S.COMFY_URL}/system_stats")
+        if r is not None and r.status_code == 200:
+            d = r.json()
+            comfy = {"latency_ms": ms, "system": d.get("system", {}), "devices": d.get("devices", [])}
+        else:
+            comfy = {"error": err or (f"HTTP {r.status_code}" if r is not None else "unreachable")}
+        r, _, _ = await _probe_get(f"{S.COMFY_URL}/queue")
+        if r is not None and r.status_code == 200:
+            d = r.json()
+            comfy["queue_running"] = len(d.get("queue_running", []))
+            comfy["queue_pending"] = len(d.get("queue_pending", []))
+        levo: dict = {"configured": bool(S.LEVO_URL)}
+        if S.LEVO_URL:
+            r, ms, err = await _probe_get(f"{S.LEVO_URL}/health")
+            levo.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
+            levo["latency_ms"] = ms
+        singer: dict = {"configured": bool(S.SINGER_URL)}
+        if S.SINGER_URL:
+            r, ms, err = await _probe_get(f"{S.SINGER_URL}/health")
+            singer.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
+            singer["latency_ms"] = ms
+        llm: dict = {"configured": bool(S.PROMPT_LLM_URL), "url": S.PROMPT_LLM_URL, "model": S.PROMPT_LLM_MODEL}
+        if S.PROMPT_LLM_URL:
+            auth = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else None   # same key the rewrites use
+            r, ms, err = await _probe_get(f"{S.PROMPT_LLM_URL}/models", headers=auth)
+            llm["key_set"] = bool(S.PROMPT_LLM_KEY)
+            llm["latency_ms"] = ms
+            if r is not None and r.status_code == 200:
+                try:
+                    ids = [m.get("id") for m in r.json().get("data", [])]
+                except Exception:  # noqa: BLE001
+                    ids = []
+                llm["models"] = ids[:20]
+                llm["model_listed"] = S.PROMPT_LLM_MODEL in ids
+            else:
+                llm["error"] = err or (f"HTTP {r.status_code}" if r is not None else "unreachable")
+                if r is not None and r.status_code in (401, 403):
+                    llm["error"] += (": the API key in PROMPT_LLM_KEY was refused" if S.PROMPT_LLM_KEY
+                                     else ": Strata wants an API key; set PROMPT_LLM_KEY")
+        disks = [d for d in (_disk(out_root), _disk(S.STATE_DIR), _disk(COMFY_INPUT_DIR) if COMFY_INPUT_DIR.is_dir() else None) if d]
+        seen, uniq = set(), []
+        for d in disks:
+            key = (d["total"], d["used"])
+            if key not in seen:
+                seen.add(key)
+                uniq.append(d)
+        containers = await _thread(_containers)
+        import importlib.metadata as md
+        try:
+            mcp_version = md.version("mcp")
+        except md.PackageNotFoundError:
+            mcp_version = "?"
+        return {
+            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "prompt_llm": llm, "disks": uniq,
+            "memory": _host_memory(),
+            "library_bytes": await _thread(_library_sizes), "containers": containers,
+            "server": {"version": S.SERVER_VERSION, "python": platform.python_version(), "mcp": mcp_version,
+                       "uptime_s": round(time.time() - S.STARTED_AT), "paused": S.QUEUE_PAUSED.is_set(),
+                       "worker_alive": any(t.name == "job-worker" and t.is_alive() for t in threading.enumerate()),
+                       "jobs_stored": len(S._jobs), "max_queue": S.MAX_QUEUE, "job_timeout_s": S.JOB_TIMEOUT,
+                       "public_base_url": S.PUBLIC_BASE_URL, "comfy_url": S.COMFY_URL, "levo_url": S.LEVO_URL,
+                       "password": bool(GUI_PASSWORD), "comfy_input_dir": str(COMFY_INPUT_DIR) if COMFY_INPUT_DIR.is_dir() else None,
+                       "docker": Path(DOCKER_SOCK).exists()},
+        }
+
+    # ------------------------------------------------------------ connect: client setup + live MCP self-test
+    def _first_sentence(desc: Optional[str]) -> str:
+        para = " ".join((desc or "").split("\n\n")[0].split())
+        m = re.search(r"^(.+?[.!?])(\s|$)", para)
+        text = m.group(1) if m else para
+        return text if len(text) <= 160 else text[:157].rsplit(" ", 1)[0] + "..."
+
+    async def _mcp_selftest(url: str, timeout: float = 12) -> dict:
+        """Connect to our own MCP endpoint the way a chat client does: initialize, list the tools, call a read-only tool."""
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        t0 = time.time()
+        out: dict = {"url": url}
+        try:
+            async def run():
+                async with streamablehttp_client(url, timeout=timeout) as (r, w, _):
+                    async with ClientSession(r, w) as sess:
+                        init = await sess.initialize()
+                        out["protocol"] = init.protocolVersion
+                        out["server"] = f"{init.serverInfo.name} {init.serverInfo.version}"
+                        out["instructions"] = bool(init.instructions)
+                        tools = (await sess.list_tools()).tools
+                        out["tools"] = [{"name": t.name, "summary": _first_sentence(t.description),
+                                         "params": len((t.inputSchema or {}).get("properties", {})),
+                                         "read_only": bool(t.annotations and t.annotations.readOnlyHint)} for t in tools]
+                        size = sum(len(json.dumps({"name": t.name, "description": t.description,
+                                                   "parameters": t.inputSchema})) for t in tools)
+                        out["schema_tokens"] = size // 4
+                        res = await sess.call_tool("media_list_jobs", {"limit": 1})
+                        out["call_ok"] = not res.isError
+            await asyncio.wait_for(run(), timeout=timeout + 3)
+            out["ok"] = bool(out.get("call_ok"))
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc) or type(exc).__name__
+            sub = getattr(exc, "exceptions", None)            # anyio ExceptionGroup from the client task group
+            if sub:
+                msg = "; ".join(str(e) or type(e).__name__ for e in sub)[:300]
+            out.update(ok=False, error=msg[:300])
+        out["ms"] = round((time.time() - t0) * 1000)
+        return out
+
+    @api("/api/connect")
+    async def connect_info(request: Request):
+        from urllib.parse import urlparse
+        base = S.PUBLIC_BASE_URL
+        local = await _mcp_selftest(f"http://127.0.0.1:{S.PORT}/mcp")
+        public = await _mcp_selftest(f"{base}/mcp", timeout=8) if urlparse(base).hostname not in ("127.0.0.1", "localhost") else None
+        allowed = os.environ.get("ALLOWED_HOSTS", "*").strip() or "*"
+        warnings = []
+        host = (urlparse(base).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "0.0.0.0", ""):
+            warnings.append("PUBLIC_BASE_URL points at this container itself, so download links won't open anywhere else. "
+                            "Set it to the address clients use, e.g. http://<server-ip>:8190.")
+        if public and not public.get("ok"):
+            warnings.append(f"The server could not reach itself at {base}/mcp ({public.get('error', 'failed')}). Clients that use "
+                            "this address may fail too; check PUBLIC_BASE_URL and the app's port mapping.")
+        if allowed not in ("*", "off"):
+            warnings.append(f"ALLOWED_HOSTS limits which Host names may call /mcp ({allowed}). Every address a client uses "
+                            "(IP, domain, with port) has to be in it, or that client gets 'Invalid Host header'.")
+        if local.get("schema_tokens", 0) > 18000:
+            warnings.append("The tool list is large for a local model; give chats only the tools they need.")
+        settings = {
+            "MCP endpoint (streamable HTTP)": f"{base}/mcp", "MCP endpoint (SSE, older clients)": f"{base}/sse",
+            "Upload page": f"{base}/upload", "Download links": f"{base}/files/...",
+            "PUBLIC_BASE_URL": base, "ALLOWED_HOSTS": allowed, "UI_HOSTS": os.environ.get("UI_HOSTS", "") or "(none)",
+            "Console password": "on" if GUI_PASSWORD else "off",
+            "MCP authentication": "none (LAN only; protect it at the network or proxy)",
+            "Queue": f"one job at a time, up to {S.MAX_QUEUE} waiting", "ComfyUI run timeout": f"{S.JOB_TIMEOUT} s",
+            "Prompt LLM": f"{S.PROMPT_LLM_MODEL or '(none)'} at {S.PROMPT_LLM_URL or '(not set)'}, key {'set' if S.PROMPT_LLM_KEY else 'not set'}",
+            "ComfyUI": S.COMFY_URL, "LeVo 2": S.LEVO_URL or "(not set)", "Singer": S.SINGER_URL or "(not set)",
+            "Release ComfyUI RAM when idle": (f"after {S.COMFY_IDLE_FREE_SECONDS // 60} min" if S.COMFY_IDLE_FREE_SECONDS
+                                              else "off (COMFY_IDLE_FREE_SECONDS=0)"),
+        }
+        return {"base": base, "mcp_url": f"{base}/mcp", "sse_url": f"{base}/sse", "upload_url": f"{base}/upload",
+                "version": S.SERVER_VERSION, "local": local, "public": public, "warnings": warnings, "settings": settings}
+
+    @api("/api/comfy/free", methods=("POST",))
+    async def comfy_free(request: Request):
+        running = [j for j in _jobs_snapshot() if j["status"] == "running"]
+        if running:
+            raise ApiError(f"job {running[0]['id']} is running; freeing memory now would slow or break it")
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(f"{S.COMFY_URL}/free", json={"unload_models": True, "free_memory": True})
+        if r.status_code != 200:
+            raise ApiError(f"ComfyUI answered HTTP {r.status_code}")
+        return {"ok": True}
+
+    # ------------------------------------------------------------ docker (logs, state, restart)
+    def _docker(method: str, path: str, timeout: float = 15, **kw) -> httpx.Response:
+        if not Path(DOCKER_SOCK).exists():
+            raise ApiError("the Docker socket is not mounted in this container (see the YAML)", 503)
+        transport = httpx.HTTPTransport(uds=DOCKER_SOCK)
+        with httpx.Client(transport=transport, base_url="http://docker", timeout=timeout) as c:
+            return c.request(method, path, **kw)
+
+    def _containers() -> list[dict]:
+        if not Path(DOCKER_SOCK).exists():
+            return []
+        try:
+            r = _docker("GET", "/containers/json", params={"all": "1"})
+            out = []
+            for c in r.json():
+                names = [n.lstrip("/") for n in c.get("Names", [])]
+                name = next((n for n in names if n in LOG_CONTAINERS), None)
+                if name:
+                    out.append({"name": name, "state": c.get("State"), "status": c.get("Status"),
+                                "image": c.get("Image"), "can_restart": name in RESTART_CONTAINERS})
+            return sorted(out, key=lambda x: LOG_CONTAINERS.index(x["name"]))
+        except ApiError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return [{"name": "docker", "state": "error", "status": str(exc)[:200]}]
+
+    def _demux(raw: bytes) -> str:
+        """Docker log stream: 8-byte frame headers when the container has no TTY, plain text otherwise."""
+        if len(raw) >= 8 and raw[0] in (0, 1, 2) and raw[1:4] == b"\x00\x00\x00":
+            out, i = [], 0
+            while i + 8 <= len(raw):
+                size = struct.unpack(">I", raw[i + 4:i + 8])[0]
+                out.append(raw[i + 8:i + 8 + size])
+                i += 8 + size
+            raw = b"".join(out)
+        return raw.decode("utf-8", errors="replace")
+
+    @api("/api/logs")
+    async def logs(request: Request):
+        q = request.query_params
+        name = q.get("container", SELF_CONTAINER)
+        try:
+            tail = max(10, min(int(q.get("tail", 400)), 5000))
+        except ValueError:
+            raise ApiError("tail must be a number")
+        if name not in LOG_CONTAINERS:
+            raise ApiError(f"only these containers can be read: {', '.join(LOG_CONTAINERS)}", 403)
+        docker_ok = Path(DOCKER_SOCK).exists()
+        if name == SELF_CONTAINER and not docker_ok:
+            lines = list(S.LOG_BUFFER)[-tail:]
+            return {"container": name, "source": "memory", "lines": lines, "containers": LOG_CONTAINERS, "docker": False}
+
+        def fetch():
+            r = _docker("GET", f"/containers/{name}/logs",
+                        params={"stdout": "1", "stderr": "1", "tail": str(tail), "timestamps": "1"}, timeout=20)
+            if r.status_code == 404:
+                raise ApiError(f"container {name} not found", 404)
+            if r.status_code != 200:
+                raise ApiError(f"Docker answered HTTP {r.status_code}", 502)
+            return _demux(r.content).splitlines()
+        lines = await _thread(fetch)
+        return {"container": name, "source": "docker", "lines": lines[-tail:], "containers": LOG_CONTAINERS, "docker": True}
+
+    # ------------------------------------------------------------ projects, brand kits, quality checks (finish.py)
+    def _fin():
+        f = getattr(S, "finisher", None)
+        if f is None:
+            raise ApiError("finish.py isn't loaded in this build", 404)
+        return f
+
+    async def _fcall(fn):
+        f = _fin()
+        try:
+            return await _thread(fn)
+        except (f.FinishError, ValueError) as exc:
+            raise ApiError(str(exc))
+
+    def _brand_out(b: dict) -> dict:
+        b = copy.deepcopy(b)
+        for key in ("logo", "intro", "outro"):
+            if b.get(key) and b[key].get("file"):
+                b[key]["ref"] = "upload:" + b[key]["file"]
+                b[key]["url"] = f"/api/uploads/file/{b[key]['file']}"
+        return b
+
+    @api("/api/projects", methods=("GET", "POST"))
+    async def projects_api(request: Request):
+        f = _fin()
+        if request.method == "POST":
+            body = await _json(request)
+            await _fcall(lambda: f.create_project(str(body.get("name", "")), str(body.get("title") or ""),
+                                                 str(body.get("library") or "personal"), body.get("brand") or None,
+                                                 str(body.get("description") or "")))
+        stats = await _thread(f.project_stats)
+        out = []
+        for p in f.projects():
+            out.append({**p, **stats.get(p["name"], {"jobs": 0, "done": 0, "active": 0, "last": None})})
+        return {"projects": out, "brands": [_brand_out(b) for b in f.brands()]}
+
+    @api("/api/projects/{name}", methods=("GET", "PATCH", "DELETE"))
+    async def project_api(request: Request):
+        f = _fin()
+        name = request.path_params["name"]
+        if request.method == "DELETE":
+            return await _fcall(lambda: f.delete_project(name))
+        if request.method == "PATCH":
+            body = await _json(request)
+            return await _fcall(lambda: f.update_project(name, **{k: body[k] for k in ("title", "description", "brand", "library") if k in body}))
+        p = f.project(name)
+        if not p:
+            raise ApiError("no such project", 404)
+        jobs = [j for j in _jobs_snapshot() if j.get("project") == name and not j.get("parent")]
+        jobs.sort(key=lambda j: j["created"], reverse=True)
+        b = f.get_brand(p.get("brand"))
+        return {"project": p, "brand": _brand_out(b) if b else None, "jobs": [_summary(j) for j in jobs[:200]],
+                "total": len(jobs)}
+
+    @api("/api/brands", methods=("GET", "POST"))
+    async def brands_api(request: Request):
+        f = _fin()
+        if request.method == "POST":
+            body = await _json(request)
+            b = await _fcall(lambda: f.save_brand(str(body.get("name", "")), body, create=True))
+            return _brand_out(b)
+        return {"brands": [_brand_out(b) for b in f.brands()], "fonts": f.FONTS, "caption_fonts": f.CAPTION_FONTS,
+                "caption_styles": f.CAPTION_STYLES, "positions": f.POSITIONS}
+
+    @api("/api/brands/{name}", methods=("PATCH", "DELETE"))
+    async def brand_api(request: Request):
+        f = _fin()
+        name = request.path_params["name"]
+        if request.method == "DELETE":
+            return await _fcall(lambda: f.delete_brand(name))
+        body = await _json(request)
+        b = await _fcall(lambda: f.save_brand(name, body, create=False))
+        return _brand_out(b)
+
+    @api("/api/jobs/{jid}/checks", methods=("POST",))
+    async def job_checks(request: Request):
+        f = _fin()
+        jid = _job_or_404(request.path_params["jid"])["id"]
+        return await _fcall(lambda: f.rerun_checks(jid))
+
+    # ------------------------------------------------------------ ComfyUI models and access tokens (models.py)
+    def _mm():
+        mm = sys.modules.get("models")
+        if mm is None:
+            raise ApiError("models.py isn't loaded in this build", 404)
+        return mm
+
+    async def _mcall(fn, *a, **kw):
+        mm = _mm()
+        try:
+            return await _thread(lambda: fn(mm)(*a, **kw))
+        except mm.ModelError as exc:
+            raise ApiError(str(exc))
+        except httpx.HTTPError as exc:
+            raise ApiError(f"couldn't reach the site: {type(exc).__name__}", 502)
+
+    @api("/api/models")
+    async def models_overview(request: Request):
+        mm = _mm()
+        data = {"disk": mm.disk(), "folders": mm.folders(), "downloads": mm.list_downloads(),
+                "tokens": mm.tokens_status(), "comfy_ui_url": COMFY_UI_URL}
+        if mm.available():
+            data["installed"] = (await _mcall(lambda m: m.installed))["folders"]
+        return data
+
+    @api("/api/models/downloads")
+    async def models_downloads(request: Request):
+        mm = _mm()
+        return {"downloads": mm.list_downloads(), "disk": mm.disk()}
+
+    @api("/api/models/describe", methods=("POST",))
+    async def models_describe(request: Request):
+        body = await _json(request)
+        return await _mcall(lambda m: m.describe, str(body.get("link", "")))
+
+    @api("/api/models/download", methods=("POST",))
+    async def models_download(request: Request):
+        body = await _json(request)
+        items = body.get("items") if isinstance(body.get("items"), list) else [body]
+        if not items or len(items) > 50:
+            raise ApiError("pick 1-50 files")
+        out, errors = [], []
+        for it in items:
+            try:
+                out.append(await _mcall(lambda m: m.add_download, str(it.get("link", "")), str(it.get("folder") or ""),
+                                        it.get("filename") or None, it.get("sha256") or None,
+                                        int(it["size"]) if str(it.get("size") or "").isdigit() else None,
+                                        str(it.get("subfolder") or "")))
+            except ApiError as exc:
+                errors.append(f"{it.get('filename') or it.get('link')}: {exc}")
+        if not out and errors:
+            raise ApiError("; ".join(errors))
+        return {"queued": out, "errors": errors}
+
+    @api("/api/models/downloads/{did}/cancel", methods=("POST",))
+    async def models_dl_cancel(request: Request):
+        return await _mcall(lambda m: m.cancel_download, request.path_params["did"])
+
+    @api("/api/models/downloads/{did}/retry", methods=("POST",))
+    async def models_dl_retry(request: Request):
+        return await _mcall(lambda m: m.retry_download, request.path_params["did"])
+
+    @api("/api/models/downloads/clear", methods=("POST",))
+    async def models_dl_clear(request: Request):
+        return await _mcall(lambda m: m.clear_downloads)
+
+    @api("/api/models/file", methods=("DELETE",))
+    async def models_delete(request: Request):
+        body = await _json(request)
+        rel = str(body.get("path", ""))
+        if body.get("confirm") != rel.rsplit("/", 1)[-1]:
+            raise ApiError("type the file name to confirm")
+        return await _mcall(lambda m: m.delete_file, rel)
+
+    @api("/api/models/templates")
+    async def models_templates(request: Request):
+        return {"templates": await _mcall(lambda m: m.templates)}
+
+    @api("/api/models/templates/{name}")
+    async def models_template(request: Request):
+        return await _mcall(lambda m: m.template_models, request.path_params["name"])
+
+    @api("/api/tokens")
+    async def tokens_list(request: Request):
+        return {"tokens": _mm().tokens_status()}
+
+    @api("/api/tokens/{kind}", methods=("PUT", "POST", "DELETE"))
+    async def tokens_edit(request: Request):
+        kind = request.path_params["kind"]
+        if request.method == "DELETE":
+            return await _mcall(lambda m: m.remove_token, kind)
+        body = await _json(request)
+        if body.get("test"):
+            return await _mcall(lambda m: m.test_token, kind)
+        return await _mcall(lambda m: m.set_token, kind, str(body.get("value", "")))
+
+    @api("/api/containers/{name}/restart", methods=("POST",))
+    async def container_restart(request: Request):
+        name = request.path_params["name"]
+        if name not in RESTART_CONTAINERS:
+            raise ApiError(f"only these containers can be restarted here: {', '.join(RESTART_CONTAINERS) or 'none'}", 403)
+        running = [j for j in _jobs_snapshot() if j["status"] == "running"]
+        body = await _json(request)
+        if running and not body.get("force"):
+            raise ApiError(f"job {running[0]['id']} is running; restarting {name} would fail it", 409)
+        r = await _thread(_docker, "POST", f"/containers/{name}/restart", 90, params={"t": "10"})
+        if r.status_code not in (200, 204):
+            raise ApiError(f"Docker answered HTTP {r.status_code}: {r.text[:200]}", 502)
+        S.log.info("container %s restarted from the web console", name)
+        _health_cache["t"] = 0
+        return {"ok": True}

@@ -1,0 +1,4034 @@
+"""
+media-mcp: one MCP server in front of the media-gen ComfyUI stack.
+
+Audio:  generate_music (ACE-Step 1.5 XL), generate_bgm / generate_sfx (Stable Audio 3.0)
+Image:  generate_image (FLUX 3 Klein / Krea 2 / Krea 2 style reference), edit_image (Klein, up to 4 references),
+        remove_background (BiRefNet), upscale_image (SeedVR2)
+Video:  generate_video (LTX-2.3 text/image/image+audio to video, with generated sound), interpolate_video (FILM),
+        add_audio_to_video, stitch_videos (ffmpeg)
+Songs:  generate_song_personal (LeVo 2 via the separate media-levo container; personal only)
+Voice:  generate_speech, generate_dialogue (VoxCPM2 / Breeze TTS 2 node packs), register_voice, list_voices
+Film:   create_music_video (song + singer photo + shot list -> keyframes -> lip-synced clips -> finished video)
+Jobs:   media_check_job, media_list_jobs, media_cancel_job
+
+Every tool validates its inputs, queues a job and returns a job_id right away. A single worker thread runs jobs
+one at a time (the 4060 Ti is shared), sends workflows to ComfyUI, waits, then moves the results into the
+game/ or personal/ library. Job state is kept on disk, so a restart of this container does not lose jobs;
+a music video resumes from the last finished shot.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import contextvars
+import html
+import json
+import logging
+import math
+import mimetypes
+import os
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from collections import deque
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal, Optional
+from urllib.parse import unquote, urlparse
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+
+# ---------------------------------------------------------------- settings
+SERVER_VERSION = "5.12.0"
+STARTED_AT = time.time()
+COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
+PORT = int(os.environ.get("PORT", "8190"))
+WORKFLOW_DIR = Path(os.environ.get("WORKFLOW_DIR", "/workflows"))
+STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
+UPLOAD_DIR = STATE_DIR / "uploads"
+OUTPUT_ROOT = Path(os.environ.get("OUTPUT_ROOT", "/outputs"))
+COMFY_OUTPUT_SUBDIR = os.environ.get("COMFY_OUTPUT_SUBDIR", "comfyui")  # where ComfyUI's /outputs is, under OUTPUT_ROOT
+SFX_DEFAULT_MODEL = os.environ.get("SFX_DEFAULT_MODEL", "medium")
+JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS", "1800"))   # per ComfyUI run (a music video is many runs)
+MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "20"))
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "500"))
+FFMPEG = os.environ.get("FFMPEG_BIN", "ffmpeg")
+FFPROBE = os.environ.get("FFPROBE_BIN", "ffprobe")
+LIBRARIES = ("game", "personal")                 # the two built-in libraries; more can be added (state/libraries.json)
+LIB_RESERVED = {"comfyui", "files", "api", "mcp", "upload", "uploads", "state", "singer", "levo", "tmp", "trash",
+                "thumbs", "voices", "jobs", "models", "all", "none"}
+# Optional: your own local LLM (any OpenAI-compatible /v1 endpoint) writes LTX video prompts instead of LTX's
+# Gemma 12B enhancer, which barely fits next to LTX on the 4060 Ti and takes ~10 minutes.
+PROMPT_LLM_URL = os.environ.get("PROMPT_LLM_URL", "").rstrip("/")          # e.g. http://<llm-host>:8080/v1
+PROMPT_LLM_MODEL = os.environ.get("PROMPT_LLM_MODEL", "")
+PROMPT_LLM_KEY = os.environ.get("PROMPT_LLM_KEY", "")
+PROMPT_LLM_TIMEOUT = int(os.environ.get("PROMPT_LLM_TIMEOUT", "240"))
+PROMPT_LLM_VISION = os.environ.get("PROMPT_LLM_VISION", "true").lower() in ("1", "true", "yes")
+LEVO_URL = os.environ.get("LEVO_URL", "").rstrip("/")          # e.g. http://levo:8191 (LeVo 2 songs, personal only)
+SINGER_URL = os.environ.get("SINGER_URL", "").rstrip("/")      # e.g. http://singer:8197 (SoulX-Singer: stems, parody, cover)
+SINGER_DIR = Path(os.environ.get("SINGER_DIR", "/singer"))     # folder shared with the singer container (same path in both)
+VOICE_FORCE_OFFLOAD = os.environ.get("VOICE_FORCE_OFFLOAD", "false").lower() in ("1", "true", "yes")
+SPEECH_LUFS = float(os.environ.get("SPEECH_TARGET_LUFS", "-18"))
+VOICE_DIR = STATE_DIR / "voices"
+PROMPT_LLM_EXTRA = os.environ.get("PROMPT_LLM_EXTRA", '{"chat_template_kwargs": {"enable_thinking": false}}')
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("media-mcp")
+LOG_BUFFER: "deque[str]" = deque(maxlen=int(os.environ.get("LOG_BUFFER_LINES", "3000")))
+
+
+class _RingHandler(logging.Handler):
+    """Keeps the last few thousand log lines in memory for the web console's log viewer."""
+    def emit(self, record):
+        try:
+            LOG_BUFFER.append(self.format(record))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_ring = _RingHandler()
+_ring.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+for _name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+    logging.getLogger(_name).addHandler(_ring)
+
+
+class JobCancelled(Exception):
+    """Raised inside the worker when the user cancelled the running job."""
+
+
+# ---------------------------------------------------------------- workflows
+ACE_FILE = "acestep_xl_turbo.json"
+SA3_FILE = "stable_audio_3.json"
+
+# node id -> expected class_type. Checked on every load so a re-exported workflow
+# with different ids fails loudly instead of silently ignoring the prompt.
+EXPECTED_NODES = {
+    ACE_FILE: {
+        "3": "KSampler", "104": "UNETLoader", "94": "TextEncodeAceStepAudio1.5",
+        "98": "EmptyAceStep1.5LatentAudio", "109": "PrimitiveInt", "111": "SaveAudioAdvanced",
+    },
+    SA3_FILE: {
+        "52:31": "PrimitiveStringMultiline", "52:6": "CLIPTextEncode", "52:7": "CLIPTextEncode",
+        "52:11": "EmptyLatentAudio", "52:34": "ComfySwitchNode", "52:36": "PrimitiveFloat", "52:3": "KSampler",
+        "52:35": "PrimitiveBoolean", "52:43": "CustomCombo", "52:25": "CheckpointLoaderSimple",
+        "52:28": "TextGenerate", "57": "SaveAudioAdvanced",
+    },
+    "klein_t2i.json": {
+        "18:17": "PrimitiveStringMultiline", "18:16": "ComfySwitchNode", "18:7": "KSampler",
+        "18:8": "VAEDecode", "19": "ResolutionSelector", "9": "SaveImage",
+    },
+    "klein_edit.json": {
+        "49": "PrimitiveStringMultiline", "51": "ComfySwitchNode", "11": "LoadImage", "17": "ReferenceMultiLatent",
+        "50": "BatchImagesNode", "44": "EmptyFlux2LatentImage", "7": "KSampler", "8": "VAEDecode", "9": "SaveImage",
+    },
+    "krea_t2i.json": {
+        "30:19": "PrimitiveStringMultiline", "30:24": "PrimitiveBoolean", "30:23": "PrimitiveBoolean",
+        "30:16": "TextGenerate", "30:3": "KSampler", "30:8": "VAEDecode", "49": "ResolutionSelector", "29": "SaveImage",
+    },
+    "krea_style.json": {
+        "30:19": "PrimitiveStringMultiline", "30:24": "PrimitiveBoolean", "30:16": "TextGenerate",
+        "30:63": "RandomNoise", "30:15": "LoraLoaderModelOnly", "30:62": "VAEDecode", "69": "LoadImage",
+        "71": "ResolutionSelector", "29": "SaveImage",
+    },
+    "birefnet.json": {"17": "LoadImage", "19:16": "JoinImageWithAlpha", "9": "SaveImage"},
+    "seedvr2.json": {
+        "1": "LoadImage", "66:57": "ResizeImageMaskNode", "66:52": "UNETLoader", "66:54": "KSampler", "9": "SaveImage",
+    },
+    "film.json": {"4": "LoadVideo", "16:9": "PrimitiveInt", "7": "SaveVideo"},
+    "ltx_t2v.json": {
+        "267:266": "PrimitiveStringMultiline", "267:330": "PrimitiveBoolean", "267:257": "PrimitiveInt",
+        "267:258": "PrimitiveInt", "267:260": "PrimitiveInt", "267:225": "PrimitiveInt",
+        "267:228": "EmptyLTXVLatentVideo", "267:214": "LTXVEmptyLatentAudio", "267:237": "RandomNoise",
+        "267:247": "CLIPTextEncode", "75": "SaveVideo",
+    },
+    "ltx_i2v.json": {
+        "320:319": "PrimitiveStringMultiline", "320:328": "PrimitiveBoolean", "320:312": "PrimitiveInt",
+        "320:299": "PrimitiveInt", "320:300": "PrimitiveInt", "320:301": "PrimitiveInt",
+        "320:295": "EmptyLTXVLatentVideo", "320:305": "LTXVEmptyLatentAudio", "320:277": "RandomNoise",
+        "320:313": "CLIPTextEncode", "269": "LoadImage", "75": "SaveVideo",
+    },
+    "ltx25.json": {
+        "75": "SaveVideo", "395": "LoadImage", "398:364": "CLIPTextEncode", "398:373": "CLIPTextEncode",
+        "398:372": "PrimitiveInt", "398:360": "PrimitiveInt", "398:361": "PrimitiveInt", "398:362": "PrimitiveInt",
+        "398:363": "PrimitiveBoolean", "398:378": "ComfyMathExpression", "398:339": "RandomNoise", "398:338": "RandomNoise",
+    },
+    "ltx_ia2v.json": {
+        "340:319": "PrimitiveStringMultiline", "340:349": "PrimitiveBoolean", "340:330": "PrimitiveInt",
+        "340:324": "PrimitiveInt", "340:323": "PrimitiveInt", "340:331": "PrimitiveFloat",
+        "340:302": "EmptyLTXVLatentVideo", "340:332": "TrimAudioDuration", "340:286": "RandomNoise",
+        "340:314": "CLIPTextEncode", "269": "LoadImage", "276": "LoadAudio", "341": "SaveVideo",
+    },
+}
+
+SA3_MODELS = {
+    "medium": "stable_audio_3_medium.safetensors",
+    "small": "stable_audio_3_small_sfx.safetensors",
+}
+SA3_CATEGORIES = ["Music", "Instrument", "SFX", "One-shot"]  # CustomCombo index is 0-based in this order
+SA3_TRACK_PREFIX = {"Music": "TrackType: Music, VocalType: Instrumental, ", "Instrument": "TrackType: Instrument, ", "SFX": "TrackType: SFX, "}
+SA3_MAX = {"medium": 380.0, "small": 120.0}
+SA3_TAIL_PAD = float(os.environ.get("SA3_TAIL_PADDING_SECONDS", "6"))
+ACE_INSTRUMENTAL_LYRICS = "[Instrumental]"   # official ACE-Step 1.5 convention
+# Values accepted by ComfyUI 0.42 TextEncodeAceStepAudio1.5 (comfy_extras/nodes_ace.py)
+ACE_KEYS = [f"{r} {q}" for q in ("major", "minor") for r in ("C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B")]
+ACE_TIME_SIGNATURES = {"2": "2", "2/4": "2", "3": "3", "3/4": "3", "4": "4", "4/4": "4", "6": "6", "6/8": "6"}
+ACE_LANGUAGES = ['ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr', 'he', 'hi', 'hr', 'ht', 'hu', 'id', 'is', 'it', 'ja', 'ko', 'la', 'lt', 'ms', 'ne', 'nl', 'no', 'pa', 'pl', 'pt', 'ro', 'ru', 'sa', 'sk', 'sr', 'sv', 'sw', 'ta', 'te', 'th', 'tl', 'tr', 'uk', 'ur', 'vi', 'yue', 'zh', 'unknown']
+# Official settings: turbo = 8 steps, cfg 1 (distilled); SFT = 50 steps, cfg 7 (Comfy-Org XL templates). Both use shift 3.
+ACE_QUALITY = {
+    "fast": {"unet": "acestep_v1.5_xl_turbo_bf16.safetensors", "steps": 8, "cfg": 1.0},
+    "high": {"unet": "acestep_v1.5_xl_sft_bf16.safetensors", "steps": 50, "cfg": 7.0},
+}
+
+# (min, max) seconds
+LIMITS = {
+    "music": (10.0, 600.0),
+    "bgm": (1.0, 380.0),
+    "sfx_small": (1.0, 120.0),
+    "sfx_medium": (1.0, 380.0),
+}
+
+# ResolutionSelector values (comfy_extras/nodes_resolution.py)
+ASPECTS = {
+    "1:1": "1:1 (Square)", "2:3": "2:3 (Portrait Photo)", "3:2": "3:2 (Photo)", "3:4": "3:4 (Portrait Standard)",
+    "4:3": "4:3 (Standard)", "9:16": "9:16 (Portrait Widescreen)", "16:9": "16:9 (Widescreen)", "21:9": "21:9 (Ultrawide)",
+}
+SEEDVR2_MODELS = {"7b": "seedvr2_7b_int8_convrot.safetensors", "3b": "seedvr2_3b_int8_convrot.safetensors"}
+# LTX-2.3 renders at half size, then upsamples 2x: width/height should be multiples of 64.
+VIDEO_SIZES = {
+    # what LTX really outputs: it renders at half size in 32 px blocks, so both sides are multiples of 64
+    "720p": (1280, 704), "720p_vertical": (704, 1280), "square": (960, 960),
+    "480p": (832, 448), "480p_vertical": (448, 832),
+}
+VIDEO_ASPECT = {"720p": "16:9", "720p_vertical": "9:16", "square": "1:1", "480p": "16:9", "480p_vertical": "9:16"}
+LTX_NEGATIVE = "pc game, console game, video game, cartoon, childish, ugly"
+# Which LTX renders shots without sound input: "auto" = LTX-2.5 when its workflow file is installed (faster, better
+# motion), else LTX-2.3. Image+audio lip-sync always uses LTX-2.3 (LTX-2.5 has no official image+audio graph yet).
+VIDEO_ENGINE = os.environ.get("VIDEO_ENGINE", "auto").strip().lower()
+LTX25_FILE = "ltx25.json"
+LTX25_BLANK = "mcp_ltx25_blank.png"     # LTX-2.5's graph always loads an image; text-to-video bypasses it
+LTX_MAX_SECONDS = 10.0
+AUDIO_PAD_SECONDS = 15.0   # silence appended to audio inputs so a shot near the end never runs out of audio
+
+LTX_NODES = {
+    "t2v": {"file": "ltx_t2v.json", "prompt": "267:266", "enhance": "267:330", "w": "267:257", "h": "267:258",
+            "fps": "267:260", "secs": "267:225", "latent": "267:228", "alatent": "267:214", "seed": "267:237",
+            "neg": "267:247", "save": "75"},
+    "i2v": {"file": "ltx_i2v.json", "prompt": "320:319", "enhance": "320:328", "w": "320:312", "h": "320:299",
+            "fps": "320:300", "secs": "320:301", "latent": "320:295", "alatent": "320:305", "seed": "320:277",
+            "neg": "320:313", "save": "75", "image": "269"},
+    "ia2v": {"file": "ltx_ia2v.json", "prompt": "340:319", "enhance": "340:349", "w": "340:330", "h": "340:324",
+             "fps": "340:323", "secs": "340:331", "latent": "340:302", "seed": "340:286", "neg": "340:314",
+             "save": "341", "image": "269", "audio": "276", "trim": "340:332"},
+}
+
+MODEL_LICENSES = {
+    "ACE-Step": "Apache-2.0", "Stable Audio": "Stability AI Community License (free under $1M annual revenue)",
+    "FLUX 3 Klein": "FLUX 3 Klein license (commercial use allowed under $5M annual revenue)",
+    "Krea 2": "Krea 2 license (commercial use allowed under $1M annual revenue)",
+    "LTX-2.3": "LTX-2 Community License (commercial use allowed under $10M annual revenue)",
+    "LTX-2.5": "LTX-2 Community License (commercial use allowed under $10M annual revenue)",
+    "SeedVR2": "Apache-2.0", "BiRefNet": "MIT", "FILM": "Apache-2.0", "ffmpeg": "n/a",
+    "SoulX-Singer": "Apache-2.0 (model); the song you upload keeps its own copyright",
+    "Mel-Band RoFormer": "MIT (separation models: becruily karaoke, anvuew dereverb)",
+}
+
+
+def load_workflow(name: str) -> dict:
+    path = WORKFLOW_DIR / name
+    if not path.is_file():
+        raise RuntimeError(f"workflow file {path} is missing")
+    graph = json.loads(path.read_text())
+    for nid, ctype in EXPECTED_NODES[name].items():
+        found = graph.get(nid, {}).get("class_type")
+        if found != ctype:
+            raise RuntimeError(f"{name}: node {nid} should be {ctype} but is {found}. Re-capture this workflow.")
+    return graph
+
+
+def _set_save(graph: dict, node: str, prefix: str) -> None:
+    s = graph[node]["inputs"]
+    s["filename_prefix"] = prefix
+    s["format"] = "flac"
+    s.pop("format.quality", None)
+
+
+def build_ace(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow(ACE_FILE)
+    t = g["94"]["inputs"]
+    t["tags"] = p["caption"]
+    t["lyrics"] = p["lyrics"]
+    t["duration"] = float(p["duration"])          # must equal the latent length: the planner writes duration x 5 codes
+    t["bpm"] = int(p["bpm"])                      # ComfyUI has no "auto": these always reach the planner
+    t["keyscale"] = p["key"]
+    t["timesignature"] = p["time_signature"]
+    t["language"] = p["language"]
+    t["temperature"] = float(p["temperature"])
+    g["98"]["inputs"]["seconds"] = float(p["duration"])
+    g["109"]["inputs"]["value"] = int(p["seed"])  # feeds both the planner seed and the DiT noise seed
+    mode = ACE_QUALITY[p["quality"]]
+    g["104"]["inputs"]["unet_name"] = mode["unet"]
+    g["3"]["inputs"]["steps"] = mode["steps"]
+    g["3"]["inputs"]["cfg"] = mode["cfg"]
+    _set_save(g, "111", prefix)
+    return g
+
+
+def sa3_prompt_text(prompt: str, category: str, duration: float, bpm: Optional[int]) -> str:
+    """Format a literal prompt the way Stable Audio 3 was trained: '... BPM: X. Length: N seconds.'"""
+    text = re.sub(r"\s*\.?\s*(BPM:\s*\d+\.?\s*)?Length:\s*\d+\s*seconds\.?\s*$", "", prompt.strip(), flags=re.I).rstrip(" .")
+    if bpm and category in ("Music", "Instrument") and not re.search(r"BPM:\s*\d+", text, re.I):
+        text += f". BPM: {int(bpm)}"
+    return f"{text}. Length: {max(1, round(duration))} seconds."
+
+
+def build_sa3(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow(SA3_FILE)
+    duration = float(p["duration"])
+    pad = float(p.get("tail_pad", 0))
+    # 52:36 feeds the prompt expander ("Target audio length") -> the real length
+    g["52:36"]["inputs"]["value"] = duration
+    g["52:31"]["inputs"]["value"] = p["prompt"] if p["expand_prompt"] else sa3_prompt_text(p["prompt"], p["category"], duration, p.get("bpm"))
+    g["52:35"]["inputs"]["value"] = bool(p["expand_prompt"])
+    combo = g["52:43"]["inputs"]
+    combo["choice"] = p["category"]
+    combo["index"] = SA3_CATEGORIES.index(p["category"])
+    g["52:25"]["inputs"]["ckpt_name"] = SA3_MODELS[p["model"]]
+    g["52:3"]["inputs"]["seed"] = int(p["seed"])
+    g["52:28"]["inputs"]["sampling_mode.seed"] = int(p["seed"])
+    # Official TrackType prefix (stable_audio_3/interface/reprompt.py), applied to the literal or expanded prompt
+    track_prefix = SA3_TRACK_PREFIX.get(p["category"], "")
+    if track_prefix:
+        g["900"] = {"class_type": "StringConcatenate",
+                    "inputs": {"string_a": track_prefix.rstrip(), "string_b": ["52:34", 0], "delimiter": " "}}
+        g["52:6"]["inputs"]["text"] = ["900", 0]
+    # Like the reference sampler: condition on the real length, generate a few seconds more, trim later
+    if pad > 0:
+        g["52:11"]["inputs"]["seconds"] = duration + pad
+        g["901"] = {"class_type": "ConditioningStableAudio",
+                    "inputs": {"positive": ["52:6", 0], "negative": ["52:7", 0],
+                               "seconds_start": 0.0, "seconds_total": duration}}
+        g["52:3"]["inputs"]["positive"] = ["901", 0]
+        g["52:3"]["inputs"]["negative"] = ["901", 1]
+    _set_save(g, "57", prefix)
+    return g
+
+
+# ---- image graphs
+
+def _cutout(g: dict, image_link: list) -> list:
+    """Append BiRefNet background removal to an image output; returns the RGBA image link."""
+    g["950"] = {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": "birefnet.safetensors"}}
+    g["951"] = {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["950", 0], "image": image_link}}
+    g["952"] = {"class_type": "InvertMask", "inputs": {"mask": ["951", 0]}}
+    g["953"] = {"class_type": "JoinImageWithAlpha", "inputs": {"image": image_link, "alpha": ["952", 0]}}
+    return ["953", 0]
+
+
+def _save_image(g: dict, node: str, image_link: list, prefix: str, cutout: bool) -> None:
+    if cutout:
+        image_link = _cutout(g, image_link)
+    g[node]["inputs"]["images"] = image_link
+    g[node]["inputs"]["filename_prefix"] = prefix
+
+
+def build_klein_t2i(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("klein_t2i.json")
+    g["18:17"]["inputs"]["value"] = p["prompt"]
+    g["18:16"]["inputs"]["switch"] = bool(p["enhance"])          # true = Qwen 3.5 9B prompt upsampler
+    g["19"]["inputs"]["aspect_ratio"] = ASPECTS[p["aspect"]]
+    g["19"]["inputs"]["megapixels"] = float(p["megapixels"])
+    g["19"]["inputs"]["multiple"] = 16
+    g["18:7"]["inputs"]["seed"] = int(p["seed"])
+    _save_image(g, "9", ["18:8", 0], prefix, p.get("cutout", False))
+    return g
+
+
+def build_klein_edit(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("klein_edit.json")
+    g["49"]["inputs"]["value"] = p["prompt"]
+    g["51"]["inputs"]["switch"] = not p["enhance"]               # in this template false = upsampled prompt
+    refs = [names[k] for k in sorted(names) if k.startswith("image")]
+    g["11"]["inputs"]["image"] = refs[0]
+    for i, ref in enumerate(refs[1:], start=1):
+        nid = f"6{i}"
+        g[nid] = {"class_type": "LoadImage", "inputs": {"image": ref}}
+        g["17"]["inputs"][f"images.image{i}"] = [nid, 0]
+        g["50"]["inputs"][f"images.image{i}"] = [nid, 0]
+    g["17"]["inputs"]["resolution"] = "resize"
+    g["17"]["inputs"]["resolution.megapixels"] = float(p["megapixels"])
+    if p.get("aspect"):  # otherwise the output follows the first reference image
+        g["70"] = {"class_type": "ResolutionSelector",
+                   "inputs": {"aspect_ratio": ASPECTS[p["aspect"]], "megapixels": float(p["megapixels"]), "multiple": 16}}
+        g["44"]["inputs"]["width"] = ["70", 0]
+        g["44"]["inputs"]["height"] = ["70", 1]
+        g["7"]["inputs"]["latent_image"] = ["44", 0]
+    g["7"]["inputs"]["seed"] = int(p["seed"])
+    _save_image(g, "9", ["8", 0], prefix, p.get("cutout", False))
+    return g
+
+
+def build_krea_t2i(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("krea_t2i.json")
+    g["30:19"]["inputs"]["value"] = p["prompt"]
+    g["30:24"]["inputs"]["value"] = bool(p["enhance"])
+    g["30:23"]["inputs"]["value"] = bool(p.get("sketch"))         # "darkbrush" LoRA + "muted minimalist sketch style"
+    g["30:16"]["inputs"]["sampling_mode.seed"] = int(p["seed"])
+    g["30:3"]["inputs"]["seed"] = int(p["seed"])
+    g["49"]["inputs"]["aspect_ratio"] = ASPECTS[p["aspect"]]
+    g["49"]["inputs"]["megapixels"] = float(p["megapixels"])
+    g["49"]["inputs"]["multiple"] = 16
+    _save_image(g, "29", ["30:8", 0], prefix, p.get("cutout", False))
+    return g
+
+
+def build_krea_style(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("krea_style.json")
+    g["69"]["inputs"]["image"] = names["style"]
+    g["30:19"]["inputs"]["value"] = p["prompt"]
+    g["30:24"]["inputs"]["value"] = bool(p["enhance"])
+    g["30:15"]["inputs"]["strength_model"] = float(p["style_strength"])
+    g["30:16"]["inputs"]["sampling_mode.seed"] = int(p["seed"])
+    g["30:63"]["inputs"]["noise_seed"] = int(p["seed"])
+    g["71"]["inputs"]["aspect_ratio"] = ASPECTS[p["aspect"]]
+    g["71"]["inputs"]["megapixels"] = float(p["megapixels"])
+    g["71"]["inputs"]["multiple"] = 16
+    _save_image(g, "29", ["30:62", 0], prefix, p.get("cutout", False))
+    return g
+
+
+def build_birefnet(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("birefnet.json")
+    g["17"]["inputs"]["image"] = names["image"]
+    g["9"]["inputs"]["filename_prefix"] = prefix
+    return g
+
+
+def build_seedvr2(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("seedvr2.json")
+    g["1"]["inputs"]["image"] = names["image"]
+    g["66:57"]["inputs"]["resize_type.multiplier"] = float(p["scale"])
+    g["66:52"]["inputs"]["unet_name"] = SEEDVR2_MODELS[p["model"]]
+    g["66:54"]["inputs"]["seed"] = int(p["seed"])
+    g["9"]["inputs"]["filename_prefix"] = prefix
+    return g
+
+
+def build_film(p: dict, prefix: str, names: dict) -> dict:
+    g = load_workflow("film.json")
+    g["4"]["inputs"]["file"] = names["video"]
+    g["16:9"]["inputs"]["value"] = int(p["multiplier"])
+    g["7"]["inputs"]["filename_prefix"] = prefix
+    return g
+
+
+def ltx_frames(seconds: float, fps: int) -> tuple[int, int]:
+    """(frames wanted, frames generated). LTX latents hold 8n+1 frames, so generate the next size up and trim later."""
+    wanted = max(9, round(seconds * fps))
+    return wanted, 8 * math.ceil((wanted - 1) / 8) + 1
+
+
+def ltx25_installed() -> bool:
+    return (WORKFLOW_DIR / LTX25_FILE).is_file()
+
+
+def video_engine(p: dict) -> str:
+    """'ltx2.5' or 'ltx2.3' for a set of LTX params (mode t2v / i2v / ia2v, optional engine)."""
+    if p.get("mode") == "ia2v":
+        return "ltx2.3"
+    want = (p.get("engine") or VIDEO_ENGINE or "auto").lower()
+    if want in ("ltx2.5", "ltx-2.5", "2.5"):
+        return "ltx2.5"
+    if want in ("ltx2.3", "ltx-2.3", "2.3"):
+        return "ltx2.3"
+    return "ltx2.5" if ltx25_installed() else "ltx2.3"
+
+
+def _ltx25_blank(client: httpx.Client) -> str:
+    """Upload (once per container start) the small black picture LTX-2.5's text-to-video path loads and ignores."""
+    if not _ltx25_blank_name.get("v"):
+        f = UPLOAD_DIR / LTX25_BLANK
+        if not f.is_file():
+            _ffmpeg("-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=64x64", "-frames:v", "1", str(f))
+        _ltx25_blank_name["v"] = _comfy_upload(client, str(f), LTX25_BLANK)
+    return _ltx25_blank_name["v"]
+
+
+_ltx25_blank_name: dict = {}
+
+
+def build_ltx25(p: dict, prefix: str, names: dict) -> dict:
+    """LTX-2.5 distilled (int8): 8 steps at half size, x2 latent upscale, 3 refine steps; picture and sound."""
+    g = load_workflow(LTX25_FILE)
+    fps = int(p["fps"])
+    _, frames = ltx_frames(p["duration"], fps)
+    w, h = VIDEO_SIZES[p["resolution"]]
+    seed = int(p["seed"])
+    g["398:364"]["inputs"]["text"] = p["prompt"]
+    g["398:373"]["inputs"]["text"] = p.get("negative") or LTX_NEGATIVE
+    g["398:372"]["inputs"]["value"] = w
+    g["398:360"]["inputs"]["value"] = h
+    g["398:361"]["inputs"]["value"] = fps
+    g["398:362"]["inputs"]["value"] = max(1, round(p["duration"]))
+    g["398:378"]["inputs"]["expression"] = str(frames)          # exact 8n+1 frame count (video and audio latents)
+    g["398:339"]["inputs"]["noise_seed"] = seed
+    g["398:338"]["inputs"]["noise_seed"] = (seed + 1) % (2 ** 63)
+    image = names.get("image") or names.get("blank")
+    if not image:
+        raise RuntimeError("LTX-2.5 needs an image or the blank placeholder")
+    g["395"]["inputs"]["image"] = image
+    g["398:363"]["inputs"]["value"] = not names.get("image")    # True = text to video (image bypassed)
+    g["75"]["inputs"]["filename_prefix"] = prefix
+    return g
+
+
+def ltx_family(graph: dict) -> Optional[str]:
+    """Which big LTX model family a graph loads (switching families means unloading the other, ~30 GB of RAM)."""
+    for node in graph.values():
+        for v in (node.get("inputs") or {}).values():
+            if isinstance(v, str) and v.startswith("ltx-2.5"):
+                return "ltx2.5"
+            if isinstance(v, str) and v.startswith("ltx-2.3"):
+                return "ltx2.3"
+    return None
+
+
+_ltx_loaded: dict = {"family": None}
+
+
+def build_ltx(p: dict, prefix: str, names: dict) -> dict:
+    if video_engine(p) == "ltx2.5":
+        return build_ltx25(p, prefix, names)
+    n = LTX_NODES[p["mode"]]
+    g = load_workflow(n["file"])
+    fps = int(p["fps"])
+    _, frames = ltx_frames(p["duration"], fps)
+    w, h = VIDEO_SIZES[p["resolution"]]
+    g[n["prompt"]]["inputs"]["value"] = p["prompt"]
+    g[n["enhance"]]["inputs"]["value"] = bool(p["enhance"])   # Gemma 3 12B prompt enhancer
+    g[n["w"]]["inputs"]["value"] = w
+    g[n["h"]]["inputs"]["value"] = h
+    g[n["fps"]]["inputs"]["value"] = fps
+    g[n["seed"]]["inputs"]["noise_seed"] = int(p["seed"])
+    g[n["neg"]]["inputs"]["text"] = p.get("negative") or LTX_NEGATIVE
+    g[n["latent"]]["inputs"]["length"] = frames                 # exact 8n+1 frame count instead of seconds*fps+1
+    if "alatent" in n:
+        g[n["secs"]]["inputs"]["value"] = max(1, round(p["duration"]))
+        g[n["alatent"]]["inputs"]["frames_number"] = frames
+    if "image" in n:
+        g[n["image"]]["inputs"]["image"] = names["image"]
+    if "audio" in n:
+        g[n["audio"]]["inputs"]["audio"] = names["audio"]
+        g[n["secs"]]["inputs"]["value"] = round((frames - 1) / fps, 4)   # audio length that matches the frames
+        g[n["trim"]]["inputs"]["start_index"] = float(p.get("audio_start", 0.0))
+    g[n["save"]]["inputs"]["filename_prefix"] = prefix
+    return g
+
+
+BUILDERS = {
+    "ace": build_ace, "sa3": build_sa3, "klein_t2i": build_klein_t2i, "klein_edit": build_klein_edit,
+    "krea_t2i": build_krea_t2i, "krea_style": build_krea_style, "birefnet": build_birefnet,
+    "seedvr2": build_seedvr2, "film": build_film, "ltx": build_ltx,
+}
+AUDIO_KINDS = ("music", "bgm", "sfx")
+
+# ---------------------------------------------------------------- job store
+_lock = threading.Lock()
+_jobs: dict[str, dict] = {}
+_queue: "queue.Queue[str]" = queue.Queue()
+# CPU-only work (editing, captions, graphics: studio.py) runs in its own lane beside the GPU queue, so a caption job
+# never waits behind a two-hour music video
+LIGHT_WORKFLOWS: set[str] = set()
+_light_queue: "queue.Queue[str]" = queue.Queue()
+
+
+def _lane_queue(workflow: str) -> "queue.Queue[str]":
+    return _light_queue if workflow in LIGHT_WORKFLOWS else _queue
+CLIENT_ID = uuid.uuid4().hex
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _job_file(jid: str) -> Path:
+    return STATE_DIR / "jobs" / f"{jid}.json"
+
+
+def _save(job: dict) -> None:
+    job["updated"] = now()
+    path = _job_file(job["id"])
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, indent=1))
+    tmp.replace(path)
+
+
+def _wants_finish(job: dict) -> bool:
+    try:
+        return bool(finisher.wants(job))
+    except Exception:  # noqa: BLE001          a broken brand kit or project must never stop a job from finishing
+        log.exception("finish check failed for job %s", job.get("id"))
+        return False
+
+
+def _update(jid: str, **fields) -> dict:
+    hand_off = False
+    with _lock:
+        job = _jobs[jid]
+        if (fields.get("status") == "done" and finisher is not None and not job.get("parent")
+                and "finish" not in fields and job.get("finish") != "done" and _wants_finish({**job, **fields})):
+            # finishing (brand kit, quality checks) runs on the CPU lane; the job is done after that
+            fields = dict(fields, status="running", phase="finish", finish="pending",
+                          progress="finishing: brand kit and quality checks")
+            hand_off = True
+        job.update(fields)
+        _save(job)
+        out = json.loads(json.dumps(job))
+    if hand_off:
+        _light_queue.put(jid)
+    return out
+
+
+def _get(jid: str) -> Optional[dict]:
+    with _lock:
+        job = _jobs.get(jid)
+        return json.loads(json.dumps(job)) if job else None
+
+
+def load_state() -> None:
+    (STATE_DIR / "jobs").mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    for path in (STATE_DIR / "jobs").glob("*.json"):
+        try:
+            job = json.loads(path.read_text())
+            _jobs[job["id"]] = job
+        except Exception:  # noqa: BLE001
+            log.warning("skipping unreadable job file %s", path)
+    pending = [j for j in _jobs.values() if j["status"] in ("queued", "running")]
+    pending.sort(key=lambda j: (j["status"] != "running", j["created"], j.get("seq", 0)))
+    resumed = []
+    for job in pending:
+        if job.get("parent"):                    # a step of a pipeline job: its parent runs it again when it resumes
+            parent = _jobs.get(job["parent"])
+            if not parent or parent["status"] not in ("queued", "running"):
+                job.update(status="cancelled", finished=now(), error="its pipeline job is no longer running")
+                _save(job)
+            continue
+        (_light_queue if job.get("phase") == "finish" else _lane_queue(job.get("workflow", ""))).put(job["id"])
+        resumed.append(job)
+    pending = resumed
+    log.info("loaded %d jobs, %d to resume", len(_jobs), len(pending))
+
+
+def _active_count() -> int:
+    with _lock:
+        return sum(1 for j in _jobs.values() if j["status"] in ("queued", "running"))
+
+
+def _position(jid: str) -> int:
+    """Place in this job's own lane (GPU queue or the light CPU lane)."""
+    with _lock:
+        me = _jobs[jid]
+        key = (me["created"], me.get("seq", 0))     # seq breaks ties between jobs queued in the same second
+        light = me.get("workflow") in LIGHT_WORKFLOWS
+        return 1 + sum(
+            1 for j in _jobs.values()
+            if j["status"] in ("queued", "running") and (j["created"], j.get("seq", 0)) < key
+            and (j.get("workflow") in LIGHT_WORKFLOWS) == light
+        )
+
+# ---------------------------------------------------------------- helpers
+
+
+def slug(text: str, default: str = "audio") -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    return s[:40].strip("_") or default
+
+
+def _check_duration(kind: str, seconds: float) -> float:
+    lo, hi = LIMITS[kind]
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        raise ValueError("duration_seconds must be a number")
+    if not lo <= seconds <= hi:
+        raise ValueError(f"duration_seconds must be between {lo:g} and {hi:g} for this tool (got {seconds:g}).")
+    return round(seconds, 2)
+
+
+def _check_text(name: str, value: str, max_len: int, required: bool = True) -> str:
+    value = (value or "").strip()
+    if required and not value:
+        raise ValueError(f"{name} must not be empty")
+    if len(value) > max_len:
+        raise ValueError(f"{name} is too long ({len(value)} characters, max {max_len})")
+    return value
+
+
+# ---------------------------------------------------------------- libraries
+# Each library is a separate output folder + voice set. Its type sets the licence rule:
+#   commercial - only models whose licence allows commercial use (Breeze, LeVo and SoulX-Singer are refused)
+#   personal   - every model
+_LIBS_LOCK = threading.Lock()
+_DEFAULT_LIBS = [
+    {"name": "game", "type": "commercial", "description": "Animal Uprising game assets", "protected": True},
+    {"name": "personal", "type": "personal", "description": "Everything else", "protected": True},
+]
+
+
+def _libs_file() -> Path:
+    return STATE_DIR / "libraries.json"
+
+
+def libraries() -> list[dict]:
+    try:
+        data = json.loads(_libs_file().read_text())
+        libs = [l for l in data if isinstance(l, dict) and l.get("name")]
+    except (OSError, json.JSONDecodeError):
+        libs = []
+    names = {l["name"] for l in libs}
+    for d in _DEFAULT_LIBS:                       # the built-in two always exist
+        if d["name"] not in names:
+            libs.insert(0 if d["name"] == "game" else 1, dict(d))
+    for l in libs:
+        l["type"] = "commercial" if l.get("type") == "commercial" else "personal"
+        l["protected"] = l["name"] in LIBRARIES
+    return libs
+
+
+def library_names(kind: Optional[str] = None) -> list[str]:
+    return [l["name"] for l in libraries() if kind is None or l["type"] == kind]
+
+
+def library_info(name: str) -> Optional[dict]:
+    return next((l for l in libraries() if l["name"] == name), None)
+
+
+def is_commercial(library: str) -> bool:
+    info = library_info(library)
+    return bool(info) and info["type"] == "commercial"
+
+
+def _write_libs(libs: list[dict]) -> None:
+    tmp = _libs_file().with_suffix(".tmp")
+    tmp.write_text(json.dumps([{k: v for k, v in l.items() if k != "protected"} for l in libs], indent=1))
+    tmp.replace(_libs_file())
+    try:
+        import mcp_compat
+        mcp_compat.set_libraries(sys.modules[__name__])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not refresh the library list in the tool schemas: %s", exc)
+
+
+def create_library(name: str, kind: str, description: str = "") -> dict:
+    name = (name or "").strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,23}", name):
+        raise ValueError("library names are 2-24 characters: lower-case letters, digits, - and _, starting with a letter")
+    if name in LIB_RESERVED:
+        raise ValueError(f"'{name}' is reserved; pick another name")
+    if kind not in ("commercial", "personal"):
+        raise ValueError('type must be "commercial" (only commercially licensed models) or "personal" (all models)')
+    with _LIBS_LOCK:
+        libs = libraries()
+        if any(l["name"] == name for l in libs):
+            raise ValueError(f"a library named '{name}' already exists")
+        if len(libs) >= 24:
+            raise ValueError("at most 24 libraries")
+        rec = {"name": name, "type": kind, "description": (description or "").strip()[:200], "created": now()}
+        libs.append(rec)
+        _write_libs(libs)
+    (OUTPUT_ROOT / name).mkdir(parents=True, exist_ok=True)
+    (VOICE_DIR / name).mkdir(parents=True, exist_ok=True)
+    return rec
+
+
+def update_library(name: str, description: Optional[str] = None, kind: Optional[str] = None) -> dict:
+    with _LIBS_LOCK:
+        libs = libraries()
+        rec = next((l for l in libs if l["name"] == name), None)
+        if not rec:
+            raise ValueError(f"no library named '{name}'")
+        if kind is not None:
+            if kind not in ("commercial", "personal"):
+                raise ValueError('type must be "commercial" or "personal"')
+            if rec["protected"] and kind != rec["type"]:
+                raise ValueError(f"the type of the built-in '{name}' library can't be changed")
+            rec["type"] = kind
+        if description is not None:
+            rec["description"] = description.strip()[:200]
+        _write_libs(libs)
+        return rec
+
+
+def delete_library(name: str, delete_files: bool = False) -> dict:
+    """Remove a library from the list. Its files and voices stay on disk unless delete_files (then they are deleted,
+    and so are its job records)."""
+    with _LIBS_LOCK:
+        libs = libraries()
+        rec = next((l for l in libs if l["name"] == name), None)
+        if not rec:
+            raise ValueError(f"no library named '{name}'")
+        if rec["protected"]:
+            raise ValueError(f"the built-in '{name}' library can't be deleted")
+        busy = [j["id"] for j in _jobs.values() if j.get("library") == name and j["status"] in ("queued", "running")]
+        if busy:
+            raise ValueError(f"{len(busy)} job(s) in '{name}' are queued or running; cancel them or let them finish first")
+        _write_libs([l for l in libs if l["name"] != name])
+    removed = {"files": 0, "jobs": 0, "voices": 0, "projects": 0}
+    if finisher is not None:                      # projects live in one library: they go with it
+        for pr in [x for x in finisher.projects() if x.get("library") == name]:
+            try:
+                finisher.delete_project(pr["name"])
+                removed["projects"] += 1
+            except Exception as exc:  # noqa: BLE001
+                log.warning("library %s: project %s not removed: %s", name, pr["name"], exc)
+    if delete_files:
+        shutil.rmtree(STATE_DIR / "characters" / name, ignore_errors=True)
+        out_dir, voice_dir = OUTPUT_ROOT / name, VOICE_DIR / name
+        if out_dir.is_dir():
+            removed["files"] = sum(1 for f in out_dir.rglob("*") if f.is_file())
+            shutil.rmtree(out_dir, ignore_errors=True)
+        if voice_dir.is_dir():
+            removed["voices"] = sum(1 for f in voice_dir.glob("*.json"))
+            shutil.rmtree(voice_dir, ignore_errors=True)
+        with _lock:
+            for jid in [j["id"] for j in _jobs.values() if j.get("library") == name]:
+                _jobs.pop(jid, None)
+                (STATE_DIR / "jobs" / f"{jid}.json").unlink(missing_ok=True)
+                removed["jobs"] += 1
+    return removed
+
+
+def _check_library(library: str, personal_only: bool = False) -> str:
+    library = str(library or "").strip().lower()
+    info = library_info(library)
+    if not info:
+        names = ", ".join(f"{l['name']} ({l['type']})" for l in libraries())
+        raise ValueError(f"library must be one of: {names}")
+    if personal_only and info["type"] == "commercial":
+        raise ValueError(f"'{library}' is a commercial library; this model is licensed for non-commercial use only. "
+                         f"Use a personal library ({', '.join(library_names('personal'))}).")
+    return library
+
+
+def _check_range(name: str, value, lo: float, hi: float) -> float:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number")
+    if not lo <= value <= hi:
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g} (got {value:g})")
+    return value
+
+
+def _seed(seed: Optional[int]) -> int:
+    if seed is None:
+        return random.randint(0, 2**31 - 1)
+    if not 0 <= int(seed) <= 2**53:
+        raise ValueError("seed must be between 0 and 2^53")
+    return int(seed)
+
+
+PROJECT_CTX: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("mg_project", default=None)
+_RUN_BRAND = threading.local()      # the brand kit of the job a worker is running (captions pick up its colours)
+finisher = None                     # finish.py: projects, brand kits, branding and quality checks (set at register)
+
+
+def _enqueue(*, tool: str, workflow: str, kind: str, library: str, name: str, params: dict, model_label: str) -> str:
+    if getattr(_CAPTURE, "on", False):         # capture_job: hand the checked job back instead of queueing it
+        raise _Captured({"tool": tool, "workflow": workflow, "kind": kind, "library": library, "name": name,
+                         "params": params, "model_label": model_label})
+    if _active_count() >= MAX_QUEUE:
+        raise ValueError(f"The queue is full ({MAX_QUEUE} jobs). Try again after some finish.")
+    jid = uuid.uuid4().hex[:12]
+    job = {
+        "id": jid, "tool": tool, "workflow": workflow, "kind": kind, "library": library,
+        "name": name, "model": model_label, "params": params, "status": "queued",
+        "created": now(), "seq": time.time_ns(), "prompt_id": None, "files": {}, "error": None,
+    }
+    if PROJECT_CTX.get():
+        job["project"] = PROJECT_CTX.get()
+    with _lock:
+        _jobs[jid] = job
+        _save(job)
+    _lane_queue(workflow).put(jid)
+    return jid
+
+
+_CAPTURE = threading.local()   # pipeline jobs call a tool's own function to get its checked job, without queueing
+
+
+class _Captured(Exception):
+    def __init__(self, job: dict):
+        super().__init__("captured")
+        self.job = job
+
+
+def capture_job(tool_name: str, **kwargs) -> dict:
+    """Run tool_name's validation with kwargs and return the job it would have queued (tool, workflow, params...).
+    Raises the tool's own ValueError for bad arguments."""
+    t = mcp._tool_manager.get_tool(tool_name)
+    if t is None:
+        raise ValueError(f"tool {tool_name} is not available")
+    fn = getattr(t.fn, "__wrapped__", t.fn)
+    _CAPTURE.on = True
+    try:
+        fn(**kwargs)
+    except _Captured as cap:
+        return cap.job
+    finally:
+        _CAPTURE.on = False
+    raise RuntimeError(f"{tool_name} did not create a job")
+
+
+def create_child(parent: str, job: dict) -> str:
+    """A job record for one step of a pipeline job. It is not queued: the parent runs it in its own worker."""
+    jid = uuid.uuid4().hex[:12]
+    rec = {"id": jid, "tool": job["tool"], "workflow": job["workflow"], "kind": job["kind"], "library": job["library"],
+           "name": job["name"], "model": job["model_label"], "params": job["params"], "status": "queued",
+           "created": now(), "seq": time.time_ns(), "prompt_id": None, "files": {}, "error": None, "parent": parent}
+    with _lock:
+        if _jobs.get(parent, {}).get("project"):
+            rec["project"] = _jobs[parent]["project"]
+        _jobs[jid] = rec
+        _save(rec)
+    return jid
+
+
+def run_child(client: httpx.Client, cjid: str, label: str) -> dict:
+    """Run a pipeline step now, in the caller's worker. Returns the finished job; raises if it failed."""
+    job = _get(cjid)
+    if job["status"] != "done":
+        try:
+            run_job(client, cjid)
+        except JobCancelled:
+            _update(cjid, status="cancelled", finished=now())
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if _get(cjid)["status"] not in ("cancelled", "done"):
+                _update(cjid, status="failed", finished=now(), error=str(exc)[:800])
+            raise RuntimeError(f"{label} failed (job {cjid}): {str(exc)[:600]}") from exc
+    job = _get(cjid)
+    if job["status"] == "cancelled":
+        raise JobCancelled()
+    if job["status"] != "done":
+        raise RuntimeError(f"{label} did not finish (job {cjid} is {job['status']}): {job.get('error') or ''}")
+    return job
+
+
+def submit(*, variations: int = 1, eta: str = "15-90 seconds per job", **job) -> str:
+    """Queue one job, or several with consecutive seeds (results vary a lot by seed; pick the best)."""
+    if getattr(_CAPTURE, "on", False):
+        raise _Captured(job)
+    variations = int(variations)
+    if not 1 <= variations <= 4:
+        raise ValueError("variations must be between 1 and 4")
+    if _active_count() + variations > MAX_QUEUE:
+        raise ValueError(f"The queue is full ({MAX_QUEUE} jobs). Try again after some finish.")
+    base_seed = job["params"]["seed"]
+    ids = []
+    for i in range(variations):
+        params = dict(job["params"], seed=base_seed + i)
+        ids.append(_enqueue(**dict(job, params=params)))
+    light = job["workflow"] in LIGHT_WORKFLOWS
+    lines = [f"job_id: {j}  (" + ("" if light else f"seed {base_seed + i}, ") + f"queue position {_position(j)})"
+             for i, j in enumerate(ids)]
+    where = ("This runs on the media server's CPU editing lane (beside the GPU queue)" if light
+             else "This runs on the remote media server" if job["workflow"] in ("explainer", "tutorial", "parody_video", "comic", "presenter", "short_film")
+             else "This runs on a remote GPU server")
+    return (
+        "\n".join(lines) + "\nSTATUS: queued\n"
+        f"{where} and usually takes {eta}. "
+        "Tell the user the job_id(s) and STOP. Do not poll in a loop: call media_check_job(job_id) once "
+        "later (or when the user asks), report the result, and stop."
+    )
+
+
+# ---------------------------------------------------------------- ffmpeg helpers
+
+
+def _ffmpeg(*args: str, timeout: int = 1800) -> subprocess.CompletedProcess:
+    return subprocess.run([FFMPEG, "-hide_banner", "-nostdin", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _ffmpeg_ok(*args: str, what: str = "ffmpeg") -> None:
+    res = _ffmpeg("-y", "-loglevel", "error", *args)
+    if res.returncode != 0:
+        raise RuntimeError(f"{what} failed: {res.stderr.strip()[-500:]}")
+
+
+def _probe(path) -> dict:
+    """width, height, fps, duration, has_audio, has_video for a media file (empty dict if unreadable)."""
+    res = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
+                          "stream=codec_type,width,height,r_frame_rate:format=duration", "-of", "json", str(path)],
+                         capture_output=True, text=True, timeout=60)
+    try:
+        data = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+    info: dict = {"has_audio": False, "has_video": False}
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video" and not info["has_video"]:
+            info.update(has_video=True, width=s.get("width"), height=s.get("height"))
+            num, _, den = (s.get("r_frame_rate") or "0/1").partition("/")
+            try:
+                info["fps"] = round(float(num) / float(den or 1), 3)
+            except (ValueError, ZeroDivisionError):
+                pass
+        elif s.get("codec_type") == "audio":
+            info["has_audio"] = True
+    try:
+        info["duration"] = round(float(data.get("format", {}).get("duration")), 3)
+    except (TypeError, ValueError):
+        pass
+    return info
+
+
+def _levels(path: Path) -> dict:
+    res = _ffmpeg("-i", str(path), "-af", "volumedetect", "-f", "null", "-")
+    out = res.stderr
+    info: dict = {}
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", out)
+    if m:
+        info["duration"] = round(int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]), 2)
+    for key in ("mean_volume", "max_volume"):
+        m = re.search(key + r": (-?[\d.]+|-inf) dB", out)
+        if m:
+            info[key] = float(m[1]) if m[1] != "-inf" else -999.0
+    return info
+
+
+def _quality_warning(levels: dict) -> Optional[str]:
+    mean, peak = levels.get("mean_volume"), levels.get("max_volume")
+    if mean is None or peak is None:
+        return "could not measure the output levels"
+    if peak < -60:
+        return f"output looks silent (peak {peak} dB)"
+    if mean > -3:
+        return f"output looks like full-scale noise (mean {mean} dB); check the VAE precision setting"
+    return None
+
+
+MUSIC_LUFS = float(os.environ.get("MUSIC_TARGET_LUFS", "-16"))
+SFX_PEAK_DB = float(os.environ.get("SFX_TARGET_PEAK_DB", "-1"))
+
+
+def _game_ready(master: Path, kind: str, normalize: bool, trim: bool) -> tuple[Path, list[str]]:
+    """Make a processed WAV for the OGG/MP3 game copies. The FLAC master is never changed.
+    Music/BGM: two-pass EBU R128 loudness normalisation. SFX: trim leading/trailing silence, then peak-normalise."""
+    steps: list[str] = []
+    work = master.with_suffix(".work.wav")
+    src = master
+    if kind in ("sfx", "speech") and trim:
+        keep_end = "0.08" if kind == "sfx" else "0.15"    # speech keeps a little more breath at the end
+        trim_af = ("silenceremove=start_periods=1:start_threshold=-55dB:start_silence=0.05,"
+                   f"areverse,silenceremove=start_periods=1:start_threshold=-55dB:start_silence={keep_end},areverse")
+        if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", trim_af, str(work)).returncode == 0:
+            src = work
+            steps.append("trimmed silence")
+    if normalize:
+        out = master.with_suffix(".norm.wav")
+        if kind == "sfx":
+            peak = _levels(src).get("max_volume")
+            if peak is not None and peak > -90:
+                gain = round(SFX_PEAK_DB - peak, 2)
+                if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", f"volume={gain}dB", str(out)).returncode == 0:
+                    src = out
+                    steps.append(f"peak-normalised to {SFX_PEAK_DB:g} dBFS ({gain:+g} dB)")
+        else:
+            lufs = SPEECH_LUFS if kind == "speech" else MUSIC_LUFS
+            target = f"I={lufs:g}:TP=-1.5:LRA=11"
+            probe = _ffmpeg("-i", str(src), "-af", f"loudnorm={target}:print_format=json", "-f", "null", "-")
+            m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr)
+            if m:
+                st = json.loads(m.group(0))
+                af = (f"loudnorm={target}:measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
+                      f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:offset={st['target_offset']}:linear=true")
+                if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", af, "-ar", "48000", str(out)).returncode == 0:
+                    src = out
+                    steps.append(f"loudness-normalised to {lufs:g} LUFS")
+    return src, steps
+
+
+def _url(path: Path) -> str:
+    return f"{PUBLIC_BASE_URL}/files/{path.relative_to(OUTPUT_ROOT).as_posix()}"
+
+
+def _url_to_path(url: str) -> Optional[Path]:
+    """A /files/ URL of this server -> the file on disk (only inside the game/personal libraries)."""
+    if "/files/" not in url:
+        return None
+    rel = unquote(url.split("/files/", 1)[1].split("?", 1)[0])
+    target = (OUTPUT_ROOT / rel).resolve()
+    allowed = [(OUTPUT_ROOT / lib).resolve() for lib in library_names()]
+    if not any(target.is_relative_to(a) for a in allowed):
+        return None
+    return target
+
+
+def _dest(library: str, kind: str) -> Path:
+    d = OUTPUT_ROOT / library / kind
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _license(model_label: str) -> str:
+    return "; ".join(v for k, v in MODEL_LICENSES.items() if k.lower() in model_label.lower()) or "see model card"
+
+
+def _sidecar(path: Path, job: dict, **extra) -> None:
+    meta = {
+        "job_id": job["id"], "tool": job["tool"], "model": job["model"], "library": job["library"],
+        "license": _license(job["model"]), "params": job["params"], "created": job["created"], "finished": now(), **extra,
+    }
+    path.with_suffix(".json").write_text(json.dumps(meta, indent=1))
+
+
+# ---------------------------------------------------------------- media inputs
+
+MEDIA_EXT = {
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".bmp"},
+    "video": {".mp4", ".mov", ".webm", ".mkv", ".m4v"},
+    "audio": {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac"},
+}
+MEDIA_HELP = ("Pass a job_id from this server (e.g. 'a1b2c3d4e5f6', or 'a1b2c3d4e5f6#2' for its 3rd file), "
+              "an 'upload:...' reference from the upload page, a download URL from this server, "
+              "any http(s) URL, or a data: URI.")
+
+
+def _ext_for(kind: str, name: str, content_type: str = "") -> str:
+    ext = Path(urlparse(name).path).suffix.lower()
+    if ext in MEDIA_EXT[kind]:
+        return ext
+    guess = mimetypes.guess_extension((content_type or "").split(";")[0].strip()) or ""
+    if guess == ".jpe":
+        guess = ".jpg"
+    if guess in MEDIA_EXT[kind]:
+        return guess
+    return {"image": ".png", "video": ".mp4", "audio": ".flac"}[kind]
+
+
+def _store_upload(data: bytes, kind: str, name: str, content_type: str = "", prefix: Optional[str] = None) -> Path:
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise ValueError(f"file is larger than {MAX_UPLOAD_MB} MB")
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    stem = slug(Path(urlparse(name).path).stem or kind, kind)[:30]
+    path = UPLOAD_DIR / f"{prefix or uuid.uuid4().hex[:8]}_{stem}{_ext_for(kind, name, content_type)}"
+    path.write_bytes(data)
+    return path
+
+
+def _media(ref: Optional[str], kind: str, label: str) -> str:
+    """Resolve an image/video/audio reference to a local file path (string, so it can live in job params)."""
+    ref = (ref or "").strip()
+    if not ref:
+        raise ValueError(f"{label} is required. {MEDIA_HELP}")
+    path: Optional[Path] = None
+    m = re.fullmatch(r"([0-9a-f]{12})(?:#(\d+))?", ref)
+    if m:
+        job = _get(m[1])
+        if not job:
+            raise ValueError(f"{label}: no job with id {m[1]}")
+        if job["status"] != "done":
+            raise ValueError(f"{label}: job {m[1]} is {job['status']}; wait until it is done")
+        found = [p for p in (_url_to_path(u) for u in job.get("files", {}).values() if isinstance(u, str))
+                 if p and p.suffix.lower() in MEDIA_EXT[kind]]
+        idx = int(m[2] or 0)
+        if idx >= len(found):
+            raise ValueError(f"{label}: job {m[1]} has no {kind} file #{idx}")
+        path = found[idx]
+    elif ref.startswith("upload:"):
+        path = UPLOAD_DIR / Path(ref[7:]).name
+    elif ref.startswith("/files/") or ref.startswith(PUBLIC_BASE_URL + "/files/"):
+        path = _url_to_path(ref)
+    elif ref.startswith(("http://", "https://")):
+        try:
+            with httpx.stream("GET", ref, follow_redirects=True, timeout=60) as r:
+                if r.status_code != 200:
+                    raise ValueError(f"{label}: download failed with HTTP {r.status_code}")
+                chunks, size = [], 0
+                for chunk in r.iter_bytes():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_MB * 1024 * 1024:
+                        raise ValueError(f"{label}: file is larger than {MAX_UPLOAD_MB} MB")
+                    chunks.append(chunk)
+                path = _store_upload(b"".join(chunks), kind, ref, r.headers.get("content-type", ""))
+        except httpx.HTTPError as exc:
+            raise ValueError(f"{label}: could not download {ref}: {exc}")
+    elif ref.startswith("data:"):
+        head, _, b64 = ref.partition(",")
+        try:
+            data = base64.b64decode(b64, validate=False)
+        except (binascii.Error, ValueError):
+            raise ValueError(f"{label}: the data: URI is not valid base64")
+        path = _store_upload(data, kind, "inline", head[5:].split(";")[0])
+    else:
+        raise ValueError(f"{label}: '{ref[:80]}' is not a reference I understand. {MEDIA_HELP}")
+    if not path or not path.is_file():
+        raise ValueError(f"{label}: file not found ({ref[:80]})")
+    if path.suffix.lower() not in MEDIA_EXT[kind]:
+        raise ValueError(f"{label}: expected a {kind} file ({', '.join(sorted(MEDIA_EXT[kind]))}), got {path.name}")
+    return str(path)
+
+
+def _pad_audio(src: str, dest: Path) -> Path:
+    """WAV copy with silence appended, so LTX never runs out of audio at the end of a song."""
+    _ffmpeg_ok("-i", src, "-af", f"apad=pad_dur={AUDIO_PAD_SECONDS}", "-ar", "48000", "-ac", "2", str(dest), what="audio padding")
+    return dest
+
+
+def _comfy_upload(client: httpx.Client, local: str | Path, name: str) -> str:
+    """Copy a local file into ComfyUI's input folder (LoadImage/LoadAudio/LoadVideo only list that folder)."""
+    with open(local, "rb") as fh:
+        resp = client.post("/upload/image", files={"image": (name, fh)}, data={"type": "input", "overwrite": "true"})
+    if resp.status_code != 200:
+        raise RuntimeError(f"upload of {name} to ComfyUI failed: HTTP {resp.status_code} {resp.text[:200]}")
+    data = resp.json()
+    return f"{data['subfolder']}/{data['name']}" if data.get("subfolder") else data["name"]
+
+
+# ---------------------------------------------------------------- local LLM prompt writer
+
+
+def _llm_ready() -> bool:
+    return bool(PROMPT_LLM_URL and PROMPT_LLM_MODEL)
+
+
+def _llm_video_prompt(prompt: str, image: Optional[str] = None) -> str:
+    """Expand a short video request with the official LTX-2 prompt guide, using the local LLM.
+    The keyframe image is sent too when the LLM has vision (the image-to-video guide grounds on it)."""
+    guides = json.loads((WORKFLOW_DIR / "ltx_prompt_guides.json").read_text())
+    use_image = bool(image and PROMPT_LLM_VISION)
+    system = guides["LTX2_I2V_SYSTEM_PROMPT" if use_image else "LTX2_T2V_SYSTEM_PROMPT"]
+    text = f"User Raw Input Prompt: {prompt}."
+    if use_image:
+        mime = mimetypes.guess_type(image)[0] or "image/png"
+        b64 = base64.b64encode(Path(image).read_bytes()).decode()
+        content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}, {"type": "text", "text": text}]
+    else:
+        content = text
+    body = {"model": PROMPT_LLM_MODEL, "temperature": 0.7, "max_tokens": 3000,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+    try:
+        body.update(json.loads(PROMPT_LLM_EXTRA or "{}"))
+    except json.JSONDecodeError:
+        log.warning("PROMPT_LLM_EXTRA is not valid JSON; ignored")
+    headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
+    resp = httpx.post(f"{PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=PROMPT_LLM_TIMEOUT)
+    if resp.status_code != 200:
+        raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:200]}")
+    out = resp.json()["choices"][0]["message"].get("content") or ""
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip().strip('"').strip()
+    if len(out) < 20:
+        raise RuntimeError("prompt LLM returned an empty answer")
+    return out[:4000]
+
+
+def _video_prompt(jid: str, key: str, prompt: str, image: Optional[str]) -> tuple[str, Optional[str]]:
+    """(prompt to render, warning). Cached in the job so a restart does not ask the LLM again."""
+    job = _get(jid)
+    cache = job.get("llm_prompts") or {}
+    if key in cache:
+        return cache[key], None
+    try:
+        text = _llm_video_prompt(prompt, image)
+    except Exception as exc:  # noqa: BLE001  - never fail a render because the helper LLM is down
+        log.warning("job %s: prompt LLM failed (%s); using the prompt as written", jid, exc)
+        return prompt, f"local LLM prompt rewrite failed ({str(exc)[:120]}); used the prompt as written"
+    cache[key] = text
+    _update(jid, llm_prompts=cache)
+    return text, None
+
+
+# ---------------------------------------------------------------- ComfyUI execution
+
+
+def _comfy_submit_error(resp: httpx.Response) -> str:
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        return f"HTTP {resp.status_code}: {resp.text[:300]}"
+    parts = []
+    err = data.get("error") or {}
+    if err.get("message"):
+        parts.append(err["message"] + (f" ({err['details']})" if err.get("details") else ""))
+    for nid, ne in (data.get("node_errors") or {}).items():
+        for e in ne.get("errors", []):
+            parts.append(f"node {nid} {ne.get('class_type', '')}: {e.get('message', '')} {e.get('details', '')}".strip())
+    return "; ".join(parts)[:800] or f"HTTP {resp.status_code}"
+
+
+def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
+    """Poll ComfyUI's job API until the prompt finishes; returns its /history entry."""
+    deadline = time.time() + JOB_TIMEOUT
+    missing = 0
+    while time.time() < deadline:
+        if (_get(jid) or {}).get("status") == "cancelled":
+            raise JobCancelled()
+        # ComfyUI >= 0.40 job API: pending / in_progress / completed / failed / cancelled, 404 if unknown
+        resp = client.get(f"/api/jobs/{pid}")
+        if resp.status_code == 404:
+            missing += 1
+            if missing >= 5:
+                raise RuntimeError("ComfyUI lost this job (not queued, running or finished; was ComfyUI restarted?)")
+        elif resp.status_code == 200:
+            missing = 0
+            state = resp.json()
+            status = state.get("status")
+            if status == "completed":
+                return client.get(f"/history/{pid}").json()[pid]
+            if status == "failed":
+                err = state.get("execution_error") or {}
+                raise RuntimeError(
+                    "ComfyUI error: "
+                    + f"{err.get('node_type', '?')}: {err.get('exception_type', '')}: {err.get('exception_message', '')}".strip()[:800]
+                )
+            if status == "cancelled":
+                raise JobCancelled()
+        time.sleep(2)
+    raise RuntimeError(f"timed out after {JOB_TIMEOUT} seconds")
+
+
+def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
+    """Run one ComfyUI prompt for a job. Remembers the prompt id under `key`, so after a restart of this
+    container it waits for the same prompt instead of submitting it twice."""
+    job = _get(jid)
+    pend = job.get("pending") or {}
+    pid = pend.get("prompt_id") if pend.get("key") == key else None
+    if pid and client.get(f"/api/jobs/{pid}").status_code == 404:
+        pid = None
+    if not pid:
+        graph = make_graph()
+        fam = ltx_family(graph)
+        if fam and _ltx_loaded["family"] and fam != _ltx_loaded["family"]:
+            log.info("job %s switches %s -> %s: unloading the other LTX first", jid, _ltx_loaded["family"], fam)
+            _comfy_free(client)
+        if fam:
+            _ltx_loaded["family"] = fam
+        resp = client.post("/prompt", json={"prompt": graph, "client_id": CLIENT_ID})
+        if resp.status_code != 200:
+            raise RuntimeError("ComfyUI rejected the job: " + _comfy_submit_error(resp))
+        pid = resp.json()["prompt_id"]
+        fields = {"pending": {"key": key, "prompt_id": pid}, "prompt_id": pid}
+        if job["status"] != "running":
+            fields.update(status="running", started=now())
+        _update(jid, **fields)
+        log.info("job %s step %s submitted as %s", jid, key, pid)
+    entry = _wait(client, jid, pid)
+    _update(jid, pending=None)
+    return entry
+
+
+# ComfyUI keeps every model it loaded in system RAM after a job (fast restarts, but 15-25 GB held while idle).
+# After this many idle seconds with nothing queued on the GPU lane, ask it to unload models and drop its caches.
+COMFY_IDLE_FREE_SECONDS = int(os.environ.get("COMFY_IDLE_FREE_SECONDS", "600") or 0)
+_gpu_last_used: dict = {"t": None}
+
+
+def idle_free_loop() -> None:
+    client = httpx.Client(base_url=COMFY_URL, timeout=30)
+    while True:
+        time.sleep(30)
+        t = _gpu_last_used["t"]
+        if (COMFY_IDLE_FREE_SECONDS > 0 and t and not CURRENT_JOB.get("id") and _queue.empty()
+                and time.time() - t >= COMFY_IDLE_FREE_SECONDS):
+            _gpu_last_used["t"] = None
+            _comfy_free(client)
+            log.info("GPU lane idle %d s: asked ComfyUI to release its models and RAM", COMFY_IDLE_FREE_SECONDS)
+
+
+def _comfy_free(client: httpx.Client) -> None:
+    """Ask ComfyUI to unload every model and release cached VRAM (it reloads from RAM cache in seconds)."""
+    try:
+        client.post("/free", json={"unload_models": True, "free_memory": True}, timeout=30)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ComfyUI /free failed: %s", exc)
+
+
+def _outputs(entry: dict, key: str) -> list[dict]:
+    """Saved output files (type 'output') of a history entry, e.g. key='images' or 'audio'."""
+    return [it for out in entry.get("outputs", {}).values() for it in (out.get(key) or [])
+            if isinstance(it, dict) and it.get("type", "output") == "output"]
+
+
+def _enhanced_prompts(entry: dict) -> list[str]:
+    texts = [t for out in entry.get("outputs", {}).values() for t in (out.get("text") or []) if isinstance(t, str)]
+    return [t for t in texts if t.strip()]
+
+
+def _take(item: dict, dest: Path) -> Path:
+    """Move a ComfyUI output file to dest and tidy the per-job folder ComfyUI wrote into."""
+    src = OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / item.get("subfolder", "") / item["filename"]
+    if not src.is_file():
+        raise RuntimeError(f"output file not found at {src}")
+    shutil.move(str(src), dest)
+    mcp_root = (OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / "mcp").resolve()
+    parent = src.parent.resolve()
+    while parent != mcp_root and parent.is_relative_to(mcp_root):   # only tidy our own mcp/<job>/ folders
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return dest
+
+
+# ---------------------------------------------------------------- finishers
+
+
+def finish_audio(jid: str, entry: dict) -> None:
+    job = _get(jid)
+    audio = _outputs(entry, "audio")
+    if not audio:
+        raise RuntimeError("ComfyUI finished but returned no audio file")
+    dest_dir = _dest(job["library"], job["kind"])
+    base = f"{job['name']}_{jid[:8]}"
+    master = _take(audio[0], dest_dir / f"{base}.flac")
+
+    pad, wanted = job["params"].get("tail_pad", 0), job["params"].get("duration")
+    if pad and wanted:  # drop the generation padding: back to the requested length, 0.1 s fade to avoid a click
+        fade = min(0.1, wanted / 10)
+        tmp = master.with_suffix(".trim.flac")
+        res = _ffmpeg("-y", "-loglevel", "error", "-i", str(master), "-t", f"{wanted}",
+                      "-af", f"afade=t=out:st={wanted - fade}:d={fade}", str(tmp))
+        if res.returncode == 0:
+            tmp.replace(master)
+        else:
+            tmp.unlink(missing_ok=True)
+            log.warning("trim failed for %s: %s", jid, res.stderr[-300:])
+
+    levels = _levels(master)
+    warning = _quality_warning(levels)
+
+    post = job["params"].get("post", {})
+    game_src, steps = _game_ready(master, job["kind"], post.get("normalize", True), post.get("trim_silence", True))
+    files = {"flac": _url(master)}
+    for ext, codec in (("ogg", ["-c:a", "libvorbis", "-q:a", "6"]), ("mp3", ["-c:a", "libmp3lame", "-q:a", "2"])):
+        out = dest_dir / f"{base}.{ext}"
+        res = _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(out))
+        if res.returncode == 0:
+            files[ext] = _url(out)
+        else:
+            log.warning("%s conversion failed for %s: %s", ext, jid, res.stderr[-300:])
+    for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
+        tmp.unlink(missing_ok=True)
+
+    _sidecar(master, job, levels=levels, game_copy_processing=steps, warning=warning)
+    _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, processing=steps)
+    log.info("job %s done: %s", jid, master.name)
+
+
+def finish_image(jid: str, entry: dict) -> None:
+    job = _get(jid)
+    images = _outputs(entry, "images")
+    if not images:
+        raise RuntimeError("ComfyUI finished but returned no image")
+    dest_dir = _dest(job["library"], "image")
+    base = f"{job['name']}_{jid[:8]}"
+    files = {}
+    for i, item in enumerate(images):
+        out = _take(item, dest_dir / (f"{base}.png" if i == 0 else f"{base}_{i + 1}.png"))
+        files["png" if i == 0 else f"png{i + 1}"] = _url(out)
+    info = _probe(dest_dir / f"{base}.png")
+    enhanced = _enhanced_prompts(entry)
+    _sidecar(dest_dir / f"{base}.png", job, size=[info.get("width"), info.get("height")], enhanced_prompt=enhanced[-1:] or None)
+    _update(jid, status="done", finished=now(), files=files, size=[info.get("width"), info.get("height")],
+            enhanced_prompt=(enhanced[-1][:600] if enhanced else None))
+    log.info("job %s done: %s", jid, base)
+
+
+def finish_video(jid: str, entry: dict) -> None:
+    job = _get(jid)
+    videos = _outputs(entry, "images")  # SaveVideo reports its file under "images" (with animated: true)
+    if not videos:
+        raise RuntimeError("ComfyUI finished but returned no video")
+    dest_dir = _dest(job["library"], "video")
+    base = f"{job['name']}_{jid[:8]}"
+    out = _take(videos[0], dest_dir / f"{base}.mp4")
+    p = job["params"]
+    if p.get("restore_audio"):  # replace LTX's re-encoded copy of the input audio with the original
+        info = _probe(out)
+        tmp = out.with_suffix(".mux.mp4")
+        res = _ffmpeg("-y", "-loglevel", "error", "-i", str(out), "-ss", str(p.get("audio_start", 0)),
+                      "-i", p["inputs"]["audio"], "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
+                      "-b:a", "256k", "-t", str(info.get("duration", p["duration"])), str(tmp))
+        if res.returncode == 0:
+            tmp.replace(out)
+        else:
+            tmp.unlink(missing_ok=True)
+            log.warning("audio restore failed for %s: %s", jid, res.stderr[-300:])
+    info = _probe(out)
+    enhanced = _enhanced_prompts(entry)
+    _sidecar(out, job, video=info, enhanced_prompt=enhanced[-1:] or None)
+    _update(jid, status="done", finished=now(), files={"mp4": _url(out)}, video=info,
+            enhanced_prompt=(enhanced[-1][:600] if enhanced else None), warning=job.get("warning"))
+    log.info("job %s done: %s", jid, out.name)
+
+
+def run_comfy_job(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    params = job["params"]
+    if job["workflow"] == "ltx" and params.get("enhance") and _llm_ready():
+        text, warning = _video_prompt(jid, "main", params["prompt"], (params.get("inputs") or {}).get("image"))
+        params = dict(params, prompt=text, enhance=False)       # LTX's own Gemma enhancer stays off
+        if warning:
+            _update(jid, warning=warning)
+    job = dict(job, params=params)
+
+    def make_graph() -> dict:
+        names = {}
+        if job["workflow"] == "ltx" and video_engine(job["params"]) == "ltx2.5" and not (job["params"].get("inputs") or {}).get("image"):
+            names["blank"] = _ltx25_blank(client)
+        for key, local in (job["params"].get("inputs") or {}).items():
+            src = local
+            if key == "audio" and job["params"].get("pad_audio"):
+                src = str(_pad_audio(local, UPLOAD_DIR / f"{jid}_padded.wav"))
+            names[key] = _comfy_upload(client, src, f"mcp_{jid}_{key}{Path(src).suffix.lower()}")
+        prefix = f"mcp/{jid}/{'image' if job['kind'] == 'image' else job['kind']}"
+        return BUILDERS[job["workflow"]](job["params"], prefix, names)
+
+    entry = _comfy_exec(client, jid, "main", make_graph)
+    if job["kind"] in ("speech", "transcribe"):
+        try:
+            if job["kind"] == "speech":
+                finish_speech(jid, entry)
+            else:
+                finish_transcribe(jid, entry)
+        finally:
+            _comfy_free(client)   # voice models (VoxCPM2, Breeze, Whisper) would otherwise stay in VRAM and squeeze LTX
+    elif job["kind"] in AUDIO_KINDS:
+        finish_audio(jid, entry)
+    elif job["kind"] == "image":
+        finish_image(jid, _retry_for_text(client, jid, job, entry, make_graph))
+    else:
+        finish_video(jid, entry)
+
+
+IMAGE_TEXT_RETRIES = int(os.environ.get("IMAGE_TEXT_RETRIES", "2"))
+
+
+def _retry_for_text(client: httpx.Client, jid: str, job: dict, entry: dict, make_graph) -> dict:
+    """AI image models garble lettering now and then. When the prompt asks for text in quotes, read the picture back
+    with OCR; if the words aren't there, render again with the next seed (IMAGE_TEXT_RETRIES times) and keep the take
+    that reads best. Jobs with no quoted text, and every other tool, pass straight through."""
+    if finisher is None or IMAGE_TEXT_RETRIES <= 0 or job["tool"] not in ("generate_image", "edit_image"):
+        return entry
+    want = finisher._expected_text(job)
+    if not want:
+        return entry
+    try:
+        import studio
+    except ImportError:
+        return entry
+
+    def score(e: dict) -> tuple[float, Optional[Path]]:
+        items = _outputs(e, "images")
+        if not items:
+            return 0.0, None
+        src = OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / items[0].get("subfolder", "") / items[0]["filename"]
+        try:
+            found = " ".join(l["text"] for l in studio.ocr_lines(str(src)))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: text read-back failed: %s", jid, exc)
+            return 1.0, src                       # can't check: don't burn GPU time on retries
+        return min(studio.text_match(w, found) for w in want), src
+
+    best, (best_score, best_src) = entry, score(entry)
+    tries = 1
+    base_seed = int(job["params"].get("seed") or 0)
+    while best_score < 0.9 and tries <= IMAGE_TEXT_RETRIES and (_get(jid) or {}).get("status") != "cancelled":
+        _update(jid, progress=f"text read back {best_score:.0%}: trying seed {tries + 1} of {IMAGE_TEXT_RETRIES + 1}")
+        retry_job = dict(job, params=dict(job["params"], seed=(base_seed + tries) % (2 ** 63)))
+
+        def graph(rj=retry_job):
+            names = {}
+            for key, local in (rj["params"].get("inputs") or {}).items():
+                names[key] = _comfy_upload(client, local, f"mcp_{jid}_{key}{Path(local).suffix.lower()}")
+            return BUILDERS[rj["workflow"]](rj["params"], f"mcp/{jid}/image", names)
+        try:
+            e = _comfy_exec(client, jid, f"text{tries}", graph)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: text retry %d failed: %s", jid, tries, exc)
+            break
+        sc, src = score(e)
+        loser = src if sc <= best_score else best_src
+        if sc > best_score:
+            best, best_score, best_src = e, sc, src
+        if loser and loser != best_src:
+            loser.unlink(missing_ok=True)
+        tries += 1
+    if tries > 1 or best_score < 0.9:
+        words = ", ".join(f'"{w}"' for w in want[:3])
+        note = (f"text check: {words} reads back correctly (take {tries} of {tries})" if best_score >= 0.9 else
+                f"text check: {words} still reads back only {best_score:.0%} after {tries} take(s); kept the best one. "
+                "For exact lettering, put the words on with make_graphic (image = this job).")
+        _update(jid, notes=(_get(jid).get("notes") or []) + [note], progress=None)
+    return best
+
+
+
+# ---------------------------------------------------------------- voice (VoxCPM2 / Breeze TTS 2 node packs)
+# Graphs are built in code from the node definitions (ComfyUI-VoxCPM2, ComfyUI-Breeze-TTS-2), no workflow files.
+VOICE_NODE_CLASSES = ["VoxCPM2_TTS", "VoxCPM2_Clone", "BreezeTTS2LoadModel", "BreezeTTS2VoiceDesign",
+                      "BreezeTTS2VoiceClone", "BreezeTTS2VoiceDirection", "BreezeWhisperTranscribe"]
+VOX_QUALITY = {"standard": 10, "high": 25}
+BREEZE_MODEL = os.environ.get("BREEZE_MODEL", "int8 hybrid (recommended)")
+
+
+def _voice_file(library: str, key: str) -> Path:
+    return VOICE_DIR / library / f"{key}.json"
+
+
+def _load_voice(library: str, name: str) -> Optional[dict]:
+    path = _voice_file(library, slug(name, "voice"))
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def _save_voice(rec: dict) -> None:
+    path = _voice_file(rec["library"], rec["key"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rec, indent=1))
+    tmp.replace(path)
+
+
+def _speech_save(g: dict, nid: str, audio_link: list, prefix: str) -> None:
+    g[nid] = {"class_type": "SaveAudioAdvanced", "inputs": {"audio": audio_link, "filename_prefix": prefix, "format": "flac"}}
+
+
+def build_speech(p: dict, prefix: str, names: dict) -> dict:
+    """One graph for all lines of a job (so the voice model loads once). Line i: node 200+i, save node 300+i."""
+    g: dict = {}
+    loaders: dict = {}
+    for key, uploaded in names.items():          # one LoadAudio per reference voice
+        nid = str(100 + len(loaders))
+        g[nid] = {"class_type": "LoadAudio", "inputs": {"audio": uploaded}}
+        loaders[key] = nid
+    if p["engine"] == "breeze":
+        g["10"] = {"class_type": "BreezeTTS2LoadModel", "inputs": {
+            "model": BREEZE_MODEL, "dtype": "auto", "device": "auto", "attention": "auto",
+            "decode_mode": "eager", "download_if_missing": True}}
+    for i, line in enumerate(p["lines"]):
+        nid, seed = str(200 + i), int(p["seed"]) + i
+        ref = loaders.get(line.get("voice_key")) if line.get("voice_key") else None
+        if p["engine"] == "voxcpm":
+            # a leading "(whispering, scared)" in the text is a delivery instruction: move it into the style field,
+            # so it is never spoken and cloning switches to controllable mode
+            text, style = line["text"], line.get("style") or ""
+            m = re.match(r"^\s*\(([^)]{1,200})\)\s*(.+)$", text, re.S)
+            if m:
+                style = ", ".join(x for x in (style, m.group(1).strip()) if x)
+                text = m.group(2)
+            line = dict(line, text=text, style=style or None)
+            common = {"model_name": "VoxCPM2", "lora_name": "None", "text": text, "cfg_value": float(p["cfg"]),
+                      "inference_timesteps": VOX_QUALITY[p["quality"]], "max_tokens": 4096, "normalize_text": True,
+                      "seed": seed, "force_offload": VOICE_FORCE_OFFLOAD, "dtype": "auto", "device": "cuda",
+                      "torch_compile": False}
+            if ref:
+                style = line.get("style") or ""
+                g[nid] = {"class_type": "VoxCPM2_Clone", "inputs": dict(
+                    common, voice_description=style, reference_audio=[ref, 0],
+                    # with a style instruction use controllable cloning (no transcript); otherwise ultimate cloning
+                    prompt_text="" if style else (line.get("transcript") or ""),
+                    enable_denoiser=False, enable_asr=False, retry_max_attempts=3, retry_threshold=6.0)}
+            else:
+                desc = ", ".join(x for x in (line.get("description"), line.get("style")) if x)
+                g[nid] = {"class_type": "VoxCPM2_TTS", "inputs": dict(common, voice_description=desc)}
+        else:
+            bseed = seed % 2147483646 + 1
+            sampling = {"max_new_tokens": 1500, "temperature": 0.9, "top_k": 50, "top_p": 1.0,
+                        "repetition_penalty": 1.1, "depth_temperature": 0.9, "depth_top_k": 50,
+                        "depth_top_p": 1.0, "seed": bseed}
+            base = {"breeze_model": ["10", 0], "text": line["text"]}
+            if ref and line.get("style"):
+                g[nid] = {"class_type": "BreezeTTS2VoiceDirection", "inputs": dict(
+                    base, **sampling, reference_audio=[ref, 0], reference_text=line["transcript"],
+                    instruction=line["style"], cfg_scale=4.0, stitch_reference="none")}
+            elif ref:
+                g[nid] = {"class_type": "BreezeTTS2VoiceClone", "inputs": dict(
+                    base, **sampling, reference_audio=[ref, 0], reference_text=line["transcript"], cfg_scale=1.0)}
+            else:
+                desc = ". ".join(x for x in (line.get("description"), line.get("style")) if x)
+                g[nid] = {"class_type": "BreezeTTS2VoiceDesign", "inputs": dict(base, **sampling, instruction=desc, cfg_scale=4.0)}
+        _speech_save(g, str(300 + i), [nid, 0], f"{prefix}_l{i:03d}")
+    return g
+
+
+def build_transcribe(p: dict, prefix: str, names: dict) -> dict:
+    return {
+        "1": {"class_type": "LoadAudio", "inputs": {"audio": names["audio"]}},
+        "2": {"class_type": "BreezeWhisperTranscribe", "inputs": {
+            "audio": ["1", 0], "model": "whisper-large-v3-turbo", "dtype": "auto", "language": "auto",
+            "task": "transcribe", "chunk_length_s": 30, "download_if_missing": True}},
+        "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 1]}},
+    }
+
+
+BUILDERS["speech"] = build_speech
+BUILDERS["transcribe"] = build_transcribe
+
+
+def finish_speech(jid: str, entry: dict) -> None:
+    job = _get(jid)
+    p = job["params"]
+    lines = p["lines"]
+    dest_dir = _dest(job["library"], "speech")
+    base = f"{job['name']}_{jid[:8]}"
+    files: dict = {}
+    warnings, line_info, game_srcs = [], [], []
+    for i, line in enumerate(lines):
+        out = (entry.get("outputs", {}).get(str(300 + i)) or {}).get("audio") or []
+        if not out:
+            raise RuntimeError(f"ComfyUI returned no audio for line {i + 1}")
+        stem = base if len(lines) == 1 else f"{base}_line{i + 1:02d}"
+        master = _take(out[0], dest_dir / f"{stem}.flac")
+        levels = _levels(master)
+        w = _quality_warning(levels)
+        if w:
+            warnings.append(f"line {i + 1}: {w}")
+        game_src, steps = _game_ready(master, "speech", True, True)
+        key = "" if len(lines) == 1 else f"line{i + 1:02d}_"
+        files[f"{key}flac"] = _url(master)
+        for ext, codec in (("ogg", ["-c:a", "libvorbis", "-q:a", "6"]), ("mp3", ["-c:a", "libmp3lame", "-q:a", "2"])):
+            target = dest_dir / f"{stem}.{ext}"
+            if _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(target)).returncode == 0:
+                files[f"{key}{ext}"] = _url(target)
+        keep = master.with_suffix(".game.wav")
+        if game_src != master:
+            shutil.copy(game_src, keep)
+        game_srcs.append(keep if game_src != master else master)
+        for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
+            tmp.unlink(missing_ok=True)
+        line_info.append({"speaker": line.get("speaker"), "text": line["text"], "seconds": levels.get("duration")})
+    if len(lines) > 1:  # the whole scene in one file, with pauses between turns
+        pause = float(p.get("pause", 0.35))
+        inputs, chains = [], []
+        for i, src in enumerate(game_srcs):
+            inputs += ["-i", str(src)]
+            chains.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=mono,apad=pad_dur={pause}[a{i}]")
+        fc = ";".join(chains) + ";" + "".join(f"[a{i}]" for i in range(len(game_srcs))) + f"concat=n={len(game_srcs)}:v=0:a=1[out]"
+        scene = dest_dir / f"{base}_scene.flac"
+        _ffmpeg_ok(*inputs, "-filter_complex", fc, "-map", "[out]", str(scene), what="scene assembly")
+        files["scene_flac"] = _url(scene)
+        for ext, codec in (("ogg", ["-c:a", "libvorbis", "-q:a", "6"]), ("mp3", ["-c:a", "libmp3lame", "-q:a", "2"])):
+            target = dest_dir / f"{base}_scene.{ext}"
+            if _ffmpeg("-y", "-loglevel", "error", "-i", str(scene), *codec, str(target)).returncode == 0:
+                files[f"scene_{ext}"] = _url(target)
+    for src in game_srcs:
+        if src.name.endswith(".game.wav"):
+            src.unlink(missing_ok=True)
+    warning = "; ".join(warnings) or None
+    _sidecar(dest_dir / f"{base}.flac", job, lines=line_info, warning=warning)
+    _update(jid, status="done", finished=now(), files=files, lines=line_info, warning=warning,
+            levels={"duration": round(sum((x["seconds"] or 0) for x in line_info), 2)})
+    log.info("job %s speech done: %d line(s)", jid, len(lines))
+
+
+def finish_transcribe(jid: str, entry: dict) -> None:
+    job = _get(jid)
+    texts = [t for out in entry.get("outputs", {}).values() for t in (out.get("text") or []) if isinstance(t, str)]
+    transcript = (texts[0] if texts else "").strip()
+    if not transcript:
+        raise RuntimeError("Whisper returned an empty transcript (is the clip speech?)")
+    rec = _load_voice(job["library"], job["params"]["voice_name"])
+    if rec:
+        rec.update(transcript=transcript, transcript_source="whisper-large-v3-turbo", status="ready")
+        _save_voice(rec)
+    _update(jid, status="done", finished=now(), files={}, transcript=transcript)
+
+
+# ---------------------------------------------------------------- local (ffmpeg) jobs
+
+
+def _audio_chain(volume: float, delay: float, fade_out: float, duration: float) -> str:
+    af = [f"volume={volume:g}"]
+    if delay > 0:
+        ms = int(delay * 1000)
+        af.append(f"adelay={ms}|{ms}")
+    af.append("apad")
+    if fade_out > 0:
+        af.append(f"afade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:g}")
+    return ",".join(af)
+
+
+def run_add_audio(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    p = job["params"]
+    _update(jid, status="running", started=now())
+    video, audio = p["inputs"]["video"], p["inputs"]["audio"]
+    info = _probe(video)
+    dur = info.get("duration") or 0
+    dest_dir = _dest(job["library"], "video")
+    out = dest_dir / f"{job['name']}_{jid[:8]}.mp4"
+    a_in = (["-stream_loop", "-1"] if p["loop"] else []) + ["-ss", str(p["audio_start"]), "-i", audio]
+    chain = _audio_chain(p["volume"], p["at_seconds"], p["fade_out"], dur)
+    if p["mode"] == "mix" and info.get("has_audio"):
+        fc = (f"[1:a]{chain}[new];[0:a]volume={p['original_volume']:g},apad[orig];"
+              f"[orig][new]amix=inputs=2:duration=first:normalize=0[a]")
+    else:
+        fc = f"[1:a]{chain}[a]"
+    _ffmpeg_ok("-i", video, *a_in, "-filter_complex", fc, "-map", "0:v", "-map", "[a]", "-c:v", "copy",
+               "-c:a", "aac", "-b:a", "256k", "-t", f"{dur:.3f}", "-movflags", "+faststart", str(out), what="audio mux")
+    info = _probe(out)
+    _sidecar(out, job, video=info)
+    _update(jid, status="done", finished=now(), files={"mp4": _url(out)}, video=info)
+
+
+def _normalize_clip(src: str, dest: Path, w: int, h: int, fps: float, frames: Optional[int] = None,
+                    keep_audio: bool = True) -> Path:
+    """Re-encode a clip to a common size/fps (letterbox-free crop) so clips can be joined."""
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps:g}"
+    args = ["-i", src]
+    out_opts: list[str] = []
+    if frames:
+        vf += f",tpad=stop_mode=clone:stop={frames}"
+        out_opts = ["-frames:v", str(frames)]
+    info = _probe(src)
+    if keep_audio:
+        if info.get("has_audio"):
+            amap = ["-map", "0:a:0"]
+            af = ["-af", "aresample=48000,apad"]
+        else:
+            args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            amap = ["-map", "1:a:0"]
+            af = []
+        length = frames / fps if frames else info.get("duration", 0)
+        audio_args = amap + af + ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-t", f"{length:.3f}"]
+    else:
+        audio_args = ["-an"]
+    _ffmpeg_ok(*args, "-map", "0:v:0", "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+               "-pix_fmt", "yuv420p", "-r", f"{fps:g}", *out_opts, *audio_args, str(dest), what=f"normalising {Path(src).name}")
+    return dest
+
+
+def run_stitch(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    p = job["params"]
+    _update(jid, status="running", started=now())
+    clips = p["inputs"]["clips"]
+    first = _probe(clips[0])
+    w, h = (VIDEO_SIZES[p["resolution"]] if p.get("resolution") else (first.get("width", 1280), first.get("height", 720)))
+    w, h = int(w) // 2 * 2, int(h) // 2 * 2
+    fps = float(p.get("fps") or first.get("fps") or 24)
+    work = STATE_DIR / "work" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        segs, durs = [], []
+        for i, c in enumerate(clips):
+            if (_get(jid) or {}).get("status") == "cancelled":
+                raise JobCancelled()
+            seg = _normalize_clip(c, work / f"seg{i:03d}.mp4", w, h, fps, keep_audio=True)
+            segs.append(seg)
+            durs.append(_probe(seg).get("duration", 0))
+            _update(jid, progress=f"prepared clip {i + 1}/{len(clips)}")
+        joined = work / "joined.mp4"
+        t = float(p["transition_seconds"])
+        if p["transition"] == "cut" or len(segs) == 1:
+            lst = work / "list.txt"
+            lst.write_text("".join(f"file '{s.resolve().as_posix()}'\n" for s in segs))
+            _ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined), what="concat")
+        else:
+            if min(durs) <= t * 2:
+                raise RuntimeError(f"every clip must be longer than {t * 2:g} s for a {t:g} s crossfade")
+            ins = []
+            for s in segs:
+                ins += ["-i", str(s)]
+            fc, v_prev, a_prev, offset = [], "[0:v]", "[0:a]", 0.0
+            for i in range(1, len(segs)):
+                offset += durs[i - 1] - t
+                fc.append(f"{v_prev}[{i}:v]xfade=transition=fade:duration={t:g}:offset={offset:.3f}[v{i}]")
+                fc.append(f"{a_prev}[{i}:a]acrossfade=d={t:g}[a{i}]")
+                v_prev, a_prev = f"[v{i}]", f"[a{i}]"
+            _ffmpeg_ok(*ins, "-filter_complex", ";".join(fc), "-map", v_prev, "-map", a_prev, "-c:v", "libx264",
+                       "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                       str(joined), what="crossfade")
+        dest_dir = _dest(job["library"], "video")
+        out = dest_dir / f"{job['name']}_{jid[:8]}.mp4"
+        if p["inputs"].get("audio"):
+            dur = _probe(joined).get("duration", 0)
+            chain = _audio_chain(p["audio_volume"], 0, min(2.0, dur / 10), dur)
+            if p["keep_clip_audio"]:
+                fc = f"[1:a]{chain}[new];[0:a]volume=1,apad[orig];[orig][new]amix=inputs=2:duration=first:normalize=0[a]"
+            else:
+                fc = f"[1:a]{chain}[a]"
+            _ffmpeg_ok("-i", str(joined), "-ss", str(p["audio_start"]), "-i", p["inputs"]["audio"], "-filter_complex", fc,
+                       "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-t", f"{dur:.3f}",
+                       "-movflags", "+faststart", str(out), what="soundtrack mux")
+        elif not p["keep_clip_audio"]:
+            _ffmpeg_ok("-i", str(joined), "-c", "copy", "-an", "-movflags", "+faststart", str(out), what="audio strip")
+        else:
+            _ffmpeg_ok("-i", str(joined), "-c", "copy", "-movflags", "+faststart", str(out), what="finalise")
+        info = _probe(out)
+        _sidecar(out, job, video=info)
+        _update(jid, status="done", finished=now(), files={"mp4": _url(out)}, video=info, progress=None)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- music video pipeline
+
+
+def _shot_seed(base: int, i: int, attempt: int) -> int:
+    return base + i * 101 + attempt * 7919
+
+
+def _mv_keyframe_params(p: dict, shot: dict, i: int, attempt: int) -> tuple[str, dict]:
+    style = f" {p['style']}" if p.get("style") else ""
+    aspect = VIDEO_ASPECT[p["resolution"]]
+    if shot["use_singer"]:
+        prompt = (f"Cinematic music video still. The person from the reference image, with exactly the same face, "
+                  f"hair and identity, {shot['scene']}.{style}")
+        return "klein_edit", {"prompt": prompt, "enhance": True, "aspect": aspect, "megapixels": 1.0,
+                              "seed": _shot_seed(p["seed"], i, attempt)}
+    prompt = f"Cinematic music video still, {shot['scene']}.{style}"
+    return "klein_t2i", {"prompt": prompt, "enhance": True, "aspect": aspect, "megapixels": 1.0,
+                         "seed": _shot_seed(p["seed"], i, attempt)}
+
+
+def _mv_clip_params(p: dict, shot: dict, i: int, attempt: int) -> dict:
+    style = f" {p['style']}" if p.get("style") else ""
+    dur = shot["end"] - shot["start"]
+    base = {"resolution": p["resolution"], "fps": p["fps"], "duration": dur, "seed": _shot_seed(p["seed"], i, attempt)}
+    if shot["type"] == "performance":
+        motion = shot.get("motion") or ("The singer performs this part of the song with expressive emotion, "
+                                        "lips perfectly synced to the vocals, natural head and body movement")
+        return dict(base, mode="ia2v", prompt=f"{motion}.{style}", enhance=False, audio_start=shot["start"])
+    motion = shot.get("motion") or "Slow cinematic camera movement through the scene"
+    return dict(base, mode="i2v", prompt=f"{motion}.{style}", enhance=False)
+
+
+def run_music_video(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    p = job["params"]
+    shots = p["shots"]
+    n = len(shots)
+    folder = _dest(job["library"], "music_video") / f"{job['name']}_{jid[:8]}"
+    folder.mkdir(parents=True, exist_ok=True)
+    steps = job.get("steps") or [{} for _ in shots]
+    if job["status"] != "running":
+        _update(jid, status="running", started=now(), steps=steps)
+
+    def progress(text: str) -> None:
+        _update(jid, progress=text, steps=steps)
+
+    singer_name = None
+    if any(s["use_singer"] for s in shots):
+        singer_name = _comfy_upload(client, p["inputs"]["singer"], f"mcp_{jid}_singer{Path(p['inputs']['singer']).suffix.lower()}")
+    song_name = None
+    if any(s["type"] == "performance" for s in shots):
+        padded = _pad_audio(p["inputs"]["song"], UPLOAD_DIR / f"{jid}_song_padded.wav")
+        song_name = _comfy_upload(client, padded, f"mcp_{jid}_song.wav")
+
+    # 1) every keyframe first (Klein), so the 22B video model is loaded once for all the clips
+    for i, shot in enumerate(shots):
+        kf = folder / f"shot{i + 1:02d}_keyframe.png"
+        if steps[i].get("keyframe") and kf.is_file():
+            continue
+        progress(f"keyframes: {i + 1}/{n} (then {n} video clips, then assembly)")
+        for attempt in range(2):
+            workflow, kp = _mv_keyframe_params(p, shot, i, attempt)
+            names = {"image0": singer_name} if workflow == "klein_edit" else {}
+            try:
+                entry = _comfy_exec(client, jid, f"kf{i}_{attempt}",
+                                    lambda: BUILDERS[workflow](kp, f"mcp/{jid}/kf{i:02d}", names))
+                images = _outputs(entry, "images")
+                if not images:
+                    raise RuntimeError("no image returned")
+                _take(images[0], kf)
+                steps[i]["keyframe"] = str(kf)
+                break
+            except JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s keyframe %d attempt %d failed: %s", jid, i + 1, attempt + 1, exc)
+                if attempt == 1:
+                    raise RuntimeError(f"keyframe for shot {i + 1} failed twice: {exc}")
+        progress(f"keyframes: {i + 1}/{n} done")
+
+    # 2) video clips: performance shots lip-sync to the song section (LTX-2.3), b-roll animates the keyframe (LTX-2.5
+    # when installed). Performance shots render first so the big model family switches only once.
+    for i in sorted(range(n), key=lambda k: shots[k]["type"] != "performance"):
+        shot = shots[i]
+        clip = folder / f"shot{i + 1:02d}.mp4"
+        if steps[i].get("clip") and clip.is_file():
+            continue
+        progress(f"video clips: {i + 1}/{n} ({shot['type']}, {shot['end'] - shot['start']:.1f} s)")
+        kf_name = _comfy_upload(client, steps[i]["keyframe"], f"mcp_{jid}_kf{i:02d}.png")
+        for attempt in range(2):
+            cp = _mv_clip_params(p, shot, i, attempt)
+            if p.get("enhance") and _llm_ready():
+                text, _ = _video_prompt(jid, f"clip{i}", cp["prompt"], steps[i]["keyframe"])
+                cp = dict(cp, prompt=text, enhance=False)
+            names = {"image": kf_name}
+            if cp["mode"] == "ia2v":
+                names["audio"] = song_name
+            try:
+                entry = _comfy_exec(client, jid, f"clip{i}_{attempt}",
+                                    lambda: build_ltx(cp, f"mcp/{jid}/clip{i:02d}", names))
+                videos = _outputs(entry, "images")
+                if not videos:
+                    raise RuntimeError("no video returned")
+                _take(videos[0], clip)
+                steps[i]["clip"] = str(clip)
+                break
+            except JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s clip %d attempt %d failed: %s", jid, i + 1, attempt + 1, exc)
+                if attempt == 1:
+                    raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}")
+        progress(f"video clips: {i + 1}/{n} done")
+
+    # 3) assembly: exact frame counts per shot (cuts land on the planned times), song as the soundtrack
+    progress("assembling the final video")
+    w, h = VIDEO_SIZES[p["resolution"]]
+    fps = int(p["fps"])
+    work = STATE_DIR / "work" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        segs = []
+        for i, shot in enumerate(shots):
+            frames = round(shot["end"] * fps) - round(shot["start"] * fps)
+            segs.append(_normalize_clip(steps[i]["clip"], work / f"seg{i:03d}.mp4", w, h, fps, frames=frames, keep_audio=False))
+        lst = work / "list.txt"
+        lst.write_text("".join(f"file '{s.resolve().as_posix()}'\n" for s in segs))
+        silent = work / "video.mp4"
+        _ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(silent), what="concat")
+        total = shots[-1]["end"]
+        out = folder.parent / f"{job['name']}_{jid[:8]}.mp4"
+        _ffmpeg_ok("-i", str(silent), "-i", p["inputs"]["song"], "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                   "-c:a", "aac", "-b:a", "256k", "-af", f"afade=t=out:st={max(0.0, total - 1.5):.3f}:d=1.5",
+                   "-t", f"{total:.3f}", "-movflags", "+faststart", str(out), what="final mux")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    info = _probe(out)
+    files = {"mp4": _url(out)}
+    for i in range(n):
+        files[f"shot{i + 1:02d}_mp4"] = _url(Path(steps[i]["clip"]))
+        files[f"shot{i + 1:02d}_keyframe"] = _url(Path(steps[i]["keyframe"]))
+    _sidecar(out, job, video=info, shots_folder=str(folder))
+    _update(jid, status="done", finished=now(), files=files, video=info, progress=None, steps=steps)
+    log.info("job %s music video done: %s", jid, out.name)
+
+
+
+# ---------------------------------------------------------------- LeVo 2 songs (separate media-levo container)
+
+LEVO_TAGS = [  # (pattern on the section label, LeVo structure tag, has lyrics)
+    (r"pre-?chorus|verse|rap|spoken|post-?chorus", "verse", True),
+    (r"chorus|hook|refrain", "chorus", True),
+    (r"bridge|breakdown", "bridge", True),
+    (r"intro", "intro-short", False),
+    (r"outro|fade|ending|end", "outro-short", False),
+    (r"inst|solo|break|interlude|drop|build|riff", "inst-medium", False),
+    (r"silence", "silence", False),
+]
+LEVO_OFFICIAL_TAGS = {"verse", "chorus", "bridge", "intro-short", "intro-medium", "intro-long", "outro-short",
+                      "outro-medium", "outro-long", "inst-short", "inst-medium", "inst-long", "silence"}
+
+
+def _levo_lyrics(text: str) -> str:
+    """Convert '[Verse 1]\nline\nline\n\n[Chorus]...' (ACE-Step style) into LeVo's format:
+    '[intro-short] ; [verse] line. line. ; [chorus] line. ; [outro-short]'."""
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("lyrics are required (LeVo 2 sings them)")
+    if " ; " in text and re.search(r"\[(verse|chorus)\]", text):
+        tags = set(re.findall(r"\[([a-z-]+)\]", text))
+        bad = tags - LEVO_OFFICIAL_TAGS
+        if bad:
+            raise ValueError(f"unknown LeVo structure tags: {', '.join(sorted(bad))}")
+        return text                                  # already in LeVo's own format
+    sections: list[tuple[str, list[str]]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.fullmatch(r"\[([^\]]+)\]", line)
+        if m:
+            label = m.group(1).lower()
+            for pat, tag, _ in LEVO_TAGS:
+                if re.search(pat, label):
+                    sections.append((tag, []))
+                    break
+            else:
+                sections.append(("verse", []))
+            continue
+        if not sections:
+            sections.append(("verse", []))
+        line = re.sub(r"[()\[\]]", "", line).replace(";", ",").strip()
+        line = re.sub(r"[\s.,!?:;-]+$", "", line)
+        if line:
+            sections[-1][1].append(line + ".")
+    has_lyrics = {t for _, t, lyr in LEVO_TAGS if lyr}
+    parts = []
+    for tag, lines in sections:
+        if tag in has_lyrics:
+            if lines:
+                parts.append(f"[{tag}] " + " ".join(lines))
+        else:
+            parts.append(f"[{tag}]")
+    if not any(p.startswith(("[verse]", "[chorus]", "[bridge]")) for p in parts):
+        raise ValueError("the lyrics need at least one sung section with words ([Verse], [Chorus] or [Bridge])")
+    if not parts[0].startswith("[intro"):
+        parts.insert(0, "[intro-short]")
+    if not parts[-1].startswith("[outro"):
+        parts.append("[outro-short]")
+    return " ; ".join(parts)
+
+
+def run_levo(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    p = job["params"]
+    if not LEVO_URL:
+        raise RuntimeError("LEVO_URL is not set, so the LeVo 2 service is not configured")
+    if job["status"] != "running":
+        _update(jid, status="running", started=now(), progress="starting")
+    lc = httpx.Client(base_url=LEVO_URL, timeout=60)
+    try:
+        st = lc.get(f"/status/{jid}")
+        if st.status_code == 404:
+            while True:  # the LeVo service runs one song at a time
+                _comfy_free(client)  # LeVo shares the 4060 Ti: unload ComfyUI's models first
+                r = lc.post("/generate", json={"id": jid, "lyrics": p["levo_lyrics"], "prompt": p["prompt"],
+                                               "duration": p["duration"], "seed": p["seed"] % 2147483647,
+                                               "steps": p["steps"], "cfg": p["cfg"], "lm": p["model"]})
+                if r.status_code != 409:
+                    break
+                if (_get(jid) or {}).get("status") == "cancelled":
+                    raise JobCancelled()
+                _update(jid, progress="waiting for the LeVo service to finish another song")
+                time.sleep(10)
+            if r.status_code not in (200, 202):
+                raise RuntimeError(f"LeVo service refused the job: HTTP {r.status_code} {r.text[:300]}")
+        deadline = time.time() + max(JOB_TIMEOUT, 4 * 3600)
+        while True:
+            if (_get(jid) or {}).get("status") == "cancelled":
+                lc.post(f"/cancel/{jid}")
+                raise JobCancelled()
+            st = lc.get(f"/status/{jid}")
+            if st.status_code != 200:
+                raise RuntimeError("the LeVo service lost this job (was it restarted?)")
+            s = st.json()
+            if s.get("state") == "done":
+                break
+            if s.get("state") in ("failed", "cancelled"):
+                raise RuntimeError("LeVo: " + (s.get("error") or s.get("state")))
+            _update(jid, progress=str(s.get("progress") or s.get("state"))[:300])
+            if time.time() > deadline:
+                lc.post(f"/cancel/{jid}")
+                raise RuntimeError("LeVo song timed out")
+            time.sleep(5)
+        dest_dir = _dest(job["library"], "music")
+        base = f"{job['name']}_{jid[:8]}"
+        wav = dest_dir / f"{base}.levo.wav"
+        with lc.stream("GET", f"/file/{jid}", timeout=600) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"could not download the song from the LeVo service (HTTP {resp.status_code})")
+            with open(wav, "wb") as fh:
+                for chunk in resp.iter_bytes():
+                    fh.write(chunk)
+        master = dest_dir / f"{base}.flac"
+        _ffmpeg_ok("-i", str(wav), "-c:a", "flac", "-sample_fmt", "s32", str(master), what="FLAC encode")
+        wav.unlink(missing_ok=True)
+        levels = _levels(master)
+        warning = _quality_warning(levels)
+        game_src, steps = _game_ready(master, "music", True, False)
+        files = {"flac": _url(master)}
+        for ext, codec in (("mp3", ["-c:a", "libmp3lame", "-q:a", "2"]), ("ogg", ["-c:a", "libvorbis", "-q:a", "6"])):
+            out = dest_dir / f"{base}.{ext}"
+            if _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(out)).returncode == 0:
+                files[ext] = _url(out)
+        for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
+            tmp.unlink(missing_ok=True)
+        _sidecar(master, job, levels=levels, processing=steps, warning=warning)
+        _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None)
+        try:
+            lc.delete(f"/job/{jid}")
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        lc.close()
+
+
+# ---------------------------------------------------------------- singer (SoulX-Singer: stems, analysis, parody, cover)
+
+
+def _singer_run(client: httpx.Client, jid: str, spec: dict) -> dict:
+    """Submit a job to the singer service (one at a time; it shares the 4060 Ti) and wait for its result."""
+    if not SINGER_URL:
+        raise RuntimeError("SINGER_URL is not set, so the singer service is not configured")
+    sc = httpx.Client(base_url=SINGER_URL, timeout=60)
+    try:
+        st = sc.get(f"/status/{jid}")
+        known = st.status_code == 200 and st.json().get("state") not in ("failed", "cancelled")
+        if not known:
+            while True:
+                _comfy_free(client)  # unload ComfyUI's models first: the singer needs most of the card
+                r = sc.post("/jobs", json={"id": jid, **spec})
+                if r.status_code != 409:
+                    break
+                if (_get(jid) or {}).get("status") == "cancelled":
+                    raise JobCancelled()
+                _update(jid, progress="waiting for the singer service to finish another job")
+                time.sleep(10)
+            if r.status_code not in (200, 202):
+                raise RuntimeError(f"singer service refused the job: HTTP {r.status_code} {r.text[:300]}")
+        deadline = time.time() + max(JOB_TIMEOUT, 6 * 3600)
+        while True:
+            if (_get(jid) or {}).get("status") == "cancelled":
+                sc.post(f"/cancel/{jid}")
+                raise JobCancelled()
+            st = sc.get(f"/status/{jid}")
+            if st.status_code != 200:
+                raise RuntimeError("the singer service lost this job (was it restarted?)")
+            s = st.json()
+            if s.get("state") == "done":
+                return s.get("result") or {}
+            if s.get("state") in ("failed", "cancelled"):
+                raise RuntimeError("singer: " + (s.get("error") or s.get("state")))
+            _update(jid, progress=str(s.get("progress") or s.get("state"))[:300])
+            if time.time() > deadline:
+                sc.post(f"/cancel/{jid}")
+                raise RuntimeError("singer job timed out")
+            time.sleep(4)
+    finally:
+        sc.close()
+
+
+def _encode_set(src: Path, dest_base: Path, mp3: bool = True) -> dict:
+    """WAV -> name.flac (+ name.mp3). Returns {"flac": url, "mp3": url}."""
+    out = {}
+    flac = dest_base.with_suffix(".flac")
+    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(src), "-c:a", "flac", "-sample_fmt", "s16", str(flac), what="FLAC encode")
+    out["flac"] = _url(flac)
+    if mp3:
+        m = dest_base.with_suffix(".mp3")
+        if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-c:a", "libmp3lame", "-q:a", "2", str(m)).returncode == 0:
+            out["mp3"] = _url(m)
+    return out
+
+
+def _singer_stems(job: dict, work: Path, jid: str, **extra) -> dict:
+    dest = _dest(job["library"], "stems")
+    base = f"{job['name']}_{jid[:8]}"
+    files = {}
+    for key, fname, mp3 in (("instrumental", "acc.wav", True), ("vocals", "vocal_with_reverb.wav", True),
+                            ("vocals_dry", "vocal.wav", False)):
+        src = work / fname
+        if src.is_file():
+            for ext, url in _encode_set(src, dest / f"{base}_{key}", mp3).items():
+                files[f"{key}_{ext}"] = url
+            _sidecar(dest / f"{base}_{key}.flac", job, stem=key, **extra)
+    return files
+
+
+def run_singer(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        _update(jid, status="running", started=now(), progress="starting")
+    work = SINGER_DIR / "work" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    kind = p["singer_kind"]
+    spec: dict = {"kind": kind}
+    if kind in ("analyze", "separate"):
+        src = Path(p["inputs"]["song"])
+        dst = work / f"in{src.suffix.lower() or '.wav'}"
+        if not dst.is_file():
+            shutil.copyfile(src, dst)
+        spec.update(input=dst.name, language=p.get("language", "English"))
+    else:
+        voice = Path(p["inputs"]["voice"])
+        vdst = work / f"voice{voice.suffix.lower() or '.wav'}"
+        if not vdst.is_file():
+            shutil.copyfile(voice, vdst)
+        spec.update(analysis_dir=str(SINGER_DIR / "work" / p["analysis"]), voice_path=str(vdst), mode=p["mode"],
+                    lines={str(k): v for k, v in (p.get("lines") or {}).items()}, range=p.get("range"),
+                    pitch_shift=p.get("pitch_shift", "auto"), steps=p["steps"], cfg=p["cfg"], seed=p["seed"],
+                    control=p.get("control", "score"), word_check=bool(p.get("word_check", True)),
+                    retries=int(p.get("retries", 2)), tune=float(p.get("tune", 0) or 0), legato=bool(p.get("legato", True)),
+                    voice_language=p.get("voice_language", "English"),
+                    voice_has_music=bool(p.get("voice_has_music")))
+    result = _singer_run(client, jid, spec)
+    _update(jid, progress="saving the results")
+    if kind == "separate":
+        files = _singer_stems(job, work, jid)
+        _update(jid, status="done", finished=now(), files=files, progress=None)
+        try:
+            httpx.delete(f"{SINGER_URL}/job/{jid}", timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    if kind == "analyze":
+        files = _singer_stems(job, work, jid, analysis={k: v for k, v in result.items() if k != "lines"})
+        warning = (result.get("checks") or {}).get("note")
+        _update(jid, status="done", finished=now(), files=files, analysis=result, warning=warning, progress=None)
+        return  # the singer work folder stays: parody / cover jobs read the analysis from it
+    # sing: mix the new vocal over the original instrumental
+    an_work = SINGER_DIR / "work" / p["analysis"]
+    new_vocal = work / result.get("vocal", "vocal_new.wav")
+    if not new_vocal.is_file():
+        raise RuntimeError("the singer service finished but wrote no vocal")
+    rng = result.get("range")
+    trim = ["-ss", f"{max(0.0, rng[0] - 0.5):.3f}", "-to", f"{rng[1] + 0.5:.3f}"] if rng else []
+    acc = work / "acc_part.wav"
+    orig_vocal = work / "orig_vocal_part.wav"
+    _ffmpeg_ok("-y", "-loglevel", "error", *trim, "-i", str(an_work / "acc.wav"), "-ar", "44100", str(acc), what="cut instrumental")
+    _ffmpeg_ok("-y", "-loglevel", "error", *trim, "-i", str(an_work / "vocal.wav"), "-ar", "44100", str(orig_vocal), what="cut vocal")
+    old_mean = _levels(orig_vocal).get("mean_volume", -25.0)
+    new_mean = _levels(new_vocal).get("mean_volume", -25.0)
+    gain = max(-20.0, min(20.0, (old_mean - new_mean) if old_mean > -90 and new_mean > -90 else 0.0)) + p.get("vocal_db", 0.0)
+    polish = p.get("polish", False)          # jobs from before v5.4 keep their old sound on retry
+    if polish:
+        # de-ess, gentle 2.5:1 compression (evens out word-to-word level jumps), a little presence, less boxiness,
+        # then a denser early-reflection reverb that blends the joins between words
+        chain = ("highpass=f=80,deesser=i=0.35:m=0.5:f=0.5,"
+                 "acompressor=threshold=-20dB:ratio=2.5:attack=8:release=140:makeup=1.5,"
+                 "equalizer=f=250:t=q:w=1.2:g=-1.5,equalizer=f=3200:t=q:w=1:g=1.5")
+        verb = ",aecho=0.8:0.72:31|53|89|137:0.16|0.12|0.09|0.06" if p.get("reverb", True) else ""
+    else:
+        chain = "highpass=f=70"
+        verb = ",aecho=0.8:0.6:55|110:0.16|0.09" if p.get("reverb", True) else ""
+    mix = work / "mix.wav"
+    fc = (f"[1:a]aresample=44100,{chain},volume={gain:.2f}dB{verb},pan=stereo|c0=c0|c1=c0[v];"
+          "[0:a][v]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[out]")
+    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(acc), "-i", str(new_vocal), "-filter_complex", fc,
+               "-map", "[out]", "-c:a", "pcm_s24le", str(mix), what="mix")
+    dest_dir = _dest(job["library"], "music")
+    base = f"{job['name']}_{jid[:8]}"
+    master = dest_dir / f"{base}.flac"
+    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(mix), "-c:a", "flac", "-sample_fmt", "s32", str(master), what="FLAC encode")
+    levels = _levels(master)
+    warning = _quality_warning(levels)
+    game_src, steps = _game_ready(master, "music", True, False)
+    files = {"flac": _url(master)}
+    for ext, codec in (("mp3", ["-c:a", "libmp3lame", "-q:a", "2"]), ("ogg", ["-c:a", "libvorbis", "-q:a", "6"])):
+        out = dest_dir / f"{base}.{ext}"
+        if _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(out)).returncode == 0:
+            files[ext] = _url(out)
+    vflac = dest_dir / f"{base}_vocal_only.flac"
+    if _ffmpeg("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"volume={gain:.2f}dB", "-c:a", "flac", str(vflac)).returncode == 0:
+        files["vocal_only_flac"] = _url(vflac)
+    for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
+        tmp.unlink(missing_ok=True)
+    _sidecar(master, job, levels=levels, processing=steps + [f"new vocal {gain:+.1f} dB"], warning=warning,
+             lines=result.get("lines"))
+    _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None,
+            line_report=result.get("lines"), voice_clip=result.get("voice_clip"))
+    try:
+        httpx.delete(f"{SINGER_URL}/job/{jid}", timeout=30)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+LOCAL_RUNNERS_EXTRA = {"levo": run_levo, "singer": run_singer}
+
+LOCAL_RUNNERS = {"add_audio": run_add_audio, "stitch": run_stitch, "music_video": run_music_video, **LOCAL_RUNNERS_EXTRA}
+
+# ---------------------------------------------------------------- worker
+
+
+def run_job(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    if not job or job["status"] in ("cancelled", "done", "failed"):
+        return
+    if job.get("phase") == "finish" and finisher is not None:
+        try:
+            return finisher.run(client, jid)
+        except Exception:  # noqa: BLE001      the result itself is fine: never fail a job in its finishing step
+            log.exception("job %s: finishing step failed", jid)
+            _update(jid, status="done", phase=None, finish="done", progress=None, finished=now())
+            return None
+    _RUN_BRAND.brand = finisher.brand_for_job(job) if finisher is not None else None
+    try:
+        runner = LOCAL_RUNNERS.get(job["workflow"])
+        if runner:
+            runner(client, jid)
+        else:
+            run_comfy_job(client, jid)
+    finally:
+        _RUN_BRAND.brand = None
+
+
+QUEUE_PAUSED = threading.Event()     # set = finish the running job, start nothing new (web console "Pause queue")
+CURRENT_JOB: dict = {"id": None, "light": None}   # jobs the workers are executing now (the console won't delete them)
+
+
+def worker(q: "queue.Queue[str]" = _queue, slot: str = "id") -> None:
+    client = httpx.Client(base_url=COMFY_URL, timeout=120)
+    while True:
+        jid = q.get()
+        # Checked after get(): an idle worker is already waiting inside get(). A pause holds back jobs that haven't
+        # started; a job already under way (its assembly or finishing step) still runs to the end.
+        while QUEUE_PAUSED.is_set() and (_get(jid) or {}).get("status") == "queued":
+            time.sleep(1)
+        CURRENT_JOB[slot] = jid
+        try:
+            run_job(client, jid)
+        except JobCancelled:
+            log.info("job %s cancelled", jid)
+            job = _get(jid)
+            if job and job["status"] != "cancelled":
+                _update(jid, status="cancelled", finished=now())
+        except Exception as exc:  # noqa: BLE001
+            log.exception("job %s failed", jid)
+            job = _get(jid)
+            if job and job["status"] not in ("cancelled", "done"):
+                _update(jid, status="failed", finished=now(), error=str(exc)[:800])
+        finally:
+            CURRENT_JOB[slot] = None
+            if slot == "id":
+                _gpu_last_used["t"] = time.time()
+            q.task_done()
+
+# ---------------------------------------------------------------- MCP server
+
+
+def _security() -> TransportSecuritySettings:
+    hosts = os.environ.get("ALLOWED_HOSTS", "*").strip()
+    if hosts in ("", "*", "off"):
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    host_list = [h.strip() for h in hosts.split(",") if h.strip()]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=host_list,
+        allowed_origins=[f"http://{h}" for h in host_list],
+    )
+
+
+mcp = FastMCP(
+    "media-gen",
+    instructions=(
+        "Media generator on a remote GPU server: music, sound effects, speech and dialogue (voice cloning), images, "
+        "videos, music videos, parody/cover songs, and finished narrated videos (create_explainer_video from a topic "
+        "or script, create_tutorial_video from screenshots or recordings), parody music videos in one call, voice "
+        "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
+        "(create_short_film), plus editing, captions and graphics. "
+        "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
+        "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
+        "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
+        "A finished job_id can be passed straight into another tool as its image/video/audio input. "
+        f"Files the user wants to use (a face, a song, a voice clip) are uploaded at {PUBLIC_BASE_URL}/upload, "
+        "which gives an 'upload:...' reference. Each library keeps its own files, voices and saved characters; "
+        "commercial ones only use commercially licensed models. 'game' is for Animal Uprising assets, 'personal' "
+        "for anything else; ask if the library isn't clear. When the user names a project, pass project=... (it files the "
+        "result there and applies that project's brand kit). Parody: analyze_song, then media_check_job to read its numbered lines, then "
+        "generate_parody_song."
+    ),
+    host="0.0.0.0",
+    port=PORT,
+    transport_security=_security(),
+    stateless_http=True,    # streamable HTTP: every call is self-contained, so idle or restarted sessions can't go stale
+    json_response=True,
+)
+
+mcp._mcp_server.version = SERVER_VERSION     # serverInfo.version (FastMCP would report the SDK's)
+_tool = mcp.tool
+
+
+def _threaded_tool(*dargs, **dkwargs):
+    """Register sync tools so they run in a worker thread instead of on the event loop
+    (FastMCP calls plain functions inline, so one slow call - a download, an ffprobe - would stall every client)."""
+    import functools
+
+    import anyio
+
+    # plain text results only: an output schema adds a duplicate {"result": ...} copy to every answer and to
+    # every tool listing, and some chat clients show that JSON instead of the text
+    dkwargs.setdefault("structured_output", False)
+
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            ctx = contextvars.copy_context()        # carries the call's project into the worker thread
+            return await anyio.to_thread.run_sync(ctx.run, functools.partial(fn, *args, **kwargs))
+        _tool(*dargs, **dkwargs)(wrapper)
+        return fn
+    return deco
+
+
+mcp.tool = _threaded_tool
+
+REMOTE_NOTE = (
+    "THIS IS A REMOTE SERVER. It returns a job_id now and download URLs later (via media_check_job), never file bytes. "
+    "Agents with a shell should download the URL with curl; chat clients should give the user the link. "
+    "Never try to read, view or play the files."
+)
+LIBRARY_NOTE = ("library: where the result is saved; each library has its own files and voices and they never mix. "
+                "Commercial libraries (game = Animal Uprising) only use commercially licensed models.")
+MEDIA_NOTE = ("Image/video/audio inputs accept: a finished job_id from this server (e.g. 'a1b2c3d4e5f6'; "
+              "'a1b2c3d4e5f6#1' for its 2nd file), an 'upload:...' reference (the user uploads files at "
+              f"{PUBLIC_BASE_URL}/upload), a download URL from this server, any http(s) URL, or a data: URI.")
+
+
+DOC_GENERATE_MUSIC = """Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed for use in the game.
+
+caption: describe the music (max 512 chars). Natural language or comma-separated tags both work. Combine genre/style,
+  mood, instruments, timbre/texture words (warm, crisp, airy, punchy), era, production style and, for songs, the vocal
+  type (e.g. "breathy female vocal"). Avoid conflicting styles. Example: "Upbeat orchestral adventure theme for a
+  kids' game, bouncy pizzicato strings, glockenspiel, playful woodwinds, light snare, bright and heroic".
+  Put tempo and key in bpm/key, not in the caption.
+lyrics: up to 4096 chars with section tags on their own lines: [Intro], [Verse 1], [Pre-Chorus], [Chorus], [Bridge],
+  [Outro], [Instrumental], [Guitar Solo], [Build], [Drop], [Fade Out]. One optional modifier per tag, e.g.
+  "[Chorus - anthemic]". Lines of 6-10 syllables, blank line between sections, (parentheses) = backing vocals.
+  Ignored when instrumental is true.
+instrumental: true = no vocals (default).
+duration_seconds: 10-600. 30-180 s is most stable; very long tracks can repeat.
+bpm: 30-300 (most reliable 60-180). key: e.g. "E minor", "F# major", "Bb major". time_signature: "4/4" (most
+  reliable), "3/4", "6/8" or "2/4". These are ALWAYS sent to the model, so pick values that fit the caption; if omitted
+  they are read from the caption ("120 BPM", "in D minor") or default to 100 BPM, C major, 4/4.
+language: ISO code of the lyrics (en, es, ja, ...). Ignored for instrumentals.
+quality: "fast" (XL Turbo, 8 steps, ~40 s for 30 s of audio) or "high" (XL SFT, 50 steps, several minutes; needs the
+  SFT model installed on the server).
+variations: 1-4. Results vary a lot between seeds; generating 2-4 and picking the best is the recommended workflow.
+temperature: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
+library: "game" (default) or "personal" (e.g. a song for a music video).
+seed: optional, for reproducible results. name: optional short file name.
+
+"""+REMOTE_NOTE
+
+
+def _norm_key(key: Optional[str], caption: str) -> str:
+    text = key or ""
+    if not text:
+        m = re.search(r"\b([A-G][#b]?)\s*(major|minor|maj|min)\b", caption, re.I)
+        if not m:
+            return "C major"
+        text = m.group(0)
+    m = re.fullmatch(r"\s*([A-Ga-g])\s*([#b♯♭]?)\s*(major|minor|maj|min|m|M)?\s*", text)
+    if not m:
+        raise ValueError(f'key "{text}" not understood; use e.g. "E minor" or "F# major"')
+    root = m.group(1).upper() + m.group(2).replace("♯", "#").replace("♭", "b")
+    qual = m.group(3) or "major"
+    quality = "minor" if qual.lower() in ("minor", "min") or qual == "m" else "major"
+    value = f"{root} {quality}"
+    if value not in ACE_KEYS:
+        raise ValueError(f'key "{value}" is not supported; use one of: {", ".join(ACE_KEYS)}')
+    return value
+
+
+def _available_models(folder: str) -> list[str]:
+    try:
+        r = httpx.get(f"{COMFY_URL}/models/{folder}", timeout=5)
+        return r.json() if r.status_code == 200 else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+@mcp.tool(description=DOC_GENERATE_MUSIC)
+def generate_music(
+    caption: str,
+    lyrics: str = "",
+    instrumental: bool = True,
+    duration_seconds: float = 60,
+    bpm: Optional[int] = None,
+    key: Optional[str] = None,
+    time_signature: Optional[str] = None,
+    language: str = "en",
+    quality: Literal["fast", "high"] = "fast",
+    variations: int = 1,
+    temperature: float = 0.85,
+    library: str = "game",
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    caption = _check_text("caption", caption, 512)
+    lyrics = _check_text("lyrics", lyrics, 4096, required=False)
+    if instrumental or not lyrics:
+        lyrics, language = ACE_INSTRUMENTAL_LYRICS, "unknown"
+    elif language not in ACE_LANGUAGES:
+        raise ValueError(f"language must be one of: {', '.join(ACE_LANGUAGES)}")
+    if bpm is None:
+        m = re.search(r"\b(\d{2,3})\s*bpm\b", caption, re.I)
+        bpm = int(m.group(1)) if m else 100
+    if not 30 <= int(bpm) <= 300:
+        raise ValueError("bpm must be between 30 and 300")
+    ts = ACE_TIME_SIGNATURES.get(str(time_signature or "4").strip())
+    if ts is None:
+        raise ValueError('time_signature must be "4/4", "3/4", "6/8" or "2/4"')
+    if not 0.5 <= float(temperature) <= 1.2:
+        raise ValueError("temperature must be between 0.5 and 1.2")
+    if quality == "high" and ACE_QUALITY["high"]["unet"] not in _available_models("diffusion_models"):
+        raise ValueError("quality='high' needs acestep_v1.5_xl_sft_bf16.safetensors on the server, which is not installed. Use quality='fast'.")
+    params = {
+        "caption": caption, "lyrics": lyrics, "duration": _check_duration("music", duration_seconds),
+        "bpm": int(bpm), "key": _norm_key(key, caption), "time_signature": ts, "language": language,
+        "quality": quality, "temperature": float(temperature), "seed": _seed(seed),
+        "post": {"normalize": True},
+    }
+    label = "ACE-Step 1.5 XL Turbo" if quality == "fast" else "ACE-Step 1.5 XL SFT"
+    return submit(tool="generate_music", workflow="ace", kind="music", library=_check_library(library),
+                  name=slug(name or caption), params=params, model_label=label, variations=variations,
+                  eta="about 40-90 seconds per job ('high' quality takes several minutes)")
+
+
+SA3_PROMPT_GUIDE = """Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Write one or two dense,
+concrete sentences; the server adds the official 'TrackType' prefix and the 'BPM: X. Length: N seconds.' ending."""
+
+DOC_GENERATE_BGM = """Background music, loops and stems with Stable Audio 3.0 Medium (instrumental only). Licensed for use in the game.
+
+prompt: genre/style + main instruments + supporting layers + rhythm/percussion + mood/energy, as one sentence.
+  Example: "Calm fantasy forest exploration theme with soft wooden flute lead, warm harp arpeggios, airy string pads
+  and light hand percussion, peaceful and curious".
+category: "Music" = full arrangement (default). "Instrument" = one instrument or a small group, for loops and stems,
+  e.g. "Marimba and vibraphone percussive loop with resonant wooden and metallic tones".
+duration_seconds: 1-374. Full tracks sound best at about 120-190 s; very short music tends to come out loop-like and
+  very long (5-6 min) drifts from the prompt. Loops: 6-20 s. Stems: 20-180 s.
+bpm: optional tempo, added to the prompt the way the model was trained.
+expand_prompt: let a small language model enrich the prompt first. Default: automatic (on for prompts under 12 words,
+  off for detailed prompts).
+variations: 1-4 versions with different seeds; pick the best.
+library: "game" (default) or "personal" (e.g. a soundtrack for a personal video).
+seed, name: optional.
+
+"""+SA3_PROMPT_GUIDE+"\n\n"+REMOTE_NOTE
+
+
+def _sa3_params(prompt, category, duration_seconds, model, expand_prompt, bpm, seed, kind):
+    prompt = _check_text("prompt", prompt, 1000)
+    hi = SA3_MAX[model] - SA3_TAIL_PAD if SA3_TAIL_PAD > 0 else SA3_MAX[model]
+    lo = LIMITS["sfx_small" if kind == "sfx" else "bgm"][0]
+    try:
+        duration = round(float(duration_seconds), 2)
+    except (TypeError, ValueError):
+        raise ValueError("duration_seconds must be a number")
+    if not lo <= duration <= hi:
+        raise ValueError(f"duration_seconds must be between {lo:g} and {hi:g} for this model (got {duration:g}).")
+    if bpm is not None and not 30 <= int(bpm) <= 300:
+        raise ValueError("bpm must be between 30 and 300")
+    if expand_prompt is None:
+        expand_prompt = len(prompt.split()) < 12
+    return {
+        "prompt": prompt, "duration": duration, "category": category, "expand_prompt": bool(expand_prompt),
+        "model": model, "bpm": int(bpm) if bpm else None, "seed": _seed(seed),
+        "tail_pad": min(SA3_TAIL_PAD, SA3_MAX[model] - duration) if SA3_TAIL_PAD > 0 else 0,
+    }
+
+
+@mcp.tool(description=DOC_GENERATE_BGM)
+def generate_bgm(
+    prompt: str,
+    duration_seconds: float = 120,
+    category: Literal["Music", "Instrument"] = "Music",
+    bpm: Optional[int] = None,
+    expand_prompt: Optional[bool] = None,
+    variations: int = 1,
+    library: str = "game",
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    params = _sa3_params(prompt, category, duration_seconds, "medium", expand_prompt, bpm, seed, "bgm")
+    params["post"] = {"normalize": True}
+    return submit(tool="generate_bgm", workflow="sa3", kind="bgm", library=_check_library(library), name=slug(name or prompt),
+                  params=params, model_label="Stable Audio 3.0 Medium", variations=variations)
+
+
+DOC_GENERATE_SFX = """Sound effects, ambiences and one-shots with Stable Audio 3.0. Licensed for use in the game.
+
+prompt: describe the sound source, its material/texture, the space (indoor/outdoor, dry/echoing, close/distant) and how it
+  evolves (attack, decay, movement). Examples: "Wooden door creaking open slowly in an old house, echoing interior,
+  eerie tone" / "Glass bottle shattering on concrete, sharp impact, scattered fragments" / "Quiet forest at dawn with
+  birds chirping and soft wind through leaves".
+category: "SFX" = effects and ambiences (default). "One-shot" = a single isolated hit or note for music production.
+duration_seconds: impacts/clicks 1-3 s, actions/footsteps 3-6 s, ambiences 6-15 s (one-shots 1-11 s).
+model: "medium" (default; better quality and prompt accuracy in Stability's benchmarks) or "small" (Small-SFX, faster).
+expand_prompt: let a small language model rewrite the prompt first. Default: automatic (on under 12 words).
+trim_silence: trim silence at the start/end of the game copies so the sound fires on time (default true).
+variations: 1-4 versions with different seeds; pick the best.
+library: "game" (default) or "personal" (e.g. sound for a personal video; then add it with add_audio_to_video).
+seed, name: optional.
+
+"""+SA3_PROMPT_GUIDE+"\n\n"+REMOTE_NOTE
+
+
+@mcp.tool(description=DOC_GENERATE_SFX)
+def generate_sfx(
+    prompt: str,
+    duration_seconds: float = 3,
+    category: Literal["SFX", "One-shot"] = "SFX",
+    model: Optional[Literal["medium", "small"]] = None,
+    expand_prompt: Optional[bool] = None,
+    trim_silence: bool = True,
+    variations: int = 1,
+    library: str = "game",
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    model = model or SFX_DEFAULT_MODEL
+    if model not in SA3_MODELS:
+        raise ValueError('model must be "medium" or "small"')
+    params = _sa3_params(prompt, category, duration_seconds, model, expand_prompt, None, seed, "sfx")
+    params["post"] = {"normalize": True, "trim_silence": bool(trim_silence)}
+    label = "Stable Audio 3.0 Small-SFX" if model == "small" else "Stable Audio 3.0 Medium"
+    return submit(tool="generate_sfx", workflow="sa3", kind="sfx", library=_check_library(library), name=slug(name or prompt),
+                  params=params, model_label=label, variations=variations)
+
+
+# ---------------------------------------------------------------- image tools
+
+DOC_GENERATE_IMAGE = """Create an image from a text prompt: concept art, game icons, textures, UI graphics, posters, scenes.
+
+prompt: describe subject, setting, composition, lighting, style and medium. For game assets say what it is and the
+  look, e.g. "Game inventory icon of a glowing blue health potion in a round glass flask, cel-shaded, thick dark
+  outline, centered on a plain background". Text in quotes is rendered as lettering.
+model: "klein" (default; FLUX 3 Klein - best prompt following, lettering and photoreal) or "krea" (Krea 2 Turbo -
+  stronger artistic/illustrative looks).
+aspect_ratio: "1:1" (default), "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9".
+megapixels: 0.25-2.0 (default 1.0, about 1024x1024). Use upscale_image for larger results.
+enhance_prompt: let a language model expand the prompt first (default true; turn off for exact wording).
+style_reference: an image whose STYLE (palette, rendering, brushwork) should be copied - keeps a set of icons,
+  cards or concept art consistent. Uses Krea 2 Style Reference. style_strength 0.3-1.5 (default 1.0).
+sketch_style: Krea only - muted minimalist sketch look (darkbrush LoRA).
+transparent_background: cut the subject out (BiRefNet) and save a PNG with alpha - ideal for icons, sprites and UI.
+variations: 1-4 versions with different seeds.
+"""+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+def _image_common(aspect_ratio: str, megapixels: float) -> tuple[str, float]:
+    if aspect_ratio not in ASPECTS:
+        raise ValueError(f"aspect_ratio must be one of: {', '.join(ASPECTS)}")
+    return aspect_ratio, round(_check_range("megapixels", megapixels, 0.25, 2.0), 2)
+
+
+@mcp.tool(description=DOC_GENERATE_IMAGE)
+def generate_image(
+    prompt: str,
+    library: str,
+    model: Literal["klein", "krea"] = "klein",
+    aspect_ratio: str = "1:1",
+    megapixels: float = 1.0,
+    enhance_prompt: bool = True,
+    style_reference: Optional[str] = None,
+    style_strength: float = 1.0,
+    sketch_style: bool = False,
+    transparent_background: bool = False,
+    variations: int = 1,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    prompt = _check_text("prompt", prompt, 4000)
+    aspect, mp = _image_common(aspect_ratio, megapixels)
+    params = {"prompt": prompt, "aspect": aspect, "megapixels": mp, "enhance": bool(enhance_prompt),
+              "cutout": bool(transparent_background), "seed": _seed(seed)}
+    if style_reference:
+        params["inputs"] = {"style": _media(style_reference, "image", "style_reference")}
+        params["style_strength"] = round(_check_range("style_strength", style_strength, 0.3, 1.5), 2)
+        workflow, label = "krea_style", "Krea 2 Turbo + Style Reference"
+    elif model == "krea":
+        params["sketch"] = bool(sketch_style)
+        workflow, label = "krea_t2i", "Krea 2 Turbo"
+    else:
+        workflow, label = "klein_t2i", "FLUX 3 Klein (distilled)"
+    if transparent_background:
+        label += " + BiRefNet"
+    return submit(tool="generate_image", workflow=workflow, kind="image", library=_check_library(library),
+                  name=slug(name or prompt, "image"), params=params, model_label=label, variations=variations,
+                  eta="about 40-90 seconds per image (the first one after other models takes longer)")
+
+
+DOC_EDIT_IMAGE = """Edit an image, or combine up to 4 reference images, with FLUX 3 Klein (instruction based).
+
+prompt: say what to change and what to keep, e.g. "Change the jacket to red leather, keep the face and pose" /
+  "Put the character from the first image into the forest from the second image, same art style" /
+  "Make the person from the reference photo a medieval knight in a castle courtyard, keep their exact face".
+  Refer to references as "the first image", "the second image", ...
+images: list of 1-4 image references (the first one is the main image).
+aspect_ratio: leave empty to keep the first image's shape, or "1:1", "16:9", "9:16", "4:3", ... to change it.
+megapixels: 0.25-2.0 (default 1.0).
+enhance_prompt: a vision-language model rewrites the instruction while looking at the images (default true).
+transparent_background: cut out the result (PNG with alpha).
+variations: 1-4.
+"""+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+@mcp.tool(description=DOC_EDIT_IMAGE)
+def edit_image(
+    prompt: str,
+    images: list[str],
+    library: str,
+    aspect_ratio: Optional[str] = None,
+    megapixels: float = 1.0,
+    enhance_prompt: bool = True,
+    transparent_background: bool = False,
+    variations: int = 1,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    prompt = _check_text("prompt", prompt, 4000)
+    if isinstance(images, str):
+        images = [images]
+    if not 1 <= len(images or []) <= 4:
+        raise ValueError("images must hold 1 to 4 image references")
+    if aspect_ratio:
+        aspect_ratio, mp = _image_common(aspect_ratio, megapixels)
+    else:
+        mp = round(_check_range("megapixels", megapixels, 0.25, 2.0), 2)
+    inputs = {f"image{i}": _media(ref, "image", f"images[{i}]") for i, ref in enumerate(images)}
+    params = {"prompt": prompt, "aspect": aspect_ratio or None, "megapixels": mp, "enhance": bool(enhance_prompt),
+              "cutout": bool(transparent_background), "seed": _seed(seed), "inputs": inputs}
+    label = "FLUX 3 Klein Edit (distilled)" + (" + BiRefNet" if transparent_background else "")
+    return submit(tool="edit_image", workflow="klein_edit", kind="image", library=_check_library(library),
+                  name=slug(name or prompt, "edit"), params=params, model_label=label, variations=variations,
+                  eta="about 40-90 seconds per image")
+
+
+@mcp.tool(description="""Remove the background of an image (BiRefNet) and save it as a PNG with transparency.
+Good for game icons, sprites, character cut-outs and UI art. image: one image reference.
+"""+LIBRARY_NOTE+"\nname: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
+def remove_background(image: str, library: str, name: Optional[str] = None) -> str:
+    local = _media(image, "image", "image")
+    params = {"inputs": {"image": local}, "seed": 0}
+    return submit(tool="remove_background", workflow="birefnet", kind="image", library=_check_library(library),
+                  name=slug(name or Path(local).stem + "_cutout", "cutout"), params=params, model_label="BiRefNet",
+                  eta="a few seconds")
+
+
+@mcp.tool(description="""Upscale and restore an image with SeedVR2 (adds real detail, not just bigger pixels).
+image: one image reference. scale: 2 (default) or 4. The result may be at most 4096 px on its longest side.
+model: "7b" (default, best quality) or "3b" (faster, lighter).
+"""+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
+def upscale_image(
+    image: str,
+    library: str,
+    scale: int = 2,
+    model: Literal["7b", "3b"] = "7b",
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    local = _media(image, "image", "image")
+    info = _probe(local)
+    longest = max(info.get("width") or 0, info.get("height") or 0)
+    if not longest:
+        raise ValueError("could not read the image size")
+    if int(scale) not in (2, 4):
+        raise ValueError("scale must be 2 or 4")
+    if longest * int(scale) > 4096:
+        raise ValueError(f"the result would be {longest * int(scale)} px wide; the limit is 4096 px. Use scale 2 or a smaller image.")
+    params = {"inputs": {"image": local}, "scale": int(scale), "model": model, "seed": _seed(seed)}
+    return submit(tool="upscale_image", workflow="seedvr2", kind="image", library=_check_library(library),
+                  name=slug(name or Path(local).stem + f"_x{scale}", "upscaled"), params=params,
+                  model_label=f"SeedVR2 {model.upper()}", eta="about 30-120 seconds")
+
+
+# ---------------------------------------------------------------- video tools
+
+DOC_GENERATE_VIDEO = """Generate a video clip WITH matching sound (LTX: picture and audio are generated together,
+so footsteps, ambience, speech and impacts are synced to the action).
+
+Modes (chosen automatically):
+  prompt only            -> text to video
+  prompt + image         -> image to video (the image is the first frame; make it with generate_image/edit_image)
+  prompt + image + audio -> performance / lip-sync: the person in the image sings or speaks the audio
+                            (audio_start_seconds picks the part of the audio to use; the original audio is kept)
+prompt: describe the action and camera in one flowing paragraph, in present tense: who/what, what happens in order,
+  camera movement (slow dolly in, handheld tracking, static wide), lighting, and the sounds you want ("rain hitting the
+  window, distant thunder"). Dialogue in quotes is spoken.
+duration_seconds: 2-10 (default 5).
+resolution: "720p" (1280x704, default), "720p_vertical" (704x1280), "square" (960x960), "480p" (832x448),
+  "480p_vertical" (448x832). 480p renders about twice as fast. (LTX needs sides in multiples of 64.)
+fps: 24 (default) or 25.
+enhance_prompt: rewrite the prompt with the official LTX prompt guide before rendering. Done by the server's local
+  LLM (seconds) when one is configured - then it is on by default. Without one it falls back to LTX's own Gemma 12B,
+  which adds about 10 minutes on this card, so it is off by default. Either way, a detailed prompt helps.
+negative_prompt: optional, things to avoid.
+engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 for lip-sync), ltx2.5 or ltx2.3.
+variations: 1-4. About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
+"""+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+@mcp.tool(description=DOC_GENERATE_VIDEO)
+def generate_video(
+    prompt: str,
+    library: str,
+    image: Optional[str] = None,
+    audio: Optional[str] = None,
+    audio_start_seconds: float = 0.0,
+    duration_seconds: float = 5.0,
+    resolution: Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"] = "720p",
+    fps: int = 24,
+    enhance_prompt: Optional[bool] = None,
+    negative_prompt: Optional[str] = None,
+    variations: int = 1,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+    engine: Literal["auto", "ltx2.5", "ltx2.3"] = "auto",
+) -> str:
+    prompt = _check_text("prompt", prompt, 4000)
+    duration = round(_check_range("duration_seconds", duration_seconds, 2.0, LTX_MAX_SECONDS), 2)
+    if engine not in ("auto", "ltx2.5", "ltx2.3"):
+        raise ValueError("engine must be auto, ltx2.5 or ltx2.3")
+    if engine == "ltx2.5" and audio:
+        raise ValueError("lip-sync (image + audio) runs on LTX-2.3 only; leave engine on auto")
+    if engine == "ltx2.5" and not ltx25_installed():
+        raise ValueError(f"LTX-2.5 isn't set up on this server (workflow {LTX25_FILE} missing); use auto or ltx2.3")
+    if resolution not in VIDEO_SIZES:
+        raise ValueError(f"resolution must be one of: {', '.join(VIDEO_SIZES)}")
+    if int(fps) not in (24, 25):
+        raise ValueError("fps must be 24 or 25")
+    if audio and not image:
+        raise ValueError("audio needs an image too (the person who sings/speaks). Make one with generate_image first.")
+    inputs = {}
+    if image:
+        inputs["image"] = _media(image, "image", "image")
+    if audio:
+        inputs["audio"] = _media(audio, "audio", "audio")
+        alen = _probe(inputs["audio"]).get("duration") or 0
+        start = _check_range("audio_start_seconds", audio_start_seconds, 0, max(0.0, alen - 0.5))
+    mode = "ia2v" if audio else ("i2v" if image else "t2v")
+    params = {"mode": mode, "prompt": prompt, "duration": duration, "resolution": resolution, "fps": int(fps),
+              "enhance": _llm_ready() if enhance_prompt is None else bool(enhance_prompt),
+              "negative": _check_text("negative_prompt", negative_prompt or "", 1000, required=False) or None,
+              "seed": _seed(seed), "inputs": inputs}
+    if audio:
+        params.update(audio_start=round(start, 3), pad_audio=True, restore_audio=True)
+    params["engine"] = video_engine(dict(params, engine=engine))
+    family = "LTX-2.5" if params["engine"] == "ltx2.5" else "LTX-2.3"
+    label = {"t2v": f"{family} text to video", "i2v": f"{family} image to video", "ia2v": "LTX-2.3 image+audio to video"}[mode]
+    return submit(tool="generate_video", workflow="ltx", kind="video", library=_check_library(library),
+                  name=slug(name or prompt, "video"), params=params, model_label=label, variations=variations,
+                  eta="about 3-6 minutes per clip at 720p (longer for the first clip after other models)")
+
+
+@mcp.tool(description="""Make a video smoother by generating in-between frames (FILM frame interpolation).
+video: one video reference. multiplier: 2 (default, e.g. 24 -> 48 fps) to 4. Length and sound stay the same.
+"""+LIBRARY_NOTE+"\nname: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
+def interpolate_video(video: str, library: str, multiplier: int = 2, name: Optional[str] = None) -> str:
+    local = _media(video, "video", "video")
+    if not 2 <= int(multiplier) <= 4:
+        raise ValueError("multiplier must be 2, 3 or 4")
+    params = {"inputs": {"video": local}, "multiplier": int(multiplier), "seed": 0}
+    return submit(tool="interpolate_video", workflow="film", kind="video", library=_check_library(library),
+                  name=slug(name or Path(local).stem + f"_x{multiplier}fps", "smooth"), params=params,
+                  model_label="FILM", eta="about 1-3 minutes")
+
+
+@mcp.tool(description="""Put music, a sound effect or a voice track onto a video (ffmpeg, no GPU).
+video, audio: one reference each (e.g. job_ids from generate_video and generate_music/generate_sfx).
+mode: "mix" (default) layers the audio over the video's own sound; "replace" swaps the soundtrack.
+at_seconds: where in the video the audio starts (default 0). audio_start_seconds: skip into the audio file.
+volume: 0-2 for the added audio (default 1). original_volume: 0-2 for the video's own sound when mixing (default 1).
+loop: repeat the audio until the video ends. fade_out_seconds: fade the end (default 0).
+Call it several times to layer several sounds. The video keeps its length.
+"""+LIBRARY_NOTE+"\nname: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
+def add_audio_to_video(
+    video: str,
+    audio: str,
+    library: str,
+    mode: Literal["mix", "replace"] = "mix",
+    at_seconds: float = 0.0,
+    audio_start_seconds: float = 0.0,
+    volume: float = 1.0,
+    original_volume: float = 1.0,
+    loop: bool = False,
+    fade_out_seconds: float = 0.0,
+    name: Optional[str] = None,
+) -> str:
+    v = _media(video, "video", "video")
+    a = _media(audio, "audio", "audio")
+    params = {"inputs": {"video": v, "audio": a}, "mode": mode,
+              "at_seconds": _check_range("at_seconds", at_seconds, 0, 3600),
+              "audio_start": _check_range("audio_start_seconds", audio_start_seconds, 0, 3600),
+              "volume": _check_range("volume", volume, 0, 2), "original_volume": _check_range("original_volume", original_volume, 0, 2),
+              "loop": bool(loop), "fade_out": _check_range("fade_out_seconds", fade_out_seconds, 0, 30), "seed": 0}
+    return submit(tool="add_audio_to_video", workflow="add_audio", kind="video", library=_check_library(library),
+                  name=slug(name or Path(v).stem + "_sound", "video"), params=params, model_label="ffmpeg",
+                  eta="a few seconds")
+
+
+@mcp.tool(description="""Join video clips into one longer video (ffmpeg, no GPU) - for long-form video made of
+short generated clips. clips: 2-60 video references in playing order.
+transition: "cut" (default) or "crossfade" (transition_seconds, default 0.5).
+resolution: optional output size ("720p", "720p_vertical", "square", "480p", "480p_vertical"); default = first clip.
+audio: optional soundtrack (music job_id etc.) laid over the result; keep_clip_audio: keep the clips' own sound
+  (default true; mixed under the soundtrack). audio_volume 0-2, audio_start_seconds: skip into the soundtrack.
+"""+LIBRARY_NOTE+"\nname: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
+def stitch_videos(
+    clips: list[str],
+    library: str,
+    transition: Literal["cut", "crossfade"] = "cut",
+    transition_seconds: float = 0.5,
+    resolution: Optional[Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"]] = None,
+    audio: Optional[str] = None,
+    keep_clip_audio: bool = True,
+    audio_volume: float = 1.0,
+    audio_start_seconds: float = 0.0,
+    name: Optional[str] = None,
+) -> str:
+    if not 2 <= len(clips or []) <= 60:
+        raise ValueError("clips must hold 2 to 60 video references")
+    inputs: dict = {"clips": [_media(c, "video", f"clips[{i}]") for i, c in enumerate(clips)]}
+    if audio:
+        inputs["audio"] = _media(audio, "audio", "audio")
+    params = {"inputs": inputs, "transition": transition,
+              "transition_seconds": _check_range("transition_seconds", transition_seconds, 0.1, 3),
+              "resolution": resolution, "keep_clip_audio": bool(keep_clip_audio),
+              "audio_volume": _check_range("audio_volume", audio_volume, 0, 2),
+              "audio_start": _check_range("audio_start_seconds", audio_start_seconds, 0, 3600), "seed": 0}
+    return submit(tool="stitch_videos", workflow="stitch", kind="video", library=_check_library(library),
+                  name=slug(name or "stitched", "stitched"), params=params, model_label="ffmpeg",
+                  eta="about 10-60 seconds per minute of video")
+
+
+# ---------------------------------------------------------------- music video
+
+DOC_MUSIC_VIDEO = """Make a complete music video for a song, with a lead singer who looks like the person in a photo.
+
+The pipeline: 1) a keyframe per shot (FLUX 3 Klein; the singer's face comes from singer_image), 2) a video clip per
+shot (LTX-2.3: "performance" shots lip-sync the singer to that part of the song, "broll" shots animate the scene),
+3) every shot is cut to its exact length and the song is laid over the whole video. A 2-minute video takes roughly
+1.5-3 hours. media_check_job shows progress. It resumes where it stopped if the server restarts.
+
+song: an audio reference, usually the job_id of generate_music (make the song first, with lyrics, e.g. library
+  "personal"). The video is as long as the shots (normally the whole song).
+singer_image: a clear, front-facing photo of the person (upload at the upload page), or a generated image.
+shots: the shot list YOU plan from the song's lyrics/structure. Each shot is an object:
+  {"start": 0.0, "end": 7.5, "type": "performance" | "broll", "scene": "...", "motion": "...", "use_singer": true}
+  - shots must be in order, back to back (each start = previous end), first start 0, 1-10 s each. Cut on the beat
+    (one bar at 120 BPM = 2 s), change shot every 4-8 s, ~60-70% performance shots.
+  - scene: what the frame looks like (place, outfit, lighting, shot size), e.g. "singing into a vintage microphone
+    on a smoky neon-lit stage, close-up, teal and magenta light".
+  - motion: what happens / camera move, e.g. "slow push-in while he sings the chorus with eyes closed".
+  - use_singer: put the singer in this shot (default true for performance, false for broll).
+  Leave shots empty to let the server cut the song into ~8 s shots from `concept` (less tailored).
+concept: overall look/story used for automatic shots (and as a hint), e.g. "rainy cyberpunk city at night".
+style: a style phrase added to every prompt, e.g. "35mm film look, shallow depth of field, moody color grade".
+resolution: "720p" (default), "720p_vertical", "square", "480p", "480p_vertical" (480p renders about twice as fast).
+fps: 24 (default) or 25.
+library: "personal" (default) or "game" (e.g. a trailer).
+seed, name: optional.
+
+"""+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+def _auto_shots(duration: float, concept: str) -> list[dict]:
+    n = max(1, math.ceil(duration / 8.0))
+    length = duration / n
+    sizes = ["medium shot", "close-up", "wide shot", "medium close-up", "low-angle shot"]
+    shots, t = [], 0.0
+    for i in range(n):
+        end = duration if i == n - 1 else round(t + length, 2)
+        perf = i % 3 != 2
+        scene = (f"singing passionately, {sizes[i % len(sizes)]}, {concept}" if perf
+                 else f"{concept}, cinematic establishing shot, atmospheric details, no people")
+        shots.append({"start": round(t, 2), "end": end, "type": "performance" if perf else "broll", "scene": scene,
+                      "motion": None, "use_singer": perf})
+        t = end
+    return shots
+
+
+def _check_shots(shots: list, song_len: float) -> list[dict]:
+    if not isinstance(shots, list) or not 1 <= len(shots) <= 100:
+        raise ValueError("shots must be a list of 1-100 shot objects")
+    clean, t = [], 0.0
+    for i, s in enumerate(shots):
+        if not isinstance(s, dict):
+            raise ValueError(f"shot {i + 1} must be an object with start, end, type, scene")
+        try:
+            start, end = float(s["start"]), float(s["end"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"shot {i + 1} needs numeric start and end (seconds)")
+        if abs(start - t) > 0.05:
+            raise ValueError(f"shot {i + 1} starts at {start:g} s but the previous shot ends at {t:g} s; shots must be back to back from 0")
+        if not 1.0 <= end - start <= LTX_MAX_SECONDS:
+            raise ValueError(f"shot {i + 1} is {end - start:.2f} s long; each shot must be 1-{LTX_MAX_SECONDS:g} s")
+        typ = s.get("type", "performance")
+        if typ not in ("performance", "broll"):
+            raise ValueError(f'shot {i + 1}: type must be "performance" or "broll"')
+        scene = _check_text(f"shot {i + 1} scene", s.get("scene", ""), 1200)
+        use_singer = s.get("use_singer")
+        use_singer = (typ == "performance") if use_singer is None else bool(use_singer)
+        if typ == "performance" and not use_singer:
+            raise ValueError(f"shot {i + 1}: performance shots need the singer (use_singer true)")
+        clean.append({"start": round(t, 3), "end": round(end, 3), "type": typ, "scene": scene,
+                      "motion": _check_text(f"shot {i + 1} motion", s.get("motion") or "", 1200, required=False) or None,
+                      "use_singer": use_singer})
+        t = end
+    if t > song_len + 0.5:
+        raise ValueError(f"the shots run to {t:g} s but the song is only {song_len:g} s long")
+    return clean
+
+
+def _mv_estimate(shots: list[dict], resolution: str) -> str:
+    factor = 0.5 if resolution.startswith("480p") else 1.0
+    secs = sum(45 + (60 + 30 * (s["end"] - s["start"])) * factor for s in shots) + 120
+    return f"roughly {secs / 3600:.1f} hours" if secs > 5400 else f"roughly {secs / 60:.0f} minutes"
+
+
+@mcp.tool(description=DOC_MUSIC_VIDEO)
+def create_music_video(
+    song: str,
+    singer_image: str,
+    shots: Optional[list[dict]] = None,
+    concept: Optional[str] = None,
+    style: Optional[str] = None,
+    resolution: Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"] = "720p",
+    fps: int = 24,
+    library: str = "personal",
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    song_path = _media(song, "audio", "song")
+    singer_path = _media(singer_image, "image", "singer_image")
+    song_len = _probe(song_path).get("duration") or 0
+    if not 5 <= song_len <= 600:
+        raise ValueError(f"the song must be 5-600 s long (got {song_len:g} s)")
+    if resolution not in VIDEO_SIZES:
+        raise ValueError(f"resolution must be one of: {', '.join(VIDEO_SIZES)}")
+    if int(fps) not in (24, 25):
+        raise ValueError("fps must be 24 or 25")
+    if shots:
+        plan = _check_shots(shots, song_len)
+    else:
+        concept_text = _check_text("concept", concept or "", 500, required=False)
+        if not concept_text:
+            raise ValueError("give either a shot list (shots) or a concept for automatic shots")
+        plan = _auto_shots(round(song_len, 2), concept_text)
+    params = {"inputs": {"song": song_path, "singer": singer_path}, "shots": plan, "enhance": _llm_ready(),
+              "style": _check_text("style", style or "", 500, required=False) or None,
+              "concept": concept, "resolution": resolution, "fps": int(fps), "seed": _seed(seed)}
+    perf = sum(1 for s in plan if s["type"] == "performance")
+    jid = _enqueue(tool="create_music_video", workflow="music_video", kind="video", library=_check_library(library),
+                   name=slug(name or concept or "music_video", "music_video"), params=params,
+                   model_label="FLUX 3 Klein + LTX-2.3/2.5 + ffmpeg")
+    return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
+            f"Plan: {len(plan)} shots ({perf} performance, {len(plan) - perf} b-roll), {plan[-1]['end']:g} s, "
+            f"{resolution} at {fps} fps. Estimated time: {_mv_estimate(plan, resolution)}.\n"
+            "Tell the user the job_id and the estimate and STOP. media_check_job shows progress; call it once when the user asks.")
+
+
+
+# ---------------------------------------------------------------- voice tools
+
+VOICE_NOTE = ("Voices: engine 'voxcpm' (VoxCPM2, Apache-2.0, 30 languages, game or personal) or 'breeze' (Breeze TTS 2, "
+              "English/Chinese only, NON-commercial: personal library only). Registered voices belong to one library; "
+              "game lines can only use game voices. Only register voices for the game that you own or designed.")
+
+
+def _is_media_ref(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{12}(#\d+)?", value) or value.startswith(("upload:", "http://", "https://", "/files/", "data:")))
+
+
+def _resolve_voice(voice: str, library: str, engine: str, reference_text: Optional[str], label: str) -> dict:
+    """A registered voice name, or any audio reference for one-off cloning -> {voice_key, path, transcript}."""
+    rec = _load_voice(library, voice)
+    if rec:
+        out = {"voice_key": f"voice_{rec['key']}", "path": rec["audio"], "transcript": reference_text or rec.get("transcript")}
+    elif _is_media_ref(voice):
+        path = _media(voice, "audio", label)
+        out = {"voice_key": f"voice_{slug(Path(path).stem, 'ref')}", "path": path, "transcript": reference_text}
+    else:
+        other = next((lib for lib in library_names() if lib != library and _load_voice(lib, voice)), None)
+        if other:
+            raise ValueError(f"{label}: voice '{voice}' is registered in the {other} library, not {library}. "
+                             "Each library keeps its own voices; register it in this library too if that is allowed.")
+        known = sorted(p.stem for p in (VOICE_DIR / library).glob("*.json"))
+        raise ValueError(f"{label}: no voice named '{voice}' in the {library} library"
+                         + (f" (registered: {', '.join(known)})" if known else " (none registered yet; use register_voice)"))
+    if engine == "breeze" and not out["transcript"]:
+        raise ValueError(f"{label}: Breeze cloning needs the exact transcript of the reference clip. Register the voice "
+                         "with register_voice (it transcribes automatically) or pass reference_text.")
+    return out
+
+
+def _check_engine(engine: str, library: str) -> None:
+    if engine not in ("voxcpm", "breeze"):
+        raise ValueError('engine must be "voxcpm" or "breeze"')
+    if engine == "breeze" and is_commercial(library):
+        raise ValueError(f"Breeze TTS 2 is licensed for non-commercial use only, so it can't be used in the commercial "
+                         f"'{library}' library. Use engine 'voxcpm', or a personal library.")
+
+
+def _speech_common(engine: str, quality: str, cfg: float) -> dict:
+    if quality not in VOX_QUALITY:
+        raise ValueError('quality must be "standard" or "high"')
+    return {"engine": engine, "quality": quality, "cfg": round(_check_range("cfg", cfg, 1.0, 5.0), 2)}
+
+
+DOC_SPEECH = """Speak one line of text: game dialogue, narration, character barks, announcer lines, personal voice-overs.
+
+text: what to say (max 2000 chars). Punctuation drives the delivery. VoxCPM: a leading "(style)" in the text also
+  works, e.g. "(whispering, scared) Did you hear that?". Breeze: inline vocal events (laugh) (sigh) (cough)
+  (clears throat).
+voice: a registered voice name (see list_voices / register_voice) or any audio reference to clone for this one line.
+voice_description: design a NEW voice from words instead, e.g. "an old grumpy badger, deep gravelly voice, slow".
+  A designed voice changes a little every time; to keep a character consistent, make one good line, then
+  register_voice it from that job_id and use voice=... afterwards.
+style: delivery for this line, e.g. "angry, shouting", "slightly faster, cheerful tone", "whispering".
+engine: "voxcpm" (default) or "breeze" (personal only; very natural English, needs a transcript for cloning).
+reference_text: transcript of a one-off reference clip (improves cloning).
+quality: "standard" (10 steps) or "high" (25 steps, VoxCPM only). cfg: 1-5 (default 2; higher = follows the
+  description more, less natural).
+variations: 1-4 takes with different seeds.
+Game copies are trimmed and loudness-normalised to -18 LUFS (OGG + MP3); the FLAC is the untouched master.
+"""+LIBRARY_NOTE+"\n"+VOICE_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+@mcp.tool(description=DOC_SPEECH)
+def generate_speech(
+    text: str,
+    library: str,
+    voice: Optional[str] = None,
+    voice_description: Optional[str] = None,
+    style: Optional[str] = None,
+    engine: Literal["voxcpm", "breeze"] = "voxcpm",
+    reference_text: Optional[str] = None,
+    quality: Literal["standard", "high"] = "standard",
+    cfg: float = 2.0,
+    variations: int = 1,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    library = _check_library(library)
+    _check_engine(engine, library)
+    line = {"text": _check_text("text", text, 2000),
+            "description": _check_text("voice_description", voice_description or "", 500, required=False) or None,
+            "style": _check_text("style", style or "", 300, required=False) or None}
+    inputs = {}
+    if voice:
+        v = _resolve_voice(voice.strip(), library, engine, reference_text, "voice")
+        line.update(voice_key=v["voice_key"], transcript=v["transcript"])
+        inputs[v["voice_key"]] = v["path"]
+    elif engine == "breeze" and not line["description"]:
+        raise ValueError("Breeze needs either a voice to clone or a voice_description to design one")
+    params = dict(_speech_common(engine, quality, cfg), lines=[line], seed=_seed(seed), inputs=inputs)
+    label = "VoxCPM2" if engine == "voxcpm" else "Breeze TTS 2"
+    return submit(tool="generate_speech", workflow="speech", kind="speech", library=library,
+                  name=slug(name or text, "speech"), params=params, model_label=label, variations=variations,
+                  eta="about 10-40 seconds (the first voice job after other models loads the voice model)")
+
+
+def _parse_script(script) -> list[dict]:
+    if isinstance(script, list):
+        turns = [{"speaker": str(t.get("speaker", "")).strip(), "text": str(t.get("text", "")).strip()} for t in script]
+    else:
+        text = str(script or "").strip()
+        if text.startswith("["):
+            try:
+                return _parse_script(json.loads(text))
+            except json.JSONDecodeError:
+                pass
+        turns = []
+        for raw in text.splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            m = re.match(r"^\[?([^\]:]{1,40})\]?\s*:\s*(.+)$", raw)
+            if m:
+                turns.append({"speaker": m.group(1).strip(), "text": m.group(2).strip()})
+            elif turns:
+                turns[-1]["text"] += " " + raw
+            else:
+                raise ValueError("the script must use one 'Name: line' per line (or a JSON list of {speaker, text})")
+    turns = [t for t in turns if t["text"]]
+    if not 1 <= len(turns) <= 60:
+        raise ValueError("the script must have 1-60 lines")
+    return turns
+
+
+DOC_DIALOGUE = """Voice a whole scene: several characters, one consistent voice each, every line saved separately for
+the game PLUS the full scene as one file with natural pauses.
+
+script: one "Name: line" per line (lines without a name continue the previous speaker), or a JSON list of
+  {"speaker": ..., "text": ...}. Max 60 lines. Per-line delivery: start the line with "(style)" for VoxCPM, e.g.
+  "Baroness: (icy, slow) One star. Dreadful service."; Breeze uses inline (laugh) (sigh) events.
+cast: who sounds like what, keyed by the names in the script. Each value is either a string (a registered voice
+  name / audio reference, or else a voice description) or an object {"voice": ..., "description": ..., "style": ...}.
+  Example: {"Baroness": "Baroness", "Piñata": {"description": "squeaky excitable little creature, fast"}}
+pause_seconds: silence between lines in the scene file (default 0.35).
+engine, quality, cfg: as in generate_speech.
+"""+LIBRARY_NOTE+"\n"+VOICE_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+@mcp.tool(description=DOC_DIALOGUE)
+def generate_dialogue(
+    script: str,
+    cast: dict,
+    library: str,
+    engine: Literal["voxcpm", "breeze"] = "voxcpm",
+    pause_seconds: float = 0.35,
+    quality: Literal["standard", "high"] = "standard",
+    cfg: float = 2.0,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    library = _check_library(library)
+    _check_engine(engine, library)
+    turns = _parse_script(script)
+    if not isinstance(cast, dict) or not cast:
+        raise ValueError("cast must map every speaker name to a voice or a description")
+    by_name = {str(k).strip().lower(): v for k, v in cast.items()}
+    missing = sorted({t["speaker"] for t in turns if t["speaker"].lower() not in by_name})
+    if missing:
+        raise ValueError(f"no cast entry for: {', '.join(missing)}")
+    if len({t['speaker'].lower() for t in turns}) > 12:
+        raise ValueError("at most 12 different speakers per scene")
+    inputs, voices, lines = {}, {}, []
+    for t in turns:
+        key = t["speaker"].lower()
+        if key not in voices:
+            spec = by_name[key]
+            if isinstance(spec, str):
+                spec = {"voice": spec} if (_load_voice(library, spec) or _is_media_ref(spec)) else {"description": spec}
+            if not isinstance(spec, dict):
+                raise ValueError(f"cast entry for {t['speaker']} must be a string or an object")
+            v = {"description": _check_text(f"{t['speaker']} description", spec.get("description") or "", 500, required=False) or None,
+                 "style": _check_text(f"{t['speaker']} style", spec.get("style") or "", 300, required=False) or None}
+            if spec.get("voice"):
+                r = _resolve_voice(str(spec["voice"]).strip(), library, engine, spec.get("reference_text"), f"cast[{t['speaker']}]")
+                v.update(voice_key=r["voice_key"], transcript=r["transcript"])
+                inputs[r["voice_key"]] = r["path"]
+            elif engine == "breeze" and not v["description"]:
+                raise ValueError(f"cast[{t['speaker']}]: Breeze needs a voice or a description")
+            voices[key] = v
+        lines.append(dict(voices[key], speaker=t["speaker"], text=_check_text("line", t["text"], 2000)))
+    params = dict(_speech_common(engine, quality, cfg), lines=lines, seed=_seed(seed), inputs=inputs,
+                  pause=_check_range("pause_seconds", pause_seconds, 0.0, 3.0))
+    label = ("VoxCPM2" if engine == "voxcpm" else "Breeze TTS 2") + " dialogue"
+    jid = _enqueue(tool="generate_dialogue", workflow="speech", kind="speech", library=library,
+                   name=slug(name or "scene", "scene"), params=params, model_label=label)
+    return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
+            f"{len(lines)} lines, {len(voices)} voices. Usually takes about 5-15 seconds per line. "
+            "Tell the user the job_id and STOP; call media_check_job once when the user asks.")
+
+
+@mcp.tool(description="""Save a voice under a name so later lines can use voice="<name>" and every line of a character
+sounds the same. audio: a clean 3-30 s clip of one person speaking (an upload:, a URL, or the job_id of a good
+generate_speech take - the usual way to lock in a designed game voice). transcript: exact words of the clip; if
+omitted it is transcribed automatically with Whisper (a short job). description: optional note about the voice.
+replace: overwrite an existing voice with the same name.
+"""+LIBRARY_NOTE+"\n"+VOICE_NOTE+"\n\n"+MEDIA_NOTE)
+def register_voice(
+    name: str,
+    audio: str,
+    library: str,
+    transcript: Optional[str] = None,
+    description: Optional[str] = None,
+    replace: bool = False,
+) -> str:
+    library = _check_library(library)
+    name = _check_text("name", name, 40)
+    key = slug(name, "voice")
+    if _load_voice(library, name) and not replace:
+        raise ValueError(f"a voice named '{name}' already exists in the {library} library (pass replace=true to overwrite)")
+    src_job = _get(audio.split("#")[0]) if re.fullmatch(r"[0-9a-f]{12}(#\d+)?", audio.strip()) else None
+    if src_job and src_job["library"] != library:
+        raise ValueError(f"that job is in the {src_job['library']} library; voices can't move between libraries")
+    local = _media(audio, "audio", "audio")
+    if not transcript and src_job and src_job.get("tool") == "generate_speech":
+        transcript = re.sub(r"^\s*\([^)]*\)\s*", "", src_job["params"]["lines"][0]["text"])   # the words it was asked to say
+    dur = _probe(local).get("duration") or 0
+    if not 1.5 <= dur <= 45:
+        raise ValueError(f"the clip is {dur:g} s long; use a clean 3-30 s clip")
+    folder = VOICE_DIR / library
+    folder.mkdir(parents=True, exist_ok=True)
+    wav = folder / f"{key}.wav"
+    _ffmpeg_ok("-i", local, "-ac", "1", "-ar", "48000", str(wav), what="voice clip conversion")
+    rec = {"name": name, "key": key, "library": library, "audio": str(wav), "seconds": round(dur, 2),
+           "transcript": _check_text("transcript", transcript or "", 2000, required=False) or None,
+           "description": description, "status": "ready" if transcript else "transcribing", "created": now(),
+           "source": audio[:200]}
+    _save_voice(rec)
+    if rec["transcript"]:
+        return f"Voice '{name}' saved in the {library} library ({dur:.1f} s clip). Use voice=\"{name}\"."
+    jid = _enqueue(tool="register_voice", workflow="transcribe", kind="transcribe", library=library, name=key,
+                   params={"inputs": {"audio": str(wav)}, "voice_name": name, "seed": 0}, model_label="Whisper large-v3 turbo")
+    return (f"Voice '{name}' saved in the {library} library. It can be used with engine 'voxcpm' right away; "
+            f"the transcript (needed for 'breeze' and for best cloning) is being made by job {jid}.")
+
+
+@mcp.tool()
+def list_voices(library: Optional[str] = None) -> str:
+    """List registered voices (name, library, clip length, transcript status) and saved characters."""
+    out = []
+    for lib in ([_check_library(library)] if library else library_names()):
+        for path in sorted((VOICE_DIR / lib).glob("*.json")):
+            try:
+                r = json.loads(path.read_text())
+            except json.JSONDecodeError:
+                continue
+            tr = "transcript ok" if r.get("transcript") else "transcribing"
+            out.append(f"{r['name']:<20} {lib:<8} {r.get('seconds', '?')} s  {tr}  {r.get('description') or ''}".rstrip())
+    chars = []
+    st = sys.modules.get("story")
+    if st and st.S:
+        for c in st.list_characters(library):
+            chars.append(f"{c['name']:<20} {c['library']:<8} {'picture' if c.get('image') else 'no picture'}"
+                         f"{', voice ' + c['voice'] if c.get('voice') else ''}  {(c.get('description') or '')[:80]}".rstrip())
+    text = "\n".join(out) or "No voices registered yet. Use register_voice."
+    if chars:
+        text += "\n\nSaved characters (use their names in create_comic, create_short_film, create_presenter_video):\n" + "\n".join(chars)
+    return text
+
+
+
+DOC_SONG_PERSONAL = """Write-and-sing songs with LeVo 2 (Tencent SongGeneration 2): strong vocals and full arrangements,
+up to 4.5 minutes. PERSONAL LIBRARY ONLY - the LeVo 2 weights are licensed for research/education, not commercial
+use, so these songs can never go into the game (use generate_music for game songs).
+
+lyrics: the words, with section tags on their own lines: [Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge],
+  [Instrumental]/[Solo]/[Break], [Outro]. Short lines, one sung phrase per line. (LeVo's own format
+  "[verse] line. line. ; [chorus] line." is also accepted.) Keep it under ~1500 characters.
+style: comma-separated keywords, NOT sentences: gender (male/female), timbre (warm, bright, dark, soft, magnetic),
+  genre (pop, rock, R&B, jazz, folk, electronic, country, hip-hop, blues), emotion (sad, energetic, romantic,
+  melancholic, inspirational), instruments (piano, acoustic guitar, synthesizer, drums, strings).
+  Example: "female, warm, pop, romantic, piano, acoustic guitar".
+bpm: optional tempo (added as "the bpm is N").
+duration_seconds: 30-270 (default 150). Give the lyrics room: about 3-4 s per sung line plus intro/outro.
+model: "large" (default, best; Q8_0) or "medium" (a little faster).
+steps / cfg: renderer settings (default 50 / 1.5).
+Takes about 3.5 minutes per minute of song (measured on the 4060 Ti). The result can be the song for create_music_video.
+seed, name: optional.
+
+"""+REMOTE_NOTE
+
+
+@mcp.tool(description=DOC_SONG_PERSONAL)
+def generate_song_personal(
+    lyrics: str,
+    style: str,
+    duration_seconds: float = 150,
+    bpm: Optional[int] = None,
+    model: Literal["large", "medium"] = "large",
+    steps: int = 50,
+    cfg: float = 1.5,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    if not LEVO_URL:
+        raise ValueError("the LeVo 2 service is not set up on this server (LEVO_URL is empty)")
+    levo_lyrics = _levo_lyrics(_check_text("lyrics", lyrics, 4000))
+    if len(levo_lyrics) > 2500:
+        raise ValueError("the lyrics are too long for LeVo 2 (keep them under ~1500 characters)")
+    style = _check_text("style", style, 300)
+    if bpm is not None:
+        if not 40 <= int(bpm) <= 220:
+            raise ValueError("bpm must be between 40 and 220")
+        style = f"{style}, the bpm is {int(bpm)}"
+    params = {"lyrics": lyrics, "levo_lyrics": levo_lyrics, "prompt": style,
+              "duration": round(_check_range("duration_seconds", duration_seconds, 30, 270), 1),
+              "model": model, "steps": int(_check_range("steps", steps, 10, 100)),
+              "cfg": round(_check_range("cfg", cfg, 0.5, 5.0), 2), "seed": _seed(seed)}
+    jid = _enqueue(tool="generate_song_personal", workflow="levo", kind="music", library="personal",
+                   name=slug(name or style, "song"), params=params, model_label=f"LeVo 2 {model}")
+    return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
+            f"LeVo 2 {model}, {params['duration']:g} s. Takes about {max(2, round(params['duration'] / 60 * 3.5 + 0.5))} minutes "
+            "(measured: 60 s of song in 3.5 min on the 4060 Ti). Personal library only. Tell the user the job_id and STOP; "
+            "call media_check_job once when the user asks.")
+
+
+# ---------------------------------------------------------------- songs: stems, analysis, parody / cover (SoulX-Singer)
+
+SINGER_NOTE = ("SoulX-Singer runs in its own container and shares the 4060 Ti; the first job downloads about 12.5 GB of "
+               "models. Results are for the personal library: a song you upload keeps its own copyright.")
+
+
+def _singer_check() -> None:
+    if not SINGER_URL:
+        raise ValueError("the singer service is not set up on this server (SINGER_URL is empty)")
+
+
+PARODY_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*|[\u4e00-\u9fff]")   # same word pattern as singer/parody_map.py
+
+
+def _parse_parody_lines(text: str, count: int) -> dict[int, str]:
+    """'12: new words' lines (any order), or one new line per sung line in order. '=' keeps a line, '-' mutes it."""
+    raw = [ln.rstrip() for ln in text.strip("\n").splitlines()]
+    numbered = [re.match(r"^\s*#?(\d{1,4})\s*[:.)\]]\s?(.*)$", ln) for ln in raw if ln.strip()]
+    out: dict[int, str] = {}
+    if numbered and all(numbered):
+        for m in numbered:
+            n = int(m[1])
+            if not 1 <= n <= count:
+                raise ValueError(f"line {n} does not exist (the song has {count} sung lines)")
+            out[n] = m[2].strip() or "="
+    else:
+        lines = [ln.strip() for ln in raw if ln.strip()]     # blank lines between verses are layout, not sung lines
+        if len(lines) > count:
+            raise ValueError(f"{len(lines)} lyric lines given, but the song has only {count} sung lines; "
+                             "number them ('12: new words') or merge some")
+        for i, ln in enumerate(lines, 1):
+            out[i] = ln
+    for n, text in out.items():
+        if text not in ("=", "-") and not PARODY_WORD_RE.search(text.replace("’", "'")):
+            raise ValueError(f"line {n} has no singable words ({text!r}); write numbers and symbols as words, "
+                             "or use '=' to keep the original line / '-' to mute it")
+    return out
+
+
+@mcp.tool()
+def separate_stems(song: str, library: str = "personal", name: Optional[str] = None) -> str:
+    """Split a song into its lead vocal and the instrumental (karaoke track), with Mel-Band RoFormer
+    (lead-vocal karaoke model + de-reverb). Backing vocals stay in the instrumental.
+
+    song: the audio (an upload:, a job_id, a URL).
+    library: "personal" (default). Use "game" only for music you own (e.g. a generate_music result).
+    Gives: instrumental (flac + mp3), lead vocal with its reverb (flac + mp3) and the dry lead vocal (flac).
+    """
+    _singer_check()
+    path = _media(song, "audio", "song")
+    length = _probe(path).get("duration") or 0
+    if not 5 <= length <= 900:
+        raise ValueError(f"the song must be 5-900 s long (got {length:g} s)")
+    params = {"singer_kind": "separate", "inputs": {"song": path}, "duration": length}
+    jid = _enqueue(tool="separate_stems", workflow="singer", kind="stems", library=_check_library(library),
+                   name=slug(name or Path(path).stem, "stems"), params=params, model_label="Mel-Band RoFormer")
+    return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\nAbout {max(1, round(length / 60))} minute(s). "
+            f"{SINGER_NOTE} Tell the user the job_id and STOP; call media_check_job once when the user asks.")
+
+
+@mcp.tool()
+def analyze_song(song: str, language: Literal["English", "Mandarin", "Cantonese"] = "English",
+                 name: Optional[str] = None) -> str:
+    """Step 1 of a parody or cover: take a song apart so it can be re-sung with new words or a new voice.
+
+    Splits off the lead vocal and the instrumental, transcribes the words, finds every note of the melody and
+    lists each sung line with its timing and syllable count, plus tempo and key. media_check_job then shows the
+    numbered lines; write the new lyrics line by line with the SAME syllable count (+-1) so they fit the melody.
+    Works best with one clear lead singer in English; rap, duets, heavy effects and live recordings are harder.
+
+    song: the original song (an upload:, a job_id, a URL); 10 s to 10 minutes.
+    Personal library only. Then use generate_parody_song with this job_id.
+    """
+    _singer_check()
+    path = _media(song, "audio", "song")
+    length = _probe(path).get("duration") or 0
+    if not 10 <= length <= 600:
+        raise ValueError(f"the song must be 10-600 s long (got {length:g} s)")
+    params = {"singer_kind": "analyze", "inputs": {"song": path}, "language": language, "duration": length}
+    jid = _enqueue(tool="analyze_song", workflow="singer", kind="song_analysis", library="personal",
+                   name=slug(name or Path(path).stem, "song"), params=params, model_label="SoulX-Singer preprocess")
+    return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\nAbout {max(2, round(length / 60 * 1.5))} minutes "
+            f"({SINGER_NOTE}) Tell the user the job_id and STOP; call media_check_job once when the user asks: it lists the "
+            "sung lines to write new words for.")
+
+
+@mcp.tool()
+def generate_parody_song(
+    analysis: str,
+    voice: str,
+    lyrics: Optional[str] = None,
+    mode: Literal["parody", "cover"] = "parody",
+    section_start_seconds: Optional[float] = None,
+    section_end_seconds: Optional[float] = None,
+    pitch_shift: Optional[int] = None,
+    vocal_volume_db: float = 0.0,
+    reverb: bool = True,
+    steps: int = 32,
+    cfg: float = 3.0,
+    voice_language: Literal["English", "Mandarin", "Cantonese"] = "English",
+    voice_has_music: bool = False,
+    control: Literal["score", "smooth", "melody"] = "score",
+    tune: float = 0.0,
+    legato: bool = True,
+    polish: bool = True,
+    word_check: bool = True,
+    retries: int = 2,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    """Step 2: re-sing an analysed song in another voice on the original melody and beat, over the original
+    instrumental (SoulX-Singer, zero-shot voice cloning).
+
+    analysis: job_id of analyze_song.
+    voice: a voice registered in the personal library (register_voice), or an audio reference of the voice:
+      5-30 s of one person; a clip of them SINGING gives the most convincing result.
+    mode: "parody" (default) sings NEW words (lyrics) on the original notes; "cover" keeps the original words and
+      converts the original vocal into the voice (no lyrics needed).
+    lyrics (parody): one line per sung line of the analysis, either in order or numbered "12: new words" (any order,
+      only the lines you change). "=" keeps a line's original words, "-" mutes it. Match each line's syllable count
+      (+-1); longer lines are squeezed onto the same notes and sound rushed. Write numbers as words.
+    section_start_seconds / section_end_seconds: render only part (a quick ~30 s test); empty = whole song.
+    pitch_shift: semitones (e.g. -12 for a male voice singing a female song); empty = automatic.
+    vocal_volume_db: -12..12 relative to the original singer's level. reverb: light room on the new vocal.
+    steps / cfg: 8-64 / 1-6 (defaults 32 / 3).
+    voice_language: language spoken/sung in the voice clip. voice_has_music: true if the clip has music under the voice
+      (it is separated first).
+    control (parody): "score" (default) = clear words on the original notes; "smooth" = same notes with natural
+      glides and vibrato; "melody" = the original singer's exact pitch curve, but new words get garbled (tiny changes only).
+    tune: 0-1 pitch correction after singing (0.3-0.6 natural, 1 = hard auto-tune).
+    legato: close tiny gaps inside phrases. polish: de-ess, compress, warmer reverb.
+    word_check: speech recognition checks each new line and re-sings unclear ones (up to retries extra takes, 0-4).
+    Gives the full mix (flac/mp3/ogg) and the new vocal on its own. Personal library only. The result can be the
+    song for create_music_video.
+    """
+    _singer_check()
+    an = _get(str(analysis).strip())
+    if not an or an.get("tool") != "analyze_song":
+        raise ValueError("analysis must be the job_id of an analyze_song job")
+    if an["status"] != "done":
+        raise ValueError(f"that analysis is {an['status']}; wait until it is done")
+    lines_info = (an.get("analysis") or {}).get("lines") or []
+    if not lines_info:
+        raise ValueError("that analysis found no sung lines, so there is nothing to re-sing")
+    try:
+        vpath = _resolve_voice(voice, "personal", "voxcpm", None, "voice")["path"]
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("use register_voice", "use register_voice with library personal"))
+    parsed: dict[int, str] = {}
+    if mode == "parody":
+        if not lyrics or not lyrics.strip():
+            raise ValueError('parody needs lyrics (one line per sung line, or "12: new words"); use mode "cover" to keep the words')
+        parsed = _parse_parody_lines(_check_text("lyrics", lyrics, 20000), len(lines_info))
+        if not any(v not in ("=", "-") for v in parsed.values()):
+            raise ValueError('no line has new words; use mode "cover" to re-sing the original words in the new voice')
+    rng = None
+    if section_start_seconds is not None or section_end_seconds is not None:
+        total = (an.get("analysis") or {}).get("duration") or an["params"].get("duration") or 600
+        a = _check_range("section_start_seconds", section_start_seconds or 0, 0, total)
+        b = _check_range("section_end_seconds", section_end_seconds if section_end_seconds is not None else total, 0, total)
+        if b - a < 3:
+            raise ValueError("the section must be at least 3 s long")
+        rng = [round(a, 2), round(b, 2)]
+    if pitch_shift is not None:
+        _check_range("pitch_shift", pitch_shift, -24, 24)
+    params = {"singer_kind": "sing", "analysis": an["id"], "mode": mode, "lines": parsed, "range": rng,
+              "inputs": {"voice": vpath}, "voice": voice, "pitch_shift": "auto" if pitch_shift is None else int(pitch_shift),
+              "vocal_db": round(_check_range("vocal_volume_db", vocal_volume_db, -12, 12), 1), "reverb": bool(reverb),
+              "steps": int(_check_range("steps", steps, 8, 64)), "cfg": round(_check_range("cfg", cfg, 1.0, 6.0), 2),
+              "seed": _seed(seed), "language": (an.get("analysis") or {}).get("language", "English"),
+              "voice_language": voice_language, "voice_has_music": bool(voice_has_music),
+              "control": control, "word_check": bool(word_check), "retries": int(_check_range("retries", retries, 0, 4)),
+              "tune": round(_check_range("tune", tune, 0, 1), 2), "legato": bool(legato), "polish": bool(polish)}
+    length = (rng[1] - rng[0]) if rng else ((an.get("analysis") or {}).get("duration") or 180)
+    jid = _enqueue(tool="generate_parody_song", workflow="singer", kind="music", library="personal",
+                   name=slug(name or f"{an['name']}_{mode}", "song"), params=params,
+                   model_label=f"SoulX-Singer {'SVS' if mode == 'parody' else 'SVC'}")
+    changed = sum(1 for v in parsed.values() if v not in ("=", "-"))
+    what = f"{changed} of {len(lines_info)} lines with new words" if mode == "parody" else "original words, new voice"
+    return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n{mode}: {what}"
+            f"{f', section {rng[0]:g}-{rng[1]:g} s' if rng else ''}. Roughly {max(2, round(length / 60 * 2.5))} minutes "
+            f"(estimate; first run downloads the models). {SINGER_NOTE} Tell the user the job_id and STOP; "
+            "call media_check_job once when the user asks.")
+
+
+# ---------------------------------------------------------------- job tools
+
+
+def _describe(job: dict) -> str:
+    lines = [f"job_id: {job['id']}", f"STATUS: {job['status']}", f"tool: {job['tool']} ({job['model']})",
+             f"library: {job.get('library')}" + (f", project: {job['project']}" if job.get("project") else "")]
+    if job["status"] == "queued":
+        lines.append(f"position in queue: {_position(job['id'])}")
+    if job["status"] == "running" and job.get("started"):
+        started = datetime.fromisoformat(job["started"])
+        lines.append(f"running for {int((datetime.now(timezone.utc) - started).total_seconds())} s")
+        if job.get("progress"):
+            lines.append(f"progress: {job['progress']}")
+    if job["status"] == "done":
+        files = job.get("files", {})
+        lines.append("Files (URLs on the remote server; download with curl or open in a browser, do not read them):")
+        main = [k for k in ("ogg", "mp3", "flac", "png", "mp4") if k in files]
+        for k in main + [k for k in files if k not in main]:
+            lines.append(f"  {k}: {files[k]}")
+        lines.extend(job.get("notes") or [])          # tool-specific summary lines (studio tools)
+        if finisher is not None:
+            lines.extend(finisher.describe_checks(job))
+        if job["kind"] in AUDIO_KINDS:
+            lv = job.get("levels") or {}
+            if lv:
+                lines.append(f"length: {lv.get('duration', '?')} s, seed: {job['params'].get('seed')}")
+            lines.append("Use the .ogg or .mp3 in Roblox; the .flac is the lossless master." if job.get("library") == "game"
+                         else "The .flac is the lossless master; the .mp3/.ogg are loudness-levelled copies.")
+            rushed = [r["n"] for r in job.get("line_report") or []
+                      if r.get("new_syllables") is not None and r["new_syllables"] - r.get("old_syllables", 0) >= 3]
+            if rushed:
+                lines.append(f"lines with 3+ extra syllables (may sound rushed; shorten them): {', '.join(map(str, rushed[:40]))}")
+            bad = [f"{r['n']}: {r['error']}" for r in job.get("line_report") or [] if r.get("error")]
+            if bad:
+                lines.append("lines sung with their ORIGINAL words because the new words did not fit: " + "; ".join(bad[:10]))
+            short = [f"{r['n']} ({', '.join(r['too_short'][:3])})" for r in job.get("line_report") or [] if r.get("too_short")]
+            if short:
+                lines.append("words on notes too short to be sung (probably missing; use shorter words there): " + "; ".join(short[:20]))
+            checked = [r for r in job.get("line_report") or [] if r.get("clarity") is not None]
+            if checked:
+                unclear = [r for r in checked if r["clarity"] < 0.7]
+                avg = sum(r["clarity"] for r in checked) / len(checked)
+                retried = sum(1 for r in checked if (r.get("takes") or 1) > 1)
+                lines.append(f"word check (speech recognition listening to the new vocal): {len(checked) - len(unclear)} of "
+                             f"{len(checked)} new lines clear, average clarity {avg:.0%}"
+                             + (f"; {retried} line(s) re-sung for a clearer take" if retried else ""))
+                for r in unclear[:25]:
+                    lines.append(f"  unclear line {r['n']} ({r['clarity']:.0%}): wanted \"{r.get('text', '')[:90]}\", heard \"{r.get('heard', '')[:90]}\"")
+                if unclear:
+                    lines.append("  Reword unclear lines with fewer, simpler, one-syllable-per-note words, or try another seed. "
+                                 "The check hears even real singers imperfectly, so judge by ear too.")
+            vc = job.get("voice_clip") or {}
+            if vc.get("kind") == "speech" and job.get("params", {}).get("mode") == "parody":
+                lines.append("The voice clip is SPEECH. SoulX-Singer copies a voice far more clearly from 10-30 s of that "
+                             "person SINGING (anything, a cappella); register one with register_voice for better words.")
+        elif job["kind"] == "image" and job.get("size"):
+            lines.append(f"size: {job['size'][0]}x{job['size'][1]}, seed: {job['params'].get('seed')}")
+        elif job["kind"] == "speech" and job.get("lines"):
+            lines.append(f"{len(job['lines'])} line(s), {job.get('levels', {}).get('duration', '?')} s in total, seed {job['params'].get('seed')}")
+            lines.append("Use the .ogg or .mp3 in Roblox; the .flac is the untouched master." if job.get("library") == "game"
+                         else "The .flac is the untouched master; the .mp3/.ogg are levelled copies.")
+        elif job["kind"] == "song_analysis" and job.get("analysis"):
+            a = job["analysis"]
+            lines.append(f"length {a.get('duration')} s, tempo ~{a.get('bpm', '?')} BPM, key {a.get('key', '?')}, "
+                         f"{len(a.get('lines', []))} sung lines")
+            if (a.get("checks") or {}).get("fast_lines"):
+                lines.append(f"fast lines (hard to re-word): {', '.join(map(str, a['checks']['fast_lines'][:30]))}")
+            lines.append("Sung lines (#, time, syllables, original words). New lyrics: same syllable count per line, "
+                         "numbered '#: new words' or one per line in order; '=' keeps, '-' mutes:")
+            for ln in a.get("lines", [])[:400]:
+                m0, s0 = divmod(int(ln["start"]), 60)
+                lines.append(f"  {ln['n']}: [{m0}:{s0:02d}] ({ln['syllables']} syl) {ln['text']}")
+            lines.append(f"Next: generate_parody_song(analysis='{job['id']}', voice=..., lyrics=...).")
+        elif job["kind"] == "transcribe" and job.get("transcript"):
+            lines.append(f"transcript: {job['transcript'][:400]}")
+        elif job.get("video"):
+            v = job["video"]
+            lines.append(f"video: {v.get('width')}x{v.get('height')}, {v.get('fps')} fps, {v.get('duration')} s, "
+                         f"sound: {'yes' if v.get('has_audio') else 'no'}")
+        if job.get("enhanced_prompt"):
+            lines.append(f"enhanced prompt: {job['enhanced_prompt'][:400]}")
+        if job.get("warning"):
+            lines.append(f"WARNING: {job['warning']}")
+        lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")
+    if job["status"] == "failed":
+        lines.append(f"error: {job.get('error')}")
+    return "\n".join(lines)
+
+
+JOB_ID_RE = re.compile(r"\b([0-9a-f]{12})\b")
+
+
+def _job_ref(job_id: Optional[str], allow_latest: bool) -> tuple[Optional[dict], str]:
+    """A job from what a chat model passed: a bare id, 'job_id: <id>', a sentence containing it, or
+    (when allowed) nothing / 'last' / 'latest' for the newest job."""
+    raw = (job_id or "").strip()
+    m = JOB_ID_RE.search(raw.lower())
+    if m:
+        return _get(m.group(1)), m.group(1)
+    if allow_latest and raw.lower() in ("", "last", "latest", "newest", "recent", "my last job", "null", "none"):
+        with _lock:
+            jobs = sorted(_jobs.values(), key=lambda j: (j["created"], j.get("seq", 0)), reverse=True)
+        return (_get(jobs[0]["id"]) if jobs else None), "latest"
+    return _get(raw), raw
+
+
+@mcp.tool()
+def media_check_job(job_id: str = "last") -> str:
+    """Get the status and result of a media job (music, sound, speech, image, video, song, parody, analysis):
+    queued / running (with progress) / done (with download links) / failed (with the reason).
+    Use it when the user asks whether a job is done, to check on it, or to see the result.
+    job_id: the 12-character id a generate tool returned; "last" (default) checks the newest job.
+    Call it ONCE per user request and report what it says; never call it in a loop. If the job is still queued or
+    running, tell the user and stop.
+    The download links point at the GPU server: give them to the user as they are (agents with a shell can download
+    them with curl). Never try to read, view or play the files yourself."""
+    job, ref = _job_ref(job_id, allow_latest=True)
+    if not job:
+        return (f"No job with id {ref}. Call media_list_jobs to see the job ids." if ref != "latest"
+                else "No jobs yet.")
+    return _describe(job)
+
+
+@mcp.tool()
+def media_list_jobs(limit: int = 10) -> str:
+    """List the most recent media jobs, newest first: job_id, status, tool, library, name and time.
+    Use it to find the job_id the user means ("my last song", "that image") or to see what is queued or running.
+    limit: 1-50 (default 10)."""
+    with _lock:
+        jobs = sorted(_jobs.values(), key=lambda j: j["created"], reverse=True)[: max(1, min(limit, 50))]
+    if not jobs:
+        return "No jobs yet."
+    return "\n".join(f"{j['id']}  {j['status']:<9} {j['tool']:<18} {j.get('library', ''):<8} {j['name']}  ({j['created']})"
+                     for j in jobs)
+
+
+@mcp.tool()
+def media_cancel_job(job_id: str) -> str:
+    """Cancel a queued or running media job so the GPU moves on to the next one. Files of finished jobs are kept.
+    job_id: the 12-character id of the job (media_list_jobs shows them)."""
+    job, ref = _job_ref(job_id, allow_latest=False)
+    if not job:
+        return f"No job with id {ref}. Call media_list_jobs to see the job ids."
+    job_id = job["id"]
+    if job["status"] not in ("queued", "running"):
+        return f"Job {job_id} is already {job['status']}."
+    if job.get("phase") == "finish":
+        return f"Job {job_id} has finished rendering; only its brand kit and quality checks are still running."
+    targets = [job] + [c for c in (_get(x) for x in job.get("children") or []) if c and c["status"] in ("queued", "running")]
+    for t in targets:                           # a pipeline job takes its running step with it
+        _update(t["id"], status="cancelled", finished=now())
+        if t.get("prompt_id"):
+            try:
+                with httpx.Client(base_url=COMFY_URL, timeout=15) as c:
+                    # interrupts it if running, dequeues it if pending; a no-op if already finished
+                    c.post(f"/api/jobs/{t['prompt_id']}/cancel")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("cancel of %s on ComfyUI failed: %s", t["id"], exc)
+    return f"Job {job_id} cancelled."
+
+# ---------------------------------------------------------------- plain HTTP routes
+
+
+@mcp.custom_route("/files/{path:path}", methods=["GET", "HEAD"])
+async def files(request: Request):
+    target = _url_to_path("/files/" + request.path_params["path"])
+    if not target or not target.is_file():
+        return PlainTextResponse("not found", status_code=404)
+    return FileResponse(target)
+
+
+UPLOAD_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>media-gen upload</title><style>
+body{{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;background:#16161a;color:#e8e8ea}}
+h1{{font-size:20px}} .box{{border:2px dashed #555;border-radius:10px;padding:28px;text-align:center}}
+button{{margin-top:14px;padding:8px 18px;border-radius:6px;border:0;background:#e07a2f;color:#fff;font-size:15px}}
+code{{background:#2a2a30;padding:3px 6px;border-radius:4px;user-select:all}} li{{margin:6px 0}} small{{color:#999}}
+</style></head><body><h1>Upload a picture, video or audio file</h1>
+<form class="box" method="post" enctype="multipart/form-data"><input type="file" name="file" multiple required><br>
+<button type="submit">Upload</button></form>{result}
+<p><small>Give the <code>upload:...</code> reference to your chat assistant, e.g. "use upload:1a2b3c4d_me.jpg as the
+singer". Files stay on the server (not in the game or personal library).</small></p></body></html>"""
+
+
+def _upload_kind(name: str, content_type: str) -> Optional[str]:
+    ext = Path(name).suffix.lower()
+    for kind, exts in MEDIA_EXT.items():
+        if ext in exts or (content_type or "").startswith(kind + "/"):
+            return kind
+    return None
+
+
+@mcp.custom_route("/upload", methods=["GET", "POST"])
+async def upload(request: Request):
+    wants_html = "text/html" in request.headers.get("accept", "")
+    if request.method == "GET":
+        return HTMLResponse(UPLOAD_PAGE.format(result=""))
+    refs, errors = [], []
+    if request.headers.get("content-type", "").startswith("application/json"):
+        return await _upload_json(request)
+    try:
+        form = await request.form(max_files=20, max_part_size=MAX_UPLOAD_MB * 1024 * 1024)
+    except TypeError:  # older Starlette without max_part_size
+        form = await request.form()
+    for item in form.getlist("file"):
+        if not hasattr(item, "read"):
+            continue
+        kind = _upload_kind(item.filename or "", item.content_type or "")
+        if not kind:
+            errors.append(f"{item.filename}: not an image, video or audio file")
+            continue
+        try:
+            path = _store_upload(await item.read(), kind, item.filename or kind, item.content_type or "")
+            refs.append({"ref": f"upload:{path.name}", "kind": kind, "file": item.filename})
+        except ValueError as exc:
+            errors.append(f"{item.filename}: {exc}")
+    if wants_html:
+        items = "".join(f"<li>{html.escape(r['file'] or '')}: <code>{html.escape(r['ref'])}</code></li>" for r in refs)
+        items += "".join(f"<li>{html.escape(e)}</li>" for e in errors)
+        return HTMLResponse(UPLOAD_PAGE.format(result=f"<ul>{items}</ul>"))
+    return JSONResponse({"uploads": refs, "errors": errors}, status_code=200 if refs else 400)
+
+
+async def _upload_json(request: Request):
+    """POST /upload with JSON {"files": [{"name": "photo.png", "data": "<base64 or data: URL>", "type": "image/png"}]}
+    -> {"uploads": [{"ref": "upload:...", "kind", "file", "sha256"}], "errors": [...]}. For chat front ends (Foundry
+    Router) that receive attachments as base64. The same file sent twice gets the same reference back."""
+    cap = int(os.environ.get("JSON_UPLOAD_MB", "64")) * 1024 * 1024        # base64 in memory: keep it modest
+    if int(request.headers.get("content-length") or 0) > cap:
+        return JSONResponse({"uploads": [], "errors": [f"request larger than {cap // 1048576} MB; use multipart for big files"]}, status_code=413)
+    body = await request.body()
+    if len(body) > cap:
+        return JSONResponse({"uploads": [], "errors": [f"request larger than {cap // 1048576} MB"]}, status_code=413)
+    try:
+        data = json.loads(body)
+        items = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not 1 <= len(items) <= 20:
+            raise ValueError
+    except ValueError:
+        return JSONResponse({"uploads": [], "errors": ['send {"files": [{"name", "data"}]} with 1-20 files']}, status_code=400)
+    refs, errors = [], []
+    for it in items:
+        name = str((it or {}).get("name") or "file")[:120]
+        raw = str((it or {}).get("data") or "")
+        ctype = str((it or {}).get("type") or "")
+        m = re.match(r"^data:([\w.+/-]+)?(;[^,]*)?,", raw)
+        if m:
+            ctype = ctype or (m.group(1) or "")
+            raw = raw[m.end():]
+        try:
+            blob = base64.b64decode(raw, validate=False)
+        except (binascii.Error, ValueError):
+            errors.append(f"{name}: not valid base64")
+            continue
+        if not blob:
+            errors.append(f"{name}: empty")
+            continue
+        if len(blob) > MAX_UPLOAD_MB * 1024 * 1024:
+            errors.append(f"{name}: larger than {MAX_UPLOAD_MB} MB")
+            continue
+        if "." not in name and ctype:
+            name += mimetypes.guess_extension(ctype.split(";")[0]) or ""
+        kind = _upload_kind(name, ctype)
+        if not kind:
+            errors.append(f"{name}: not an image, video or audio file")
+            continue
+        import hashlib
+        digest = hashlib.sha256(blob).hexdigest()
+        known = next(UPLOAD_DIR.glob(f"{digest[:8]}_*"), None) if UPLOAD_DIR.is_dir() else None
+        try:
+            path = known or _store_upload(blob, kind, name, ctype, prefix=digest[:8])
+            refs.append({"ref": f"upload:{path.name}", "kind": kind, "file": name, "sha256": digest})
+        except ValueError as exc:
+            errors.append(f"{name}: {exc}")
+    return JSONResponse({"uploads": refs, "errors": errors}, status_code=200 if refs else 400)
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request: Request):
+    info, healthy = await health_info()
+    return JSONResponse(info, status_code=200 if healthy else 503)
+
+
+async def health_info() -> tuple[dict, bool]:
+    info: dict = {"comfyui": "unknown", "workflows": {}, "active_jobs": _active_count(),
+                  "prompt_llm": f"{PROMPT_LLM_MODEL} at {PROMPT_LLM_URL}" if _llm_ready() else "not configured"}
+    try:
+        async with httpx.AsyncClient(base_url=COMFY_URL, timeout=5) as c:
+            r = await c.get("/system_stats")
+            info["comfyui"] = "ok" if r.status_code == 200 else f"HTTP {r.status_code}"
+            missing = []
+            for cls in VOICE_NODE_CLASSES:
+                rr = await c.get(f"/object_info/{cls}")
+                if rr.status_code != 200 or cls not in (rr.json() or {}):
+                    missing.append(cls)
+            info["voice_nodes"] = "ok" if not missing else f"missing: {', '.join(missing)}"
+    except Exception as exc:  # noqa: BLE001
+        info["comfyui"] = f"unreachable: {exc}"
+    for name in EXPECTED_NODES:
+        try:
+            load_workflow(name)
+            info["workflows"][name] = "ok"
+        except Exception as exc:  # noqa: BLE001
+            info["workflows"][name] = str(exc)
+    if LEVO_URL:
+        try:
+            async with httpx.AsyncClient(base_url=LEVO_URL, timeout=5) as c:
+                r = await c.get("/health")
+                d = r.json()
+                info["levo"] = "ok" + (f" (busy: {d['busy']})" if d.get("busy") else "") + \
+                    ("" if all(d.get("models", {}).values()) else " (models download on first song)")
+        except Exception as exc:  # noqa: BLE001
+            info["levo"] = f"unreachable: {exc}"
+    else:
+        info["levo"] = "not configured"
+    if SINGER_URL:
+        try:
+            async with httpx.AsyncClient(base_url=SINGER_URL, timeout=5) as c:
+                r = await c.get("/health")
+                d = r.json()
+                missing = [k for k, v in d.get("models", {}).items() if not v]
+                info["singer"] = "ok" + (f" (busy: {d['busy']})" if d.get("busy") else "") + \
+                    (f" (downloads on first use: {', '.join(missing)})" if missing else "")
+        except Exception as exc:  # noqa: BLE001
+            info["singer"] = f"unreachable: {exc}"
+    else:
+        info["singer"] = "not configured"
+    healthy = info["comfyui"] == "ok" and all(v == "ok" for v in info["workflows"].values())
+    return info, healthy
+
+
+def build_app():
+    """One app serving both transports: streamable HTTP at /mcp (recommended) and legacy SSE at /sse."""
+    app = mcp.streamable_http_app()          # /mcp + custom routes + the session manager lifespan
+    have = {getattr(r, "path", None) for r in app.router.routes}
+    for route in mcp.sse_app().routes:       # adds /sse and /messages/
+        if getattr(route, "path", None) not in have:
+            app.router.routes.append(route)
+    return mcp_compat.McpPathFix(app) if mcp_compat else app
+
+
+# ---------------------------------------------------------------- studio: editing, captions, graphics (studio.py)
+try:
+    import studio  # noqa: E402
+    studio.register(sys.modules[__name__])
+except ImportError as exc:
+    log.warning("studio.py not loaded (%s); editing, captions and graphics tools are off", exc)
+else:
+    # ------------------------------------------------------------ producer: explainer and tutorial videos (producer.py)
+    try:
+        import producer  # noqa: E402
+        producer.register(sys.modules[__name__])
+    except ImportError as exc:
+        log.warning("producer.py not loaded (%s); explainer and tutorial tools are off", exc)
+    else:
+        # -------------------------------------------------------- kit: parody video, voice conversion, comics (kit.py)
+        try:
+            import kit  # noqa: E402
+            kit.register(sys.modules[__name__])
+        except ImportError as exc:
+            log.warning("kit.py not loaded (%s); parody video, convert_voice and comics are off", exc)
+        else:
+            # ---------------------------------------------------- story: characters, presenter, short film (story.py)
+            try:
+                import story  # noqa: E402
+                story.register(sys.modules[__name__])
+            except ImportError as exc:
+                log.warning("story.py not loaded (%s); presenter and short film tools are off", exc)
+
+# ---------------------------------------------------------------- projects, brand kits, quality checks (finish.py)
+try:
+    import finish  # noqa: E402
+    finish.register(sys.modules[__name__])
+    finisher = finish
+except ImportError as exc:
+    log.warning("finish.py not loaded (%s); projects, brand kits and quality checks are off", exc)
+
+# ---------------------------------------------------------------- what MCP clients see (mcp_compat.py)
+try:
+    import mcp_compat  # noqa: E402
+    mcp_compat.register(sys.modules[__name__])
+except ImportError:
+    mcp_compat = None
+    log.warning("mcp_compat.py not found; tools are listed with their raw schemas")
+
+
+# ---------------------------------------------------------------- web console (/ui + /api)
+try:
+    import webui  # noqa: E402
+    webui.register(sys.modules[__name__])
+except ImportError:
+    log.warning("webui.py not found; the web console is disabled")
+
+
+# ---------------------------------------------------------------- ComfyUI model manager (models.py), console only
+try:
+    import models as model_manager  # noqa: E402
+except ImportError:
+    model_manager = None
+    log.warning("models.py not found; the console's Models page is off")
+
+
+def main() -> None:
+    load_state()
+    if model_manager:
+        model_manager.init(sys.modules[__name__])
+    threading.Thread(target=worker, name="job-worker", daemon=True).start()
+    threading.Thread(target=worker, args=(_light_queue, "light"), name="light-worker", daemon=True).start()
+    threading.Thread(target=idle_free_loop, name="comfy-idle-free", daemon=True).start()
+    transport = os.environ.get("MCP_TRANSPORT", "both")
+    log.info("media-mcp on port %d (%s), ComfyUI at %s", PORT, transport, COMFY_URL)
+    if transport == "both":
+        import uvicorn
+        uvicorn.run(build_app(), host="0.0.0.0", port=PORT, log_level="info", timeout_keep_alive=75)
+    else:
+        mcp.run(transport=transport)
+
+
+if __name__ == "__main__":
+    main()

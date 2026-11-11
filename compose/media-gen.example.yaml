@@ -1,0 +1,120 @@
+services:
+  comfyui:
+    container_name: media-comfyui
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities:
+                - gpu
+              count: all
+              driver: nvidia
+    environment:
+      COMFYUI_REF: ''
+      COMFY_ARGS: >-
+        --disable-dynamic-vram --disable-async-offload --disable-pinned-memory
+        --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2.5
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: '0'
+      HF_HOME: /data/hf-cache
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_VISIBLE_DEVICES: all
+      TORCH_INDEX: https://download.pytorch.org/whl/cu130
+    image: foundry/comfyui:local
+    ports:
+      - '8188:8188'
+    pull_policy: never
+    restart: unless-stopped
+    volumes:
+      - /mnt/POOL/media-gen/comfyui:/data
+      - /mnt/POOL/media-gen/outputs/comfyui:/outputs
+
+  media-mcp:
+    container_name: media-mcp
+    image: foundry/media-mcp:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - comfyui
+    environment:
+      COMFY_URL: http://comfyui:8188
+      PUBLIC_BASE_URL: http://SERVER_IP:8190
+      PORT: '8190'
+      SFX_DEFAULT_MODEL: medium
+      JOB_TIMEOUT_SECONDS: '1800'
+      MAX_QUEUE: '20'
+      ALLOWED_HOSTS: '*'
+      MCP_TRANSPORT: both
+      PROMPT_LLM_URL: http://LLM_HOST:PORT/v1
+      PROMPT_LLM_MODEL: your-llm-model-name
+      PROMPT_LLM_KEY: 'your-llm-api-key'
+      VOICE_FORCE_OFFLOAD: 'true'
+      LEVO_URL: http://levo:8191
+      GUI_PASSWORD: ''
+      UI_HOSTS: mediagen.example.lan
+      SINGER_URL: http://singer:8197
+      SINGER_DIR: /singer
+      CAPTION_MODEL: small
+      CAPTION_THREADS: '8'
+      COMFY_IDLE_FREE_SECONDS: '600'
+      GRAPHICS_WORKERS: '4'
+      COMFY_UI_URL: https://comfyui.example.lan
+      COMFY_HOST_DIR: /mnt/POOL/media-gen/comfyui
+    shm_size: 1gb
+    ports:
+      - '8190:8190'
+    volumes:
+      - /mnt/POOL/media-gen/mcp/workflows:/workflows:ro
+      - /mnt/POOL/media-gen/mcp/state:/state
+      - /mnt/POOL/media-gen/outputs:/outputs
+      - /mnt/POOL/media-gen/comfyui/ComfyUI/input:/comfy-input
+      - /mnt/POOL/media-gen/comfyui/ComfyUI/models:/comfy-models
+      - /mnt/POOL/media-gen/singer:/singer
+
+  levo:
+    container_name: media-levo
+    image: foundry/levo:local
+    pull_policy: never
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities:
+                - gpu
+              count: all
+              driver: nvidia
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: '0'
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_VISIBLE_DEVICES: all
+      LEVO_DIR: /levo
+      PORT: '8191'
+    ports:
+      - '8196:8191'
+    volumes:
+      - /mnt/POOL/media-gen/levo:/levo
+
+  singer:
+    container_name: media-singer
+    image: foundry/singer:local
+    pull_policy: never
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities:
+                - gpu
+              count: all
+              driver: nvidia
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: '0'
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_VISIBLE_DEVICES: all
+      SINGER_DIR: /singer
+      PORT: '8197'
+    volumes:
+      - /mnt/POOL/media-gen/singer:/singer

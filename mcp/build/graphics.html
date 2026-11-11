@@ -1,0 +1,521 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- media-gen graphics engine: every template is drawn from SPEC (injected as JSON) and every animation is a pure
+     function of time (seek(t)), so a frame-by-frame capture is exact and repeatable. Fonts are local (OFL). -->
+<style>
+:root{--u:10px;--bg:#12151c;--ink:#f4f6fa;--muted:rgba(244,246,250,.72);--line:rgba(244,246,250,.16);
+  --accent:#f5b700;--on-accent:#14171f;--panel:rgba(255,255,255,.06);--head:"Montserrat";--body:"Inter";--mono:"JetBrains Mono";
+  --head-weight:800;--head-case:none;--head-track:-0.01em}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden}
+body{background:var(--bg);color:var(--ink);font-family:var(--body),"DejaVu Sans",sans-serif;-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
+body.clear{background:transparent}
+body.clear .head,body.clear p{text-shadow:0 .03em .22em rgba(0,0,0,.6),0 0 .06em rgba(0,0,0,.5)}
+#root{position:absolute;inset:0;overflow:hidden}
+.bgimg{position:absolute;inset:0;background-size:cover;background-position:center}
+.shade{position:absolute;inset:0}
+.pad{position:absolute;inset:calc(var(--u)*7)}
+.head{font-family:var(--head),sans-serif;font-weight:var(--head-weight);text-transform:var(--head-case);letter-spacing:var(--head-track);line-height:1.02}
+.acc{color:var(--accent)}
+.hl{background:var(--accent);color:var(--on-accent);padding:0 .14em;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.muted{color:var(--muted)}
+.mono{font-family:var(--mono),monospace}
+.logo{position:absolute;right:calc(var(--u)*5);top:calc(var(--u)*5);height:calc(var(--u)*9);width:auto;object-fit:contain}
+.bar{background:var(--accent)}
+.stroke{-webkit-text-stroke:calc(var(--u)*.55) #000;paint-order:stroke fill}
+svg text{font-family:var(--body),sans-serif}
+.cbw{position:absolute;inset:0;pointer-events:none}
+.ctail,.cburst{position:absolute;left:0;top:0;overflow:visible}
+.cbub{position:absolute;background:#fff;border:3px solid #111;border-radius:50%;padding:.95em 1.3em;text-align:center;box-sizing:border-box;width:max-content;text-shadow:none}
+.cbub.shout{background:#fff36b;border-radius:50%;padding:1em 1.2em}
+.cbub.whisper{border-style:dashed}
+.cbub.thought{border-radius:50%;padding:1.1em 1.4em}
+.ctxt{font-family:"Comic Neue",var(--body),sans-serif;font-weight:700;text-transform:uppercase;line-height:1.12;color:#111;letter-spacing:.01em;text-wrap:balance}
+.cbub.whisper .ctxt{font-style:italic;text-transform:none}
+.ccap{position:absolute;left:0;top:0;max-width:62%;background:#ffe36e;border:3px solid #111;border-width:0 3px 3px 0;padding:.45em .7em;font-family:"Comic Neue",var(--body),sans-serif;font-weight:700;color:#111;line-height:1.15;text-shadow:none}
+.csfx{position:absolute;font-family:"Bangers",var(--head),sans-serif;color:var(--accent);letter-spacing:.03em;transform:rotate(-9deg);text-shadow:.06em .06em 0 #111;white-space:nowrap;line-height:1}
+</style></head>
+<body><div id="root"></div>
+<script>
+const SPEC = window.__SPEC__ || {};
+const W = SPEC.w || 1920, H = SPEC.h || 1080, U = Math.min(W, H) / 100, VERT = H > W * 1.1, SQ = !VERT && W < H * 1.2;
+const D = SPEC.duration || 6;
+const SAFE = Math.max(0, Math.min(0.45, +SPEC.safe_bottom || 0)) * H;   // room kept free at the bottom (for captions)
+const root = document.getElementById("root");
+const css = document.documentElement.style;
+css.setProperty("--u", U + "px");
+
+// ------------------------------------------------------------------ theme and fonts
+const FONTS = {
+  modern: ["Montserrat", 800, "none", "-0.015em"], bold: ["Anton", 400, "uppercase", "0.005em"],
+  condensed: ["Bebas Neue", 400, "uppercase", "0.02em"], elegant: ["Playfair Display", 700, "none", "-0.01em"],
+  tech: ["Space Grotesk", 700, "none", "-0.02em"], comic: ["Bangers", 400, "uppercase", "0.03em"],
+};
+const f = FONTS[SPEC.font] || FONTS.modern;
+css.setProperty("--head", `"${f[0]}"`); css.setProperty("--head-weight", f[1]);
+css.setProperty("--head-case", f[2]); css.setProperty("--head-track", f[3]);
+if (SPEC.font === "comic") css.setProperty("--body", '"Montserrat"');
+
+function hexRgb(h) { h = (h || "").replace("#", ""); if (h.length === 3) h = h.split("").map(c => c + c).join("");
+  const n = parseInt(h || "f5b700", 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+function lum([r, g, b]) { const c = v => { v /= 255; return v <= .03928 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4); };
+  return .2126 * c(r) + .7152 * c(g) + .0722 * c(b); }
+const accent = /^#?[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(SPEC.accent || "") ? (SPEC.accent[0] === "#" ? SPEC.accent : "#" + SPEC.accent) : "#f5b700";
+css.setProperty("--accent", accent);
+css.setProperty("--on-accent", lum(hexRgb(accent)) > 0.36 ? "#14171f" : "#ffffff");
+const THEMES = {
+  dark: {bg: "#12151c", ink: "#f4f6fa", muted: "rgba(244,246,250,.72)", line: "rgba(244,246,250,.16)", panel: "rgba(255,255,255,.06)"},
+  light: {bg: "#f6f5f1", ink: "#16191f", muted: "rgba(22,25,31,.68)", line: "rgba(22,25,31,.14)", panel: "rgba(22,25,31,.05)"},
+  bold: {bg: accent, ink: lum(hexRgb(accent)) > 0.36 ? "#14171f" : "#ffffff",
+         muted: lum(hexRgb(accent)) > 0.36 ? "rgba(20,23,31,.75)" : "rgba(255,255,255,.8)",
+         line: "rgba(0,0,0,.18)", panel: "rgba(0,0,0,.08)"},
+};
+const theme = THEMES[SPEC.theme] || THEMES.dark;
+for (const k in theme) css.setProperty("--" + k, theme[k]);
+if (SPEC.theme === "bold") css.setProperty("--accent", theme.ink === "#ffffff" ? "#ffffff" : "#14171f"),
+  css.setProperty("--on-accent", accent);
+if (SPEC.transparent) document.body.classList.add("clear");
+if (SAFE) { const st = document.createElement("style"); st.textContent = `.pad{bottom:${Math.max(7 * U, SAFE)}px}`; document.head.appendChild(st); }
+
+// ------------------------------------------------------------------ helpers
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+// *word* marks a word for the accent colour, **word** for a highlight block (the caller decides; nothing automatic)
+const rich = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<span class="hl">$1</span>').replace(/\*(.+?)\*/g, '<span class="acc">$1</span>');
+const items = (SPEC.items || []).map(String).filter(x => x.trim());
+function split2(s) { const m = String(s).match(/^(.*?)\s*[:|]\s*(.+)$/); return m ? [m[1].trim(), m[2].trim()] : [String(s).trim(), ""]; }
+function num(s) { const m = String(s).replace(/,/g, "").match(/-?\d+(\.\d+)?/); return m ? parseFloat(m[0]) : NaN; }
+const looksNum = s => /^[\s$€£¥+\-~≈<>]*-?\d[\d.,]*\s*(%|k|K|m|M|bn|x|×|\+)?\s*$/.test(String(s));
+let T = 0.15;                                 // running start time for staggered entrances
+const a = (kind, d = 0.6, step = 0.12) => { const s = `data-a="${kind}" data-t="${T.toFixed(2)}" data-d="${d}"`; T += step; return s; };
+function bgLayer() {
+  if (SPEC.image && SPEC.image_mode !== "side" && SPEC.image_mode !== "photo") {
+    const shade = SPEC.theme === "light"
+      ? "linear-gradient(90deg,rgba(246,245,241,.94) 0%,rgba(246,245,241,.78) 45%,rgba(246,245,241,.15) 100%)"
+      : VERT ? "linear-gradient(0deg,rgba(8,10,14,.92) 0%,rgba(8,10,14,.55) 45%,rgba(8,10,14,.1) 100%)"
+             : "linear-gradient(90deg,rgba(8,10,14,.9) 0%,rgba(8,10,14,.6) 45%,rgba(8,10,14,.05) 100%)";
+    return `<div class="bgimg" data-a="kenburns" data-t="0" data-d="${D}" style="background-image:url('${SPEC.image}')"></div><div class="shade" style="background:${shade}"></div>`;
+  }
+  return "";
+}
+const logo = () => SPEC.logo ? `<img class="logo" src="${SPEC.logo}" data-a="fade" data-t="0.2" data-d="0.6">` : "";
+const box = (inner, style = "") => `<div class="pad" style="display:flex;flex-direction:column;${style}">${inner}</div>`;
+
+// ------------------------------------------------------------------ templates
+const TPL = {};
+
+TPL.title = () => {
+  const align = SPEC.align === "center" ? "center" : "flex-start";
+  return bgLayer() + logo() + box(`
+    <div style="flex:1"></div>
+    <div ${a("grow-x", .5, .1)} class="bar" style="width:calc(var(--u)*14);height:calc(var(--u)*1.4);margin-bottom:calc(var(--u)*4);${align === "center" ? "align-self:center" : ""}"></div>
+    <h1 class="head" data-fit="${VERT ? 46 : 52}" ${a("rise", .7, .18)} style="font-size:calc(var(--u)*${VERT ? 13 : 12});max-width:${VERT ? 100 : 78}%;text-align:${align === "center" ? "center" : "left"};${align === "center" ? "align-self:center" : ""}">${rich(SPEC.title)}</h1>
+    ${SPEC.subtitle ? `<p ${a("rise", .7)} class="muted" data-fit="14" style="font-size:calc(var(--u)*4.4);margin-top:calc(var(--u)*3.2);max-width:${VERT ? 100 : 62}%;line-height:1.3;text-align:${align === "center" ? "center" : "left"};${align === "center" ? "align-self:center" : ""}">${rich(SPEC.subtitle)}</p>` : ""}
+    ${SPEC.footer ? `<p ${a("fade")} style="font-size:calc(var(--u)*2.8);margin-top:calc(var(--u)*5);letter-spacing:.04em;font-weight:600;${align === "center" ? "align-self:center" : ""}">${esc(SPEC.footer)}</p>` : ""}
+    <div style="flex:${VERT ? .55 : .25}"></div>`, `justify-content:flex-end;align-items:${align}`);
+};
+
+TPL.lower_third = () => {
+  const bottom = VERT ? 22 : 9;
+  return `<div style="position:absolute;left:calc(var(--u)*6);bottom:calc(var(--u)*${bottom});max-width:${VERT ? 88 : 60}%;display:flex;align-items:stretch" data-a="left" data-t="0.1" data-d="0.55">
+    <div class="bar" style="width:calc(var(--u)*1.2)"></div>
+    <div style="background:${SPEC.transparent ? "rgba(14,17,23,.88)" : "var(--panel)"};padding:calc(var(--u)*2.2) calc(var(--u)*3.6) calc(var(--u)*2.4) calc(var(--u)*3)">
+      <div class="head" data-fit="9" style="font-size:calc(var(--u)*${VERT ? 6.4 : 5.4});color:#fff;white-space:nowrap">${rich(SPEC.title)}</div>
+      ${SPEC.subtitle ? `<div data-a="fade" data-t="0.45" data-d="0.5" style="font-size:calc(var(--u)*${VERT ? 3.6 : 2.9});color:rgba(255,255,255,.78);margin-top:calc(var(--u)*1);font-weight:500">${esc(SPEC.subtitle)}</div>` : ""}
+    </div></div>`;
+};
+
+TPL.quote = () => bgLayer() + logo() + box(`
+  <div style="flex:1"></div>
+  <div class="head acc" ${a("pop", .6, .15)} style="font-family:'Playfair Display',serif;font-weight:700;font-size:calc(var(--u)*24);line-height:.6;height:calc(var(--u)*11)">“</div>
+  <blockquote class="head" data-fit="${VERT ? 56 : 50}" ${a("rise", .8, .25)} style="font-size:calc(var(--u)*${VERT ? 8.4 : 7.2});line-height:1.14;max-width:${VERT ? 100 : 82}%;text-transform:none">${rich(SPEC.text || SPEC.title)}</blockquote>
+  ${SPEC.footer ? `<div ${a("fade")} style="display:flex;align-items:center;gap:calc(var(--u)*2);margin-top:calc(var(--u)*5)"><span class="bar" style="width:calc(var(--u)*6);height:calc(var(--u)*.6)"></span><span style="font-size:calc(var(--u)*3.4);font-weight:600">${esc(SPEC.footer)}</span></div>` : ""}
+  <div style="flex:1"></div>`);
+
+TPL.thumbnail = () => {
+  // big words, heavy stroke for legibility at phone size; subject image on the right (or full background)
+  const side = SPEC.image && SPEC.image_mode === "side";
+  return (side ? `<div style="position:absolute;right:0;top:0;bottom:0;width:${VERT ? 100 : 52}%;background:url('${SPEC.image}') center/cover"></div>
+       <div class="shade" style="background:linear-gradient(90deg,var(--bg) 0%,var(--bg) 42%,transparent 62%)"></div>` : bgLayer()) + logo() +
+    box(`<div style="flex:1"></div>
+      ${SPEC.subtitle ? `<div ${a("pop", .4)} class="hl head" style="align-self:flex-start;font-size:calc(var(--u)*5.2);padding:.12em .34em;margin-bottom:calc(var(--u)*2.5)">${esc(SPEC.subtitle)}</div>` : ""}
+      <h1 class="head stroke" data-fit="${VERT ? 52 : 62}" ${a("pop", .5)} style="font-size:calc(var(--u)*${VERT ? 17 : 16});max-width:${side ? 56 : 92}%;line-height:.96;color:#fff;text-transform:uppercase">${rich(SPEC.title)}</h1>
+      <div style="flex:${VERT ? .6 : .35}"></div>`);
+};
+
+TPL.list = (numbered = false) => {
+  const its = items.slice(0, 8);
+  const size = its.length > 5 ? 3.6 : 4.3;
+  return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="22" ${a("rise", .6, .2)} style="font-size:calc(var(--u)*${VERT ? 9 : 7.4});margin-bottom:calc(var(--u)*5);max-width:92%">${rich(SPEC.title)}</h2>` : ""}
+    <div style="display:flex;flex-direction:column;gap:calc(var(--u)*${its.length > 5 ? 2.2 : 3.2})">
+    ${its.map((it, i) => { const [h, d] = split2(it); const twoPart = d && h.length < 48;
+      return `<div ${a("left", .5, .22)} style="display:flex;gap:calc(var(--u)*3);align-items:flex-start">
+        ${numbered ? `<div class="head" style="flex:none;width:calc(var(--u)*${size * 1.9});height:calc(var(--u)*${size * 1.9});border-radius:50%;background:var(--accent);color:var(--on-accent);display:flex;align-items:center;justify-content:center;font-size:calc(var(--u)*${size * 1.05})">${i + 1}</div>`
+                   : `<div style="flex:none;width:calc(var(--u)*1.6);height:calc(var(--u)*1.6);margin-top:calc(var(--u)*${size * .38});background:var(--accent)"></div>`}
+        <div style="font-size:calc(var(--u)*${size});line-height:1.3;padding-top:calc(var(--u)*${numbered ? size * .28 : 0})">${twoPart ? `<b style="font-weight:700">${rich(h)}</b> <span class="muted">${rich(d)}</span>` : rich(it)}</div></div>`; }).join("")}
+    </div>`, `justify-content:center`);
+};
+TPL.steps = () => TPL.list(true);
+
+TPL.stats = () => {
+  const its = items.slice(0, 6).map(it => { const [l, r] = split2(it); return looksNum(l) || !looksNum(r) ? {v: l, label: r} : {v: r, label: l}; });
+  const cols = VERT ? 1 : its.length <= 3 ? its.length : its.length === 4 ? 2 : 3;
+  return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="20" ${a("rise", .6, .2)} style="font-size:calc(var(--u)*${VERT ? 8.4 : 6.6});margin-bottom:calc(var(--u)*6)">${rich(SPEC.title)}</h2>` : ""}
+    <div style="display:grid;grid-template-columns:repeat(${cols},1fr);gap:calc(var(--u)*${VERT ? 4.5 : 5})">
+    ${its.map(s => `<div ${a("rise", .6, .2)} style="border-top:calc(var(--u)*.7) solid var(--accent);padding-top:calc(var(--u)*2.4)">
+        <div class="head" data-a="count" data-t="${(T - .1).toFixed(2)}" data-d="1.4" data-target="${esc(s.v)}" style="font-size:calc(var(--u)*${VERT ? 15 : its.length > 3 ? 10.5 : 13});line-height:1;white-space:nowrap">${esc(s.v)}</div>
+        <div class="muted" style="font-size:calc(var(--u)*${VERT ? 4.2 : 3.4});margin-top:calc(var(--u)*1.6);line-height:1.3">${rich(s.label)}</div></div>`).join("")}
+    </div>
+    ${SPEC.footer ? `<div class="muted" ${a("fade")} style="font-size:calc(var(--u)*2.4);margin-top:calc(var(--u)*6)">${esc(SPEC.footer)}</div>` : ""}`, `justify-content:center`);
+};
+
+TPL.chart = () => {
+  const data = items.slice(0, 12).map(it => { const [l, v] = split2(it); return {l, v, n: num(v)}; }).filter(d => !isNaN(d.n));
+  const kind = SPEC.chart || (data.length > 7 ? "column" : "bar");
+  const max = Math.max(...data.map(d => d.n), 0) || 1;
+  const unit = SPEC.unit ? esc(SPEC.unit) : "";
+  let body = "";
+  if (kind === "bar") {
+    const rowH = Math.min(11, 62 / Math.max(1, data.length));
+    body = `<div style="display:flex;flex-direction:column;gap:calc(var(--u)*${rowH * .28})">${data.map(d => `
+      <div style="display:grid;grid-template-columns:${VERT ? "1fr" : "minmax(0,32%) 1fr"};gap:calc(var(--u)*${VERT ? 1 : 2.4});align-items:center">
+        <div style="font-size:calc(var(--u)*${Math.min(3.8, rowH * .42)});font-weight:600;${VERT ? "" : "text-align:right"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(d.l)}</div>
+        <div style="display:flex;align-items:center;gap:calc(var(--u)*1.6)">
+          <div data-a="grow-x" data-t="${(T += .1).toFixed(2)}" data-d="0.9" class="bar" style="height:calc(var(--u)*${rowH * .62});width:${Math.max(1.5, d.n / max * 82)}%"></div>
+          <div class="head" data-a="fade" data-t="${(T + .5).toFixed(2)}" data-d="0.4" style="font-size:calc(var(--u)*${Math.min(4.2, rowH * .5)});white-space:nowrap">${esc(d.v)}${unit}</div></div></div>`).join("")}</div>`;
+  } else if (kind === "column") {
+    body = `<div style="display:flex;align-items:flex-end;gap:calc(var(--u)*${data.length > 8 ? 1.2 : 2.4});height:calc(var(--u)*${VERT ? 70 : 46})">${data.map(d => `
+      <div style="flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;min-width:0">
+        <div class="head" data-a="fade" data-t="${(T + .6).toFixed(2)}" data-d="0.4" style="font-size:calc(var(--u)*${data.length > 8 ? 2.4 : 3.4});margin-bottom:calc(var(--u)*1)">${esc(d.v)}${unit}</div>
+        <div data-a="grow-y" data-t="${(T += .08).toFixed(2)}" data-d="0.9" class="bar" style="width:100%;height:${Math.max(1, d.n / max * 78)}%"></div>
+        <div style="font-size:calc(var(--u)*${data.length > 8 ? 2.1 : 2.9});margin-top:calc(var(--u)*1.2);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis">${esc(d.l)}</div></div>`).join("")}</div>`;
+  } else if (kind === "line") {
+    const vw = 1000, vh = 500, min = Math.min(...data.map(d => d.n), 0);
+    const px = i => 40 + i * (vw - 80) / Math.max(1, data.length - 1), py = n => vh - 40 - (n - min) / ((max - min) || 1) * (vh - 100);
+    const path = data.map((d, i) => `${i ? "L" : "M"}${px(i).toFixed(1)},${py(d.n).toFixed(1)}`).join(" ");
+    body = `<svg viewBox="0 0 ${vw} ${vh + 60}" style="width:100%;height:calc(var(--u)*${VERT ? 62 : 48})">
+      <line x1="40" x2="${vw - 40}" y1="${vh - 40}" y2="${vh - 40}" stroke="var(--line)" stroke-width="2"/>
+      <path d="${path}" fill="none" stroke="var(--accent)" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" data-a="draw" data-t="${(T += .1).toFixed(2)}" data-d="1.6"/>
+      ${data.map((d, i) => `<g data-a="fade" data-t="${(T + .2 + i * 1.4 / data.length).toFixed(2)}" data-d="0.3"><circle cx="${px(i)}" cy="${py(d.n)}" r="11" fill="var(--bg)" stroke="var(--accent)" stroke-width="6"/>
+        <text x="${px(i)}" y="${py(d.n) - 26}" text-anchor="middle" font-size="30" font-weight="700" fill="var(--ink)">${esc(d.v)}${unit}</text>
+        <text x="${px(i)}" y="${vh + 10}" text-anchor="middle" font-size="26" fill="var(--muted)">${esc(d.l)}</text></g>`).join("")}</svg>`;
+    T += 1.6;
+  } else {
+    const total = data.reduce((s, d) => s + Math.max(0, d.n), 0) || 1, R = 200, r = kind === "donut" ? 118 : 0;
+    const shades = [1, .78, .58, .42, .3, .22, .16, .12].map(o => o);
+    let acc0 = -Math.PI / 2;
+    const segs = data.map((d, i) => { const ang = Math.max(0, d.n) / total * Math.PI * 2, a0 = acc0, a1 = acc0 + ang; acc0 = a1;
+      const p = (rad, ang2) => `${(250 + rad * Math.cos(ang2)).toFixed(2)},${(250 + rad * Math.sin(ang2)).toFixed(2)}`, large = ang > Math.PI ? 1 : 0;
+      const dPath = r ? `M${p(R, a0)} A${R},${R} 0 ${large} 1 ${p(R, a1)} L${p(r, a1)} A${r},${r} 0 ${large} 0 ${p(r, a0)} Z`
+                      : `M250,250 L${p(R, a0)} A${R},${R} 0 ${large} 1 ${p(R, a1)} Z`;
+      return `<path d="${dPath}" fill="var(--accent)" fill-opacity="${shades[i % shades.length]}" stroke="var(--bg)" stroke-width="5" data-a="fade" data-t="${(T + i * .15).toFixed(2)}" data-d="0.5"/>`; });
+    T += data.length * .15;
+    body = `<div style="display:flex;${VERT ? "flex-direction:column" : ""};align-items:center;gap:calc(var(--u)*6)">
+      <svg viewBox="0 0 500 500" style="width:calc(var(--u)*${VERT ? 70 : 48});height:calc(var(--u)*${VERT ? 70 : 48});flex:none">${segs.join("")}
+        ${r && SPEC.subtitle ? `<text x="250" y="262" text-anchor="middle" font-size="44" font-weight="800" fill="var(--ink)">${esc(SPEC.subtitle)}</text>` : ""}</svg>
+      <div style="display:flex;flex-direction:column;gap:calc(var(--u)*2.2)">${data.map((d, i) => `<div data-a="fade" data-t="${(T + i * .1).toFixed(2)}" data-d="0.4" style="display:flex;align-items:center;gap:calc(var(--u)*1.8);font-size:calc(var(--u)*3.6)">
+        <span style="width:calc(var(--u)*3);height:calc(var(--u)*3);background:var(--accent);opacity:${shades[i % shades.length]};flex:none"></span><b>${esc(d.v)}${unit}</b><span class="muted">${esc(d.l)}</span></div>`).join("")}</div></div>`;
+  }
+  return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="18" data-a="rise" data-t="0.1" data-d="0.6" style="font-size:calc(var(--u)*${VERT ? 7.6 : 6});margin-bottom:calc(var(--u)*${VERT ? 7 : 5})">${rich(SPEC.title)}</h2>` : ""}
+    ${body}
+    ${SPEC.footer ? `<div class="muted" data-a="fade" data-t="${(T + .3).toFixed(2)}" data-d="0.4" style="font-size:calc(var(--u)*2.3);margin-top:calc(var(--u)*4)">${esc(SPEC.footer)}</div>` : ""}`, `justify-content:center`);
+};
+
+TPL.timeline = () => {
+  const its = items.slice(0, VERT ? 7 : 6).map(split2);
+  if (VERT) return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="20" ${a("rise", .6, .2)} style="font-size:calc(var(--u)*8.4);margin-bottom:calc(var(--u)*7)">${rich(SPEC.title)}</h2>` : ""}
+    <div style="position:relative;padding-left:calc(var(--u)*9)">
+      <div class="bar" data-a="grow-y" data-t="${T.toFixed(2)}" data-d="${(its.length * .3 + .4).toFixed(2)}" style="position:absolute;left:calc(var(--u)*2.6);top:calc(var(--u)*1.5);bottom:calc(var(--u)*1.5);width:calc(var(--u)*.8);transform-origin:top"></div>
+      ${its.map(([d, e]) => `<div ${a("left", .5, .3)} style="position:relative;margin-bottom:calc(var(--u)*6)">
+        <div style="position:absolute;left:calc(var(--u)*-8.2);top:calc(var(--u)*.6);width:calc(var(--u)*4);height:calc(var(--u)*4);border-radius:50%;background:var(--bg);border:calc(var(--u)*.9) solid var(--accent)"></div>
+        <div class="head acc" style="font-size:calc(var(--u)*6)">${esc(d)}</div>
+        <div style="font-size:calc(var(--u)*4.2);margin-top:calc(var(--u)*.8);line-height:1.3">${rich(e)}</div></div>`).join("")}</div>`, `justify-content:center`);
+  return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="18" ${a("rise", .6, .2)} style="font-size:calc(var(--u)*6.6);margin-bottom:calc(var(--u)*10)">${rich(SPEC.title)}</h2>` : ""}
+    <div style="position:relative">
+      <div class="bar" data-a="grow-x" data-t="${T.toFixed(2)}" data-d="${(its.length * .3 + .4).toFixed(2)}" style="position:absolute;left:0;right:0;top:calc(var(--u)*2.2);height:calc(var(--u)*.8)"></div>
+      <div style="display:grid;grid-template-columns:repeat(${its.length},1fr);gap:calc(var(--u)*3)">
+      ${its.map(([d, e]) => `<div ${a("rise", .5, .3)}>
+        <div style="width:calc(var(--u)*5.2);height:calc(var(--u)*5.2);border-radius:50%;background:var(--bg);border:calc(var(--u)*1) solid var(--accent)"></div>
+        <div class="head acc" style="font-size:calc(var(--u)*5);margin-top:calc(var(--u)*3)">${esc(d)}</div>
+        <div style="font-size:calc(var(--u)*3);margin-top:calc(var(--u)*1.2);line-height:1.35">${rich(e)}</div></div>`).join("")}</div></div>`, `justify-content:center`);
+};
+
+TPL.comparison = () => {
+  const cols = (SPEC.columns && SPEC.columns.length === 2) ? SPEC.columns : ["Before", "After"];
+  const rows = items.slice(0, 7).map(it => { const p = String(it).split("|").map(x => x.trim());
+    return p.length >= 3 ? p.slice(0, 3) : p.length === 2 ? ["", p[0], p[1]] : ["", p[0], ""]; });
+  const hasLabels = rows.some(r => r[0]);
+  const fs = rows.length > 5 ? 3.2 : 3.8;
+  return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="18" ${a("rise", .6, .2)} style="font-size:calc(var(--u)*${VERT ? 8 : 6.6});margin-bottom:calc(var(--u)*5)">${rich(SPEC.title)}</h2>` : ""}
+    <div style="display:grid;grid-template-columns:${hasLabels && !VERT ? "minmax(0,.8fr) " : ""}1fr 1fr;column-gap:calc(var(--u)*3);row-gap:0">
+      ${hasLabels && !VERT ? "<div></div>" : ""}
+      <div class="head" ${a("rise", .5, .1)} style="font-size:calc(var(--u)*5);padding:calc(var(--u)*2) 0;border-bottom:calc(var(--u)*.6) solid var(--line)">${esc(cols[0])}</div>
+      <div class="head acc" ${a("rise", .5, .15)} style="font-size:calc(var(--u)*5);padding:calc(var(--u)*2) 0;border-bottom:calc(var(--u)*.6) solid var(--accent)">${esc(cols[1])}</div>
+      ${rows.map(r => `${hasLabels && !VERT ? `<div ${a("fade", .4, 0)} style="font-size:calc(var(--u)*${fs});font-weight:700;padding:calc(var(--u)*2.2) 0;border-bottom:1px solid var(--line)">${rich(r[0])}</div>` : ""}
+        <div ${a("fade", .4, 0)} class="muted" style="font-size:calc(var(--u)*${fs});padding:calc(var(--u)*2.2) 0;border-bottom:1px solid var(--line);line-height:1.3">${VERT && r[0] ? `<b style="color:var(--ink)">${esc(r[0])}</b><br>` : ""}${rich(r[1])}</div>
+        <div ${a("fade", .4, .22)} style="font-size:calc(var(--u)*${fs});padding:calc(var(--u)*2.2) 0;border-bottom:1px solid var(--line);line-height:1.3;font-weight:600">${VERT && r[0] ? "<br>" : ""}${rich(r[2])}</div>`).join("")}
+    </div>`, `justify-content:center`);
+};
+
+TPL.meme = () => {
+  if (SPEC.meme_style === "caption") return `<div style="position:absolute;inset:0;display:flex;flex-direction:column;background:#fff">
+      <div style="padding:calc(var(--u)*4.5) calc(var(--u)*5);color:#111;font-family:'Inter';font-weight:600;font-size:calc(var(--u)*${VERT ? 5.4 : 4.6});line-height:1.25" data-fit="${VERT ? 30 : 26}" data-a="fade" data-t="0" data-d="0.3">${rich(SPEC.text || SPEC.title)}</div>
+      <div style="flex:1;background:${SPEC.image ? `url('${SPEC.image}') center/cover` : "#222"}"></div></div>`;
+  const t = s => `<div class="stroke" data-fit="${VERT ? 26 : 30}" style="font-family:'Anton';text-transform:uppercase;color:#fff;font-size:calc(var(--u)*${VERT ? 11 : 10});line-height:1.04;text-align:center;-webkit-text-stroke-width:calc(var(--u)*.8)">${rich(s)}</div>`;
+  return `<div class="bgimg" style="background-image:url('${SPEC.image || ""}');background-color:#222"></div>
+    <div style="position:absolute;inset:calc(var(--u)*4);display:flex;flex-direction:column;justify-content:space-between">
+      <div data-a="pop" data-t="0.05" data-d="0.4">${SPEC.text || SPEC.title ? t(SPEC.text || SPEC.title) : ""}</div>
+      <div data-a="pop" data-t="0.6" data-d="0.4">${SPEC.footer ? t(SPEC.footer) : ""}</div></div>`;
+};
+
+TPL.text = () => bgLayer() + logo() + box(`
+  ${SPEC.title ? `<h2 class="head" data-fit="${VERT ? 30 : 26}" ${a("rise", .6, .25)} style="font-size:calc(var(--u)*${VERT ? 9.6 : 8});max-width:${VERT ? 100 : 80}%">${rich(SPEC.title)}</h2>` : ""}
+  ${SPEC.text ? `<p data-fit="${VERT ? 48 : 40}" ${a("rise", .7)} style="font-size:calc(var(--u)*${VERT ? 5 : 4.2});line-height:1.42;margin-top:calc(var(--u)*4.5);max-width:${VERT ? 100 : 68}%">${rich(SPEC.text).replace(/\n/g, "<br>")}</p>` : ""}
+  ${SPEC.footer ? `<p class="muted" ${a("fade")} style="font-size:calc(var(--u)*2.6);margin-top:calc(var(--u)*5)">${esc(SPEC.footer)}</p>` : ""}`, `justify-content:center`);
+
+TPL.kinetic = () => {
+  const words = String(SPEC.text || SPEC.title || "").split(/\s+/).filter(Boolean).slice(0, 60);
+  const span = Math.max(.25, (D - 1.6) / Math.max(1, words.length));
+  return bgLayer() + box(`<div data-fit="${VERT ? 76 : 70}" class="head" style="font-size:calc(var(--u)*${VERT ? 14 : 12});line-height:1.08;text-align:center;display:flex;flex-wrap:wrap;justify-content:center;gap:0 .26em">
+    ${words.map((w, i) => `<span data-a="pop" data-t="${(.3 + i * span).toFixed(2)}" data-d="0.32" style="display:inline-block">${rich(w)}</span>`).join("")}</div>`,
+    `justify-content:center;align-items:center`);
+};
+
+TPL.code = () => {
+  const code = String(SPEC.text || "");
+  return bgLayer() + logo() + box(`
+    ${SPEC.title ? `<h2 class="head" data-fit="16" ${a("rise", .6, .2)} style="font-size:calc(var(--u)*${VERT ? 7 : 5.6});margin-bottom:calc(var(--u)*4)">${rich(SPEC.title)}</h2>` : ""}
+    <div ${a("fade", .4, .1)} style="background:#0b0d12;border:1px solid rgba(255,255,255,.1);padding:calc(var(--u)*4);color:#e6edf3">
+      <div style="display:flex;gap:calc(var(--u)*1.2);margin-bottom:calc(var(--u)*3)"><i style="width:calc(var(--u)*1.8);height:calc(var(--u)*1.8);border-radius:50%;background:#ff5f57"></i><i style="width:calc(var(--u)*1.8);height:calc(var(--u)*1.8);border-radius:50%;background:#febc2e"></i><i style="width:calc(var(--u)*1.8);height:calc(var(--u)*1.8);border-radius:50%;background:#28c840"></i></div>
+      <pre class="mono" data-fit="${VERT ? 60 : 46}" data-a="type" data-t="${T.toFixed(2)}" data-d="${Math.min(D - 1.2, Math.max(1, code.length / 40)).toFixed(2)}" data-full="${esc(code)}" style="font-size:calc(var(--u)*${VERT ? 3.4 : 2.9});line-height:1.55;white-space:pre-wrap">${esc(code)}</pre></div>
+    ${SPEC.footer ? `<p class="muted" data-a="fade" data-t="${(D - 1.4).toFixed(2)}" data-d="0.4" style="font-size:calc(var(--u)*2.8);margin-top:calc(var(--u)*3)">${esc(SPEC.footer)}</p>` : ""}`, `justify-content:center`);
+};
+
+TPL.end_card = () => bgLayer() + box(`
+  <div style="flex:1"></div>
+  <h2 class="head" data-fit="30" ${a("pop", .55, .22)} style="font-size:calc(var(--u)*${VERT ? 12 : 10});text-align:center">${rich(SPEC.title || "Thanks for watching")}</h2>
+  ${SPEC.subtitle ? `<p class="muted" ${a("rise", .6)} style="font-size:calc(var(--u)*4.4);margin-top:calc(var(--u)*3);text-align:center">${rich(SPEC.subtitle)}</p>` : ""}
+  ${SPEC.footer ? `<div ${a("pop", .5)} class="hl head" style="align-self:center;font-size:calc(var(--u)*4.6);margin-top:calc(var(--u)*6);padding:.25em .7em">${esc(SPEC.footer)}</div>` : ""}
+  ${SPEC.logo ? `<img src="${SPEC.logo}" ${a("fade")} style="align-self:center;height:calc(var(--u)*12);margin-top:calc(var(--u)*6)">` : ""}
+  <div style="flex:1"></div>`, `align-items:center`);
+
+TPL.caption_bar = () => `<div style="position:absolute;left:0;right:0;bottom:${VERT ? 24 : 7}%;display:flex;justify-content:center" data-a="rise" data-t="0.05" data-d="0.35">
+  <div data-fit="${VERT ? 22 : 16}" style="max-width:86%;background:rgba(10,12,16,.82);color:#fff;padding:calc(var(--u)*1.6) calc(var(--u)*3);font-size:calc(var(--u)*${VERT ? 5 : 4});font-weight:700;text-align:center;line-height:1.25">${rich(SPEC.text || SPEC.title)}</div></div>`;
+
+// callout: tutorial highlight boxes over a screenshot or recording (always drawn on a clear background).
+// SPEC.boxes = [{x, y, w, h, label}] as fractions of the frame; SPEC.shape "box" | "circle"; SPEC.spotlight dims the rest;
+// SPEC.step + SPEC.title draw a step badge in the top-left corner.
+TPL.callout = () => {
+  const bx = (SPEC.boxes || []).slice(0, 6).map(b => ({x: b.x * W, y: b.y * H, w: b.w * W, h: b.h * H, label: b.label}));
+  const pad = U * 0.9, round = SPEC.shape === "circle";
+  let html = "";
+  if (SPEC.spotlight !== false && bx.length) {
+    html += `<svg width="${W}" height="${H}" style="position:absolute;inset:0" data-a="fade" data-t="0" data-d="0.45"><defs><mask id="m">
+      <rect width="${W}" height="${H}" fill="#fff"/>${bx.map(b => round
+        ? `<ellipse cx="${b.x + b.w / 2}" cy="${b.y + b.h / 2}" rx="${b.w / 2 * 1.2 + pad}" ry="${b.h / 2 * 1.2 + pad}" fill="#000"/>`
+        : `<rect x="${b.x - pad}" y="${b.y - pad}" width="${b.w + 2 * pad}" height="${b.h + 2 * pad}" rx="${U}" fill="#000"/>`).join("")}
+      </mask></defs><rect width="${W}" height="${H}" fill="rgba(6,8,12,.52)" mask="url(#m)"/></svg>`;
+  }
+  bx.forEach((b, i) => {
+    const t0 = 0.15 + i * 0.35;
+    const style = round
+      ? `left:${b.x + b.w / 2 - (b.w / 2 * 1.2 + pad)}px;top:${b.y + b.h / 2 - (b.h / 2 * 1.2 + pad)}px;width:${(b.w / 2 * 1.2 + pad) * 2}px;height:${(b.h / 2 * 1.2 + pad) * 2}px;border-radius:50%`
+      : `left:${b.x - pad}px;top:${b.y - pad}px;width:${b.w + 2 * pad}px;height:${b.h + 2 * pad}px;border-radius:${U}px`;
+    html += `<div data-a="pop" data-t="${t0.toFixed(2)}" data-d="0.45" style="position:absolute;${style};border:calc(var(--u)*.6) solid var(--accent);box-shadow:0 0 calc(var(--u)*2.2) rgba(0,0,0,.55),0 0 calc(var(--u)*1.2) var(--accent) inset"></div>`;
+    if (b.label) {
+      const below = b.y + b.h + pad + U * 9 < H * (VERT ? 0.8 : 0.9);
+      const top = below ? b.y + b.h + pad + U * 1.6 : null, bottom = below ? null : H - (b.y - pad - U * 1.6);
+      const rightSide = b.x + b.w / 2 > W / 2;
+      const hpos = rightSide ? `right:${Math.max(U * 3, W - (b.x + b.w + pad))}px` : `left:${Math.max(U * 3, b.x - pad)}px`;
+      html += `<div data-a="rise" data-t="${(t0 + 0.3).toFixed(2)}" data-d="0.45" class="head" data-fit="${VERT ? 14 : 12}" style="position:absolute;${hpos};text-shadow:none;${below ? `top:${top}px` : `bottom:${bottom}px`};max-width:${VERT ? 80 : 42}%;background:var(--accent);color:var(--on-accent);font-size:calc(var(--u)*${VERT ? 4.4 : 3.6});padding:.32em .6em;line-height:1.15;box-shadow:0 calc(var(--u)*.5) calc(var(--u)*2) rgba(0,0,0,.45)">${rich(b.label)}</div>`;
+    }
+  });
+  if (SPEC.title) {
+    html += `<div data-a="left" data-t="0.05" data-d="0.5" style="position:absolute;left:calc(var(--u)*4);top:calc(var(--u)*${VERT ? 8 : 4});display:flex;align-items:stretch;max-width:${VERT ? 90 : 60}%;box-shadow:0 calc(var(--u)*.5) calc(var(--u)*2) rgba(0,0,0,.45)">
+      ${SPEC.step ? `<div class="head" style="background:var(--accent);color:var(--on-accent);font-size:calc(var(--u)*${VERT ? 5 : 4});padding:.25em .55em;display:flex;align-items:center;text-shadow:none">${esc(SPEC.step)}</div>` : ""}
+      <div class="head" data-fit="${VERT ? 14 : 10}" style="background:rgba(14,17,23,.9);color:#fff;font-size:calc(var(--u)*${VERT ? 5 : 4});padding:.25em .7em;line-height:1.15;text-shadow:none">${rich(SPEC.title)}</div></div>`;
+  }
+  return html;
+};
+
+// comic: a page of panels (SPEC.cells = fractions of the page) or, with SPEC.single, one full-frame panel for a
+// motion comic. Bubbles are real text: SPEC.panels[i].bubbles = [{text, kind: speech|thought|shout|whisper,
+// at: left|center|right, x, y (tail target, fractions of the panel), t (motion: appear time)}]; caption; sfx.
+TPL.comic = () => {
+  const cells = SPEC.cells || [{x: 0, y: 0, w: 1, h: 1}];
+  const P = SPEC.panels || [];
+  const single = !!SPEC.single;
+  const border = single ? 0 : Math.max(3, U * 0.45);
+  let html = `<div style="position:absolute;inset:0;background:${SPEC.page || "#fbf7ee"}"></div>`;
+  if (SPEC.title && !single) {
+    html += `<div style="position:absolute;left:3%;right:3%;top:${(SPEC.title_y || 0.012) * H}px;height:${(SPEC.title_h || 0.07) * H}px;display:flex;align-items:center;justify-content:center">
+      <div class="csfx" data-fit="${(SPEC.title_h || 0.07) * H / U}" style="font-size:${(SPEC.title_h || 0.07) * H * 0.78}px;color:var(--accent);transform:none;white-space:nowrap">${esc(SPEC.title)}</div></div>`;
+  }
+  P.forEach((p, i) => {
+    const c = cells[Math.min(i, cells.length - 1)];
+    const anim = (kind, t, d) => single && t != null ? `data-a="${kind}" data-t="${(+t).toFixed(2)}" data-d="${d}"` : "";
+    html += `<div class="cpanel" style="position:absolute;left:${c.x * W}px;top:${c.y * H}px;width:${c.w * W}px;height:${c.h * H}px;overflow:hidden;border:${border}px solid #111;background:#d9d4c7;box-sizing:border-box">
+      ${p.image ? `<div class="cimg" ${SPEC.zoom ? `data-a="kenburns" data-t="0" data-d="${D}"` : ""} style="position:absolute;inset:0;background:url('${p.image}') center/cover no-repeat"></div>` : ""}
+      ${p.caption ? `<div class="ccap" ${anim("fade", p.caption_t ?? 0.15, 0.4)}>${rich(p.caption)}</div>` : ""}
+      ${(p.bubbles || []).map(b => `<div class="cbw" ${anim("pop", b.t, 0.32)} data-kind="${esc(b.kind || "speech")}" data-at="${esc(b.at || "")}" data-tx="${b.x ?? ""}" data-ty="${b.y ?? ""}">
+          <svg class="cburst"></svg><div class="cbub ${esc(b.kind || "speech")}"><div class="ctxt">${rich(b.text)}</div></div><svg class="ctail"></svg></div>`).join("")}
+      ${p.sfx ? `<div class="csfx" data-at="${esc(p.sfx_at || "bottom_right")}" ${anim("pop", p.sfx_t ?? 0.3, 0.3)}>${esc(p.sfx)}</div>` : ""}
+    </div>`;
+  });
+  return html;
+};
+
+// place the bubbles of every panel once the fonts are in: reading order (left high, right lower), tails to the speaker
+window.afterLayout = () => {
+  if (SPEC.template !== "comic") return;
+  document.querySelectorAll(".cpanel").forEach(panel => {
+    const w = panel.clientWidth, h = panel.clientHeight, m = Math.min(w, h);
+    const cap = panel.querySelector(".ccap");
+    let fs = m * (SPEC.single ? 0.046 : 0.058);
+    if (cap) { cap.style.fontSize = (fs * 0.82) + "px"; }
+    const ws = [...panel.querySelectorAll(".cbw")];
+    const n = ws.length;
+    const top0 = h * (SPEC.single && H > W * 1.3 ? 0.08 : 0.035);   // vertical videos: clear of the app's top buttons
+    if (cap && SPEC.single && H > W * 1.3) cap.style.top = (h * 0.06) + "px";
+    let leftY = top0 + (cap ? cap.offsetHeight + h * 0.02 : 0), rightY = top0, prevTop = -1, prevH = 0;
+    const placed = [];
+    ws.forEach((wr, k) => {
+      const bub = wr.querySelector(".cbub"), kind = wr.dataset.kind;
+      let side = wr.dataset.at || (n === 1 ? "center" : (k % 2 === 0 ? "left" : "right"));
+      const maxW = w * (kind === "shout" ? 0.46 : n === 1 ? 0.6 : 0.48);
+      let size = fs * (kind === "shout" ? 1.12 : kind === "whisper" ? 0.86 : 1);
+      bub.style.maxWidth = maxW + "px";
+      bub.style.fontSize = size + "px";
+      for (let g = 0; g < 40 && (bub.offsetHeight > h * 0.36 || bub.offsetWidth > maxW + 1) && size > 9; g++) {
+        size *= 0.93; bub.style.fontSize = size + "px";
+      }
+      const bw = bub.offsetWidth, bh = bub.offsetHeight;
+      let x = side === "left" ? w * 0.04 : side === "right" ? w - bw - w * 0.04 : (w - bw) / 2;
+      let y = side === "left" ? leftY : side === "right" ? rightY : Math.max(leftY, rightY);
+      if (prevTop >= 0) y = Math.max(y, prevTop + prevH * 0.4);          // keep the reading order top to bottom
+      if (cap && side !== "right" && y < cap.offsetTop + cap.offsetHeight + h * 0.015) y = cap.offsetTop + cap.offsetHeight + h * 0.015;
+      // never cover another bubble's words: slide down past any bubble this one would overlap
+      for (let g = 0; g < 8; g++) {
+        const hit = placed.find(r => x < r.x + r.w * 0.94 && x + bw > r.x + r.w * 0.06 && y < r.y + r.h * 0.88 && y + bh > r.y + r.h * 0.12);
+        if (!hit) break;
+        y = hit.y + hit.h * 0.88;
+      }
+      y = Math.max(h * 0.02, Math.min(y, h * 0.66 - bh));
+      bub.style.left = x + "px"; bub.style.top = y + "px";
+      placed.push({x, y, w: bw, h: bh});
+      prevTop = y; prevH = bh;
+      if (side === "left") leftY = y + bh + h * 0.025; else if (side === "right") rightY = y + bh + h * 0.025;
+      else { leftY = rightY = y + bh + h * 0.025; }
+      wr.style.transformOrigin = `${x + bw / 2}px ${y + bh / 2}px`;
+      // tail towards the speaker: given point, else below the bubble on its side
+      const tx = wr.dataset.tx !== "" ? +wr.dataset.tx * w : (side === "left" ? w * 0.26 : side === "right" ? w * 0.74 : w * 0.5);
+      const ty = wr.dataset.ty !== "" ? +wr.dataset.ty * h : Math.min(y + bh + h * 0.17, h * 0.7);
+      const svg = wr.querySelector(".ctail");
+      svg.setAttribute("width", w); svg.setAttribute("height", h);
+      const cx = x + bw / 2, cy = y + bh / 2, rx = bw / 2, ry = bh / 2;
+      const bx = Math.max(x + bw * 0.28, Math.min(x + bw * 0.72, tx));
+      const hw = Math.max(6, size * 0.55);
+      const edge = xx => cy + ry * Math.sqrt(Math.max(0, 1 - Math.pow((xx - cx) / rx, 2)));
+      const stroke = Math.max(2, m * 0.0045);
+      if (kind === "thought") {
+        let dots = "";
+        for (let d = 1; d <= 3; d++) {
+          const f = d / 3.6, px = bx + (tx - bx) * f, py = edge(bx) + (ty - edge(bx)) * f, r = hw * (1 - d * 0.22);
+          dots += `<circle cx="${px}" cy="${py}" r="${r}" fill="#fff" stroke="#111" stroke-width="${stroke}"/>`;
+        }
+        svg.innerHTML = dots;
+      } else if (ty > y + bh * 0.9) {
+        const ax = bx - hw, bx2 = bx + hw, ay = edge(ax), by = edge(bx2);
+        const fill = kind === "shout" ? "#fff36b" : "#fff";
+        svg.innerHTML = `<polygon points="${ax},${ay - stroke * 2.5} ${tx},${ty} ${bx2},${by - stroke * 2.5}" fill="${fill}"/>
+          <line x1="${ax}" y1="${ay - stroke * 0.5}" x2="${tx}" y2="${ty}" stroke="#111" stroke-width="${stroke}" stroke-linecap="round"/>
+          <line x1="${bx2}" y1="${by - stroke * 0.5}" x2="${tx}" y2="${ty}" stroke="#111" stroke-width="${stroke}" stroke-linecap="round"/>`;
+      }
+      bub.style.borderWidth = stroke + "px";
+      if (kind === "shout") {                        // jagged burst behind the words
+        const burst = wr.querySelector(".cburst");
+        burst.setAttribute("width", w); burst.setAttribute("height", h);
+        const pts = [], N = 22;
+        for (let q = 0; q < N * 2; q++) {
+          const ang = Math.PI * q / N, r = q % 2 ? 1.0 : 1.2 + 0.08 * Math.sin(q * 2.3);
+          pts.push(`${cx + Math.cos(ang) * rx * r},${cy + Math.sin(ang) * ry * r * 1.08}`);
+        }
+        burst.innerHTML = `<polygon points="${pts.join(" ")}" fill="#fff36b" stroke="#111" stroke-width="${stroke}" stroke-linejoin="round"/>`;
+        bub.style.background = "transparent"; bub.style.borderColor = "transparent";
+      }
+    });
+    const sfx = panel.querySelector(".csfx");
+    if (sfx) {
+      let size = m * 0.17;
+      sfx.style.fontSize = size + "px";
+      for (let g = 0; g < 30 && sfx.offsetWidth > w * 0.6 && size > 10; g++) { size *= 0.92; sfx.style.fontSize = size + "px"; }
+      sfx.style.webkitTextStroke = `${Math.max(2, size * 0.045)}px #111`;
+      const at = sfx.dataset.at || "bottom_right";
+      sfx.style[at.includes("left") ? "left" : "right"] = (w * 0.05) + "px";
+      sfx.style[at.includes("top") ? "top" : "bottom"] = (h * 0.06) + "px";
+    }
+  });
+};
+
+// ------------------------------------------------------------------ build, fit, animate
+root.innerHTML = (TPL[SPEC.template] || TPL.title)();
+
+function fit(el) {
+  // shrink text until it fits its box and the height budget (data-fit = max height in units of --u)
+  const maxH = parseFloat(el.dataset.fit) * U;
+  let size = parseFloat(getComputedStyle(el).fontSize), guard = 0;
+  const overflowing = () => el.scrollHeight > maxH + 1 || el.scrollWidth > el.clientWidth + 1 ||
+    (el.getBoundingClientRect().bottom > H - Math.max(U * 2, SAFE) && guard < 60);
+  while (overflowing() && size > 8 && guard++ < 80) { size *= 0.94; el.style.fontSize = size + "px"; }
+}
+const clamp = p => Math.max(0, Math.min(1, p));
+const out3 = p => 1 - Math.pow(1 - p, 3);
+const back = p => { const c = 1.6; return 1 + (c + 1) * Math.pow(p - 1, 3) + c * Math.pow(p - 1, 2); };
+let animated = [];
+function prepare() {
+  document.querySelectorAll("[data-fit]").forEach(fit);           // after fonts load: sizes are measured in the real font
+  if (window.afterLayout) window.afterLayout();
+  animated = [...document.querySelectorAll("[data-a]")];
+  for (const el of animated) {
+    if (el.dataset.a === "draw") { const L = el.getTotalLength ? el.getTotalLength() : 1000; el.dataset.len = L; el.style.strokeDasharray = L; }
+    if (el.dataset.a === "count") { el.dataset.final = el.textContent; }
+  }
+}
+function fmtCount(final, p) {
+  const m = final.match(/-?[\d,]*\.?\d+/); if (!m) return final;
+  const raw = m[0], n = parseFloat(raw.replace(/,/g, "")), dec = (raw.split(".")[1] || "").length;
+  let v = (n * p).toFixed(dec); if (raw.includes(",")) v = Number(v).toLocaleString("en-US", {minimumFractionDigits: dec, maximumFractionDigits: dec});
+  return final.replace(raw, v);
+}
+window.seek = function (t, still) {
+  for (const el of animated) {
+    const at = parseFloat(el.dataset.t || 0), d = parseFloat(el.dataset.d || .6);
+    const p = still ? 1 : clamp((t - at) / d), e = out3(p);
+    switch (el.dataset.a) {
+      case "fade": el.style.opacity = e; break;
+      case "rise": el.style.opacity = e; el.style.transform = `translateY(${(1 - e) * 5 * U}px)`; break;
+      case "left": el.style.opacity = e; el.style.transform = `translateX(${-(1 - e) * 10 * U}px)`; break;
+      case "pop": el.style.opacity = clamp(p * 2.5); el.style.transform = `scale(${p >= 1 ? 1 : .55 + .45 * back(p)})`; break;
+      case "grow-x": el.style.transformOrigin = el.style.transformOrigin || "left center"; el.style.transform = `scaleX(${e})`; break;
+      case "grow-y": el.style.transformOrigin = el.style.transformOrigin || "center bottom"; el.style.transform = `scaleY(${e})`; break;
+      case "count": el.textContent = p >= 1 ? el.dataset.final : fmtCount(el.dataset.final, e); break;
+      case "type": { const full = el.dataset.full || ""; el.textContent = full.slice(0, Math.round(full.length * p)); break; }
+      case "draw": el.style.strokeDashoffset = (1 - e) * parseFloat(el.dataset.len); break;
+      case "kenburns": el.style.transform = `scale(${1.04 + (still ? 0 : .08 * clamp(t / D))})`; break;
+    }
+  }
+  if (SPEC.outro && !still) {
+    const q = clamp((t - (D - .45)) / .45);
+    root.style.opacity = 1 - q;
+    if (SPEC.template === "lower_third") root.style.transform = `translateX(${-q * 6 * U}px)`;
+  }
+  return true;
+};
+const loads = [SPEC.image, SPEC.logo, ...(SPEC.panels || []).map(p => p.image)].filter(Boolean).map(src => new Promise(r => { const i = new Image(); i.onload = i.onerror = () => r(); i.src = src; }));
+Promise.all([document.fonts.ready, ...loads]).then(() => { prepare(); window.seek(0, false); window.__READY__ = true; });
+</script></body></html>
