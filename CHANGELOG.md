@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.14.1 (2026-11-11)
+- "Suggest from installed models" on the Private page: proposes a preset for each installed model file that has none, with the usual settings for the families it recognises by file name (NoobAI, Illustrious, Pony, common SDXL photo checkpoints, Anima, Chroma, LTX fine-tunes). Unrecognised files get engine defaults and a note.
+
 ## 5.14.0 (2026-11-11)
 - Presets for the private tools: a named model with its settings (engine, file, LoRAs, steps, CFG, sampler, scheduler, quality tags, negative prompt) and a line saying what it is good at. Picking one in the form fills everything in; "Save these settings as a preset" makes one from the form; one preset per kind can be the default.
 - Chat access for private libraries, off by default (Private page). While on, MCP clients see the private libraries and their jobs and get `private_image` and `private_video` with a short listing: the chat model picks a preset by its description. File links then work like any other library's.

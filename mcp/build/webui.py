@@ -1176,6 +1176,11 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         return {"presets": await _thread(_priv().presets), "styles": _priv().PROMPT_STYLES,
                 "defaults": {k: {"steps": v[0], "cfg": v[1], "sampler": v[2], "scheduler": v[3]} for k, v in _priv().ENGINE_DEFAULTS.items()}}
 
+    @api("/api/private/presets/suggest")
+    async def private_presets_suggest(request: Request):
+        _need_open(request)
+        return {"suggestions": await _thread(_priv().suggest_presets)}
+
     @api("/api/private/presets", methods=("POST",))
     async def private_preset_save(request: Request):
         _need_open(request)

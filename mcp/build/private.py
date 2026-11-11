@@ -268,6 +268,101 @@ def delete_preset(name: str) -> dict:
     return {"ok": True}
 
 
+# Starting settings for model families, recognised by file name (first match wins). They are the makers' published
+# defaults; every suggestion can be edited before and after it is saved.
+_TAG_NEG = "worst quality, low quality, lowres, bad anatomy, bad hands, signature, watermark"
+CHECKPOINT_HINTS = (
+    (("noob",), "noobai", "anime and illustration (NoobAI), tag prompts",
+     dict(prompt_style="tags", steps=28, cfg=5.5, sampler="euler_ancestral", scheduler="normal",
+          prefix="masterpiece, best quality, newest, absurdres, highres",
+          negative="worst quality, old, early, low quality, lowres, signature, username, logo, bad hands, mutated hands")),
+    (("illustrious", "ilxl", "waiillustrious", "wai-"), "illustrious", "anime and illustration (Illustrious), tag prompts",
+     dict(prompt_style="tags", steps=28, cfg=5.5, sampler="euler_ancestral", scheduler="normal",
+          prefix="masterpiece, best quality, amazing quality", negative=_TAG_NEG)),
+    (("pony",), "pony", "stylised characters (Pony), tag prompts",
+     dict(prompt_style="tags", steps=25, cfg=6, sampler="euler_ancestral", scheduler="normal", clip_skip=2,
+          prefix="score_9, score_8_up, score_7_up", negative="score_6, score_5, score_4, " + _TAG_NEG)),
+    (("biglove", "big_love", "big-love"), "photo", "realistic photos of people",
+     dict(prompt_style="either", steps=8, cfg=1, sampler="lcm", scheduler="exponential", clip_skip=2,
+          aspect_ratio="2:3", megapixels=1.5, _lora="dmd2")),
+    (("cyberrealistic",), "cyber", "realistic photos, plain sentences (CyberRealistic)",
+     dict(prompt_style="sentences", steps=30, cfg=4, sampler="dpmpp_2m_sde", scheduler="karras")),
+    (("juggernaut",), "juggernaut", "realistic and cinematic pictures, plain sentences (Juggernaut)",
+     dict(prompt_style="sentences", steps=32, cfg=4.5, sampler="dpmpp_2m_sde", scheduler="karras")),
+    (("realvis",), "realvis", "realistic portraits, plain sentences (RealVisXL)",
+     dict(prompt_style="sentences", steps=30, cfg=4.5, sampler="dpmpp_2m_sde", scheduler="karras")),
+    (("epicrealism",), "epicrealism", "natural-looking photos, plain sentences (epiCRealism)",
+     dict(prompt_style="sentences", steps=28, cfg=5, sampler="dpmpp_2m_sde", scheduler="karras")),
+)
+
+
+def suggest_presets() -> list[dict]:
+    """Presets proposed for the installed model files that don't have one yet (nothing is saved here)."""
+    have = presets()
+    used_models = {p["model"] for p in have}
+    names = {p["name"] for p in have}
+    out: list[dict] = []
+
+    def add(base: str, rec: dict) -> None:
+        name, n = base, 2
+        while name in names:
+            name, n = f"{base}{n}", n + 1
+        names.add(name)
+        out.append({"name": name, **rec})
+
+    loras = model_files("loras")
+    for f in model_files("checkpoints"):
+        if f in used_models:
+            continue
+        low = Path(f).stem.lower().replace(" ", "")
+        hit = next((h for h in CHECKPOINT_HINTS if any(k in low for k in h[0])), None)
+        if hit:
+            rec = dict(hit[3])
+            want = rec.pop("_lora", None)
+            note = ""
+            if want:
+                lora = next((x for x in loras if want in x.lower()), None)
+                if lora:
+                    rec["loras"] = [f"{lora}:1"]
+                else:
+                    note = f"This model's fast settings need the {want.upper()} LoRA, which isn't in models/loras yet."
+            if "vpred" in low or "v-pred" in low or "v_pred" in low:
+                rec["v_prediction"] = True
+            add(hit[1], {"kind": "image", "engine": "checkpoint", "model": f, "description": hit[2], **rec, **({"note": note} if note else {})})
+        else:
+            add(S.slug(Path(f).stem, "model")[:20].strip("_") or "model",
+                {"kind": "image", "engine": "checkpoint", "model": f, "description": f"{Path(f).stem} (say what it is for)",
+                 "note": "Not a file name I recognise: engine defaults. Check the model's page for its settings."})
+    for f in model_files("diffusion_models", "unet"):
+        if f in used_models:
+            continue
+        low = Path(f).name.lower()
+        if "anima" in low:
+            turbo = "turbo" in low
+            add("anime_fast" if turbo else "anime", {
+                "kind": "image", "engine": "anima", "model": f, "prompt_style": "tags",
+                "description": "anime and illustration (Anima" + (" Turbo, fast)" if turbo else ")") + ", tag prompts",
+                "prefix": "masterpiece, best quality", "negative": "worst quality, low quality, blurry, jpeg artifacts",
+                **(dict(steps=10, cfg=1, sampler="euler", scheduler="simple") if turbo else {})})
+        elif "chroma" in low:
+            add("chroma", {"kind": "image", "engine": "chroma", "model": f, "prompt_style": "sentences",
+                           "description": "any style or photo from a plain description (Chroma)"})
+    stock = ""
+    try:
+        stock = json.loads((S.WORKFLOW_DIR / S.LTX25_FILE).read_text())["398:387"]["inputs"]["clip_name"]
+    except Exception:  # noqa: BLE001
+        pass
+    encoders = [e for e in model_files("text_encoders", "clip") if "gemma" in e.lower() and "ltx" in e.lower() and Path(e).name != stock]
+    for f in ltx_finetunes():
+        if f in used_models:
+            continue
+        rec = {"kind": "video", "model": f, "description": "video with sound, text or a start picture", "cfg": 1}
+        if len(encoders) == 1:
+            rec["text_encoder"] = encoders[0]
+        add("clip", rec)
+    return out
+
+
 def _use_preset(name: Optional[str], kind: str, model_given: bool) -> dict:
     """The preset a call runs with: the named one, or (when neither a preset nor a model was given) the first one."""
     if name:

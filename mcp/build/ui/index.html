@@ -1964,12 +1964,12 @@ async function pgPrivate(main) {
       <div class="row">${mine.length > 1 ? `<select id="plsel" aria-label="Private library">${mine.map(l => `<option ${l.name === lib ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select>` : ""}
         ${state.lib === lib ? "" : `<button class="btn" id="puse">Work in ${esc(lib)}</button>`}
         ${st.pin ? '<button class="btn" id="plock">Lock now</button>' : ""}<button class="btn ghost" id="ppinb">${st.pin ? "Change PIN" : "Set a PIN"}</button></div></div>
-    <section class="panel" style="margin-bottom:18px"><div class="row" style="justify-content:space-between;margin-bottom:10px"><div><h2 style="margin:0">Presets</h2></div><div class="row"><button class="btn sm" data-newp="image">New picture preset</button><button class="btn sm" data-newp="video">New video preset</button></div></div>
+    <section class="panel" style="margin-bottom:18px"><div class="row" style="justify-content:space-between;margin-bottom:10px"><div><h2 style="margin:0">Presets</h2></div><div class="row"><button class="btn sm ${o.presets.length ? "" : "primary"}" id="psug">Suggest from installed models</button><button class="btn sm" data-newp="image">New picture preset</button><button class="btn sm" data-newp="video">New video preset</button></div></div>
       ${o.presets.length ? `<div class="pgrid">${o.presets.map(p => `<div class="bcard"><div class="row" style="justify-content:space-between;flex-wrap:nowrap"><b style="font-size:16.5px">${esc(p.name)}</b><span><span class="tag">${p.kind === "video" ? "video" : esc((o.engines.find(e => e.key === p.engine) || {}).title || p.engine)}</span>${p.default ? '<span class="tag ok">default</span>' : ""}</span></div>
           <div class="muted" style="font-size:14px">${esc(p.description || "No description")}</div>
           <div class="faint" style="font-size:12.5px;word-break:break-all">${esc(p.model)}${(p.loras || []).length ? ` + ${p.loras.length} LoRA` : ""}${p.kind === "image" ? ` · ${p.steps || o.defaults[p.engine].steps} steps · CFG ${p.cfg ?? o.defaults[p.engine].cfg} · ${esc(p.sampler || o.defaults[p.engine].sampler)}` : p.cfg ? ` · CFG ${p.cfg}` : ""}</div>
           <div class="row" style="margin-top:auto;gap:6px"><a class="btn sm" href="#/create/${p.kind === "video" ? "private_video" : "private_image"}" data-usep="${esc(p.name)}">Use</a><button class="btn ghost sm" data-edp="${esc(p.name)}">Edit</button><button class="btn ghost sm" data-delp="${esc(p.name)}">Delete</button></div></div>`).join("")}</div>`
-        : `<div class="empty">A preset is a model with its settings saved under a name: pick it and the form fills itself in. Chat picks a model by the preset's description.</div>`}</section>
+        : `<div class="empty">A preset is a model with its settings saved under a name: pick it and the form fills itself in. Chat picks a model by the preset's description.<br>None are made for you. <b>Suggest from installed models</b> proposes one for each model file it finds.</div>`}</section>
     <div class="grid2" style="align-items:start">
       <section class="panel"><h2 style="margin-top:0">Make something</h2>
         <div class="row" style="margin-bottom:14px"><a class="btn primary" href="#/create/private_image">Picture</a><a class="btn primary" href="#/create/private_video">Video with sound</a></div>
@@ -2000,6 +2000,7 @@ async function pgPrivate(main) {
   $("#ppinb").onclick = () => pinModal(st, async () => { await loadLibs(); shell(); route(); });
   $("#radd").onclick = () => refModal(lib, o.consent, again);
   $$("[data-newp]").forEach(b => b.onclick = () => presetModal({kind: b.dataset.newp}, o, again));
+  $("#psug").onclick = () => suggestModal(o, again);
   $$("[data-edp]").forEach(b => b.onclick = () => presetModal(o.presets.find(p => p.name === b.dataset.edp), o, again, true));
   $$("[data-usep]").forEach(a => a.onclick = () => { const p = o.presets.find(x => x.name === a.dataset.usep); state.plib = lib; sessionStorage.setItem("mg_prefill", JSON.stringify({tool: p.kind === "video" ? "private_video" : "private_image", args: presetArgs(p)})); });
   $$("[data-delp]").forEach(b => b.onclick = async () => {
@@ -2031,6 +2032,35 @@ function argsPreset(a) {
   for (const k of ["engine", "model", "loras", "steps", "cfg", "sampler", "scheduler", "clip_skip", "v_prediction", "text_encoder", "vae", "aspect_ratio", "megapixels"]) if (a[k] !== undefined) p[k] = a[k];
   if (a.negative_prompt) p.negative = a.negative_prompt;
   return p;
+}
+/* presets proposed for the installed model files: tick the ones to keep; each can be edited afterwards */
+async function suggestModal(o, done) {
+  let list = [];
+  try { list = (await api("/api/private/presets/suggest")).suggestions; } catch (err) { toast(err.message, true); return; }
+  if (!list.length) { toast(o.mounted ? "Every installed model already has a preset" : "ComfyUI's models folder isn't connected, so installed files can't be listed", !o.mounted); return; }
+  const line = p => p.kind === "video" ? `CFG ${p.cfg || 1}${p.text_encoder ? " · own text encoder" : " · stock text encoder"}`
+    : [p.steps ? p.steps + " steps" : "engine defaults", p.cfg !== undefined ? "CFG " + p.cfg : "", p.sampler || "", (p.loras || []).length ? "1 LoRA" : "", p.prefix ? "quality tags" : ""].filter(Boolean).join(" · ");
+  modal({title: "Suggested presets", body: `<p class="muted" style="margin-top:0">One for each installed model that has no preset yet, with its maker's usual settings. Untick what you don't want; rename or adjust any of them with Edit afterwards.</p>
+    <div class="vlist">${list.map((p, i) => `<label class="checkline" style="margin-bottom:8px"><input type="checkbox" data-i="${i}" checked>
+      <span style="min-width:0"><b>${esc(p.name)}</b> <span class="tag">${p.kind === "video" ? "video" : esc((o.engines.find(e => e.key === p.engine) || {}).title || p.engine)}</span>
+        <span class="muted" style="display:block;font-size:14px">${esc(p.description)}</span>
+        <span class="faint" style="display:block;font-size:12.5px;word-break:break-all">${esc(p.model)} · ${esc(line(p))}</span>
+        ${p.note ? `<span style="display:block;font-size:13px;color:var(--molten)">${esc(p.note)}</span>` : ""}</span></label>`).join("")}</div>`,
+    foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="sgo">Create presets</button>`,
+    onOpen: (el, close) => {
+      $("#sgo", el).onclick = async () => {
+        const pick = $$("[data-i]", el).filter(c => c.checked).map(c => list[+c.dataset.i]);
+        $("#sgo", el).disabled = true;
+        let made = 0; const failed = [];
+        for (const p of pick) {
+          const {note, ...body} = p;
+          try { await api("/api/private/presets", {method: "POST", body}); made++; } catch (err) { failed.push(`${p.name}: ${err.message}`); }
+        }
+        state.tools = null; close();
+        toast(failed.length ? `${made} created. ${failed.join("; ")}` : `${made} preset${made === 1 ? "" : "s"} created`, failed.length > 0);
+        await done();
+      };
+    }});
 }
 function presetModal(p0, o, done, editing = false) {
   const p = {...p0}, video = p.kind === "video";
