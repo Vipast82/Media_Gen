@@ -204,7 +204,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         ok = _unlocked(request)
         sel = request.headers.get("x-mg-view", "") or request.query_params.get("library", "")
         return (_view.set({"locked": set() if ok else priv, "listed": ({sel} & priv) if ok else set()}),
-                S.PRIVATE_OK.set(ok))
+                S.PRIVATE_OK.set(ok), S.PRIVATE_LOCKED.set(not ok))
 
     # DNS-rebinding guard: a hostile web page can point its own domain at this server and then call the API as if it
     # were same-origin. Accept only IP-address hosts, localhost, the PUBLIC_BASE_URL host and names listed in UI_HOSTS.
@@ -254,6 +254,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                     if tokens:
                         _view.reset(tokens[0])
                         S.PRIVATE_OK.reset(tokens[1])
+                        S.PRIVATE_LOCKED.reset(tokens[2])
                 resp = res if isinstance(res, Response) else JSONResponse(res)
                 if isinstance(resp, JSONResponse):
                     resp.headers["Cache-Control"] = "no-store"
@@ -1154,7 +1155,47 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         except ImportError:
             raise ApiError("private libraries are not available on this server", 404)
         return {"pin": pin, "unlocked": _unlocked(request), "libraries": sorted(S.private_names()),
-                "consent": _priv().CONSENT_TEXT}
+                "consent": _priv().CONSENT_TEXT, "chat": _priv().chat_on()}
+
+    def _need_open(request: Request) -> None:
+        if not _unlocked(request):
+            raise ApiError("enter the PIN for private libraries first", 403)
+
+    @api("/api/private/chat", methods=("POST",))
+    async def private_chat_set(request: Request):
+        """Switch chat (MCP) access to private libraries on or off."""
+        _need_open(request)
+        body = await _json(request)
+        res = await _thread(_priv().set_chat, body.get("on") is True)
+        _tools_cache.clear()
+        return {"ok": True, **res}
+
+    @api("/api/private/presets")
+    async def private_presets(request: Request):
+        _need_open(request)
+        return {"presets": await _thread(_priv().presets), "styles": _priv().PROMPT_STYLES,
+                "defaults": {k: {"steps": v[0], "cfg": v[1], "sampler": v[2], "scheduler": v[3]} for k, v in _priv().ENGINE_DEFAULTS.items()}}
+
+    @api("/api/private/presets", methods=("POST",))
+    async def private_preset_save(request: Request):
+        _need_open(request)
+        body = await _json(request)
+        try:
+            rec = await _thread(_priv().save_preset, body)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        _tools_cache.clear()
+        return {"ok": True, "preset": rec}
+
+    @api("/api/private/presets/{name}", methods=("DELETE",))
+    async def private_preset_delete(request: Request):
+        _need_open(request)
+        try:
+            res = await _thread(_priv().delete_preset, request.path_params["name"])
+        except ValueError as exc:
+            raise ApiError(str(exc), 404)
+        _tools_cache.clear()
+        return res
 
     @api("/api/private/unlock", methods=("POST",))
     async def private_unlock(request: Request):
@@ -1196,6 +1237,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     @api("/api/private/options")
     async def private_options(request: Request):
+        _need_open(request)
         lib = request.query_params.get("library", "")
         return await _thread(_priv().options, _private_lib(lib) if lib else None)
 

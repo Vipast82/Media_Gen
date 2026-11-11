@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.14.0 (2026-11-11)
+- Presets for the private tools: a named model with its settings (engine, file, LoRAs, steps, CFG, sampler, scheduler, quality tags, negative prompt) and a line saying what it is good at. Picking one in the form fills everything in; "Save these settings as a preset" makes one from the form; one preset per kind can be the default.
+- Chat access for private libraries, off by default (Private page). While on, MCP clients see the private libraries and their jobs and get `private_image` and `private_video` with a short listing: the chat model picks a preset by its description. File links then work like any other library's.
+- Anima engine for `private_image` (Anima from diffusion_models with its Qwen text encoder and the Qwen-Image VAE; the graph is the model's official one).
+- The chat instructions on the Connect page no longer name private libraries unless chat access is on.
+
 ## 5.13.1 (2026-11-11)
 - Console layout pass for small windows. The menu scrolls on its own (it was cut off in any window under about 1035 px tall), its Library and System groups fold and remember it, and it tightens up in short windows. Under 760 px wide the menu is a drawer behind a Menu button.
 - Jump to (Ctrl K or /): any page, any tool, or a job id.

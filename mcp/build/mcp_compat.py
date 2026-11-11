@@ -39,7 +39,7 @@ _SEG_RE = re.compile(r"(?:^|(?<=[.;] ))([a-z_]+(?:\s*[,/]\s*[a-z_]+)*)(?:\s*\([^
 # parameters whose help isn't written as "name: ..." in the tool text
 EXTRA_HELP = {
     "name": "optional file name.",
-    "seed": "optional; same seed = same result.",
+    "seed": "optional.",
     "library": '"game" = assets for the Animal Uprising game, "personal" = anything else.',
     "style_strength": "0.3-1.5 (default 1.0): how strongly style_reference is copied.",
     "image": "one image reference.",
@@ -287,7 +287,7 @@ def install_call_layer(S) -> None:
     def hidden_tools() -> tuple:
         """Console-only tools (private.py): unknown to MCP callers."""
         priv = sys.modules.get("private")
-        return () if priv is None or S.PRIVATE_OK.get() else priv.PRIVATE_TOOLS
+        return () if priv is None or S.private_open() else priv.PRIVATE_TOOLS
 
     def resolve(name: str) -> str:
         hide = hidden_tools()
@@ -366,13 +366,14 @@ class McpPathFix:
 def set_libraries(S) -> None:
     """Put the current libraries into every tool's library field (called at start and after a library change)."""
     everything = S.libraries()
-    libs = [l for l in everything if l["type"] != "private"]      # private libraries are never offered over MCP
+    # private libraries are only offered over MCP while the user has switched chat access on
+    libs = [l for l in everything if l["type"] != "private" or S.private_chat()]
     names = [l["name"] for l in libs]
     commercial = [l["name"] for l in libs if l["type"] == "commercial"]
     short = "Where to save." + (f" Commercial, licensed models only: {', '.join(commercial)}." if commercial else "")
     long = "Library to save into. " + "; ".join(
-        f'"{l["name"]}": {l.get("description") or l["name"]} ({"commercial, licensed models only" if l["type"] == "commercial" else "personal, all models"})'
-        for l in libs) + "."
+        f'"{l["name"]}": {l.get("description") or l["name"]} ({"commercial, licensed models only" if l["type"] == "commercial" else "private, all models" if l["type"] == "private" else "personal, all models"})'
+        for l in everything) + "."
     for tool in S.mcp._tool_manager.list_tools():
         p = (tool.parameters or {}).get("properties", {}).get("library")
         if p is not None:
@@ -411,3 +412,6 @@ def register(S) -> None:
     set_libraries(S)
     set_projects(S)
     install_call_layer(S)
+    priv = sys.modules.get("private")
+    if priv is not None and priv.S is not None:
+        priv.refresh_listing()        # preset choices, and the short listing chat clients get for the private tools

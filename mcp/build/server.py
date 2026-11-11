@@ -49,7 +49,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.13.1"
+SERVER_VERSION = "5.14.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -788,9 +788,27 @@ def private_names() -> set:
     return {l["name"] for l in libraries() if l["type"] == "private"}
 
 
+# set by the console for a browser that hasn't entered the PIN: private libraries stay shut whatever else is allowed
+PRIVATE_LOCKED: "contextvars.ContextVar[bool]" = contextvars.ContextVar("mg_private_locked", default=False)
+
+
+def private_chat() -> bool:
+    """Has the user switched chat (MCP) access to private libraries on? (Private page; off by default.)"""
+    mod = sys.modules.get("private")
+    try:
+        return bool(mod and mod.S is not None and mod.chat_on())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def private_open() -> bool:
+    """May this call see and use private libraries?"""
+    return not PRIVATE_LOCKED.get() and (PRIVATE_OK.get() or private_chat())
+
+
 def _hidden(library: Optional[str]) -> bool:
-    """Is this library out of bounds for the current call (a private library, called from outside the console)?"""
-    return not PRIVATE_OK.get() and is_private(library)
+    """Is this library out of bounds for the current call?"""
+    return not private_open() and is_private(library)
 
 
 def library_names(kind: Optional[str] = None) -> list[str]:
@@ -813,6 +831,8 @@ def _write_libs(libs: list[dict]) -> None:
     try:
         import mcp_compat
         mcp_compat.set_libraries(sys.modules[__name__])
+        if sys.modules.get("private") is not None:
+            sys.modules["private"].refresh_listing()
     except Exception as exc:  # noqa: BLE001
         log.warning("could not refresh the library list in the tool schemas: %s", exc)
 
@@ -3848,7 +3868,7 @@ def _job_ref(job_id: Optional[str], allow_latest: bool) -> tuple[Optional[dict],
     if allow_latest and raw.lower() in ("", "last", "latest", "newest", "recent", "my last job", "null", "none"):
         with _lock:
             jobs = sorted(_jobs.values(), key=lambda j: (j["created"], j.get("seq", 0)), reverse=True)
-        hide = set() if PRIVATE_OK.get() else private_names()
+        hide = set() if private_open() else private_names()
         jobs = [j for j in jobs if j.get("library") not in hide]
         return (_get(jobs[0]["id"]) if jobs else None), "latest"
     job = _get(raw)
@@ -3877,7 +3897,7 @@ def media_list_jobs(limit: int = 10) -> str:
     """List the most recent media jobs, newest first: job_id, status, tool, library, name and time.
     Use it to find the job_id the user means ("my last song", "that image") or to see what is queued or running.
     limit: 1-50 (default 10)."""
-    hide = set() if PRIVATE_OK.get() else private_names()
+    hide = set() if private_open() else private_names()
     with _lock:
         jobs = sorted((j for j in _jobs.values() if j.get("library") not in hide),
                       key=lambda j: j["created"], reverse=True)[: max(1, min(limit, 50))]
@@ -3924,7 +3944,7 @@ async def files(request: Request):
         return PlainTextResponse("not found", status_code=404)
     if is_private(_path_library(target)):
         gate = PRIVATE_FILE_GATE.get("fn")
-        if gate is None or not gate(request):
+        if not private_chat() and (gate is None or not gate(request)):    # chat access: links work like any library's
             return PlainTextResponse("not found", status_code=404)
         return FileResponse(target, headers={"Cache-Control": "private, no-store"})
     return FileResponse(target)

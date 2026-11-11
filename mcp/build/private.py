@@ -10,9 +10,9 @@ What "private" means here
     files in the output folder on disk.
   * prompts go to the model as written (no rewriting by the prompt LLM unless asked for)
 
-Tools (console only; they are not in the MCP tool list and an MCP call to them is refused)
-  private_image  an SDXL-class checkpoint (any .safetensors in ComfyUI's checkpoints folder) or Chroma, with LoRAs,
-                 and optionally a reference picture (image-to-image)
+Tools (console only unless chat access is switched on, see below)
+  private_image  an SDXL-class checkpoint (any .safetensors in ComfyUI's checkpoints folder), Chroma or Anima, with
+                 LoRAs, and optionally a reference picture (image-to-image)
   private_video  a fine-tune of LTX-2.5 picked by file name, on the server's LTX-2.5 graph (picture + sound),
                  text-to-video or image-to-video
 
@@ -21,14 +21,27 @@ Reference pictures
   references. A reference is added on the console's References page with a confirmation that it shows the user or an
   adult who agreed to this use; the confirmation is stored with the file. Raw uploads and links are not accepted.
 
+Presets
+  A preset is a named model with its settings (engine, file, LoRAs, steps, CFG, sampler, scheduler, quality tags,
+  negative prompt) and a line saying what it is good at. Picking one fills everything in. Over MCP the preset is the
+  only model choice a chat model gets: it picks by the descriptions.
+
+Chat access (off by default)
+  A switch on the console's Private page. While it is on, MCP clients see the private libraries, their jobs and the
+  two private tools like any other, and /files serves their files to anyone with the link, as for other libraries.
+  The console keeps leaving them out of its lists unless selected, and a PIN keeps locking the console's own pages.
+
 State
   STATE_DIR/secrets/private_pin.json     PBKDF2 hash of the PIN (mode 600)
+  STATE_DIR/private/settings.json        {"chat": true|false}
+  STATE_DIR/private/presets.json         the presets
   STATE_DIR/private/<library>/refs/      <key>.<ext> + <key>.json per saved reference
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import sys
 import json
 import logging
 import math
@@ -45,13 +58,20 @@ log = logging.getLogger("media-mcp.private")
 S = None                                   # the server module
 PRIVATE_TOOLS = ("private_image", "private_video")
 WEIGHTS = (".safetensors", ".sft", ".gguf", ".ckpt")
-SAMPLERS = ("euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde", "dpmpp_3m_sde", "ddim", "uni_pc",
-            "res_multistep", "lcm")
+SAMPLERS = ("euler", "euler_ancestral", "er_sde", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_sde",
+            "dpmpp_3m_sde", "ddim", "uni_pc", "res_multistep", "lcm")
 SCHEDULERS = ("normal", "karras", "simple", "sgm_uniform", "beta", "exponential", "ddim_uniform")
 ENGINE_DEFAULTS = {
     # steps, cfg, sampler, scheduler, size multiple
     "checkpoint": (28, 5.5, "euler_ancestral", "normal", 64),
     "chroma": (26, 3.8, "euler", "beta", 16),
+    "anima": (30, 4.0, "er_sde", "simple", 16),
+}
+ENGINE_TITLES = {"checkpoint": "Checkpoint", "chroma": "Chroma", "anima": "Anima"}
+# over MCP a chat model picks a preset; the settings a preset carries are left out of the listing
+MCP_KEEP = {
+    "private_image": ("prompt", "library", "preset", "negative_prompt", "reference", "aspect_ratio", "variations", "seed", "name"),
+    "private_video": ("prompt", "library", "preset", "image", "duration_seconds", "resolution", "seed", "name"),
 }
 CONSENT_TEXT = "This picture shows me, or an adult who has agreed to this use."
 REF_MAX_MB = 30
@@ -111,6 +131,202 @@ def change_pin(new: Optional[str], current: Optional[str] = None) -> dict:
     os.chmod(tmp, 0o600)
     tmp.replace(f)
     return {"pin": True}
+
+
+# ================================================================== chat access
+def _settings_file() -> Path:
+    return S.STATE_DIR / "private" / "settings.json"
+
+
+_settings_cache: dict = {"t": 0.0, "v": {}}
+
+
+def settings() -> dict:
+    if time.time() - _settings_cache["t"] > 3:
+        try:
+            v = json.loads(_settings_file().read_text())
+        except (OSError, json.JSONDecodeError):
+            v = {}
+        _settings_cache.update(t=time.time(), v=v if isinstance(v, dict) else {})
+    return _settings_cache["v"]
+
+
+def chat_on() -> bool:
+    return bool(settings().get("chat"))
+
+
+def set_chat(on: bool) -> dict:
+    cur = dict(settings(), chat=bool(on))
+    f = _settings_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(cur))
+    _settings_cache.update(t=time.time(), v=cur)
+    refresh_listing()
+    log.info("private libraries: chat access %s", "on" if on else "off")
+    return {"chat": bool(on)}
+
+
+# ================================================================== presets
+PRESET_KINDS = ("image", "video")
+PROMPT_STYLES = {"tags": "write comma-separated tags", "sentences": "write a plain description", "either": "tags or sentences"}
+
+
+def _presets_file() -> Path:
+    return S.STATE_DIR / "private" / "presets.json"
+
+
+def presets(kind: Optional[str] = None) -> list[dict]:
+    try:
+        items = json.loads(_presets_file().read_text())
+    except (OSError, json.JSONDecodeError):
+        items = []
+    items = [p for p in items if isinstance(p, dict) and p.get("name")]
+    return [p for p in items if kind is None or p.get("kind") == kind]
+
+
+def preset(name: str, kind: Optional[str] = None) -> Optional[dict]:
+    key = (name or "").strip().lower()
+    return next((p for p in presets(kind) if p["name"] == key), None)
+
+
+def _num(rec: dict, key: str, lo: float, hi: float, whole: bool = False):
+    v = rec.get(key)
+    if v in (None, ""):
+        return None
+    v = S._check_range(key, v, lo, hi)
+    return int(v) if whole else round(v, 2)
+
+
+def save_preset(rec: dict) -> dict:
+    """Create or replace a preset (rec['name'] is the key)."""
+    name = (str(rec.get("name") or "")).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", name):
+        raise ValueError("preset names are 2-32 characters: lower-case letters, digits, - and _, starting with a letter")
+    kind = rec.get("kind") or "image"
+    if kind not in PRESET_KINDS:
+        raise ValueError('kind must be "image" or "video"')
+    model = str(rec.get("model") or "").strip()
+    if not model:
+        raise ValueError("a preset needs its model file")
+    out = {"name": name, "kind": kind, "model": model,
+           "description": str(rec.get("description") or "").strip()[:200],
+           "negative": str(rec.get("negative") or "").strip()[:2000] or None,
+           "text_encoder": str(rec.get("text_encoder") or "").strip() or None,
+           "cfg": _num(rec, "cfg", 0, 20)}
+    if kind == "image":
+        engine = rec.get("engine") or "checkpoint"
+        if engine not in ENGINE_DEFAULTS:
+            raise ValueError("engine must be one of: " + ", ".join(ENGINE_DEFAULTS))
+        style = rec.get("prompt_style") or "either"
+        if style not in PROMPT_STYLES:
+            raise ValueError("prompt_style must be tags, sentences or either")
+        loras = rec.get("loras") or []
+        if isinstance(loras, str):
+            loras = [x.strip() for x in re.split(r"[\n,]", loras) if x.strip()]
+        loras = [f"{n}:{st:g}" for n, st in _loras(loras, model_files("loras"))]   # checked, with full file names
+        aspect = str(rec.get("aspect_ratio") or "").strip() or None
+        if aspect and aspect not in S.ASPECTS:
+            raise ValueError(f"aspect_ratio must be one of: {', '.join(S.ASPECTS)}")
+        for k in ("sampler", "scheduler"):
+            if rec.get(k) and not re.fullmatch(r"[a-z0-9_]{2,40}", str(rec[k]).strip()):
+                raise ValueError(f"{k} is a ComfyUI name such as euler_ancestral or karras")
+        out.update(engine=engine, prompt_style=style, loras=[str(x).strip() for x in loras][:8],
+                   prefix=str(rec.get("prefix") or "").strip()[:300] or None,
+                   steps=_num(rec, "steps", 1, 80, True), sampler=str(rec.get("sampler") or "").strip() or None,
+                   scheduler=str(rec.get("scheduler") or "").strip() or None,
+                   clip_skip=_num(rec, "clip_skip", 1, 3, True), v_prediction=bool(rec.get("v_prediction")),
+                   vae=str(rec.get("vae") or "").strip() or None, aspect_ratio=aspect,
+                   megapixels=_num(rec, "megapixels", 0.5, 2.0))
+    else:
+        out["cfg"] = _num(rec, "cfg", 1, 5)
+    out = {k: v for k, v in out.items() if v not in (None, "", [])}
+    out["updated"] = S.now()
+    items = [p for p in presets() if p["name"] != name]
+    if rec.get("default"):                         # one default per kind: used when a call names no preset and no model
+        out["default"] = True
+        for p in items:
+            if p.get("kind") == kind:
+                p.pop("default", None)
+    items.append(out)
+    if len(items) > 40:
+        raise ValueError("at most 40 presets")
+    f = _presets_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(items, key=lambda p: (p["kind"], p["name"])), indent=1))
+    tmp.replace(f)
+    refresh_listing()
+    return out
+
+
+def delete_preset(name: str) -> dict:
+    items = presets()
+    if not any(p["name"] == name for p in items):
+        raise ValueError("no such preset")
+    _presets_file().write_text(json.dumps([p for p in items if p["name"] != name], indent=1))
+    refresh_listing()
+    return {"ok": True}
+
+
+def _use_preset(name: Optional[str], kind: str, model_given: bool) -> dict:
+    """The preset a call runs with: the named one, or (when neither a preset nor a model was given) the first one."""
+    if name:
+        p = preset(name, kind)
+        if not p:
+            have = ", ".join(x["name"] for x in presets(kind)) or "none saved yet"
+            raise ValueError(f"preset: no {kind} preset called {name} (presets: {have})")
+        return p
+    if not model_given:
+        have = presets(kind)
+        if have:
+            return next((p for p in have if p.get("default")), have[0])
+    return {}
+
+
+def refresh_listing() -> None:
+    """Bring what the tool listings say up to date: the preset choices, and what MCP clients may see."""
+    mc = sys.modules.get("mcp_compat")
+    if mc is None or S is None:
+        return
+    try:
+        mc.set_libraries(S)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not refresh the tool listing: %s", exc)
+        return
+    priv = sorted(S.private_names())
+    for tool in S.mcp._tool_manager.list_tools():
+        if tool.name not in PRIVATE_TOOLS:
+            continue
+        kind = "image" if tool.name == "private_image" else "video"
+        ps = presets(kind)
+        names = [p["name"] for p in ps]
+        text = "; ".join(f'"{p["name"]}": {p.get("description") or p["model"]}'
+                         + (f' ({PROMPT_STYLES[p.get("prompt_style", "either")]})' if kind == "image" else "") for p in ps)
+        full = mc.FULL_SCHEMAS.get(tool.name, {}).get("properties", {})
+        if "preset" in full:
+            full["preset"] = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "x-presets": names,
+                              "description": "A saved model with its settings. " + (text or "None saved yet: add them on the Private page.")}
+        if "library" in full:
+            full["library"]["x-libraries"] = priv
+        props = (tool.parameters or {}).get("properties", {})
+        for k in [k for k in props if k not in MCP_KEEP[tool.name]]:
+            props.pop(k)
+        if "preset" in props:
+            props["preset"] = {"type": "string", "description": text or "None saved yet (the user adds presets in the console)."}
+            if names:
+                props["preset"]["enum"] = names
+        if "library" in props:
+            props["library"] = {"type": "string", **({"enum": priv} if priv else {})}
+        for key, short in (("prompt", None), ("variations", "1-4."), ("seed", None), ("name", None), ("duration_seconds", "2-10."),
+                           ("resolution", None), ("negative_prompt", None),
+                           ("reference", "Start picture: ref:<name> or a private-library job id."),
+                           ("image", "First frame: ref:<name> or a private-library job id."),
+                           ("aspect_ratio", "1:1, 2:3 (default), 3:2, 9:16, 16:9...")):
+            if key in props:
+                props[key].pop("description", None)
+                if short:
+                    props[key]["description"] = short
+        tool.description = MCP_DOC[tool.name]
 
 
 # ================================================================== installed model files
@@ -300,6 +516,19 @@ def build_private_image(p: dict, prefix: str, names: dict) -> dict:
         g["20"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model, "shift": 1.0}}
         model = ["20", 0]
         empty = "EmptySD3LatentImage"
+    elif p["engine"] == "anima":
+        # CircleStone / Comfy Org's own graph: UNETLoader + the small Qwen text encoder + the Qwen-Image VAE
+        gguf = p["model"].lower().endswith(".gguf")
+        g["1"] = ({"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": p["model"]}} if gguf else
+                  {"class_type": "UNETLoader", "inputs": {"unet_name": p["model"], "weight_dtype": "default"}})
+        g["2"] = {"class_type": "CLIPLoader", "inputs": {"clip_name": p["text_encoder"], "type": "stable_diffusion", "device": "default"}}
+        g["4"] = {"class_type": "VAELoader", "inputs": {"vae_name": p["vae"]}}
+        model, clip, vae = ["1", 0], ["2", 0], ["4", 0]
+        for i, (name, strength) in enumerate(p.get("loras") or []):
+            nid = f"1{i}"
+            g[nid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": name, "strength_model": strength}}
+            model = [nid, 0]
+        empty = "EmptyLatentImage"
     else:
         g["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": p["model"]}}
         model, clip, vae = ["1", 0], ["1", 1], ["1", 2]
@@ -362,19 +591,24 @@ def options(library: Optional[str] = None) -> dict:
         "refs": list_refs(library) if library and S.is_private(library) else [],
         "recent": recent,
         "consent": CONSENT_TEXT,
+        "presets": presets(),
+        "engines": [{"key": k, "title": ENGINE_TITLES[k]} for k in ENGINE_DEFAULTS],
+        "chat": chat_on(),
     }
 
 
 # ================================================================== tools
 DOC_IMAGE = """Make a picture with a model you installed yourself: an SDXL-class checkpoint (anime or photo styles, with
-LoRAs) or Chroma. Console only, private libraries only. The prompt goes to the model exactly as written.
+LoRAs), Chroma or Anima. Private libraries only. The prompt goes to the model as written, after the preset's quality tags.
 
-prompt: what to draw. Checkpoints trained on tags (Illustrious, NoobAI, Pony) want comma-separated tags and their
-  quality tags; Chroma and photo checkpoints take plain sentences.
+prompt: what to draw. Checkpoints trained on tags (Illustrious, NoobAI, Pony) and Anima want comma-separated tags;
+  Chroma and photo checkpoints take plain sentences.
 library: a private library.
-engine: "checkpoint" (one .safetensors file from ComfyUI's checkpoints folder) or "chroma" (Chroma from
-  diffusion_models, with a T5 text encoder and the FLUX VAE).
-model: the model file. Can be left empty when only one is installed.
+preset: a saved model with its settings (Private page). It fills in everything below that is left empty.
+engine: "checkpoint" (one .safetensors file from ComfyUI's checkpoints folder), "chroma" (Chroma from
+  diffusion_models, with a T5 text encoder and the FLUX VAE) or "anima" (Anima from diffusion_models, with its
+  qwen_3_06b text encoder and the Qwen-Image VAE).
+model: the model file. Can be left empty with a preset, or when only one is installed.
 negative_prompt: what to avoid.
 loras: LoRA files to apply, one per entry, as "file name" or "file name:strength" (strength 0-2, default 1).
 reference: a picture to start from (image-to-image): "ref:name" for a saved reference, or the id of a job made in a
@@ -383,23 +617,26 @@ reference_change: 0.1-1.0 (default 0.6): how far the result may move from the re
   0.8 keeps only the rough composition.
 aspect_ratio: "1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9" (ignored with a reference).
 megapixels: 0.5-2.0 (default 1.0). SDXL-class checkpoints are trained at about 1.
-steps: sampling steps (default 28 for checkpoints, 26 for Chroma).
-cfg: prompt strength (default 5.5 for checkpoints, 3.8 for Chroma).
-sampler, scheduler: ComfyUI sampler and scheduler names (defaults: euler_ancestral / normal, Chroma euler / beta).
+steps: sampling steps (default 28 for checkpoints, 26 for Chroma, 30 for Anima).
+cfg: prompt strength (default 5.5 for checkpoints, 3.8 for Chroma, 4 for Anima).
+sampler, scheduler: ComfyUI sampler and scheduler names (defaults: euler_ancestral / normal, Chroma euler / beta,
+  Anima er_sde / simple).
 clip_skip: 1-3, checkpoints only. Most anime checkpoints ask for 2. Empty = the checkpoint's own default.
 v_prediction: turn on for a v-prediction checkpoint that renders grey or washed out without it.
-text_encoder, vae: Chroma: the T5 encoder and VAE files (found automatically when left empty). Checkpoints: an
-  optional VAE to use instead of the built-in one.
+text_encoder, vae: Chroma and Anima: the text encoder and VAE files (found automatically when left empty).
+  Checkpoints: an optional VAE to use instead of the built-in one.
 variations: 1-4 versions with different seeds.
 seed, name: optional."""
 
 DOC_VIDEO = """Make a video clip with sound using an LTX-2.5 fine-tune you installed yourself. It runs on the server's
-LTX-2.5 graph with the model file swapped. Console only, private libraries only. The prompt goes to the model exactly
-as written unless enhance_prompt is on.
+LTX-2.5 graph with the model file swapped. Private libraries only. The prompt goes to the model exactly as written
+unless enhance_prompt is on.
 
 prompt: the action, camera and sound in one flowing paragraph, present tense. Dialogue in quotes is spoken.
 library: a private library.
-model: the fine-tune's file in ComfyUI's diffusion_models folder. Can be left empty when only one is installed.
+preset: a saved model with its settings (Private page). It fills in what is left empty below.
+model: the fine-tune's file in ComfyUI's diffusion_models folder. Can be left empty with a preset, or when only one
+  is installed.
 text_encoder: the text encoder file to use with it (empty = the stock LTX-2.5 encoder). Use the one the model's
   page lists, if it lists one.
 image: the first frame (image-to-video): "ref:name" for a saved reference, or the id of a job made in a private
@@ -412,6 +649,16 @@ negative_prompt: what to avoid (only has an effect when cfg is above 1).
 enhance_prompt: let the server's prompt LLM expand the prompt first (default off; it may reword or refuse).
 variations: 1-4 versions with different seeds.
 seed, name: optional."""
+
+
+MCP_DOC = {
+    "private_image": "Picture from one of the user's own models, saved in a private library. Use it when they ask for "
+                     "a private-library picture or name a preset. Write the prompt in the preset's style; it reaches "
+                     "the model as written.\n\nQueues a job (media_check_job for the result).",
+    "private_video": "Video clip with sound from the user's own video model, saved in a private library. prompt: action, "
+                     "camera and sound in one paragraph; dialogue in quotes is spoken.\n\n"
+                     "Queues a job (media_check_job for the result).",
+}
 
 
 def _private_library(library: str) -> str:
@@ -451,20 +698,21 @@ def register(server) -> None:
     def private_image(
         prompt: str,
         library: str,
-        engine: Literal["checkpoint", "chroma"] = "checkpoint",
+        preset: Optional[str] = None,
+        engine: Optional[Literal["checkpoint", "chroma", "anima"]] = None,
         model: Optional[str] = None,
         negative_prompt: Optional[str] = None,
         loras: Optional[list[str]] = None,
         reference: Optional[str] = None,
         reference_change: float = 0.6,
-        aspect_ratio: str = "2:3",
-        megapixels: float = 1.0,
+        aspect_ratio: Optional[str] = None,
+        megapixels: Optional[float] = None,
         steps: Optional[int] = None,
         cfg: Optional[float] = None,
         sampler: Optional[str] = None,
         scheduler: Optional[str] = None,
         clip_skip: Optional[int] = None,
-        v_prediction: bool = False,
+        v_prediction: Optional[bool] = None,
         text_encoder: Optional[str] = None,
         vae: Optional[str] = None,
         variations: int = 1,
@@ -473,42 +721,63 @@ def register(server) -> None:
     ) -> str:
         lib = _private_library(library)
         prompt = S._check_text("prompt", prompt, 6000)
+        P = _use_preset(preset, "image", bool(model))
+        if P and not preset and engine and P.get("engine") != engine:
+            P = {}                                  # an engine was asked for by name: the default preset isn't for it
+        pick = lambda given, key, default=None: given if given not in (None, "") else P.get(key, default)   # noqa: E731
+        engine = pick(engine, "engine", "checkpoint")
         if engine not in ENGINE_DEFAULTS:
-            raise ValueError('engine must be "checkpoint" or "chroma"')
+            raise ValueError("engine must be one of: " + ", ".join(ENGINE_DEFAULTS))
         d_steps, d_cfg, d_sampler, d_sched, multiple = ENGINE_DEFAULTS[engine]
+        model = pick(model, "model") if P.get("engine", engine) == engine else model
+        aspect_ratio = pick(aspect_ratio, "aspect_ratio", "2:3")
         if aspect_ratio not in S.ASPECTS:
             raise ValueError(f"aspect_ratio must be one of: {', '.join(S.ASPECTS)}")
-        mp = round(S._check_range("megapixels", megapixels, 0.5, 2.0), 2)
+        mp = round(S._check_range("megapixels", pick(megapixels, "megapixels", 1.0), 0.5, 2.0), 2)
+        prefix = (P.get("prefix") or "").strip()
+        if prefix and not prompt.lower().startswith(prefix.lower().rstrip(", ")):
+            prompt = prefix.rstrip(", ") + ", " + prompt
         params = {
             "engine": engine, "prompt": prompt,
-            "negative": S._check_text("negative_prompt", negative_prompt or "", 3000, required=False) or None,
-            "steps": int(S._check_range("steps", d_steps if steps is None else steps, 1, 80)),
-            "cfg": round(S._check_range("cfg", d_cfg if cfg is None else cfg, 0, 20), 2),
-            "sampler": (sampler or d_sampler).strip(), "scheduler": (scheduler or d_sched).strip(),
+            "negative": S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 3000, required=False) or None,
+            "steps": int(S._check_range("steps", pick(steps, "steps", d_steps), 1, 80)),
+            "cfg": round(S._check_range("cfg", pick(cfg, "cfg", d_cfg), 0, 20), 2),
+            "sampler": str(pick(sampler, "sampler", d_sampler)).strip(), "scheduler": str(pick(scheduler, "scheduler", d_sched)).strip(),
             "seed": S._seed(seed),
         }
+        if P:
+            params["preset"] = P["name"]
         if not re.fullmatch(r"[a-z0-9_]{2,40}", params["sampler"]) or not re.fullmatch(r"[a-z0-9_]{2,40}", params["scheduler"]):
             raise ValueError("sampler and scheduler are ComfyUI names such as euler_ancestral and karras")
-        if engine == "chroma":
-            params["model"] = _pick("model", model, [f for f in model_files("diffusion_models", "unet") if "chroma" in f.lower()]
-                                    if not model else model_files("diffusion_models", "unet"), "Chroma model", "diffusion_models")
+        text_encoder, vae = pick(text_encoder, "text_encoder"), pick(vae, "vae")
+        lora_list = loras if loras is not None else P.get("loras")
+        if engine in ("chroma", "anima"):
+            word, enc_word, enc_what, vae_names, vae_what = {
+                "chroma": ("chroma", "t5", "T5-XXL text encoder (for example t5xxl_fp8_e4m3fn_scaled.safetensors)",
+                           ("ae.safetensors", "ae.sft"), "FLUX VAE (ae.safetensors)"),
+                "anima": ("anima", "qwen_3_06b", "Anima text encoder (qwen_3_06b_base.safetensors)",
+                          ("qwen_image_vae.safetensors",), "Qwen-Image VAE (qwen_image_vae.safetensors)"),
+            }[engine]
+            dm = model_files("diffusion_models", "unet")
+            params["model"] = _pick("model", model, [f for f in dm if word in f.lower()] if not model else dm,
+                                    f"{ENGINE_TITLES[engine]} model", "diffusion_models")
             encs = model_files("text_encoders", "clip")
-            params["text_encoder"] = _pick("text_encoder", text_encoder, [f for f in encs if "t5" in f.lower()] if not text_encoder else encs,
-                                           "T5-XXL text encoder (for example t5xxl_fp8_e4m3fn_scaled.safetensors)", "text_encoders")
+            params["text_encoder"] = _pick("text_encoder", text_encoder, [f for f in encs if enc_word in f.lower()] if not text_encoder else encs,
+                                           enc_what, "text_encoders")
             vaes = model_files("vae")
-            params["vae"] = _pick("vae", vae, [f for f in vaes if Path(f).name.lower() in ("ae.safetensors", "ae.sft")] if not vae else vaes,
-                                  "FLUX VAE (ae.safetensors)", "vae")
-            params["loras"] = _loras(loras, model_files("loras"))
-            label = "Chroma (" + Path(params["model"]).stem + ")"
+            params["vae"] = _pick("vae", vae, [f for f in vaes if Path(f).name.lower() in vae_names] if not vae else vaes,
+                                  vae_what, "vae")
+            params["loras"] = _loras(lora_list, model_files("loras"))
         else:
             params["model"] = _pick("model", model, model_files("checkpoints"), "checkpoint", "checkpoints")
             if vae:
                 params["vae"] = _pick("vae", vae, model_files("vae"), "that VAE", "vae")
-            if clip_skip is not None:
-                params["clip_skip"] = int(S._check_range("clip_skip", clip_skip, 1, 3))
-            params["v_prediction"] = bool(v_prediction)
-            params["loras"] = _loras(loras, model_files("loras"))
-            label = "Checkpoint (" + Path(params["model"]).stem + ")"
+            skip = pick(clip_skip, "clip_skip")
+            if skip is not None:
+                params["clip_skip"] = int(S._check_range("clip_skip", skip, 1, 3))
+            params["v_prediction"] = bool(pick(v_prediction, "v_prediction", False))
+            params["loras"] = _loras(lora_list, model_files("loras"))
+        label = (f"{P['name']}: " if P else "") + f"{ENGINE_TITLES[engine]} ({Path(params['model']).stem})"
         if params["loras"]:
             label += f" + {len(params['loras'])} LoRA"
         if reference:
@@ -523,20 +792,21 @@ def register(server) -> None:
         else:
             params["width"], params["height"] = _size(aspect_ratio, mp, multiple)
         return S.submit(tool="private_image", workflow="private_image", kind="image", library=lib,
-                        name=S.slug(name or prompt, "image"), params=params, model_label=label, variations=variations,
-                        eta="about 20-90 seconds per picture (longer the first time a model loads)")
+                        name=S.slug(name or prompt[len(prefix):] or prompt, "image"), params=params, model_label=label,
+                        variations=variations, eta="about 20-90 seconds per picture (longer the first time a model loads)")
 
     @mcp.tool(description=DOC_VIDEO)
     def private_video(
         prompt: str,
         library: str,
+        preset: Optional[str] = None,
         model: Optional[str] = None,
         text_encoder: Optional[str] = None,
         image: Optional[str] = None,
         duration_seconds: float = 5.0,
         resolution: Literal["720p", "720p_vertical", "square", "480p", "480p_vertical"] = "720p",
         fps: int = 24,
-        cfg: float = 1.0,
+        cfg: Optional[float] = None,
         negative_prompt: Optional[str] = None,
         enhance_prompt: bool = False,
         variations: int = 1,
@@ -547,12 +817,15 @@ def register(server) -> None:
         prompt = S._check_text("prompt", prompt, 6000)
         if not S.ltx25_installed():
             raise ValueError(f"the LTX-2.5 graph isn't set up on this server (workflow {S.LTX25_FILE} missing)")
+        P = _use_preset(preset, "video", bool(model))
+        pick = lambda given, key, default=None: given if given not in (None, "") else P.get(key, default)   # noqa: E731
         duration = round(S._check_range("duration_seconds", duration_seconds, 2.0, S.LTX_MAX_SECONDS), 2)
         if resolution not in S.VIDEO_SIZES:
             raise ValueError(f"resolution must be one of: {', '.join(S.VIDEO_SIZES)}")
         if int(fps) not in (24, 25):
             raise ValueError("fps must be 24 or 25")
-        cfg = round(S._check_range("cfg", cfg, 1.0, 5.0), 2)
+        cfg = round(S._check_range("cfg", pick(cfg, "cfg", 1.0), 1.0, 5.0), 2)
+        model, text_encoder = pick(model, "model"), pick(text_encoder, "text_encoder")
         ltx_model = _pick("model", model, ltx_finetunes() if not model else model_files("diffusion_models", "unet"),
                           "LTX-2.5 fine-tune", "diffusion_models")
         inputs = {}
@@ -561,21 +834,23 @@ def register(server) -> None:
         mode = "i2v" if image else "t2v"
         params = {"mode": mode, "prompt": prompt, "duration": duration, "resolution": resolution, "fps": int(fps),
                   "enhance": bool(enhance_prompt) and S._llm_ready(),
-                  "negative": S._check_text("negative_prompt", negative_prompt or "", 2000, required=False) or None,
+                  "negative": S._check_text("negative_prompt", pick(negative_prompt, "negative", "") or "", 2000, required=False) or None,
                   "seed": S._seed(seed), "inputs": inputs, "engine": "ltx2.5", "ltx_model": ltx_model}
+        if P:
+            params["preset"] = P["name"]
         if text_encoder:
             params["ltx_text_encoder"] = _pick("text_encoder", text_encoder, model_files("text_encoders", "clip"),
                                                "that text encoder", "text_encoders")
         if cfg > 1:
             params["ltx_cfg"] = cfg
-        label = f"LTX-2.5 fine-tune ({Path(ltx_model).stem}) " + ("image to video" if image else "text to video")
+        label = (f"{P['name']}: " if P else "") + f"LTX-2.5 fine-tune ({Path(ltx_model).stem}) " + ("image to video" if image else "text to video")
         return S.submit(tool="private_video", workflow="ltx", kind="video", library=lib,
                         name=S.slug(name or prompt, "video"), params=params, model_label=label, variations=variations,
                         eta="a few minutes per clip (longer the first time the model loads)")
 
     S.BUILDERS["private_image"] = build_private_image
-    # the MCP tool list never shows the private tools (the console lists tools through mcp.list_tools itself)
+    # the MCP tool list shows the private tools only while chat access is on (the console lists tools itself)
     async def public_tools():
-        return [t for t in await mcp.list_tools() if t.name not in PRIVATE_TOOLS]
+        return [t for t in await mcp.list_tools() if chat_on() or t.name not in PRIVATE_TOOLS]
     mcp._mcp_server.list_tools()(public_tools)
-    log.info("private libraries: %s", ", ".join(sorted(S.private_names())) or "none yet")
+    log.info("private libraries: %s; chat access %s", ", ".join(sorted(S.private_names())) or "none yet", "on" if chat_on() else "off")
