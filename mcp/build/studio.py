@@ -52,6 +52,24 @@ PLATFORMS = {   # size, fps, loudness target (LUFS), longest length the platform
     "youtube": ("landscape", 30, -14, None), "none": (None, None, None, None),
 }
 
+# ffmpeg turns RGB pictures into video with the BT.601 matrix unless told otherwise, and players read untagged HD
+# video as BT.709: greens come out darker and reds drift orange. Every picture and rendered graphic is therefore
+# converted with BT.709 explicitly, and what is made from them is tagged as such.
+TO709 = "scale=out_color_matrix=bt709:out_range=tv"
+TAG709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+
+
+def color_matrix(src) -> str:
+    """The matrix a video file says it uses ("bt709", "smpte170m"...), or "" when it does not say."""
+    try:
+        res = subprocess.run([S.FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_space",
+                              "-of", "csv=p=0", str(src)], capture_output=True, text=True, timeout=30)
+        val = (res.stdout or "").strip().split("\n")[0].strip().lower()
+        return "" if val in ("", "unknown", "unspecified", "n/a") else val
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 
 # ------------------------------------------------------------------ small helpers
 def _hex(color: Optional[str], default: str) -> str:
@@ -169,9 +187,11 @@ class Renderer:
         transparent = bool(spec.get("transparent"))
         frames = last - first
         if transparent:
-            enc = ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-vendor", "apl0"]
+            enc = ["-vf", f"{TO709},format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444",
+                   "-pix_fmt", "yuva444p10le", "-vendor", "apl0", *TAG709]
         else:
-            enc = ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+            enc = ["-vf", f"{TO709},format=yuv420p", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+                   "-pix_fmt", "yuv420p", *TAG709, "-movflags", "+faststart"]
         proc = subprocess.Popen([S.FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate",
                                  str(fps), "-i", "-", *enc, "-r", str(fps), str(out)], stdin=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
@@ -671,6 +691,29 @@ def run_captions(client, jid: str) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def level_final(tmp: Path, out: Path, lufs: Optional[float], what: str = "final sound") -> Optional[float]:
+    """tmp (video + uncompressed sound) -> out (.mp4, AAC). With lufs: levelled in two passes, so the whole programme
+    gets one gain change (the one-pass mode rides the volume up and down as it goes). Returns the measured loudness."""
+    measured, af = None, []
+    if lufs is not None:
+        probe = S._ffmpeg("-hide_banner", "-i", str(tmp), "-map", "0:a:0", "-af",
+                          f"loudnorm=I={lufs}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-")
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr or "")
+        try:
+            st = json.loads(m.group(0)) if m else {}
+            measured = float(st["input_i"])
+            if math.isfinite(measured) and measured > -70:
+                lra = min(20.0, max(11.0, math.ceil(float(st["input_lra"]))))      # keep the mix's own dynamics
+                af = ["-af", f"loudnorm=I={lufs}:TP=-1.5:LRA={lra:g}:measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
+                             f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:"
+                             f"offset={st['target_offset']}:linear=true,aresample=48000"]
+        except (KeyError, ValueError, TypeError):
+            measured = None
+    S._ffmpeg_ok("-i", str(tmp), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", *af, "-c:a", "aac", "-b:a", "256k",
+                 "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out), what=what)
+    return measured
+
+
 # ------------------------------------------------------------------ edit_video: one timeline
 def _fit_filter(fit: str, w: int, h: int, bg: str) -> str:
     """Filter chain (input [in] -> [out] label-free) that fits any picture into w x h."""
@@ -729,10 +772,10 @@ def _segment(c: dict, i: int, work: Path, w: int, h: int, fps: int, bg: str) -> 
         args = ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", src,
                 "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
         if fit == "cover" and motion != "none":
-            fc = (f"[0:v]{_fit_filter('cover', w, h, bg)}[cv0];" + _motion_graph("[cv0]", "[mv]", motion, w, h, dur, fps)
-                  + f";[mv]fps={fps},format=yuv420p[v]")
+            fc = (f"[0:v]{TO709},format=yuv444p,{_fit_filter('cover', w, h, bg)}[cv0];"
+                  + _motion_graph("[cv0]", "[mv]", motion, w, h, dur, fps) + f";[mv]fps={fps},format=yuv420p[v]")
         else:
-            fc = f"[0:v]{_fit_filter(fit, w, h, bg)},fps={fps},format=yuv420p[v]"
+            fc = f"[0:v]{TO709},format=yuv444p,{_fit_filter(fit, w, h, bg)},fps={fps},format=yuv420p[v]"
         amap = "1:a"
     else:
         info = S._probe(src)
@@ -751,7 +794,8 @@ def _segment(c: dict, i: int, work: Path, w: int, h: int, fps: int, bg: str) -> 
             args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
             amap = "1:a"
     S._ffmpeg_ok(*args, "-filter_complex", fc, "-map", "[v]", "-map", amap, "-t", f"{dur:.3f}", "-c:v", "libx264",
-                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-r", str(fps), "-c:a", "aac", "-b:a", "192k",
+                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *(TAG709 if kind == "image" else []),
+                 "-r", str(fps), "-c:a", "aac", "-b:a", "192k",
                  "-ar", "48000", "-ac", "2", str(out), what=f"clip {i + 1}")
     return out, dur
 
@@ -857,6 +901,8 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
                 chain += f"colorchannelmixer=aa={float(o['opacity']):.3f},"
             if fade > 0:
                 chain += f"fade=t=in:st={st:.3f}:d={fade:.3f}:alpha=1,fade=t=out:st={en - fade:.3f}:d={fade:.3f}:alpha=1,"
+            if o["kind"] == "image" or color_matrix(o["src"]) == "bt709":
+                chain += f"{TO709},format=yuva420p,"          # a picture, or a graphic rendered here: keep its colours
             chain = chain.rstrip(",") + f"[ov{k}]"
             fc.append(chain)
             if o.get("x") is not None and o.get("y") is not None:
@@ -934,14 +980,22 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
             lufs = None                              # loudnorm turns pure silence into NaN; nothing to level anyway
         # end in one fixed format: ffmpeg 5.1 rebuilds the graph when an input's layout looks different mid-stream
         # (mono WAV) and then fails to match the already-open AAC encoder unless the last link is pinned
-        fc.append(f"{mix}apad,atrim=0:{total:.3f}" + (f",loudnorm=I={lufs}:TP=-1.5:LRA=11" if lufs else "")
-                  + ",aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[aout]")
+        fc.append(f"{mix}apad,atrim=0:{total:.3f}"
+                  + ",aresample=48000,aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo[aout]")
+        # tag the colours unless a clip is old-style SD video that does not say what it is (players read that as BT.601)
+        sd601 = any(c["kind"] == "video" and not color_matrix(c["src"]) and int(S._probe(c["src"]).get("height") or 0) < 720
+                    for c in p["clips"])
         progress("rendering the final video")
-        S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "0:v" if v_cur == "[0:v]" else v_cur, "-map", "[aout]",
-                     "-t", f"{total:.3f}",
-                     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(fps),
-                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out),
-                     what="final render")
+        mixed = out.with_name(out.stem + "_mix.mkv")          # picture + uncompressed sound; the sound is levelled next
+        try:
+            S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "0:v" if v_cur == "[0:v]" else v_cur, "-map", "[aout]",
+                         "-t", f"{total:.3f}",
+                         "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", *([] if sd601 else TAG709),
+                         "-r", str(fps), "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", str(mixed), what="final render")
+            progress("levelling the sound")
+            level_final(mixed, out, lufs)
+        finally:
+            mixed.unlink(missing_ok=True)
         return {"seconds": total, "layers": len(layers), "lufs": lufs, "size": [w, h], "fps": fps}
     finally:
         if renderer:
@@ -1052,22 +1106,31 @@ def run_reformat(client, jid: str) -> None:
         else:
             vf = _fit_filter("blur", w, h, "#000000") + f",fps={fps}"
         lufs = PLATFORMS[p.get("platform") or "none"][2]
-        af = ["-af", f"loudnorm=I={lufs}:TP=-1.5:LRA=11,aresample=48000"] if lufs and info.get("has_audio") else []
         limit = p.get("max_seconds")
         dest = S._dest(job["library"], "video")
         out = dest / f"{job['name']}_{jid[:8]}.mp4"
         S._update(jid, progress="rendering")
-        S._ffmpeg_ok("-i", video, *(["-t", f"{float(limit):.3f}"] if limit else []), "-filter_complex", f"[0:v]{vf}[v]",
-                     "-map", "[v]", "-map", "0:a?", *af, "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                     "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out),
-                     what="reformat")
+        if lufs and info.get("has_audio"):                    # levelled in two passes (see level_final)
+            mixed = out.with_name(out.stem + "_mix.mkv")
+            try:
+                S._ffmpeg_ok("-i", video, *(["-t", f"{float(limit):.3f}"] if limit else []), "-filter_complex", f"[0:v]{vf}[v]",
+                             "-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                             "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", str(mixed), what="reformat")
+                level_final(mixed, out, lufs, what="reformat sound")
+            finally:
+                mixed.unlink(missing_ok=True)
+        else:
+            S._ffmpeg_ok("-i", video, *(["-t", f"{float(limit):.3f}"] if limit else []), "-filter_complex", f"[0:v]{vf}[v]",
+                         "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(out),
+                         what="reformat")
         plat = p.get("platform") or "none"
         longest = PLATFORMS[plat][3]
         length = min(dur, float(limit)) if limit else dur
         if longest and length > longest:
             notes.append(f"WARNING: {length:.0f} s is longer than {plat} usually allows ({longest} s); trim it "
                          "(max_seconds) or check the platform's current limit")
-        notes.insert(0, f"{sw}x{sh} -> {w}x{h} ({fit})" + (f", loudness {lufs} LUFS for {plat}" if af else ""))
+        notes.insert(0, f"{sw}x{sh} -> {w}x{h} ({fit})" + (f", loudness {lufs} LUFS for {plat}" if lufs and info.get("has_audio") else ""))
         _done(jid, job, {"mp4": S._url(out)}, out, notes=notes)
     finally:
         shutil.rmtree(work, ignore_errors=True)

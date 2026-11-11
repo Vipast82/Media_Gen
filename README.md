@@ -92,6 +92,10 @@ To update: pull, rebuild `foundry/media-mcp:local`, and recreate the `media-mcp`
 | `COMFY_MODELS_DIR` | `/comfy-models` | ComfyUI's models folder, mounted for the Models page |
 | `COMFY_UI_URL`, `COMFY_HOST_DIR` | empty | A link to ComfyUI and its host folder, for the console's hints |
 | `MAX_QUEUE`, `JOB_TIMEOUT_SECONDS`, `MAX_UPLOAD_MB` | 20, 1800, 500 | Limits |
+| `VIDEO_MAX_SECONDS` | 10 | Longest clip rendered in one go (5-20). Raise it only if your card copes at the resolution you use |
+| `VIDEO_LONG_MAX_SECONDS`, `VIDEO_SEGMENT_SECONDS` | 60, 8 | Longest video made by chaining clips, and the longest clip in a chain |
+| `PIPELINE_IMAGE_MEGAPIXELS` | 2.0 | Size of the pictures the explainer and comic pipelines generate for a 1080p frame (1.0 = faster) |
+| `PIPELINE_SPEECH_QUALITY` | `high` | Speech setting inside finished videos (`standard` = faster) |
 
 ## Security
 

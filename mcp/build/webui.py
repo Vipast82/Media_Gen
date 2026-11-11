@@ -1640,6 +1640,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             "Console password": "on" if GUI_PASSWORD else "off",
             "MCP authentication": "none (LAN only; protect it at the network or proxy)",
             "Queue": f"one job at a time, up to {S.MAX_QUEUE} waiting", "ComfyUI run timeout": f"{S.JOB_TIMEOUT} s",
+            "Video length": (f"one clip up to {S.LTX_MAX_SECONDS:g} s (VIDEO_MAX_SECONDS, 5-20); longer, up to "
+                             f"{S.LONG_MAX_SECONDS:g} s, as joined clips of at most {S.LONG_SEGMENT_SECONDS:g} s"),
             "Prompt LLM": f"{S.PROMPT_LLM_MODEL or '(none)'} at {S.PROMPT_LLM_URL or '(not set)'}, key {'set' if S.PROMPT_LLM_KEY else 'not set'}",
             "ComfyUI": S.COMFY_URL, "LeVo 2": S.LEVO_URL or "(not set)", "Singer": S.SINGER_URL or "(not set)",
             "Release ComfyUI RAM when idle": (f"after {S.COMFY_IDLE_FREE_SECONDS // 60} min" if S.COMFY_IDLE_FREE_SECONDS

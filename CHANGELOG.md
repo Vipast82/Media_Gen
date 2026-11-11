@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.16.0 (2026-11-11)
+- Longer video. `generate_video`, `private_video` and `create_private_video` take `duration_seconds` up to 60 (`VIDEO_LONG_MAX_SECONDS`). Anything above one clip's limit is rendered as several clips, each starting on the last frame of the one before, and joined into one video. The prompt LLM writes one prompt per clip so the action carries on instead of starting over; the hand-over frame is the sharpest of the last few frames; each clip is checked (black, frozen, silent) and rendered again once if it fails; the sound of two clips crossfades at the join. Lip-sync clips stay single.
+- The single-clip limit is a setting: `VIDEO_MAX_SECONDS` (default 10, 5-20). A clip longer than 10 s gets proportionally more of `JOB_TIMEOUT_SECONDS`.
+- Colours: pictures and rendered graphics were turned into video with ffmpeg's default BT.601 matrix and left untagged, which players show as BT.709 (pure green read back as 0,215,0; red as 255,23,0). They are now converted with BT.709 and tagged, in `make_graphic`, `edit_video` clips and overlays, tutorial steps and brand-kit logos and cards. Measured error after the change: 2 levels or less.
+- Sound of finished videos (`edit_video`, every pipeline that ends in it, `reformat_video`) is levelled in two passes with one gain for the whole programme instead of ffmpeg's one-pass mode, and encoded at 256k AAC.
+- Pictures generated for a 1080p frame (explainer scenes, comic panels) are made at 2 megapixels instead of 1 (`PIPELINE_IMAGE_MEGAPIXELS`). Narration and dialogue inside finished videos use VoxCPM's higher-quality setting (`PIPELINE_SPEECH_QUALITY`).
+- Brand-kit pass: `medium` preset at CRF 17 instead of `veryfast` at CRF 18, and the video's colour tags are kept.
+- Quality check: dark title cards are no longer reported as black picture.
+
 ## 5.15.1 (2026-11-11)
 - The private picture forms and "Suggest from installed models" no longer list the video and audio models that share ComfyUI's checkpoints folder (LTX, Stable Audio, ACE-Step), or the LoRAs that belong to the built-in engines. Naming such a file outright still works.
 

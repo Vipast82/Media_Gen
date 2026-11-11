@@ -452,7 +452,7 @@ def run_film(client, jid: str) -> None:
             dest = parts / f"character_{character_key(n)}.png"
             prompt = (f"Character reference portrait of {n}: {c.get('description') or n}. Full body and face clearly "
                       f"visible, neutral pose, plain light grey background, {style}" + producer.NO_TEXT)
-            refs[n] = producer.gen_image(client, jid, f"ref_{character_key(n)}", prompt, "3:4", p["seed"] + 900 + len(refs), dest) or ""
+            refs[n] = producer.gen_image(client, jid, f"ref_{character_key(n)}", prompt, "3:4", p["seed"] + 900 + len(refs), dest, megapixels=1.0) or ""
             _save(jid, prod)
         for n, path in refs.items():
             if path:

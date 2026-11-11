@@ -15,6 +15,7 @@ Every finished step is remembered in the job, so a restart continues where it st
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -284,7 +285,7 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
     todo = [i for i, t in enumerate(texts) if t]
     if not todo:
         return result
-    common = S._speech_common(voice["engine"], voice.get("quality", "standard"), 2.0)
+    common = S._speech_common(voice["engine"], voice.get("quality") or PIPELINE_SPEECH_QUALITY, 2.0)
     ref = None
     if voice.get("path"):
         ref = {"voice_key": voice["voice_key"], "path": voice["path"], "transcript": voice.get("transcript")}
@@ -333,11 +334,27 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
     return result
 
 
-def gen_image(client, jid: str, key: str, prompt: str, aspect: str, seed: int, dest: Path) -> Optional[str]:
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    try:
+        return min(high, max(low, float(os.environ.get(name, "") or default)))
+    except ValueError:
+        return default
+
+
+# Pictures that fill a 1920x1080 frame (explainer scenes, comic panels) are generated at about that size instead of
+# being enlarged from 1 megapixel. 1.0 = the old, faster behaviour.
+SCENE_MEGAPIXELS = _env_float("PIPELINE_IMAGE_MEGAPIXELS", 2.0, 1.0, 2.0)
+# Narration and dialogue inside finished videos: VoxCPM's higher-quality setting (25 steps instead of 10).
+PIPELINE_SPEECH_QUALITY = "standard" if os.environ.get("PIPELINE_SPEECH_QUALITY", "high").strip().lower() == "standard" else "high"
+
+
+def gen_image(client, jid: str, key: str, prompt: str, aspect: str, seed: int, dest: Path,
+              megapixels: Optional[float] = None) -> Optional[str]:
     if dest.is_file():
         return str(dest)
     for attempt in range(2):
-        kp = {"prompt": prompt[:1800], "enhance": True, "aspect": aspect, "megapixels": 1.0, "seed": int(seed) + attempt * 1000}
+        kp = {"prompt": prompt[:1800], "enhance": True, "aspect": aspect, "megapixels": float(megapixels or SCENE_MEGAPIXELS),
+              "seed": int(seed) + attempt * 1000}
         try:
             entry = S._comfy_exec(client, jid, f"{key}_{attempt}", lambda: S.BUILDERS["klein_t2i"](kp, f"mcp/{jid}/{key}", {}))
             images = S._outputs(entry, "images")
@@ -734,7 +751,7 @@ def tutorial_segment(step: dict, i: int, w: int, h: int, fps: int, dur: float, w
     inputs, fc = [], []
     if kind == "image":
         inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", src]
-        fc.append(f"[0:v]{studio._fit_filter(fit if fit != 'contain' else 'blur', w, h, bg)},fps={fps}[b0]")
+        fc.append(f"[0:v]{studio.TO709},format=yuv444p,{studio._fit_filter(fit if fit != 'contain' else 'blur', w, h, bg)},fps={fps}[b0]")
     else:
         start = float(step.get("trim_start") or 0)
         length = (float(step["trim_end"]) - start) if step.get("trim_end") is not None else dur
@@ -748,7 +765,7 @@ def tutorial_segment(step: dict, i: int, w: int, h: int, fps: int, dur: float, w
                         "shape": step.get("shape") or "box", "spotlight": step.get("spotlight", True),
                         "font": p.get("font"), "accent": p.get("accent")}, work, png)
         inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", str(png)]
-        fc.append(f"[{n}:v]format=rgba,fade=t=in:st=0.35:d=0.35:alpha=1[cb]")
+        fc.append(f"[{n}:v]format=rgba,fade=t=in:st=0.35:d=0.35:alpha=1,{studio.TO709},format=yuva420p[cb]")
         fc.append(f"{cur}[cb]overlay=0:0:format=auto[b1]")
         cur, n = "[b1]", n + 1
         if step.get("zoom", True):
@@ -779,13 +796,14 @@ def tutorial_segment(step: dict, i: int, w: int, h: int, fps: int, dur: float, w
     if step.get("title"):
         chip = headline_png(renderer, step["title"], w, h, work, f"t{i}", p, step=str(step.get("number") or "") or None)
         inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", str(chip)]
-        fc.append(f"[{n}:v]format=rgba,fade=t=in:st=0.1:d=0.35:alpha=1[ch]")
+        fc.append(f"[{n}:v]format=rgba,fade=t=in:st=0.1:d=0.35:alpha=1,{studio.TO709},format=yuva420p[ch]")
         fc.append(f"{cur}[ch]overlay=0:0:format=auto[b3]")
         cur, n = "[b3]", n + 1
     fc.append(f"{cur}setsar=1,format=yuv420p[v]")
     out = work / f"step{i:02d}_{w}x{h}.mp4"
     S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "[v]", "-t", f"{dur:.3f}", "-an", "-c:v", "libx264",
-                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-r", str(fps), str(out), what=f"step {i + 1}")
+                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *(studio.TAG709 if kind == "image" else []),
+                 "-r", str(fps), str(out), what=f"step {i + 1}")
     return out, warn
 
 

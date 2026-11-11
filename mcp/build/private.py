@@ -420,7 +420,7 @@ def refresh_listing() -> None:
                 props["preset"]["enum"] = names
         if "library" in props:
             props["library"] = {"type": "string", **({"enum": priv} if priv else {})}
-        for key, short in (("prompt", None), ("variations", "1-4."), ("candidates", "1-6 (default 3): pictures to choose the best from."), ("seed", None), ("name", None), ("duration_seconds", "2-10."),
+        for key, short in (("prompt", None), ("variations", "1-4."), ("candidates", "1-6 (default 3): pictures to choose the best from."), ("seed", None), ("name", None), ("duration_seconds", f"2-{S.LTX_MAX_SECONDS:g}, or up to {S.LONG_MAX_SECONDS:g} as joined clips."),
                            ("resolution", None), ("negative_prompt", None),
                            ("reference", "Start picture: ref:<name> or a private-library job id."),
                            ("image", "First frame: ref:<name> or a private-library job id."),
@@ -758,7 +758,8 @@ text_encoder: the text encoder file to use with it (empty = the stock LTX-2.5 en
   page lists, if it lists one.
 image: the first frame (image-to-video): "ref:name" for a saved reference, or the id of a job made in a private
   library. Empty = text-to-video.
-duration_seconds: 2-10 (default 5).
+duration_seconds: 2-<<CLIP>> for one clip (default 5). Longer, up to <<LONG>>: rendered as several clips, each continuing
+  from the last frame of the one before, and joined into one video.
 resolution: "720p" (1280x704, default), "720p_vertical", "square" (960x960), "480p", "480p_vertical".
 fps: 24 (default) or 25.
 cfg: 1-5 (default 1). Above 1 follows the prompt harder and takes about twice as long.
@@ -853,6 +854,8 @@ REVISER_SYSTEM = """You improve an image generation prompt. The pictures it prod
 Rewrite the prompt in the same style and with the same content so those problems are less likely: be more specific
 about pose, hands, framing or whatever went wrong. Do not add or remove subject matter.
 Answer with JSON only: {"prompt": "..."}"""
+ADULT_PLAN_RULE = ('- Every person in the video is an adult. If the idea describes anyone under 18 or anyone childlike, '
+                   'answer {"refuse": true} instead of a plan.')
 MOTION_SYSTEM = """You check a user's idea for a short video. Every person in it must be an adult.
 Answer with JSON only: {"refuse": true} if the idea describes anyone under 18 or anyone childlike, else {"refuse": false}."""
 
@@ -1153,35 +1156,28 @@ def run_clip(client, jid: str) -> None:
     elif not start and p.get("first_frame"):
         notes.append("No picture preset is saved, so the clip was made from text alone.")
     # 3. the clip, with one retake when the check finds it black, frozen or silent
-    fin = sys.modules.get("finish")
+    #    (a chained long video checks and retakes each of its clips itself, so it is rendered once)
+    chained = float(p["duration"]) > S.LTX_MAX_SECONDS
     chosen, problems = None, []
-    for take in range(2):
+    for take in range(1 if chained else 2):
         _cancelled(jid)
         vid = _child(jid, prod, f"clip_{take}", "private_video", prompt=p["idea"], library=lib, preset=p["preset"], image=start,
                      duration_seconds=p["duration"], resolution=p["resolution"], enhance_prompt=bool(p.get("write_prompt")),
                      seed=p["seed"] + take * 17, name=f"{name}_take{take + 1}")
-        prog("rendering the clip" if take == 0 else "rendering a second take")
+        prog(("rendering the clips" if chained else "rendering the clip") if take == 0 else "rendering a second take")
         S.run_child(client, vid, "the clip")
         path = _file_of(vid, "mp4")
-        problems = []
-        if fin is not None:
-            try:
-                info = S._probe(path)
-                scan = fin._scan_av(path, {"has_video": True, "has_audio": bool(info.get("has_audio", True)), "duration": info.get("duration")}, True)
-                dur = float(info.get("duration") or p["duration"])
-                if sum(b - a for a, b in scan.get("black", [])) > dur * 0.5:
-                    problems.append("mostly black")
-                if sum(b - a for a, b in scan.get("freeze", [])) > dur * 0.6:
-                    problems.append("mostly a frozen picture")
-                if sum(scan.get("silence", [])) > dur * 0.9:
-                    problems.append("silent")
-            except Exception as exc:  # noqa: BLE001
-                log.warning("clip check failed: %s", exc)
+        problems = [] if chained else S.clip_problems(path)
         chosen = vid
         if not problems:
             break
         if take == 0:
             notes.append("The first take was " + " and ".join(problems) + ", so a second take was rendered.")
+    if chained:
+        cj0 = S._get(chosen) or {}
+        notes.extend(cj0.get("notes") or [])
+        if cj0.get("warning"):
+            warn.append(cj0["warning"])
     if problems:
         warn.append("the second take is also " + " and ".join(problems) + "; try a different prompt or preset")
     # 4. the result
@@ -1231,7 +1227,8 @@ preset: the saved video model to use (Private page). Empty = the default video p
 picture_preset: the picture preset for the opening picture. Empty = the default picture preset. With no picture
   preset saved, the clip is made from text alone.
 image: your own opening picture instead: "ref:name" for a saved reference, or the id of a job made in a private library.
-duration_seconds: 2-10 (default 5).
+duration_seconds: 2-<<CLIP>> for one clip (default 5). Longer, up to <<LONG>>: rendered as several clips, each continuing
+  from the last frame of the one before, and joined into one video.
 resolution: "720p" (1280x704, default), "720p_vertical", "square" (960x960), "480p", "480p_vertical".
 candidates: 1-6 (default 3): how many opening pictures to choose from.
 first_frame: make an opening picture first (default on). Off = text to video.
@@ -1246,9 +1243,12 @@ CONSOLE_DOC = {name: " ".join(doc.split("\n\n")[0].split()) for name, doc in (
 
 
 def register(server) -> None:
-    global S
+    global S, DOC_VIDEO, DOC_PIPE_VIDEO
     S = server
     mcp = S.mcp
+    for name in ("DOC_VIDEO", "DOC_PIPE_VIDEO"):            # the clip length limits are server settings
+        globals()[name] = globals()[name].replace("<<CLIP>>", f"{S.LTX_MAX_SECONDS:g}").replace("<<LONG>>", f"{S.LONG_MAX_SECONDS:g}")
+    CONSOLE_DOC.update({k: v.replace("<<CLIP>>", f"{S.LTX_MAX_SECONDS:g}").replace("<<LONG>>", f"{S.LONG_MAX_SECONDS:g}") for k, v in CONSOLE_DOC.items()})
 
     @mcp.tool(description=DOC_IMAGE)
     def private_image(
@@ -1375,7 +1375,7 @@ def register(server) -> None:
             raise ValueError(f"the LTX-2.5 graph isn't set up on this server (workflow {S.LTX25_FILE} missing)")
         P = _use_preset(preset, "video", bool(model))
         pick = lambda given, key, default=None: given if given not in (None, "") else P.get(key, default)   # noqa: E731
-        duration = round(S._check_range("duration_seconds", duration_seconds, 2.0, S.LTX_MAX_SECONDS), 2)
+        duration = round(S._check_range("duration_seconds", duration_seconds, 2.0, S.LONG_MAX_SECONDS), 2)
         if resolution not in S.VIDEO_SIZES:
             raise ValueError(f"resolution must be one of: {', '.join(S.VIDEO_SIZES)}")
         if int(fps) not in (24, 25):
@@ -1400,8 +1400,11 @@ def register(server) -> None:
         if cfg > 1:
             params["ltx_cfg"] = cfg
         label = (f"{P['name']}: " if P else "") + f"LTX-2.5 fine-tune ({Path(ltx_model).stem}) " + ("image to video" if image else "text to video")
-        return S.submit(tool="private_video", workflow="ltx", kind="video", library=lib,
-                        name=S.slug(name or prompt, "video"), params=params, model_label=label, variations=variations,
+        job = dict(tool="private_video", workflow="ltx", kind="video", library=lib,
+                   name=S.slug(name or prompt, "video"), params=params, model_label=label)
+        if duration > S.LTX_MAX_SECONDS:              # several clips, each continuing from the last frame of the one before
+            return S.long_submit(job, duration, variations, rule=ADULT_PLAN_RULE)
+        return S.submit(**job, variations=variations,
                         eta="a few minutes per clip (longer the first time the model loads)")
 
 

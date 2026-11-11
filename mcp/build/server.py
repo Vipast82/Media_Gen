@@ -49,7 +49,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.15.1"
+SERVER_VERSION = "5.16.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -263,7 +263,19 @@ LTX_NEGATIVE = "pc game, console game, video game, cartoon, childish, ugly"
 VIDEO_ENGINE = os.environ.get("VIDEO_ENGINE", "auto").strip().lower()
 LTX25_FILE = "ltx25.json"
 LTX25_BLANK = "mcp_ltx25_blank.png"     # LTX-2.5's graph always loads an image; text-to-video bypasses it
-LTX_MAX_SECONDS = 10.0
+def _env_seconds(name: str, default: float, low: float, high: float) -> float:
+    try:
+        return min(high, max(low, float(os.environ.get(name, "") or default)))
+    except ValueError:
+        return default
+
+
+# One clip is rendered in one go: every extra second is more frames in VRAM at once. 10 s is what a 16 GB card is
+# known to handle at 720p; VIDEO_MAX_SECONDS raises it (up to 20) for cards / resolutions that cope.
+LTX_MAX_SECONDS = _env_seconds("VIDEO_MAX_SECONDS", 10.0, 5.0, 20.0)
+# Longer requests are rendered as several clips, each starting on the last frame of the one before, and joined.
+LONG_MAX_SECONDS = _env_seconds("VIDEO_LONG_MAX_SECONDS", 60.0, LTX_MAX_SECONDS, 180.0)
+LONG_SEGMENT_SECONDS = _env_seconds("VIDEO_SEGMENT_SECONDS", 8.0, 3.0, LTX_MAX_SECONDS)
 AUDIO_PAD_SECONDS = 15.0   # silence appended to audio inputs so a shot near the end never runs out of audio
 
 LTX_NODES = {
@@ -1395,7 +1407,8 @@ def _comfy_submit_error(resp: httpx.Response) -> str:
 
 def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
     """Poll ComfyUI's job API until the prompt finishes; returns its /history entry."""
-    deadline = time.time() + JOB_TIMEOUT
+    limit = _run_timeout(_get(jid) or {})
+    deadline = time.time() + limit
     missing = 0
     while time.time() < deadline:
         if (_get(jid) or {}).get("status") == "cancelled":
@@ -1421,7 +1434,17 @@ def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
             if status == "cancelled":
                 raise JobCancelled()
         time.sleep(2)
-    raise RuntimeError(f"timed out after {JOB_TIMEOUT} seconds")
+    raise RuntimeError(f"timed out after {limit} seconds")
+
+
+def _run_timeout(job: dict) -> int:
+    """Seconds one ComfyUI run may take. A video clip longer than 10 s gets proportionally more."""
+    if job.get("workflow") == "ltx":
+        try:
+            return int(JOB_TIMEOUT * max(1.0, float((job.get("params") or {}).get("duration") or 0) / 10.0))
+        except (TypeError, ValueError):
+            pass
+    return JOB_TIMEOUT
 
 
 def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
@@ -2475,9 +2498,256 @@ def run_singer(client: httpx.Client, jid: str) -> None:
         pass
 
 
+# ---------------------------------------------------------------- long video (clips chained on their last frame)
+
+LONG_PLAN_SYSTEM = """You plan ONE continuous video that a video model renders as {n} clips of about {secs:g} seconds each.
+Each clip starts on the last frame of the clip before it, so the clips join into one unbroken take.
+Write one prompt per clip. Rules:
+- The video model sees only the previous clip's last frame and that clip's own prompt. So every prompt first restates,
+  in a few words, who or what is on screen, the place, the light and the camera style, in the same words each time.
+- Then it says only what happens DURING that clip, in order, in present tense, continuing from where the clip before
+  ended. The action moves forward: nothing repeats, nothing restarts, and no clip cuts or jumps to a new scene unless
+  the user's idea asks for a scene change at that point.
+- Spread the idea over all {n} clips at an even pace; the last clip ends it.
+- Include the sounds heard in that clip. Spoken words go in quotes, each line in one clip only, in order.
+- One flowing paragraph per clip, 50 to 110 words. No lists, no headings, no clip numbers.
+RULE_LINEAnswer with JSON only: {{"clips": ["prompt for clip 1", "prompt for clip 2"]}} with exactly {n} prompts."""
+
+
+def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float = 0.5) -> dict:
+    """One JSON object from the prompt LLM. content is text, or a list of OpenAI content parts (text + image)."""
+    body = {"model": PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+    try:
+        body.update(json.loads(PROMPT_LLM_EXTRA or "{}"))
+    except json.JSONDecodeError:
+        pass
+    headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
+    resp = httpx.post(f"{PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(PROMPT_LLM_TIMEOUT, 180))
+    if resp.status_code != 200:
+        raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:160]}")
+    out = resp.json()["choices"][0]["message"].get("content") or ""
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+    m = re.search(r"\{.*\}", out, re.S)
+    if not m:
+        raise RuntimeError("the prompt LLM did not answer with JSON")
+    return json.loads(m.group(0))
+
+
+class PlanRefused(ValueError):
+    pass
+
+
+def plan_long_video(prompt: str, n: int, secs: float, image: Optional[str] = None, rule: str = "") -> list[str]:
+    """One prompt per clip of a chained video, written so the action carries on from clip to clip."""
+    system = LONG_PLAN_SYSTEM.format(n=n, secs=secs).replace("RULE_LINE", (rule.strip() + "\n") if rule else "")
+    text = f"The user's idea: {prompt}"
+    content = text
+    if image and PROMPT_LLM_VISION and Path(image).is_file():
+        mime = mimetypes.guess_type(image)[0] or "image/png"
+        b64 = base64.b64encode(Path(image).read_bytes()).decode()
+        content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                   {"type": "text", "text": text + "\nThe attached picture is the first frame of clip 1."}]
+    data = _llm_json(system, content, 500 + 320 * n, 0.6)
+    if data.get("refuse") is True:
+        raise PlanRefused("stopped: the idea reads as involving someone under 18. Everyone depicted must be an adult.")
+    clips = [str(c).strip() for c in (data.get("clips") or []) if str(c).strip()]
+    if len(clips) != n or min(len(c) for c in clips) < 20:
+        raise RuntimeError(f"the plan came back with {len(clips)} usable clip prompts instead of {n}")
+    return [c[:4000] for c in clips]
+
+
+def clip_problems(path: Path) -> list[str]:
+    """What is plainly wrong with a rendered clip: mostly black, mostly a frozen picture, or silent. [] = fine."""
+    if finisher is None:
+        return []
+    try:
+        info = _probe(path)
+        dur = float(info.get("duration") or 0)
+        if dur <= 0:
+            return []
+        scan = finisher._scan_av(Path(path), {"has_video": True, "has_audio": bool(info.get("has_audio")), "duration": dur}, True)
+        out = []
+        if sum(b - a for a, b in scan.get("black", [])) > dur * 0.5:
+            out.append("mostly black")
+        if sum(b - a for a, b in scan.get("freeze", [])) > dur * 0.6:
+            out.append("mostly a frozen picture")
+        if not info.get("has_audio") or sum(scan.get("silence", [])) > dur * 0.9:
+            out.append("silent")
+        return out
+    except Exception as exc:  # noqa: BLE001
+        log.warning("clip check failed for %s: %s", Path(path).name, exc)
+        return []
+
+
+def _tail_frame(path: Path, png: Optional[Path] = None) -> tuple[int, int]:
+    """(frames to keep, frames in the clip). With png: saves the hand-over frame the next clip starts on, the sharpest
+    of the frames near the end (a motion-blurred last frame makes every later clip softer), and leaves at least two
+    frames after it so the sound of both clips can overlap at the join."""
+    import cv2
+    cap = cv2.VideoCapture(str(path))
+    ring, n = [], 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        ring.append((n, frame))
+        n += 1
+        if len(ring) > 9:
+            ring.pop(0)
+    cap.release()
+    if png is None:
+        return n, n
+    if n < 12:
+        raise RuntimeError(f"{Path(path).name} has only {n} frames; too short to continue from")
+    scored = [(float(cv2.Laplacian(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()), i, f) for i, f in ring if i <= n - 3]
+    top = max(sc for sc, _, _ in scored)
+    _, idx, frame = max((t for t in scored if t[0] >= top * 0.92), key=lambda t: t[1])      # the latest of the sharp ones
+    if not cv2.imwrite(str(png), frame):
+        raise RuntimeError("could not save the hand-over frame")
+    return idx + 1, n
+
+
+def _join_chain(segs: list, fps: float, out: Path, total: float) -> None:
+    """Join chained clips. segs: (file, frames to keep, frames in the clip). Each later clip loses its first frame
+    (it repeats the hand-over frame); the sound of two clips overlaps in a short crossfade at every join."""
+    args, fc, vlab, overlaps = [], [], [], []
+    for k, (path, keep, n) in enumerate(segs):
+        args += ["-i", str(path)]
+        last = k == len(segs) - 1
+        first, end = (1 if k else 0), (n if last else keep)
+        ov = 0.0 if last else min(0.25, (n - keep) / fps)
+        overlaps.append(ov)
+        fc.append(f"[{k}:v]trim=start_frame={first}:end_frame={end},setpts=PTS-STARTPTS,fps={fps:g}[v{k}]")
+        vlab.append(f"[v{k}]")
+        a0, a1 = first / fps, end / fps + ov
+        if _probe(path).get("has_audio"):
+            fc.append(f"[{k}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=start={a0:.4f}:end={a1:.4f},asetpts=PTS-STARTPTS[a{k}]")
+        else:
+            fc.append(f"anullsrc=r=48000:cl=stereo,atrim=end={a1 - a0:.4f}[a{k}]")
+    cur = "[a0]"
+    for k in range(1, len(segs)):
+        ov = overlaps[k - 1]
+        fc.append(f"{cur}[a{k}]acrossfade=d={ov:.4f}:c1=tri:c2=tri[x{k}]" if ov >= 0.03 else f"{cur}[a{k}]concat=n=2:v=0:a=1[x{k}]")
+        cur = f"[x{k}]"
+    fc.append("".join(vlab) + f"concat=n={len(segs)}:v=1:a=0[v]")
+    _ffmpeg_ok(*args, "-filter_complex", ";".join(fc), "-map", "[v]", "-map", cur, "-c:v", "libx264", "-preset", "slow",
+               "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-t", f"{total:.3f}",
+               "-movflags", "+faststart", str(out), what="joining the clips")
+
+
+def long_submit(job: dict, duration: float, variations: int = 1, rule: str = "") -> str:
+    """Queue a video longer than one clip. job is what submit() would get for a single clip of it."""
+    fps = int(job["params"]["fps"])
+    n = max(2, math.ceil(duration / LONG_SEGMENT_SECONDS - 1e-9))
+    seg = min(LTX_MAX_SECONDS, round(duration / n + 9 / fps, 2))     # a little extra: the hand-over frame is picked near the end
+    params = dict(job["params"], duration=duration, segments=n, segment_seconds=seg, step_label=job["model_label"],
+                  plan=bool(job["params"].get("enhance")))
+    if rule:
+        params["plan_rule"] = rule
+    mins = n * (6 if job["params"].get("resolution", "720p").startswith("720") or job["params"].get("resolution") == "square" else 3)
+    return submit(tool=job["tool"], workflow="long_video", kind="video", library=job["library"], name=job["name"],
+                  params=params, model_label=f"{job['model_label']}, {n} clips joined", variations=variations,
+                  eta=f"about {mins}-{mins * 2} minutes ({n} clips of {seg:g} s, rendered one after another and joined)")
+
+
+def run_long_video(client: httpx.Client, jid: str) -> None:
+    job = _get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        _update(jid, status="running", started=now())
+    prod = dict(job.get("prod") or {})
+    n, fps = int(p["segments"]), int(p["fps"])
+    step = {k: v for k, v in p.items() if k not in ("segments", "segment_seconds", "step_label", "plan", "plan_rule")}
+    start = (p.get("inputs") or {}).get("image")
+    work = STATE_DIR / "work" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    notes: list = []
+    warn: list = []
+    # 1. one prompt per clip, so the action carries on instead of starting over
+    if "prompts" not in prod:
+        prompts, why = None, None
+        if p.get("plan") and _llm_ready():
+            _update(jid, progress="planning the clips")
+            try:
+                prompts = plan_long_video(p["prompt"], n, p["duration"] / n, start, p.get("plan_rule") or "")
+            except PlanRefused:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: clip plan failed (%s)", jid, exc)
+                why = f"the clip plan failed ({str(exc)[:100]}), so every clip used the prompt as written"
+        prod.update(prompts=prompts, plan_warn=why)
+        _update(jid, prod=prod)
+    prompts = prod.get("prompts")
+    if prod.get("plan_warn"):
+        warn.append(prod["plan_warn"])
+    if not prompts:
+        notes.append("Every clip used the same prompt, so the action may repeat."
+                     + ("" if p.get("plan") else " With prompt rewriting on, each clip gets its own part of the idea."))
+    # 2. the clips: each starts on the hand-over frame of the one before
+    segs: list = []
+    hand: Optional[Path] = None
+    for k in range(n):
+        path, problems = None, []
+        for attempt in range(2):
+            if (_get(jid) or {}).get("status") == "cancelled":
+                raise JobCancelled()
+            key = f"seg{k}" + ("b" if attempt else "")
+            if not prod.get(key):
+                params = dict(step, duration=p["segment_seconds"], seed=(int(p["seed"]) + k * 7919 + attempt * 1009) % (2 ** 63))
+                if prompts:
+                    params.update(prompt=prompts[k], enhance=False)
+                if k:
+                    params.update(mode="i2v", inputs={"image": str(hand)})
+                    params.pop("audio_start", None)
+                prod[key] = create_child(jid, {"tool": job["tool"], "workflow": "ltx", "kind": "video", "library": job["library"],
+                                                "name": f"{job['name']}_part{k + 1}", "model_label": p.get("step_label") or job["model"],
+                                                "params": params})
+                kids = list((_get(jid) or {}).get("children") or [])
+                _update(jid, prod=prod, children=kids + [prod[key]])
+            _update(jid, progress=f"rendering clip {k + 1} of {n}" + (" again" if attempt else ""))
+            cj = run_child(client, prod[key], f"clip {k + 1}")
+            path = _url_to_path((cj.get("files") or {}).get("mp4") or "")
+            if not path or not path.is_file():
+                raise RuntimeError(f"clip {k + 1} left no video file")
+            problems = clip_problems(path)
+            if not problems:
+                break
+            if attempt == 0:
+                notes.append(f"Clip {k + 1} came out {' and '.join(problems)}, so it was rendered again.")
+        if problems:
+            warn.append(f"clip {k + 1} is still {' and '.join(problems)} after a second try")
+        if k < n - 1:
+            hand = work / f"hand{k}.png"
+            keep, total = _tail_frame(path, hand)
+        else:
+            keep, total = _tail_frame(path)
+        segs.append((path, keep, total))
+    # 3. one video
+    _update(jid, progress="joining the clips")
+    out = _dest(job["library"], "video") / f"{job['name']}_{jid[:8]}.mp4"
+    _join_chain(segs, float(fps), out, float(p["duration"]))
+    info = _probe(out)
+    notes.insert(0, f"{n} clips of about {p['duration'] / n:.1f} s, each continuing from the last frame of the one before.")
+    _sidecar(out, _get(jid), video=info, clip_prompts=prompts)
+    for key, cid in prod.items():                 # the parts are in the joined video; they are not kept twice
+        if key.startswith("seg") and isinstance(cid, str):
+            for url in ((_get(cid) or {}).get("files") or {}).values():
+                part = _url_to_path(url or "")
+                if part and part.is_file() and part != out:
+                    part.unlink(missing_ok=True)
+                    part.with_suffix(".json").unlink(missing_ok=True)
+            _update(cid, files={}, discarded=True)
+    shutil.rmtree(work, ignore_errors=True)
+    _update(jid, status="done", finished=now(), files={"mp4": _url(out)}, video=info, duration=info.get("duration"),
+            notes=notes, warning="; ".join(warn) or None, progress=None, prod=prod)
+    log.info("job %s done: %s", jid, out.name)
+
+
 LOCAL_RUNNERS_EXTRA = {"levo": run_levo, "singer": run_singer}
 
-LOCAL_RUNNERS = {"add_audio": run_add_audio, "stitch": run_stitch, "music_video": run_music_video, **LOCAL_RUNNERS_EXTRA}
+LOCAL_RUNNERS = {"add_audio": run_add_audio, "stitch": run_stitch, "music_video": run_music_video,
+                 "long_video": run_long_video, **LOCAL_RUNNERS_EXTRA}
 
 # ---------------------------------------------------------------- worker
 
@@ -2986,7 +3256,9 @@ Modes (chosen automatically):
 prompt: describe the action and camera in one flowing paragraph, in present tense: who/what, what happens in order,
   camera movement (slow dolly in, handheld tracking, static wide), lighting, and the sounds you want ("rain hitting the
   window, distant thunder"). Dialogue in quotes is spoken.
-duration_seconds: 2-10 (default 5).
+duration_seconds: 2-"""+f"{LTX_MAX_SECONDS:g}"+""" for one clip (default 5). Longer, up to """+f"{LONG_MAX_SECONDS:g}"+""": rendered as several clips, each continuing
+  from the last frame of the one before, and joined into one video (not for lip-sync). Describe the whole action;
+  the server splits it across the clips.
 resolution: "720p" (1280x704, default), "720p_vertical" (704x1280), "square" (960x960), "480p" (832x448),
   "480p_vertical" (448x832). 480p renders about twice as fast. (LTX needs sides in multiples of 64.)
 fps: 24 (default) or 25.
@@ -3017,7 +3289,11 @@ def generate_video(
     engine: Literal["auto", "ltx2.5", "ltx2.3"] = "auto",
 ) -> str:
     prompt = _check_text("prompt", prompt, 4000)
-    duration = round(_check_range("duration_seconds", duration_seconds, 2.0, LTX_MAX_SECONDS), 2)
+    duration = round(_check_range("duration_seconds", duration_seconds, 2.0, LONG_MAX_SECONDS), 2)
+    long = duration > LTX_MAX_SECONDS
+    if long and audio:
+        raise ValueError(f"lip-sync clips (image + audio) are 2-{LTX_MAX_SECONDS:g} s. For a longer performance use "
+                         "create_music_video (a song) or create_presenter_video (speech).")
     if engine not in ("auto", "ltx2.5", "ltx2.3"):
         raise ValueError("engine must be auto, ltx2.5 or ltx2.3")
     if engine == "ltx2.5" and audio:
@@ -3047,8 +3323,11 @@ def generate_video(
     params["engine"] = video_engine(dict(params, engine=engine))
     family = "LTX-2.5" if params["engine"] == "ltx2.5" else "LTX-2.3"
     label = {"t2v": f"{family} text to video", "i2v": f"{family} image to video", "ia2v": "LTX-2.3 image+audio to video"}[mode]
-    return submit(tool="generate_video", workflow="ltx", kind="video", library=_check_library(library),
-                  name=slug(name or prompt, "video"), params=params, model_label=label, variations=variations,
+    job = dict(tool="generate_video", workflow="ltx", kind="video", library=_check_library(library),
+               name=slug(name or prompt, "video"), params=params, model_label=label)
+    if long:
+        return long_submit(job, duration, variations)
+    return submit(**job, variations=variations,
                   eta="about 3-6 minutes per clip at 720p (longer for the first clip after other models)")
 
 

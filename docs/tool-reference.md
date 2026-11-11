@@ -20,7 +20,7 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | edit\_image | Edits or combines 1–4 reference images | FLUX 3 Klein edit | required |
 | remove\_background | Transparent cut-out PNG | BiRefNet | required |
 | upscale\_image | x2 / x4 upscale | SeedVR2 7B / 3B | required |
-| generate\_video | 2–10 s clips with generated sound | LTX-2.3 (t2v, i2v, ia2v) | required |
+| generate\_video | Clips with generated sound: 2–10 s in one go, up to 60 s as joined clips | LTX-2.3 (t2v, i2v, ia2v) | required |
 | interpolate\_video | Smoother motion, x2–x4 fps | FILM | required |
 | add\_audio\_to\_video | Mixes or replaces a video's audio | ffmpeg | required |
 | stitch\_videos | Joins 2–60 clips, optional soundtrack | ffmpeg | required |
@@ -456,7 +456,7 @@ Modes (chosen automatically from the inputs):
 Parameters:
 
 - `prompt`: describe the action and camera in one flowing paragraph, in present tense: who/what, what happens in order, camera movement (slow dolly in, handheld tracking, static wide), lighting, and the sounds you want ("rain hitting the window, distant thunder"). Dialogue in quotes is spoken.
-- `duration_seconds`: 2-10 (default 5).
+- `duration_seconds`: 2-10 for one clip (default 5); longer, up to 60, is rendered as several clips, each continuing from the last frame of the one before, and joined (not for lip-sync). The limits are server settings (`VIDEO_MAX_SECONDS`, `VIDEO_LONG_MAX_SECONDS`).
 - `resolution`: "720p" (1280x704, default), "720p\_vertical" (704x1280), "square" (960x960), "480p" (832x448), "480p\_vertical" (448x832). 480p renders about twice as fast. (LTX needs sides in multiples of 64.)
 - `fps`: 24 (default) or 25.
 - `enhance_prompt`: rewrite the prompt with the official LTX prompt guide before rendering. Done by the server's local LLM (seconds) when one is configured - then it is on by default. Without one it falls back to LTX's own Gemma 12B, which adds about 10 minutes on this card, so it is off by default. Either way, a detailed prompt helps.
@@ -470,7 +470,7 @@ Parameters:
 | `image` | string (optional) | none | image reference; enables image-to-video |
 | `audio` | string (optional) | none | audio reference; needs `image`; enables lip-sync |
 | `audio_start_seconds` | number | `0.0` |  |
-| `duration_seconds` | number | `5.0` | 2-10 |
+| `duration_seconds` | number | `5.0` | 2-10 in one clip; up to 60 as joined clips |
 | `resolution` | enum | `"720p"` | `720p`, `720p_vertical`, `square`, `480p`, `480p_vertical` |
 | `fps` | integer | `24` | `24`, `25` |
 | `enhance_prompt` | boolean (optional) | none (on when the local LLM is configured) |  |
@@ -1014,7 +1014,7 @@ All jobs share one RTX 4060 Ti and run one at a time, so wait time = your job + 
 | create\_music\_video, 3 shots / 20 s at 480p | about 20 min | measured |
 | create\_music\_video, 2 min at 720p | 1.5-3 h | server estimate |
 
-**Limits.** Queue: 20 jobs. Uploads and downloaded inputs: 500 MB each. Video clips: 2-10 s. Music-video shots: 1-10 s, songs 5-600 s. Upscale: 4096 px longest side. Variations: 1-4 per call.
+**Limits.** Queue: 20 jobs. Uploads and downloaded inputs: 500 MB each. Video clips: 2-10 s in one go (setting, up to 20), up to 60 s as joined clips. Music-video shots: 1-10 s, songs 5-600 s. Upscale: 4096 px longest side. Variations: 1-4 per call.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |

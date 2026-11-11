@@ -460,7 +460,8 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
         pos = {"top_left": f"{margin}:{margin}", "top_right": f"main_w-overlay_w-{margin}:{margin}",
                "bottom_left": f"{margin}:main_h-overlay_h-{margin}",
                "bottom_right": f"main_w-overlay_w-{margin}:main_h-overlay_h-{margin}"}[wm.get("position") or "top_right"]
-        chains.append(f"[{idx}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={float(wm.get('opacity') or 0.85):.2f}[lg]")
+        chains.append(f"[{idx}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={float(wm.get('opacity') or 0.85):.2f},"
+                      "scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[lg]")     # ffmpeg's default would be BT.601
         chains.append(f"[m0][lg]overlay={pos}:format=auto,format=yuv420p[mv]")
         idx += 1
     else:
@@ -481,7 +482,8 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
             d = float(meta.get("seconds") or 2.5)
             args.extend(["-loop", "1", "-t", f"{d:.3f}", "-i", str(asset)])
             fo = max(0.0, d - 0.35)
-            chains.append(f"[{idx}:v]{std},fade=t=in:st=0:d=0.35,fade=t=out:st={fo:.2f}:d=0.35[{tag}v]")
+            chains.append(f"[{idx}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv444p,{std},"
+                          f"fade=t=in:st=0:d=0.35,fade=t=out:st={fo:.2f}:d=0.35[{tag}v]")
             chains.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{d:.3f}[{tag}a]")
         idx += 1
         return f"[{tag}v]", f"[{tag}a]", d
@@ -495,9 +497,11 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
     chains.append(f"{''.join(segs)}concat=n={len(segs)}:v=1:a=1[vc][ac]")
     chains.append(f"[ac]{afmt}[aout]")
     tmp = video.with_name(video.stem + "_branding.mp4")
+    import studio
+    tags = studio.TAG709 if studio.color_matrix(video) == "bt709" else []       # keep the video's colour tags
     S._ffmpeg_ok(*args, "-filter_complex", ";".join(chains), "-map", "[vc]", "-map", "[aout]",
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(tmp),
+                 "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *tags,
+                 "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(tmp),
                  what="branding")
     if lufs is not None and (intro or outro):
         _relevel(tmp, lufs)
@@ -556,7 +560,7 @@ def _scan_av(path: Path, info: dict, motion: bool) -> dict:
     """One ffmpeg pass: loudness (EBU R128 + true peak), silence, black and frozen stretches."""
     parts, maps = [], []
     if info.get("has_video"):
-        vf = "blackdetect=d=1.0:pix_th=0.10" + (",freezedetect=n=0.003:d=2.5" if motion else "")
+        vf = "blackdetect=d=1.0:pix_th=0.04" + (",freezedetect=n=0.003:d=2.5" if motion else "")
         parts.append(f"[0:v]{vf}[vo]")
         maps += ["-map", "[vo]"]
     if info.get("has_audio"):

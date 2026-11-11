@@ -333,7 +333,7 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
         sd = int(seed) + 31 * i + attempt * 1000
         try:
             if refs:
-                kp = {"prompt": prompt[:1800], "enhance": True, "aspect": aspect, "megapixels": 1.0, "seed": sd}
+                kp = {"prompt": prompt[:1800], "enhance": True, "aspect": aspect, "megapixels": producer.SCENE_MEGAPIXELS, "seed": sd}
 
                 def make_graph():
                     up = {f"image{k}": S._comfy_upload(client, chars[n]["image"], f"mcp_{jid}_ref{k}{Path(chars[n]['image']).suffix.lower()}")
@@ -372,7 +372,7 @@ def gen_cast(client, jid: str, lines: list[dict], cast: dict, engine: str, seed:
     line in batch 1; its other lines clone that take in batch 2, so each character keeps one voice."""
     if prod.get("speech") and all(Path(x["path"]).is_file() for x in prod["speech"] if x):
         return prod["speech"]
-    common = S._speech_common(engine, "standard", 2.0)
+    common = S._speech_common(engine, producer.PIPELINE_SPEECH_QUALITY, 2.0)
     result: list = [None] * len(lines)
     first: dict = {}
     b1, b2 = [], []
