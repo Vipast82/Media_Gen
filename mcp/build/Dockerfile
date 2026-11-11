@@ -13,7 +13,7 @@ COPY fonts/ /usr/local/share/fonts/media-gen/
 RUN fc-cache -f >/dev/null
 ENV PYTHONUNBUFFERED=1 FONT_DIR=/usr/local/share/fonts/media-gen HF_HOME=/state/models/hf
 WORKDIR /app
-COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py graphics.html /app/
+COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py graphics.html /app/
 COPY ui/ /app/ui/
 EXPOSE 8190
 CMD ["python", "/app/server.py"]

@@ -284,10 +284,16 @@ def install_call_layer(S) -> None:
     tm = S.mcp._tool_manager
     orig = tm.call_tool
 
+    def hidden_tools() -> tuple:
+        """Console-only tools (private.py): unknown to MCP callers."""
+        priv = sys.modules.get("private")
+        return () if priv is None or S.PRIVATE_OK.get() else priv.PRIVATE_TOOLS
+
     def resolve(name: str) -> str:
-        if tm.get_tool(name):
+        hide = hidden_tools()
+        if tm.get_tool(name) and name not in hide:
             return name
-        names = [t.name for t in tm.list_tools()]
+        names = [t.name for t in tm.list_tools() if t.name not in hide]
         for n in sorted(names, key=len, reverse=True):     # a client's prefix: Media_Gen-x, media_gen__x, Media_Gen_x
             if name.endswith(n) and (len(name) == len(n) or name[-len(n) - 1] in "-_.:/"):
                 return n
@@ -359,7 +365,8 @@ class McpPathFix:
 
 def set_libraries(S) -> None:
     """Put the current libraries into every tool's library field (called at start and after a library change)."""
-    libs = S.libraries()
+    everything = S.libraries()
+    libs = [l for l in everything if l["type"] != "private"]      # private libraries are never offered over MCP
     names = [l["name"] for l in libs]
     commercial = [l["name"] for l in libs if l["type"] == "commercial"]
     short = "Where to save." + (f" Commercial, licensed models only: {', '.join(commercial)}." if commercial else "")
@@ -374,7 +381,7 @@ def set_libraries(S) -> None:
         fp = FULL_SCHEMAS.get(tool.name, {}).get("properties", {}).get("library")
         if fp is not None:
             fp["description"] = long
-            fp["x-libraries"] = names
+            fp["x-libraries"] = [l["name"] for l in everything]
 
 
 def set_projects(S) -> None:

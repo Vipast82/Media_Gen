@@ -93,6 +93,13 @@ def _clean_name(name: str) -> str:
     return name
 
 
+def _project_library(library: str) -> str:
+    library = S._check_library(library)
+    if S.is_private(library):          # project names are offered to chat clients; private libraries never are
+        raise FinishError("projects aren't available in private libraries")
+    return library
+
+
 def create_project(name: str, title: str = "", library: str = "personal", brand: Optional[str] = None,
                    description: str = "") -> dict:
     name = _clean_name(name)
@@ -100,7 +107,7 @@ def create_project(name: str, title: str = "", library: str = "personal", brand:
         items = projects()
         if any(p["name"] == name for p in items):
             raise FinishError(f"a project called {name} already exists")
-        library = S._check_library(library)
+        library = _project_library(library)
         if brand and not get_brand(brand):
             raise FinishError(f"no brand kit called {brand}")
         rec = {"name": name, "title": (title or name).strip()[:80], "library": library, "brand": brand or None,
@@ -129,7 +136,7 @@ def update_project(name: str, **fields) -> dict:
         if "library" in fields and fields["library"] and fields["library"] != rec["library"]:
             if any(j.get("project") == name for j in S._jobs.values()):
                 raise FinishError("a project with jobs can't move to another library")
-            rec["library"] = S._check_library(fields["library"])
+            rec["library"] = _project_library(fields["library"])
         _save_projects(items)
     return rec
 

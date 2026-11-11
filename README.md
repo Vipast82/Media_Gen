@@ -21,6 +21,7 @@ Every generation tool queues a job and returns a job id at once; the result is f
 Around the tools:
 
 - **Libraries** keep files, voices and characters apart. A *commercial* library only uses models whose licence allows commercial use; a *personal* library can use everything.
+- **Private libraries** stay inside the console: MCP clients never see them, the console leaves them out of its lists unless selected, and an optional PIN locks them. They add two console-only tools that run models you install yourself: any SDXL-class checkpoint or Chroma for pictures (with LoRAs and image-to-image), and an LTX-2.5 fine-tune for video with sound.
 - **Projects and brand kits** group a series and put its colours, fonts, caption style, logo, intro and outro on everything made in it.
 - **Saved characters** keep the same face and voice across comics, films and presenter videos.
 - **Quality checks** run on every result: a key-frame contact sheet, loudness, peaks, black or frozen picture, silence, an OCR read-back of text in pictures, and a check that the narration says the script. AI images that should contain text are re-rendered when the text reads back wrong.
@@ -43,7 +44,7 @@ MCP clients / console
 
 | Folder | What it is |
 |---|---|
-| `mcp/build/` | The MCP server and console (`server.py`, `webui.py`, `studio.py`, `producer.py`, `kit.py`, `story.py`, `finish.py`, `models.py`, `mcp_compat.py`, `ui/`, fonts) and its Dockerfile |
+| `mcp/build/` | The MCP server and console (`server.py`, `webui.py`, `studio.py`, `producer.py`, `kit.py`, `story.py`, `finish.py`, `private.py`, `models.py`, `mcp_compat.py`, `ui/`, fonts) and its Dockerfile |
 | `mcp/workflows/` | ComfyUI graphs in API format, one per model |
 | `comfyui/` | A thin ComfyUI image: the code, venv, models and node packs live on a data volume |
 | `levo/`, `singer/` | The two helper services |
@@ -101,13 +102,14 @@ This is built for a trusted home or lab network.
 - The console never needs the Docker socket. Mounting it (for the log viewer and restart buttons) gives the container root-equivalent access to the host; leave it out unless you want that.
 - Saved tokens live in `state/secrets/` (mode 600) and are never shown again or logged.
 - ComfyUI itself has no login. Keep it on the LAN.
+- A private library's PIN is an access lock in this server, not encryption. Its files are ordinary files in the output folder, and without a PIN (and without `GUI_PASSWORD`) anyone who can reach the port and knows a file's address can fetch it.
 
 ## Using it responsibly
 
-Voice cloning, face-driven video and parody are powerful. Only clone the voices and likenesses of people who have agreed, label AI-made media when you publish it, and follow each model's licence (LTX, for one, forbids impersonating people without consent).
+Voice cloning, face-driven video, parody and the private tools are powerful. Only use the voices, faces and bodies of people who have agreed (the private tools ask for that confirmation with every reference picture), never depict minors in sexual content, label AI-made media when you publish it, and follow each model's licence (LTX, for one, forbids impersonating people without consent).
 
 ## Status
 
-Version 5.12. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
+Version 5.13. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
 
 No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`).

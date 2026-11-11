@@ -49,7 +49,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.12.0"
+SERVER_VERSION = "5.13.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -88,6 +88,48 @@ log = logging.getLogger("media-mcp")
 LOG_BUFFER: "deque[str]" = deque(maxlen=int(os.environ.get("LOG_BUFFER_LINES", "3000")))
 
 
+_redact_cache: dict = {"t": 0.0, "names": set()}
+
+
+def _redact(text: str) -> str:
+    """Log lines never carry what a private library made: a line about one of its jobs keeps only the job id, and its
+    file and reference names are cut from request paths. (Names come from prompts, and anyone can read the log.)"""
+    try:
+        if time.time() - _redact_cache["t"] > 5:
+            _redact_cache.update(t=time.time(), names=private_names())
+        priv = _redact_cache["names"]
+        if not priv:
+            return text
+        for lib in priv:
+            text = re.sub(rf"(/files/{re.escape(lib)}/|/api/private/refs/{re.escape(lib)}/)[^\s\"']+", r"\1...", text)
+            text = re.sub(rf"(%2Ffiles%2F{re.escape(lib)}%2F)[^\s\"'&]+", r"\1...", text, flags=re.I)
+        for jid in set(re.findall(r"\b[0-9a-f]{12}\b", text)):
+            job = _jobs.get(jid)
+            if job and job.get("library") in priv and "/api/" not in text:
+                return f"job {jid} (private library): details not logged"
+    except Exception:  # noqa: BLE001      (also covers lines logged before the job store exists)
+        pass
+    return text
+
+
+class _Redactor(logging.Filter):
+    def filter(self, record):
+        try:
+            if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+                args = list(record.args)             # uvicorn's own formatter needs the five fields kept
+                args[2] = _redact(str(args[2]))
+                record.args = tuple(args)
+                return True
+            msg = record.getMessage()
+            new = _redact(msg)
+            if new != msg:
+                record.msg, record.args = new, ()
+                record.exc_info = record.exc_text = None
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+
 class _RingHandler(logging.Handler):
     """Keeps the last few thousand log lines in memory for the web console's log viewer."""
     def emit(self, record):
@@ -99,6 +141,10 @@ class _RingHandler(logging.Handler):
 
 _ring = _RingHandler()
 _ring.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+_ring.addFilter(_Redactor())
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_Redactor())
+logging.getLogger("uvicorn.access").addFilter(_Redactor())
 for _name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
     logging.getLogger(_name).addHandler(_ring)
 
@@ -446,6 +492,8 @@ def video_engine(p: dict) -> str:
     """'ltx2.5' or 'ltx2.3' for a set of LTX params (mode t2v / i2v / ia2v, optional engine)."""
     if p.get("mode") == "ia2v":
         return "ltx2.3"
+    if p.get("ltx_model"):                       # an LTX-2.5 fine-tune picked by file name (private.py)
+        return "ltx2.5"
     want = (p.get("engine") or VIDEO_ENGINE or "auto").lower()
     if want in ("ltx2.5", "ltx-2.5", "2.5"):
         return "ltx2.5"
@@ -489,18 +537,35 @@ def build_ltx25(p: dict, prefix: str, names: dict) -> dict:
     g["395"]["inputs"]["image"] = image
     g["398:363"]["inputs"]["value"] = not names.get("image")    # True = text to video (image bypassed)
     g["75"]["inputs"]["filename_prefix"] = prefix
+    if p.get("ltx_model"):                       # a fine-tune of the same architecture: same graph, other weights
+        unet = g["398:384"]
+        unet["inputs"]["unet_name"] = p["ltx_model"]
+        if p["ltx_model"].lower().endswith(".gguf"):
+            g["398:384"] = {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": p["ltx_model"]}}
+    if p.get("ltx_text_encoder"):
+        g["398:387"]["inputs"]["clip_name"] = p["ltx_text_encoder"]
+        if p["ltx_text_encoder"].lower().endswith(".gguf"):
+            g["398:387"] = {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": p["ltx_text_encoder"], "type": "ltxv"}}
+    if p.get("ltx_cfg"):                         # first pass only; the 3 refine steps stay at 1
+        g["398:388"]["inputs"]["video_cfg"] = float(p["ltx_cfg"])
+        g["398:388"]["inputs"]["audio_cfg"] = float(p["ltx_cfg"])
     return g
 
 
 def ltx_family(graph: dict) -> Optional[str]:
     """Which big LTX model family a graph loads (switching families means unloading the other, ~30 GB of RAM)."""
+    found = None
     for node in graph.values():
+        if node.get("class_type") in ("UNETLoader", "UnetLoaderGGUF"):
+            name = str((node.get("inputs") or {}).get("unet_name") or "")
+            if "ltx" in name.lower() and not name.startswith(("ltx-2.5", "ltx-2.3")):
+                return "ltx:" + name                 # a fine-tune: its own 20 GB of weights
         for v in (node.get("inputs") or {}).values():
             if isinstance(v, str) and v.startswith("ltx-2.5"):
-                return "ltx2.5"
+                found = found or "ltx2.5"
             if isinstance(v, str) and v.startswith("ltx-2.3"):
-                return "ltx2.3"
-    return None
+                found = found or "ltx2.3"
+    return found
 
 
 _ltx_loaded: dict = {"family": None}
@@ -679,6 +744,8 @@ def _check_text(name: str, value: str, max_len: int, required: bool = True) -> s
 # Each library is a separate output folder + voice set. Its type sets the licence rule:
 #   commercial - only models whose licence allows commercial use (Breeze, LeVo and SoulX-Singer are refused)
 #   personal   - every model
+#   private    - every model, plus the console-only private tools (private.py). Never listed or reachable over MCP,
+#                left out of the console's lists unless it is the selected library, optional PIN (state/secrets)
 _LIBS_LOCK = threading.Lock()
 _DEFAULT_LIBS = [
     {"name": "game", "type": "commercial", "description": "Animal Uprising game assets", "protected": True},
@@ -701,9 +768,29 @@ def libraries() -> list[dict]:
         if d["name"] not in names:
             libs.insert(0 if d["name"] == "game" else 1, dict(d))
     for l in libs:
-        l["type"] = "commercial" if l.get("type") == "commercial" else "personal"
+        l["type"] = l.get("type") if l.get("type") in LIB_TYPES else "personal"
         l["protected"] = l["name"] in LIBRARIES
     return libs
+
+
+LIB_TYPES = ("commercial", "personal", "private")
+# True while a call may see and use private libraries: console requests (unlocked when a PIN is set) and the
+# workers running a private library's job. MCP calls never set it.
+PRIVATE_OK: "contextvars.ContextVar[bool]" = contextvars.ContextVar("mg_private_ok", default=False)
+
+
+def is_private(library: Optional[str]) -> bool:
+    info = library_info(library) if library else None
+    return bool(info) and info["type"] == "private"
+
+
+def private_names() -> set:
+    return {l["name"] for l in libraries() if l["type"] == "private"}
+
+
+def _hidden(library: Optional[str]) -> bool:
+    """Is this library out of bounds for the current call (a private library, called from outside the console)?"""
+    return not PRIVATE_OK.get() and is_private(library)
 
 
 def library_names(kind: Optional[str] = None) -> list[str]:
@@ -736,8 +823,9 @@ def create_library(name: str, kind: str, description: str = "") -> dict:
         raise ValueError("library names are 2-24 characters: lower-case letters, digits, - and _, starting with a letter")
     if name in LIB_RESERVED:
         raise ValueError(f"'{name}' is reserved; pick another name")
-    if kind not in ("commercial", "personal"):
-        raise ValueError('type must be "commercial" (only commercially licensed models) or "personal" (all models)')
+    if kind not in LIB_TYPES:
+        raise ValueError('type must be "commercial" (only commercially licensed models), "personal" (all models) '
+                         'or "private" (all models, console only)')
     with _LIBS_LOCK:
         libs = libraries()
         if any(l["name"] == name for l in libs):
@@ -759,10 +847,12 @@ def update_library(name: str, description: Optional[str] = None, kind: Optional[
         if not rec:
             raise ValueError(f"no library named '{name}'")
         if kind is not None:
-            if kind not in ("commercial", "personal"):
-                raise ValueError('type must be "commercial" or "personal"')
+            if kind not in LIB_TYPES:
+                raise ValueError('type must be "commercial", "personal" or "private"')
             if rec["protected"] and kind != rec["type"]:
                 raise ValueError(f"the type of the built-in '{name}' library can't be changed")
+            if kind != rec["type"] and "private" in (kind, rec["type"]):
+                raise ValueError("a library can't be changed to or from private; make a new library instead")
             rec["type"] = kind
         if description is not None:
             rec["description"] = description.strip()[:200]
@@ -794,6 +884,8 @@ def delete_library(name: str, delete_files: bool = False) -> dict:
                 log.warning("library %s: project %s not removed: %s", name, pr["name"], exc)
     if delete_files:
         shutil.rmtree(STATE_DIR / "characters" / name, ignore_errors=True)
+        shutil.rmtree(STATE_DIR / "private" / name, ignore_errors=True)       # a private library's saved references
+        shutil.rmtree(STATE_DIR / "thumbs" / f"private_{name}", ignore_errors=True)
         out_dir, voice_dir = OUTPUT_ROOT / name, VOICE_DIR / name
         if out_dir.is_dir():
             removed["files"] = sum(1 for f in out_dir.rglob("*") if f.is_file())
@@ -812,8 +904,8 @@ def delete_library(name: str, delete_files: bool = False) -> dict:
 def _check_library(library: str, personal_only: bool = False) -> str:
     library = str(library or "").strip().lower()
     info = library_info(library)
-    if not info:
-        names = ", ".join(f"{l['name']} ({l['type']})" for l in libraries())
+    if not info or _hidden(library):
+        names = ", ".join(f"{l['name']} ({l['type']})" for l in libraries() if not _hidden(l["name"]))
         raise ValueError(f"library must be one of: {names}")
     if personal_only and info["type"] == "commercial":
         raise ValueError(f"'{library}' is a commercial library; this model is licensed for non-commercial use only. "
@@ -1076,6 +1168,14 @@ def _url_to_path(url: str) -> Optional[Path]:
     return target
 
 
+def _path_library(path: Path) -> Optional[str]:
+    """The library a file under the output folder belongs to."""
+    try:
+        return path.resolve().relative_to(OUTPUT_ROOT.resolve()).parts[0]
+    except (ValueError, IndexError, OSError):
+        return None
+
+
 def _dest(library: str, kind: str) -> Path:
     d = OUTPUT_ROOT / library / kind
     d.mkdir(parents=True, exist_ok=True)
@@ -1139,6 +1239,8 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
         job = _get(m[1])
         if not job:
             raise ValueError(f"{label}: no job with id {m[1]}")
+        if _hidden(job.get("library")):
+            raise ValueError(f"{label}: no job with id {m[1]}")
         if job["status"] != "done":
             raise ValueError(f"{label}: job {m[1]} is {job['status']}; wait until it is done")
         found = [p for p in (_url_to_path(u) for u in job.get("files", {}).values() if isinstance(u, str))
@@ -1151,6 +1253,8 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
         path = UPLOAD_DIR / Path(ref[7:]).name
     elif ref.startswith("/files/") or ref.startswith(PUBLIC_BASE_URL + "/files/"):
         path = _url_to_path(ref)
+        if path and _hidden(_path_library(path)):
+            path = None
     elif ref.startswith(("http://", "https://")):
         try:
             with httpx.stream("GET", ref, follow_redirects=True, timeout=60) as r:
@@ -1326,7 +1430,25 @@ def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
         log.info("job %s step %s submitted as %s", jid, key, pid)
     entry = _wait(client, jid, pid)
     _update(jid, pending=None)
+    if is_private(job.get("library")):
+        _comfy_forget(client, jid, pid)
     return entry
+
+
+def _comfy_forget(client: httpx.Client, jid: str, pid: str) -> None:
+    """A private library's job leaves nothing behind in ComfyUI: its entry (prompt and graph) is taken out of
+    ComfyUI's history, and the pictures it uploaded into ComfyUI's input folder are deleted."""
+    try:
+        client.post("/history", json={"delete": [pid]}, timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not clear a private job from ComfyUI's history: %s", exc)
+    inp = Path(os.environ.get("COMFY_INPUT_DIR", "/comfy-input"))
+    if inp.is_dir():
+        for f in inp.glob(f"mcp_{jid}_*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
 
 # ComfyUI keeps every model it loaded in system RAM after a job (fast restarts, but 15-25 GB held while idle).
@@ -2343,6 +2465,15 @@ def run_job(client: httpx.Client, jid: str) -> None:
     job = _get(jid)
     if not job or job["status"] in ("cancelled", "done", "failed"):
         return
+    token = PRIVATE_OK.set(True) if is_private(job.get("library")) else None    # its own steps may use the library
+    try:
+        _run_job(client, jid, job)
+    finally:
+        if token is not None:
+            PRIVATE_OK.reset(token)
+
+
+def _run_job(client: httpx.Client, jid: str, job: dict) -> None:
     if job.get("phase") == "finish" and finisher is not None:
         try:
             return finisher.run(client, jid)
@@ -3351,7 +3482,7 @@ def register_voice(
 def list_voices(library: Optional[str] = None) -> str:
     """List registered voices (name, library, clip length, transcript status) and saved characters."""
     out = []
-    for lib in ([_check_library(library)] if library else library_names()):
+    for lib in ([_check_library(library)] if library else [n for n in library_names() if not _hidden(n)]):
         for path in sorted((VOICE_DIR / lib).glob("*.json")):
             try:
                 r = json.loads(path.read_text())
@@ -3363,6 +3494,8 @@ def list_voices(library: Optional[str] = None) -> str:
     st = sys.modules.get("story")
     if st and st.S:
         for c in st.list_characters(library):
+            if _hidden(c.get("library")):
+                continue
             chars.append(f"{c['name']:<20} {c['library']:<8} {'picture' if c.get('image') else 'no picture'}"
                          f"{', voice ' + c['voice'] if c.get('voice') else ''}  {(c.get('description') or '')[:80]}".rstrip())
     text = "\n".join(out) or "No voices registered yet. Use register_voice."
@@ -3710,12 +3843,16 @@ def _job_ref(job_id: Optional[str], allow_latest: bool) -> tuple[Optional[dict],
     raw = (job_id or "").strip()
     m = JOB_ID_RE.search(raw.lower())
     if m:
-        return _get(m.group(1)), m.group(1)
+        job = _get(m.group(1))
+        return (None if job and _hidden(job.get("library")) else job), m.group(1)
     if allow_latest and raw.lower() in ("", "last", "latest", "newest", "recent", "my last job", "null", "none"):
         with _lock:
             jobs = sorted(_jobs.values(), key=lambda j: (j["created"], j.get("seq", 0)), reverse=True)
+        hide = set() if PRIVATE_OK.get() else private_names()
+        jobs = [j for j in jobs if j.get("library") not in hide]
         return (_get(jobs[0]["id"]) if jobs else None), "latest"
-    return _get(raw), raw
+    job = _get(raw)
+    return (None if job and _hidden(job.get("library")) else job), raw
 
 
 @mcp.tool()
@@ -3740,8 +3877,10 @@ def media_list_jobs(limit: int = 10) -> str:
     """List the most recent media jobs, newest first: job_id, status, tool, library, name and time.
     Use it to find the job_id the user means ("my last song", "that image") or to see what is queued or running.
     limit: 1-50 (default 10)."""
+    hide = set() if PRIVATE_OK.get() else private_names()
     with _lock:
-        jobs = sorted(_jobs.values(), key=lambda j: j["created"], reverse=True)[: max(1, min(limit, 50))]
+        jobs = sorted((j for j in _jobs.values() if j.get("library") not in hide),
+                      key=lambda j: j["created"], reverse=True)[: max(1, min(limit, 50))]
     if not jobs:
         return "No jobs yet."
     return "\n".join(f"{j['id']}  {j['status']:<9} {j['tool']:<18} {j.get('library', ''):<8} {j['name']}  ({j['created']})"
@@ -3775,11 +3914,19 @@ def media_cancel_job(job_id: str) -> str:
 # ---------------------------------------------------------------- plain HTTP routes
 
 
+PRIVATE_FILE_GATE: dict = {"fn": None}      # set by the console: may this request read a private library's files?
+
+
 @mcp.custom_route("/files/{path:path}", methods=["GET", "HEAD"])
 async def files(request: Request):
     target = _url_to_path("/files/" + request.path_params["path"])
     if not target or not target.is_file():
         return PlainTextResponse("not found", status_code=404)
+    if is_private(_path_library(target)):
+        gate = PRIVATE_FILE_GATE.get("fn")
+        if gate is None or not gate(request):
+            return PlainTextResponse("not found", status_code=404)
+        return FileResponse(target, headers={"Cache-Control": "private, no-store"})
     return FileResponse(target)
 
 
@@ -3988,6 +4135,14 @@ try:
     finisher = finish
 except ImportError as exc:
     log.warning("finish.py not loaded (%s); projects, brand kits and quality checks are off", exc)
+
+# ---------------------------------------------------------------- private libraries and their tools (private.py)
+try:
+    import private  # noqa: E402
+    private.register(sys.modules[__name__])
+except ImportError as exc:
+    private = None
+    log.warning("private.py not loaded (%s); private libraries have no tools of their own", exc)
 
 # ---------------------------------------------------------------- what MCP clients see (mcp_compat.py)
 try:

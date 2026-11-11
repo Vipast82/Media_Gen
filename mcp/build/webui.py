@@ -111,13 +111,32 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         logging.getLogger(name).addFilter(_QuietPolls())
     out_root = S.OUTPUT_ROOT
 
+    # Private libraries (private.py). Each request gets a view: "locked" = private libraries this browser may not
+    # open (a PIN is set and it hasn't been entered), "listed" = the private library that is selected in the sidebar.
+    # Lists (jobs, files, stats) leave private libraries out unless listed; opening one of their jobs or files
+    # directly works whenever they aren't locked.
+    import contextvars
+    _view: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("mg_view", default=None)
+
+    def _priv():
+        import private
+        return private
+
+    def _vw() -> dict:
+        v = _view.get()
+        return v if v is not None else {"locked": S.private_names(), "listed": set()}
+
     class _LiveLibraries:
-        """The current library names (they can change while the server runs)."""
+        """The libraries this request lists (they can change while the server runs)."""
         def __iter__(self):
-            return iter(S.library_names())
+            v = _vw()
+            return iter([l["name"] for l in S.libraries() if l["type"] != "private" or l["name"] in v["listed"]])
 
         def __contains__(self, name):
-            return name in S.library_names()
+            return name in S.library_names() and name not in _vw()["locked"]
+
+        def allowed(self):
+            return [n for n in S.library_names() if n not in _vw()["locked"]]
 
     libraries = _LiveLibraries()
 
@@ -157,6 +176,35 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         return hmac.compare_digest(sig, good)
 
     _login_fail: dict[str, list[float]] = {}
+    COOKIE_P = "mg_private"
+
+    def _pkey() -> bytes:
+        return hashlib.sha256(_secret() + b"private" + _priv().pin_fingerprint().encode()).digest()
+
+    def _ptoken() -> str:
+        exp = str(int(time.time()) + 12 * 3600)
+        return exp + "." + hmac.new(_pkey(), exp.encode(), hashlib.sha256).hexdigest()
+
+    def _unlocked(request: Request) -> bool:
+        """May this browser open private libraries? Always when no PIN is set."""
+        try:
+            if not _priv().pin_set():
+                return True
+        except ImportError:
+            return False
+        exp, _, sig = request.cookies.get(COOKIE_P, "").partition(".")
+        if not (exp.isascii() and exp.isdigit()) or int(exp) < time.time():
+            return False
+        return hmac.compare_digest(sig, hmac.new(_pkey(), exp.encode(), hashlib.sha256).hexdigest())
+
+    def _enter_view(request: Request):
+        priv = S.private_names()
+        if not priv:
+            return None
+        ok = _unlocked(request)
+        sel = request.headers.get("x-mg-view", "") or request.query_params.get("library", "")
+        return (_view.set({"locked": set() if ok else priv, "listed": ({sel} & priv) if ok else set()}),
+                S.PRIVATE_OK.set(ok))
 
     # DNS-rebinding guard: a hostile web page can point its own domain at this server and then call the API as if it
     # were same-origin. Accept only IP-address hosts, localhost, the PUBLIC_BASE_URL host and names listed in UI_HOSTS.
@@ -194,6 +242,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                     return JSONResponse({"error": "login required"}, status_code=401)
                 if request.method not in ("GET", "HEAD") and request.headers.get("x-mg") != "1":
                     return JSONResponse({"error": "missing X-MG header"}, status_code=403)
+                tokens = _enter_view(request) if auth else None
                 try:
                     res = await fn(request)
                 except ApiError as exc:
@@ -201,6 +250,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 except Exception as exc:  # noqa: BLE001
                     S.log.exception("web console %s failed", path)
                     return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+                finally:
+                    if tokens:
+                        _view.reset(tokens[0])
+                        S.PRIVATE_OK.reset(tokens[1])
                 resp = res if isinstance(res, Response) else JSONResponse(res)
                 if isinstance(resp, JSONResponse):
                     resp.headers["Cache-Control"] = "no-store"
@@ -342,14 +395,30 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         return out
 
     def _jobs_snapshot() -> list[dict]:
+        """Every job this request may list. Jobs of a private library that isn't the selected one are left out; while
+        they wait or run they show as a nameless placeholder, so the queue and the GPU's state still add up."""
+        priv = S.private_names()
         with S._lock:
-            return [json.loads(json.dumps(j)) for j in S._jobs.values()]
+            jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()]
+        if not priv:
+            return jobs
+        listed = _vw()["listed"]
+        out = []
+        for j in jobs:
+            if j.get("library") not in priv or j.get("library") in listed:
+                out.append(j)
+            elif j["status"] in ("queued", "running") and not j.get("parent"):
+                out.append({"id": j["id"], "tool": "private_job", "workflow": j.get("workflow"), "kind": j.get("kind"),
+                            "library": None, "name": "Private job", "model": "", "params": {}, "files": {},
+                            "status": j["status"], "created": j["created"], "started": j.get("started"),
+                            "seq": j.get("seq", 0), "error": None, "hidden": True})
+        return out
 
     def _job_or_404(jid: str) -> dict:
         if not JOB_ID_RE.match(jid or ""):
             raise ApiError("not a job id", 404)
         j = S._get(jid)
-        if not j:
+        if not j or j.get("library") in _vw()["locked"]:
             raise ApiError(f"no job {jid}", 404)
         return j
 
@@ -383,7 +452,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             rp = path.resolve()
         except OSError:
             return False
-        return any(rp.is_relative_to((out_root / lib).resolve()) and rp != (out_root / lib).resolve() for lib in libraries)
+        return any(rp.is_relative_to((out_root / lib).resolve()) and rp != (out_root / lib).resolve()
+                   for lib in libraries.allowed())
 
     # ------------------------------------------------------------ overview + jobs
     _health_cache: dict = {"t": 0.0, "data": None}
@@ -603,7 +673,13 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             # the console's forms read the original help text and Optional (anyOf) schema
             _tools_cache["tools"] = [{"name": t.name, "description": t.description or "",
                                       "schema": full[1].get(t.name, t.inputSchema)} for t in tools]
-        return {"tools": _tools_cache["tools"], "libraries": S.libraries(), "public_base_url": S.PUBLIC_BASE_URL}
+        return {"tools": _tools_cache["tools"], "libraries": _libs_for_view(), "public_base_url": S.PUBLIC_BASE_URL}
+
+    def _libs_for_view() -> list[dict]:
+        """All libraries; a locked private one shows only its name."""
+        locked = _vw()["locked"]
+        return [({"name": l["name"], "type": "private", "locked": True, "protected": False} if l["name"] in locked else l)
+                for l in S.libraries()]
 
     def _content_text(res: Any) -> str:
         if isinstance(res, tuple):
@@ -663,11 +739,27 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if u.startswith("upload:"):
             name = Path(u[7:]).name
             return S.UPLOAD_DIR / name if SAFE_NAME.match(name) else None
-        return S._url_to_path(u)
+        p = S._url_to_path(u)
+        if p and S._path_library(p) in _vw()["locked"]:
+            return None
+        return p
 
     def _make_thumb(src: Path) -> Optional[Path]:
         st = src.stat()
         key = hashlib.sha1(f"{src}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:24]
+        return _thumb_in(_thumb_home(src), src, key)
+
+    def _thumb_home(src: Path) -> Path:
+        """Previews of a private library's files are kept apart, so they go when the library does."""
+        lib = S._path_library(src)
+        if not (lib and S.is_private(lib)):
+            try:
+                lib = src.resolve().relative_to((S.STATE_DIR / "private").resolve()).parts[0]
+            except (ValueError, IndexError, OSError):
+                lib = None
+        return thumb_dir / f"private_{lib}" if lib else thumb_dir
+
+    def _thumb_in(thumb_dir: Path, src: Path, key: str) -> Optional[Path]:
         thumb_dir.mkdir(parents=True, exist_ok=True)
         for ext in (".webp", ".jpg"):
             if (thumb_dir / (key + ext)).is_file():
@@ -999,16 +1091,17 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                         size += f.stat().st_size
                     except OSError:
                         pass
-        jobs = [j for j in _jobs_snapshot() if j.get("library") == name]
+        with S._lock:
+            jobs = [dict(status=j["status"]) for j in S._jobs.values() if j.get("library") == name]
         return {"files": files, "bytes": size, "jobs": len(jobs),
                 "active": sum(1 for j in jobs if j["status"] in ("queued", "running")),
                 "voices": len(list((S.VOICE_DIR / name).glob("*.json"))) if (S.VOICE_DIR / name).is_dir() else 0}
 
     @api("/api/libraries")
     async def libraries_list(request: Request):
-        libs = S.libraries()
-        stats = await _thread(lambda: {l["name"]: _lib_stats(l["name"]) for l in libs})
-        return {"libraries": [dict(l, **stats[l["name"]]) for l in libs]}
+        libs = _libs_for_view()
+        stats = await _thread(lambda: {l["name"]: _lib_stats(l["name"]) for l in libs if not l.get("locked")})
+        return {"libraries": [dict(l, **stats.get(l["name"], {})) for l in libs]}
 
     @api("/api/libraries", methods=("POST",))
     async def libraries_create(request: Request):
@@ -1024,6 +1117,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     @api("/api/libraries/{name}", methods=("PATCH",))
     async def libraries_update(request: Request):
         body = await _json(request)
+        if request.path_params["name"] in _vw()["locked"]:
+            raise ApiError("enter the PIN for private libraries first", 403)
         try:
             rec = await _thread(S.update_library, request.path_params["name"], body.get("description"), body.get("type"))
         except ValueError as exc:
@@ -1037,12 +1132,126 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         body = await _json(request)
         if body.get("confirm") != name:
             raise ApiError("type the library's name to confirm")
+        if name in _vw()["locked"]:
+            raise ApiError("enter the PIN for private libraries first", 403)
         try:
             removed = await _thread(S.delete_library, name, bool(body.get("delete_files")))
         except ValueError as exc:
             raise ApiError(str(exc))
         _tools_cache.clear()
         return {"ok": True, "removed": removed}
+
+    # ------------------------------------------------------------ private libraries (private.py)
+    def _private_lib(name: str) -> str:
+        if not name or not S.is_private(name) or name in _vw()["locked"]:
+            raise ApiError("not a private library you can open", 404)
+        return name
+
+    @api("/api/private")
+    async def private_status(request: Request):
+        try:
+            pin = _priv().pin_set()
+        except ImportError:
+            raise ApiError("private libraries are not available on this server", 404)
+        return {"pin": pin, "unlocked": _unlocked(request), "libraries": sorted(S.private_names()),
+                "consent": _priv().CONSENT_TEXT}
+
+    @api("/api/private/unlock", methods=("POST",))
+    async def private_unlock(request: Request):
+        ip = "p:" + (request.client.host if request.client else "?")
+        recent = [t for t in _login_fail.get(ip, []) if t > time.time() - 300]
+        if len(recent) >= 8:
+            raise ApiError("too many wrong PINs; wait 5 minutes", 429)
+        body = await _json(request)
+        if not await _thread(_priv().check_pin, str(body.get("pin", ""))):
+            _login_fail[ip] = recent + [time.time()]
+            await asyncio.sleep(1)
+            raise ApiError("wrong PIN", 401)
+        _login_fail.pop(ip, None)
+        resp = JSONResponse({"ok": True})
+        resp.set_cookie(COOKIE_P, _ptoken(), max_age=12 * 3600, httponly=True, samesite="strict")
+        return resp
+
+    @api("/api/private/lock", methods=("POST",))
+    async def private_lock(request: Request):
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(COOKIE_P)
+        return resp
+
+    @api("/api/private/pin", methods=("POST",))
+    async def private_pin(request: Request):
+        """Set, change or remove the PIN (body: new, current). Changing it locks every browser again."""
+        body = await _json(request)
+        try:
+            res = await _thread(_priv().change_pin, body.get("new"), body.get("current"))
+        except ValueError as exc:
+            await asyncio.sleep(1)
+            raise ApiError(str(exc))
+        resp = JSONResponse({"ok": True, **res})
+        if res["pin"]:
+            resp.set_cookie(COOKIE_P, _ptoken(), max_age=12 * 3600, httponly=True, samesite="strict")
+        else:
+            resp.delete_cookie(COOKIE_P)
+        return resp
+
+    @api("/api/private/options")
+    async def private_options(request: Request):
+        lib = request.query_params.get("library", "")
+        return await _thread(_priv().options, _private_lib(lib) if lib else None)
+
+    @api("/api/private/refs", methods=("POST",))
+    async def private_ref_add(request: Request):
+        """Save a reference picture: {library, name, confirmed: true, data (base64 or data: URL), filename}, or
+        source = a job id / upload: reference instead of data."""
+        import base64
+        body = await _json(request)
+        lib = _private_lib(str(body.get("library") or ""))
+        ctype, fname = str(body.get("type") or ""), str(body.get("filename") or "")
+        if body.get("source"):
+            try:
+                src = Path(await _thread(S._media, str(body["source"]), "image", "source"))
+            except ValueError as exc:
+                raise ApiError(str(exc))
+            data, fname = src.read_bytes(), fname or src.name
+        else:
+            raw = str(body.get("data") or "")
+            if raw.startswith("data:"):
+                head, _, raw = raw.partition(",")
+                ctype = ctype or head[5:].split(";")[0]
+            try:
+                data = base64.b64decode(raw, validate=False)
+            except Exception:  # noqa: BLE001
+                raise ApiError("the picture data is not valid base64")
+        try:
+            rec = await _thread(_priv().save_ref, lib, str(body.get("name") or ""), data, fname, ctype,
+                                body.get("confirmed") is True)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        S.log.info("private library %s: a reference was saved", lib)
+        return {"ok": True, "reference": rec}
+
+    @api("/api/private/refs/{lib}/{key}", methods=("DELETE",))
+    async def private_ref_delete(request: Request):
+        lib = _private_lib(request.path_params["lib"])
+        try:
+            return await _thread(_priv().delete_ref, lib, request.path_params["key"])
+        except ValueError as exc:
+            raise ApiError(str(exc), 404)
+
+    @api("/api/private/refs/{lib}/{key}/image")
+    async def private_ref_image(request: Request):
+        f = _priv().ref_path(_private_lib(request.path_params["lib"]), request.path_params["key"])
+        if not f:
+            raise ApiError("not found", 404)
+        if request.query_params.get("thumb"):
+            out = await _thread(_make_thumb, f)
+            if out:
+                return FileResponse(out, headers={"Cache-Control": "private, no-store"})
+        return FileResponse(f, headers={"Cache-Control": "private, no-store"})
+
+    # a private library's files: only for a browser that passes the console's own checks
+    S.PRIVATE_FILE_GATE["fn"] = lambda request: (_host_ok(request.headers.get("host", "")) and _authed(request)
+                                                 and _unlocked(request))
 
     # ------------------------------------------------------------ characters
     def _story():
@@ -1055,6 +1264,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if lib and lib not in libraries:
             raise ApiError("unknown library")
         chars = await _thread(_story().list_characters, lib)
+        chars = [c for c in chars if c.get("library") in libraries]
         for c in chars:
             c["has_image"] = bool(c.get("image")) and Path(c["image"]).is_file()
             c.pop("image", None)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.13.0 (2026-11-11)
+- Private libraries: a third library type that stays inside the console. It is never listed or reachable over MCP, its jobs and files are left out of the console's lists unless it is the selected library, log lines carry no job or file names from it, and its jobs are removed from ComfyUI's history when they finish. An optional PIN locks all private libraries (lists, files, previews).
+- Two console-only tools for models you install yourself: `private_image` (any SDXL-class checkpoint, or Chroma, with LoRAs and image-to-image) and `private_video` (an LTX-2.5 fine-tune picked by file name, on the built-in LTX-2.5 graph, text-to-video and image-to-video with sound). Prompts are passed through unchanged.
+- Reference pictures for the private tools are saved per library with a confirmation that the picture shows the user or an adult who agreed; the tools accept those and results made in a private library.
+- Projects can't be placed in a private library (project names are offered to chat clients).
+
 ## 5.12.0 (2026-11-11)
 - AI images that should contain text (words in quotes in the prompt) are read back with OCR and re-rendered with a new seed when the text is wrong (`IMAGE_TEXT_RETRIES`); the best take is kept.
 - New quality check: the narration of explainer, tutorial and presenter videos is transcribed and compared with the script.

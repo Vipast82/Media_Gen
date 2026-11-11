@@ -72,6 +72,21 @@ h3{font-size:15px;font-weight:650;margin:0 0 8px}
 .s-done{color:var(--patina)} .s-failed{color:var(--slag)} .s-cancelled{color:var(--ash)} .s-queued{color:var(--steel)} .s-running{color:var(--molten)}
 .lib{font-size:12px;font-weight:600;padding:1px 7px;border-radius:4px;border:1px solid var(--line2);color:var(--muted)}
 .lib.game,.lib.commercial{color:#e9c46a;border-color:#5d5130}
+.lib.private{color:#b9a6e8;border-color:#4b4170}
+.typeopt.three{grid-template-columns:1fr 1fr 1fr}
+@media (max-width:640px){.typeopt.three{grid-template-columns:1fr}}
+.refgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.refcard{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-s);overflow:hidden;display:flex;flex-direction:column}
+.refcard img{width:100%;aspect-ratio:3/4;object-fit:cover;display:block;background:#111}
+.refcard .cap{padding:8px 10px;display:flex;flex-direction:column;gap:6px;font-size:13.5px}
+.refcard code{font-size:12px;color:var(--muted);user-select:all}
+.lorarow{display:grid;grid-template-columns:1fr 90px auto;gap:8px;margin-bottom:6px}
+.refpick{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:start}
+.refpick img{width:72px;height:96px;object-fit:cover;border-radius:var(--r-s);border:1px solid var(--line)}
+.checkline{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line2);border-radius:var(--r-s);cursor:pointer}
+.checkline input{margin-top:3px}
+.needs{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+.needs li{display:flex;gap:8px;align-items:baseline}
 .libpick{display:flex;flex-direction:column;gap:5px;padding:0 4px}
 .libpick span{font-size:12px;color:var(--faint)}
 .libpick select{padding:6px 8px;font-size:14px}
@@ -335,7 +350,7 @@ const state = {session: null, tools: null, voices: null, libs: [], timer: null, 
                lib: (() => { try { return localStorage.getItem("mg_lib") || ""; } catch { return ""; } })()};
 async function loadLibs() {
   try { state.libs = (await api("/api/libraries")).libraries; } catch { state.libs = state.libs || []; }
-  if (state.lib && !state.libs.some(l => l.name === state.lib)) setLib("");
+  if (state.lib && !state.libs.some(l => l.name === state.lib && !l.locked)) setLib("");
   return state.libs;
 }
 function setLib(name) {
@@ -343,6 +358,8 @@ function setLib(name) {
   try { name ? localStorage.setItem("mg_lib", name) : localStorage.removeItem("mg_lib"); } catch {}
 }
 const libInfo = n => state.libs.find(l => l.name === n);
+const privateLibs = () => state.libs.filter(l => l.type === "private" && !l.locked);
+const isPrivateLib = n => (libInfo(n) || {}).type === "private";
 const hostComfy = () => (state.session && state.session.host_comfy_dir) || "<ComfyUI folder on the host>";
 async function loadProjects() {
   try { const d = await api("/api/projects"); state.projects = d.projects; state.brands = d.brands; } catch { state.projects = state.projects || []; state.brands = state.brands || []; }
@@ -356,13 +373,14 @@ function setProject(name) {
 const projInfo = n => (state.projects || []).find(p => p.name === n);
 const projTag = n => n ? `<a class="ptag" href="#/project/${esc(n)}" title="project">${esc((projInfo(n) || {}).title || n)}</a>` : "";
 const checkPill = c => !c || c === "ok" ? "" : `<span class="qc ${c}" title="quality checks">${c === "fail" ? "check failed" : c === "warn" ? "check warning" : c}</span>`;
-const prettyKey = k => k.replace(/_seconds$/, " (seconds)").replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
+const prettyKey = k => k === "loras" ? "LoRAs" : k === "cfg" ? "CFG" : k === "vae" ? "VAE" : k.replace(/_seconds$/, " (seconds)").replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 
 class HttpError extends Error { constructor(msg, status){ super(msg); this.status = status; } }
 async function api(path, {method = "GET", body, raw} = {}) {
   const navAtStart = state.navId;
   const opts = {method, headers: {}, cache: "no-store"};
   if (method !== "GET") opts.headers["X-MG"] = "1";
+  if (state.lib) opts.headers["X-MG-View"] = state.lib;     // the selected library: a private one is only listed then
   if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const r = await fetch(path, opts);
   if (r.status === 401 && !path.startsWith("/api/login")) { showLogin(); throw new HttpError("login required", 401); }
@@ -394,6 +412,7 @@ async function watchJobs() {
   setQueueBadge(active);
   document.title = (active ? `(${active}) ` : "") + watch.title;
   for (const j of jobs) {
+    if (j.tool === "private_job") continue;      // a private library's job seen from outside it: no name, no notice
     const was = watch.seen.get(j.id);
     if (was && ["queued", "running"].includes(was) && j.status !== was) {
       if (j.status === "done") toast(`${j.name} is ready` + (j.checks === "warn" || j.checks === "fail" ? " (quality checks flagged something)" : ""), false, "#/job/" + j.id);
@@ -427,7 +446,7 @@ function ago(ts) {
 }
 const fullTime = ts => ts ? new Date(typeof ts === "number" ? ts*1000 : ts).toLocaleString() : "";
 const pill = s => `<span class="pill s-${esc(s)}">${esc(s)}</span>`;
-const libTag = l => l ? `<span class="lib ${(libInfo(l) || {}).type === "commercial" || l === "game" ? "commercial" : ""}" title="${esc(((libInfo(l) || {}).type || "") + " library")}">${esc(l)}</span>` : "";
+const libTag = l => l ? `<span class="lib ${(libInfo(l) || {}).type === "commercial" || l === "game" ? "commercial" : isPrivateLib(l) ? "private" : ""}" title="${esc(((libInfo(l) || {}).type || "") + " library")}">${esc(l)}</span>` : "";
 const TOOL_LABEL = {
   generate_music:"Song or track (ACE-Step)", generate_bgm:"Background music", generate_sfx:"Sound effect",
   generate_song_personal:"Personal song (LeVo 2)", generate_speech:"Speech line", generate_dialogue:"Dialogue scene",
@@ -441,6 +460,7 @@ const TOOL_LABEL = {
   create_presenter_video:"Talking presenter", create_short_film:"Short film",
   make_graphic:"Graphic or animated graphic", add_captions:"Captions", edit_video:"Edit a video (timeline)",
   reformat_video:"Reformat (vertical, square)", check_text:"Check text in an image",
+  private_image:"Picture (your own models)", private_video:"Video (LTX-2.5 fine-tune)", private_job:"Private",
 };
 const toolName = t => TOOL_LABEL[t] || t;
 const GROUPS = [
@@ -450,7 +470,11 @@ const GROUPS = [
   ["Voice", ["generate_speech","generate_dialogue","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
+  ["Private library", ["private_image","private_video"]],
 ];
+const PRIVATE_TOOLS = new Set(["private_image", "private_video"]);
+// the private tools are only offered once a private library exists and is open
+const groupsNow = () => GROUPS.filter(([g]) => g !== "Private library" || privateLibs().length);
 const ICON = {
   audio:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>',
   file:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></svg>',
@@ -507,7 +531,7 @@ function lightbox(item) {
 /* ------------------------------------------------------------------ shell */
 const NAV = [
   ["dashboard","Dashboard"],["create","Create"],["parody","Parody studio"],["jobs","Jobs"],
-  "Library",["projects","Projects"],["files","Files"],["characters","Characters"],["brands","Brand kits"],["voices","Voices"],["uploads","Uploads"],["libraries","Libraries"],
+  "Library",["projects","Projects"],["files","Files"],["characters","Characters"],["brands","Brand kits"],["voices","Voices"],["uploads","Uploads"],["libraries","Libraries"],["private","Private"],
   "System",["models","Models"],["stats","Stats"],["health","Health"],["logs","Logs"],["connect","Connect"],
 ];
 function shell() {
@@ -516,14 +540,22 @@ function shell() {
       <a class="mark" href="#/dashboard">
         <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><rect x="4" y="15" width="24" height="11" rx="2" fill="#f0a43a"/><path d="M9 15 L13 6 H19 L23 15" fill="none" stroke="#f0a43a" stroke-width="2.6" stroke-linejoin="round"/></svg>
         <span><b>media-gen</b><small>Foundry console</small></span></a>
-      <label class="libpick"><span>Working in</span><select id="libsel" aria-label="Library"><option value="">All libraries</option>${state.libs.map(l => `<option value="${esc(l.name)}" ${state.lib === l.name ? "selected" : ""}>${esc(l.name)}${l.type === "commercial" ? " (commercial)" : ""}</option>`).join("")}</select></label>
+      <label class="libpick"><span>Working in</span><select id="libsel" aria-label="Library"><option value="">All libraries</option>${state.libs.map(l => `<option value="${esc(l.name)}" ${state.lib === l.name ? "selected" : ""}>${esc(l.name)}${l.type === "commercial" ? " (commercial)" : l.type === "private" ? (l.locked ? " (private, locked)" : " (private)") : ""}</option>`).join("")}</select></label>
       <label class="libpick"><span>Project</span><select id="projsel" aria-label="Project"><option value="">No project</option>${(state.projects || []).filter(p => !state.lib || p.library === state.lib).map(p => `<option value="${esc(p.name)}" ${state.project === p.name ? "selected" : ""}>${esc(p.title || p.name)}</option>`).join("")}</select></label>
-      <div class="nav">${NAV.map(n => typeof n === "string" ? `<h4>${n}</h4>` : `<a href="#/${n[0]}" data-nav="${n[0]}">${n[1]}${n[0] === "jobs" ? '<span class="n" id="navq" hidden></span>' : ""}</a>`).join("")}</div>
+      <div class="nav">${NAV.filter(n => n[0] !== "private" || state.libs.some(l => l.type === "private")).map(n => typeof n === "string" ? `<h4>${n}</h4>` : `<a href="#/${n[0]}" data-nav="${n[0]}">${n[1]}${n[0] === "jobs" ? '<span class="n" id="navq" hidden></span>' : ""}</a>`).join("")}</div>
       <div class="foot"><div id="ver"></div>${state.session && state.session.auth_required ? '<button id="logout">Sign out</button>' : ""}</div>
     </nav>
     <main id="main"></main></div>`;
   $("#ver").textContent = "server v" + (state.session?.version || "?");
-  $("#libsel").onchange = e => { setLib(e.target.value); if (state.project && projInfo(state.project) && state.lib && projInfo(state.project).library !== state.lib) setProject(""); jobsState.library = filesState.library = state.lib; shell(); route(); };
+  $("#libsel").onchange = async e => {
+    if ((libInfo(e.target.value) || {}).locked) {       // a locked private library: ask for the PIN first
+      const want = e.target.value;
+      e.target.value = state.lib;
+      if (!(await pinPrompt())) return;
+      await loadLibs();
+      e.target.value = want;
+    }
+    setLib(e.target.value); if (state.project && projInfo(state.project) && state.lib && projInfo(state.project).library !== state.lib) setProject(""); jobsState.library = filesState.library = state.lib; shell(); route(); };
   $("#projsel").onchange = e => { setProject(e.target.value); const pr = projInfo(state.project); if (pr && state.lib && pr.library !== state.lib) setLib(pr.library); jobsState.project = filesState.project = state.project; jobsState.library = filesState.library = state.lib; shell(); route(); };
   const lo = $("#logout");
   lo && (lo.onclick = async () => { await api("/api/logout", {method: "POST", body: {}}); location.reload(); });
@@ -556,7 +588,7 @@ async function route() {
   old.replaceWith(main);
   main.innerHTML = `<p class="muted">Loading…</p>`;
   const pages = {dashboard: pgDashboard, create: pgCreate, parody: pgParody, jobs: pgJobs, job: pgJob, files: pgFiles, uploads: pgUploads,
-                 voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, stats: pgStats, health: pgHealth,
+                 voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, private: pgPrivate, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, stats: pgStats, health: pgHealth,
                  logs: pgLogs, connect: pgConnect};
   try { await (pages[page] || pgDashboard)(main, rest.map(decodeURIComponent)); }
   catch (err) { if (err.status !== 401 && err.status !== 0) main.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -654,7 +686,14 @@ async function loadVoices() {
 async function pgCreate(main, [toolArg]) {
   const tools = await loadTools();
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
-  const name = byName[toolArg] ? toolArg : "generate_image";
+  let name = byName[toolArg] ? toolArg : "generate_image";
+  if (PRIVATE_TOOLS.has(name)) {
+    const mine = privateLibs();
+    if (!mine.length) { location.hash = "#/private"; return; }
+    const lib = mine.some(l => l.name === state.plib) ? state.plib : mine.some(l => l.name === state.lib) ? state.lib : mine[0].name;
+    state.plib = lib;
+    state.popt = await api("/api/private/options?library=" + encodeURIComponent(lib));
+  }
   const t = byName[name];
   const {help, intro} = parseHelp(t.description);
   const props = t.schema.properties || {}, req = new Set(t.schema.required || []);
@@ -665,8 +704,8 @@ async function pgCreate(main, [toolArg]) {
   if (props.characters || props.character) await loadChars().catch(() => {});
   main.innerHTML = `<div class="head"><div><h1>Create</h1><p class="sub">The same tools and checks as chat. Jobs join the shared queue.</p></div></div>
     <div class="create">
-      <select class="toolsel" aria-label="Tool">${GROUPS.map(([g, names]) => `<optgroup label="${g}">${names.filter(n => byName[n]).map(n => `<option value="${n}" ${n === name ? "selected" : ""}>${esc(toolName(n))}</option>`).join("")}</optgroup>`).join("")}</select>
-      <nav class="toolnav" aria-label="Tools">${GROUPS.map(([g, names]) => `<h3>${g}</h3>${names.filter(n => byName[n]).map(n =>
+      <select class="toolsel" aria-label="Tool">${groupsNow().map(([g, names]) => `<optgroup label="${g}">${names.filter(n => byName[n]).map(n => `<option value="${n}" ${n === name ? "selected" : ""}>${esc(toolName(n))}</option>`).join("")}</optgroup>`).join("")}</select>
+      <nav class="toolnav" aria-label="Tools">${groupsNow().map(([g, names]) => `<h3>${g}</h3>${names.filter(n => byName[n]).map(n =>
         `<a href="#/create/${n}" class="${n === name ? "on" : ""}">${esc(toolName(n))}</a>`).join("")}`).join("")}</nav>
       <form class="form" id="tf" novalidate>
         <h2 style="font-size:22px;font-variation-settings:'wdth' 112" title="tool name in chat: ${name}">${esc(toolName(name))}</h2>
@@ -677,7 +716,9 @@ async function pgCreate(main, [toolArg]) {
       </form></div>`;
   $(".toolsel").onchange = e => location.hash = "#/create/" + e.target.value;
   const order = Object.keys(props);
-  const main1 = order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
+  const main1 = PRIVATE_TOOLS.has(name)
+    ? order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution"].includes(k))
+    : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
     "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
@@ -697,6 +738,10 @@ async function pgCreate(main, [toolArg]) {
   };
   main1.sort((a, b) => (b === "project") - (a === "project"));
   main1.forEach(k => fields.append(mk(k)));
+  if (ctl.engine && ctl.engine.onChange !== undefined && ctl.model && ctl.model.setEngine) {
+    ctl.engine.onChange = v => ctl.model.setEngine(v);
+    ctl.model.setEngine(ctl.engine.get() || "checkpoint");
+  }
   if (ctl.project && ctl.library && ctl.library.set) {
     ctl.project.onChange = n => { const p = projInfo(n); if (p) ctl.library.set(p.library); };
     ctl.project.init();
@@ -734,13 +779,14 @@ async function pgCreate(main, [toolArg]) {
   };
 }
 function makeControl(k, s, preVal, tool) {
+  if (PRIVATE_TOOLS.has(tool)) { const pc = privateControl(k, s, preVal, tool); if (pc) return pc; }
   const box = document.createElement("div");
   const hasDefault = s.default !== undefined && s.default !== null;
   // library: every library that exists; the sidebar's "Working in" choice is the default
   if (k === "library") {
     let val = preVal ?? (state.lib || (hasDefault ? s.default : null));
-    const libs = state.libs.length ? state.libs : [{name: "game", type: "commercial"}, {name: "personal", type: "personal"}];
-    const note = n => { const l = libs.find(x => x.name === n); return l ? (l.type === "commercial" ? "Commercial: only commercially licensed models." : "Personal: every model.") + (l.description ? " " + l.description : "") : ""; };
+    const libs = state.libs.length ? state.libs.filter(l => !l.locked) : [{name: "game", type: "commercial"}, {name: "personal", type: "personal"}];
+    const note = n => { const l = libs.find(x => x.name === n); return l ? (l.type === "commercial" ? "Commercial: only commercially licensed models." : l.type === "private" ? "Private: every model, console only." : "Personal: every model.") + (l.description ? " " + l.description : "") : ""; };
     const ctrl = {el: box, get: () => val ?? undefined};
     ctrl.set = v => { val = v; $$("button", box).forEach(x => { x.classList.toggle("on", x.dataset.v === v); x.setAttribute("aria-checked", x.dataset.v === v); }); const sel = $("select", box); if (sel) sel.value = v; const nt = $("[data-note]", box); if (nt) nt.textContent = note(v); };
     if (libs.length <= 5) {
@@ -1394,6 +1440,12 @@ function prefillFrom(j) {
   if (props.library && j.library) out.library = j.library;
   if (props.duration_seconds && p.duration !== undefined && out.duration_seconds === undefined) out.duration_seconds = p.duration;
   if (props.shots && Array.isArray(p.shots)) out.shots = p.shots.map(s => ({start: s.start, end: s.end, type: s.type, scene: s.scene, motion: s.motion || ""}));
+  if (PRIVATE_TOOLS.has(j.tool)) {
+    if (p.negative) out.negative_prompt = p.negative;
+    if (Array.isArray(p.loras) && p.loras.length) out.loras = p.loras.map(([n, st]) => `${n}:${st}`);
+    if (p.change !== undefined) out.reference_change = p.change;
+    if (p.ltx_model) { out.model = p.ltx_model; if (p.ltx_text_encoder) out.text_encoder = p.ltx_text_encoder; out.cfg = p.ltx_cfg || 1; }
+  }
   delete out.seed;
   return out;
 }
@@ -1592,13 +1644,15 @@ async function pgLibraries(main) {
   main.innerHTML = `<div class="head"><div><h1>Libraries</h1><p class="sub">Each library keeps its own files, voices and characters. A commercial library only uses models whose licence allows commercial use.</p></div>
     <button class="btn primary" id="addl">New library</button></div>
     <div class="libs">${libs.map(l => `<div class="libcard">
-      <h3>${esc(l.name)} <span class="lib ${l.type === "commercial" ? "commercial" : ""}">${l.type}</span>${l.active ? ` <span class="faint" style="font-size:13px;font-weight:400">${l.active} running</span>` : ""}</h3>
+      <h3>${esc(l.name)} <span class="lib ${l.type === "commercial" ? "commercial" : l.type === "private" ? "private" : ""}">${l.type}</span>${l.active ? ` <span class="faint" style="font-size:13px;font-weight:400">${l.active} running</span>` : ""}</h3>
+      ${l.locked ? `<div class="muted">Locked. Enter the PIN to open it.</div><div class="row" style="gap:6px;margin-top:auto"><button class="btn sm" data-unlock>Enter PIN</button></div></div>` : `
       <div class="muted">${esc(l.description || "No description")}</div>
       <div class="nums"><div><b>${l.files}</b><span>files</span></div><div><b>${fmtBytes(l.bytes)}</b><span>on disk</span></div><div><b>${l.jobs}</b><span>jobs</span></div><div><b>${l.voices}</b><span>voices</span></div></div>
       <div class="row" style="gap:6px"><button class="btn sm" data-use="${esc(l.name)}">${state.lib === l.name ? "Working here" : "Work here"}</button><button class="btn ghost sm" data-ed="${esc(l.name)}">Edit</button>
-        ${l.protected ? '<span class="faint" style="font-size:12.5px">built in</span>' : `<button class="btn ghost sm" data-del="${esc(l.name)}">Delete</button>`}</div></div>`).join("")}</div>
+        ${l.protected ? '<span class="faint" style="font-size:12.5px">built in</span>' : `<button class="btn ghost sm" data-del="${esc(l.name)}">Delete</button>`}</div></div>`}`).join("")}</div>
     <p class="muted" style="margin-top:18px">After adding or deleting a library, press <b>test</b> on Media_Gen in Foundry Router so chat clients see the new list.</p>`;
   $$("[data-use]").forEach(b => b.onclick = () => { setLib(state.lib === b.dataset.use ? "" : b.dataset.use); jobsState.library = filesState.library = state.lib; shell(); route(); });
+  $$("[data-unlock]").forEach(b => b.onclick = async () => { if (await pinPrompt()) { await loadLibs(); shell(); route(); } });
   $("#addl").onclick = () => libModal(null, () => { shell(); route(); });
   $$("[data-ed]").forEach(b => b.onclick = () => libModal(libs.find(l => l.name === b.dataset.ed), () => { shell(); route(); }));
   $$("[data-del]").forEach(b => b.onclick = () => libDelete(libs.find(l => l.name === b.dataset.del), () => { shell(); route(); }));
@@ -1606,9 +1660,10 @@ async function pgLibraries(main) {
 function libModal(l, done) {
   modal({title: l ? `Edit ${l.name}` : "New library", body: `
     ${l ? "" : `<label class="f"><span class="l">Name</span><input type="text" id="ln" placeholder="e.g. youtube" maxlength="24"><div class="help">Lower-case letters, digits, - and _. It is also the folder name and what chat uses.</div></label>`}
-    <div class="f"><span class="l">Type</span><div class="typeopt">
+    <div class="f"><span class="l">Type</span>${l && l.type === "private" ? `<div class="help" style="margin:0">Private. A library can't be changed to or from private.</div>` : `<div class="typeopt ${l ? "" : "three"}">
       <label><input type="radio" name="lt" value="commercial" ${l && l.type === "commercial" ? "checked" : ""} ${l && l.protected ? "disabled" : ""}>Commercial<small>Only models licensed for commercial use. For anything you sell or publish for money.</small></label>
-      <label><input type="radio" name="lt" value="personal" ${!l || l.type === "personal" ? "checked" : ""} ${l && l.protected ? "disabled" : ""}>Personal<small>Every model, including research-licence ones (LeVo, Breeze, the parody singer).</small></label></div>
+      <label><input type="radio" name="lt" value="personal" ${!l || l.type === "personal" ? "checked" : ""} ${l && l.protected ? "disabled" : ""}>Personal<small>Every model, including research-licence ones (LeVo, Breeze, the parody singer).</small></label>
+      ${l ? "" : `<label><input type="radio" name="lt" value="private" ${libModal.want === "private" ? "checked" : ""}>Private<small>Every model plus your own. Console only: chat clients never see it. Optional PIN.</small></label>`}</div>`}
       ${l && l.type === "personal" && !l.protected ? '<div class="help">Switching to commercial keeps files already made; check that none used a personal-only model.</div>' : ""}</div>
     <label class="f"><span class="l">Description</span><input type="text" id="ld" value="${esc(l ? l.description || "" : "")}" placeholder="what goes in here" maxlength="200"></label>`,
     foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="lsave">${l ? "Save" : "Create library"}</button>`,
@@ -1616,7 +1671,7 @@ function libModal(l, done) {
       $("#lsave", el).onclick = async () => {
         const type = ($("input[name=lt]:checked", el) || {}).value;
         try {
-          if (l) await api("/api/libraries/" + l.name, {method: "PATCH", body: {description: $("#ld", el).value, ...(l.protected ? {} : {type})}});
+          if (l) await api("/api/libraries/" + l.name, {method: "PATCH", body: {description: $("#ld", el).value, ...(l.protected || l.type === "private" ? {} : {type})}});
           else await api("/api/libraries", {method: "POST", body: {name: $("#ln", el).value, type, description: $("#ld", el).value}});
           toast(l ? "Saved" : "Library created"); cl(); state.tools = null; await loadLibs(); done();
         } catch (err) { toast(err.message, true); }
@@ -1641,6 +1696,198 @@ function libDelete(l, done) {
         } catch (err) { toast(err.message, true); }
       };
     }});
+}
+
+/* ------------------------------------------------------------------ private libraries */
+function pinPrompt() {
+  // resolves true once the PIN was accepted
+  return new Promise(res => {
+    let ok = false;
+    modal({title: "Private libraries", small: true, body: `
+      <label class="f"><span class="l">PIN</span><input type="password" id="ppin" autocomplete="off" inputmode="text"></label>
+      <div class="help">Opens every private library in this browser for 12 hours.</div><div id="perr"></div>`,
+      foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="pgo">Open</button>`,
+      onOpen: (el, close) => {
+        const go = async () => {
+          try { await api("/api/private/unlock", {method: "POST", body: {pin: $("#ppin", el).value}}); ok = true; state.tools = null; close(); res(true); }
+          catch (err) { $("#perr", el).innerHTML = `<div class="err" style="margin-top:10px">${esc(err.message)}</div>`; }
+        };
+        $("#pgo", el).onclick = go;
+        $("#ppin", el).onkeydown = e => { if (e.key === "Enter") go(); };
+        const obs = new MutationObserver(() => { if (!el.isConnected) { obs.disconnect(); if (!ok) res(false); } });
+        obs.observe(document.body, {childList: true});
+      }});
+  });
+}
+function pinModal(st, done) {
+  modal({title: st.pin ? "Change or remove the PIN" : "Set a PIN", small: true, body: `
+    ${st.pin ? `<label class="f"><span class="l">Current PIN</span><input type="password" id="pcur" autocomplete="off"></label>` : ""}
+    <label class="f"><span class="l">New PIN</span><input type="password" id="pnew" autocomplete="off" placeholder="${st.pin ? "leave empty to remove the PIN" : "4 characters or more"}"></label>
+    <div class="help">With a PIN, private libraries stay closed until it is entered: no lists, no files, no previews. It locks this console; the files themselves are ordinary files in the output folder on the server.</div>`,
+    foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="psave">Save</button>`,
+    onOpen: (el, close) => {
+      $("#psave", el).onclick = async () => {
+        try {
+          const r = await api("/api/private/pin", {method: "POST", body: {new: $("#pnew", el).value, current: st.pin ? $("#pcur", el).value : null}});
+          toast(r.pin ? "PIN saved" : "PIN removed"); close(); done();
+        } catch (err) { toast(err.message, true); }
+      };
+    }});
+}
+function refModal(lib, consent, done) {
+  let file = null;
+  modal({title: "Add a reference picture", body: `
+    <label class="f"><span class="l">Picture</span><input type="file" id="rfile" accept="image/png,image/jpeg,image/webp"></label>
+    <label class="f"><span class="l">Name</span><input type="text" id="rname" maxlength="60" placeholder="what you will call it, e.g. me front"></label>
+    <label class="checkline"><input type="checkbox" id="rok"><span>${esc(consent)}</span></label>
+    <div class="help" style="margin-top:8px">The picture is stored in ${esc(lib)} only, and can be used as the starting picture for images and videos made in this library.</div>`,
+    foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="rsave" disabled>Save reference</button>`,
+    onOpen: (el, close) => {
+      const ready = () => { $("#rsave", el).disabled = !(file && $("#rok", el).checked); };
+      $("#rfile", el).onchange = e => { file = e.target.files[0] || null; if (file && !$("#rname", el).value) $("#rname", el).value = file.name.replace(/\.[^.]+$/, "").slice(0, 60); ready(); };
+      $("#rok", el).onchange = ready;
+      $("#rsave", el).onclick = async () => {
+        $("#rsave", el).disabled = true;
+        try {
+          const data = await new Promise((ok, bad) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.onerror = () => bad(new Error("could not read the file")); fr.readAsDataURL(file); });
+          await api("/api/private/refs", {method: "POST", body: {library: lib, name: $("#rname", el).value, filename: file.name, type: file.type, data, confirmed: true}});
+          toast("Reference saved"); close(); done();
+        } catch (err) { toast(err.message, true); ready(); }
+      };
+    }});
+}
+async function pgPrivate(main) {
+  const st = await api("/api/private");
+  await loadLibs();
+  const head = sub => `<div class="head"><div><h1>Private</h1><p class="sub">${sub}</p></div>`;
+  if (!st.libraries.length) {
+    main.innerHTML = head("A private library keeps its work inside this console.") + `</div>
+      <div class="panel"><p style="margin-top:0">Chat clients never see a private library, its jobs or its files. The console leaves them out of every list unless the library is the one selected in the sidebar, and an optional PIN keeps them closed.</p>
+      <p>It can run every built-in tool, plus two of its own that use models you install yourself: any SDXL-class checkpoint or Chroma for pictures, and an LTX-2.5 fine-tune for video with sound.</p>
+      <button class="btn primary" id="mkp">Create a private library</button></div>`;
+    $("#mkp").onclick = () => { libModal.want = "private"; libModal(null, () => { libModal.want = null; shell(); route(); }); };
+    return;
+  }
+  if (!st.unlocked) {
+    main.innerHTML = head("Locked.") + `</div><div class="panel"><p style="margin-top:0">Enter the PIN to open ${st.libraries.length > 1 ? "the private libraries" : esc(st.libraries[0])}.</p><button class="btn primary" id="unl">Enter PIN</button></div>`;
+    $("#unl").onclick = async () => { if (await pinPrompt()) { await loadLibs(); shell(); route(); } };
+    return;
+  }
+  const mine = privateLibs();
+  const lib = mine.some(l => l.name === state.lib) ? state.lib : mine.some(l => l.name === state.plib) ? state.plib : mine[0].name;
+  state.plib = lib;
+  const o = await api("/api/private/options?library=" + encodeURIComponent(lib));
+  const chroma = o.diffusion_models.filter(f => /chroma/i.test(f));
+  const t5 = o.text_encoders.filter(f => /t5/i.test(f)), ae = o.vae.filter(f => /(^|\/)ae\.(safetensors|sft)$/i.test(f));
+  const yes = (ok, text) => `<li><span class="dot ${ok ? "ok-c" : "off-c"}"></span><span>${text}</span></li>`;
+  main.innerHTML = head(`Working with <b>${esc(lib)}</b>. ${state.lib === lib ? "Its jobs and files are listed while it is selected in the sidebar." : "Select it in the sidebar to see its jobs and files."}`) + `
+      <div class="row">${mine.length > 1 ? `<select id="plsel" aria-label="Private library">${mine.map(l => `<option ${l.name === lib ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select>` : ""}
+        ${state.lib === lib ? "" : `<button class="btn" id="puse">Work in ${esc(lib)}</button>`}
+        ${st.pin ? '<button class="btn" id="plock">Lock now</button>' : ""}<button class="btn ghost" id="ppinb">${st.pin ? "Change PIN" : "Set a PIN"}</button></div></div>
+    <div class="grid2">
+      <section class="panel"><h2 style="margin-top:0">Make something</h2>
+        <div class="row" style="margin-bottom:14px"><a class="btn primary" href="#/create/private_image">Picture</a><a class="btn primary" href="#/create/private_video">Video with sound</a></div>
+        <ul class="needs">
+          ${yes(o.checkpoints.length, `Checkpoints: ${o.checkpoints.length ? o.checkpoints.length + " installed" : "none yet. Put an SDXL-class .safetensors file in models/checkpoints."}`)}
+          ${yes(o.loras.length, `LoRAs: ${o.loras.length ? o.loras.length + " installed" : "none (optional)"}`)}
+          ${yes(chroma.length && t5.length && ae.length, `Chroma: ${chroma.length && t5.length && ae.length ? "ready" : "needs " + [!chroma.length && "a Chroma model in diffusion_models", !t5.length && "a T5-XXL text encoder", !ae.length && "the FLUX VAE (ae.safetensors)"].filter(Boolean).join(", ")}`)}
+          ${yes(o.ltx25 && o.ltx.length, `Video: ${!o.ltx25 ? "the LTX-2.5 graph isn't set up on this server" : o.ltx.length ? o.ltx.length + " LTX fine-tune(s) installed" : "no LTX-2.5 fine-tune in diffusion_models yet"}`)}
+        </ul>
+        ${o.mounted ? "" : `<div class="help" style="margin-top:10px">ComfyUI's models folder isn't connected to the console, so installed files can't be listed. Type file names by hand, or connect it (see Models).</div>`}
+        <p class="help" style="margin-bottom:0">Model files are added on the <a href="#/models/add">Models</a> page. Prompts go to these models exactly as written.</p></section>
+      <section class="panel"><div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Reference pictures</h2><button class="btn sm" id="radd">Add a reference</button></div>
+        ${o.refs.length ? `<div class="refgrid">${o.refs.map(r => `<div class="refcard"><img loading="lazy" src="/api/private/refs/${esc(lib)}/${esc(r.key)}/image?thumb=1" alt="${esc(r.name)}">
+          <div class="cap"><b>${esc(r.name)}</b><code>${esc(r.ref)}</code><button class="btn ghost sm" data-rdel="${esc(r.key)}">Delete</button></div></div>`).join("")}</div>`
+          : `<div class="empty">No references yet. Add a picture to use it as the starting point for a picture or the first frame of a video.</div>`}
+        <p class="help" style="margin-bottom:0">The private tools start from a saved reference or from a result made in a private library. Pictures from anywhere else are added here first.</p></section>
+    </div>`;
+  const again = () => pgPrivate(main);
+  $("#plsel") && ($("#plsel").onchange = e => { state.plib = e.target.value; if (state.lib && isPrivateLib(state.lib)) { setLib(e.target.value); shell(); } route(); });
+  $("#puse") && ($("#puse").onclick = () => { setLib(lib); jobsState.library = filesState.library = lib; shell(); route(); });
+  $("#plock") && ($("#plock").onclick = async () => { await api("/api/private/lock", {method: "POST", body: {}}); state.tools = null; await loadLibs(); shell(); route(); });
+  $("#ppinb").onclick = () => pinModal(st, async () => { await loadLibs(); shell(); route(); });
+  $("#radd").onclick = () => refModal(lib, o.consent, again);
+  $$("[data-rdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmBox("Delete reference", `Delete <b>${esc(b.dataset.rdel)}</b>? Results already made from it are not changed.`))) return;
+    await api(`/api/private/refs/${lib}/${b.dataset.rdel}`, {method: "DELETE"}); toast("Deleted"); again();
+  });
+}
+/* Form controls of the private tools: model files, LoRAs and reference pictures come from what is installed and saved. */
+function privateControl(k, s, preVal, tool) {
+  const o = state.popt || {}, lib = state.plib;
+  const box = document.createElement("div");
+  const pickFile = (list, blank, value) => `<select><option value="">${esc(blank)}</option>${list.map(f => `<option ${f === value ? "selected" : ""}>${esc(f)}</option>`).join("")}${value && !list.includes(value) ? `<option selected>${esc(value)}</option>` : ""}</select>`;
+  if (k === "library") {
+    const mine = privateLibs();
+    box.innerHTML = mine.length > 1 ? `<div class="seg" role="radiogroup">${mine.map(l => `<button type="button" role="radio" data-v="${esc(l.name)}" class="${l.name === lib ? "on" : ""}" aria-checked="${l.name === lib}">${esc(l.name)}</button>`).join("")}</div>`
+      : `<div class="row">${libTag(lib)}<span class="help" style="margin:0">Private: console only.</span></div>`;
+    $$("button", box).forEach(b => b.onclick = () => { state.plib = b.dataset.v; route(); });
+    return {el: box, get: () => lib};
+  }
+  if (k === "engine") {
+    let val = preVal || s.default || "checkpoint";
+    const ctrl = {el: box, get: () => val, onChange: null};
+    box.innerHTML = `<div class="seg" role="radiogroup">${[["checkpoint", "Checkpoint (SDXL class)"], ["chroma", "Chroma"]].map(([v, l]) => `<button type="button" role="radio" data-v="${v}" class="${val === v ? "on" : ""}" aria-checked="${val === v}">${l}</button>`).join("")}</div>`;
+    $$("button", box).forEach(b => b.onclick = () => { val = b.dataset.v; $$("button", box).forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); }); ctrl.onChange && ctrl.onChange(val); });
+    return ctrl;
+  }
+  if (k === "model") {
+    let val = preVal || "";
+    const video = tool === "private_video";
+    const lists = eng => video ? (o.ltx || []) : eng === "chroma" ? (o.diffusion_models || []).filter(f => /chroma/i.test(f)) : (o.checkpoints || []);
+    const draw = eng => {
+      const list = lists(eng);
+      if (!o.mounted) { box.innerHTML = `<input type="text" value="${esc(val)}" placeholder="file name in ComfyUI's ${video || eng === "chroma" ? "diffusion_models" : "checkpoints"} folder">`; $("input", box).oninput = e => { val = e.target.value.trim(); }; return; }
+      if (!list.includes(val)) val = list.length === 1 ? list[0] : "";
+      box.innerHTML = list.length ? pickFile(list, list.length === 1 ? "" : "choose a model", val)
+        : `<div class="err">Nothing installed for this yet. Add a ${video ? "LTX-2.5 fine-tune to diffusion_models" : eng === "chroma" ? "Chroma model to diffusion_models" : "checkpoint to checkpoints"} on the <a href="#/models/add">Models</a> page.</div>`;
+      const sel = $("select", box);
+      if (sel) { if (list.length === 1) sel.options[0].remove(); sel.onchange = () => { val = sel.value; }; }
+    };
+    draw("checkpoint");
+    return {el: box, get: () => val || undefined, setEngine: draw};
+  }
+  if (k === "text_encoder" || k === "vae") {
+    const list = k === "vae" ? (o.vae || []) : (o.text_encoders || []);
+    box.innerHTML = o.mounted ? pickFile(list, tool === "private_video" ? "the stock LTX-2.5 encoder" : "automatic", preVal || "") : `<input type="text" value="${esc(preVal || "")}" placeholder="optional file name">`;
+    const inp = $("select,input", box);
+    return {el: box, get: () => inp.value.trim() || undefined};
+  }
+  if (k === "sampler" || k === "scheduler") {
+    box.innerHTML = pickFile(k === "sampler" ? (o.samplers || []) : (o.schedulers || []), "default", preVal || "");
+    const sel = $("select", box);
+    return {el: box, get: () => sel.value || undefined};
+  }
+  if (k === "loras") {
+    let rows = (Array.isArray(preVal) ? preVal : []).map(x => { const m = String(x).match(/^(.*?):(-?[\d.]+)$/); return m ? [m[1], m[2]] : [String(x), "1"]; });
+    const draw = () => {
+      box.innerHTML = rows.map(([n, st], i) => `<div class="lorarow">${o.mounted ? pickFile(o.loras || [], "choose a LoRA", n).replace("<select>", `<select data-n="${i}">`) : `<input type="text" data-n="${i}" value="${esc(n)}" placeholder="LoRA file name">`}
+        <input type="number" data-s="${i}" value="${esc(st)}" step="0.05" min="-2" max="2" aria-label="Strength"><button type="button" class="btn ghost sm" data-rm="${i}">Remove</button></div>`).join("")
+        + `<button type="button" class="btn sm" data-add ${rows.length >= 8 ? "disabled" : ""}>Add a LoRA</button>${o.mounted && !(o.loras || []).length ? '<span class="help" style="margin-left:10px">None installed (models/loras).</span>' : ""}`;
+      $$("[data-n]", box).forEach(e => e.onchange = e.oninput = () => { rows[+e.dataset.n][0] = e.value.trim(); });
+      $$("[data-s]", box).forEach(e => e.oninput = () => { rows[+e.dataset.s][1] = e.value; });
+      $$("[data-rm]", box).forEach(b => b.onclick = () => { rows.splice(+b.dataset.rm, 1); draw(); });
+      $("[data-add]", box).onclick = () => { rows.push(["", "1"]); draw(); };
+    };
+    draw();
+    return {el: box, get: () => { const v = rows.filter(r => r[0]).map(([n, st]) => `${n}:${Number(st) || 1}`); return v.length ? v : undefined; }};
+  }
+  if (k === "reference" || k === "image") {
+    let val = preVal || "";
+    const refs = o.refs || [], recent = o.recent || [];
+    const src = v => { const r = refs.find(x => x.ref === v); if (r) return `/api/private/refs/${lib}/${r.key}/image?thumb=1`; const j = recent.find(x => x.ref === v); return j && j.url ? thumbUrl("/files/" + j.url.split("/files/")[1]) : ""; };
+    const draw = () => {
+      box.innerHTML = `<div class="refpick"><div><select><option value="">${k === "image" ? "none: text to video" : "none: start from the prompt alone"}</option>
+        ${refs.length ? `<optgroup label="Saved references">${refs.map(r => `<option value="${esc(r.ref)}" ${val === r.ref ? "selected" : ""}>${esc(r.name)}</option>`).join("")}</optgroup>` : ""}
+        ${recent.length ? `<optgroup label="Pictures made in ${esc(lib)}">${recent.map(j => `<option value="${esc(j.ref)}" ${val === j.ref ? "selected" : ""}>${esc(j.name)} (${ago(j.finished)})</option>`).join("")}</optgroup>` : ""}
+        ${val && !refs.some(r => r.ref === val) && !recent.some(j => j.ref === val) ? `<option selected>${esc(val)}</option>` : ""}</select>
+        <div class="help"><a href="#/private">Add or manage references</a></div></div>${src(val) ? `<img src="${esc(src(val))}" alt="">` : ""}</div>`;
+      $("select", box).onchange = e => { val = e.target.value; draw(); };
+    };
+    draw();
+    return {el: box, get: () => val || undefined};
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ models */
