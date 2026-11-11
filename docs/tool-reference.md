@@ -151,7 +151,7 @@ Every generation tool validates its arguments, queues a job and immediately retu
 
 Accepted file types: images `.png .jpg .jpeg .webp .bmp`; audio `.flac .wav .mp3 .ogg .m4a .opus .aac`; video `.mp4` and other common containers. A job used as input must be `done` and in the same library when the tool cares about libraries (voices, for example).
 
-**Outputs.** Files go to `/mnt/VirtualMachine/media-gen/outputs/<game|personal>/<type>/` and are served under `/files/<game|personal>/<type>/`. The type folders are `music`, `bgm`, `sfx`, `speech`, `image`, `video` and `music_video`. Each file has a JSON sidecar with its prompt, model and seed.
+**Outputs.** Files go to `<your outputs folder>/<game|personal>/<type>/` and are served under `/files/<game|personal>/<type>/`. The type folders are `music`, `bgm`, `sfx`, `speech`, `image`, `video` and `music_video`. Each file has a JSON sidecar with its prompt, model and seed.
 
 - **Audio:** a lossless `.flac` master plus loudness-levelled `.ogg` and `.mp3` copies. For the game library, use the `.ogg` or `.mp3` in Roblox. Game speech is levelled to -18 LUFS.
 - **Images:** `.png`, RGBA when the background was removed.
