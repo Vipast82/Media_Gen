@@ -263,7 +263,7 @@ def remove_token(kind: str) -> dict:
 # ================================================================== sources
 HF_FILE = re.compile(r"^https?://(?:www\.)?huggingface\.co/(?P<repo>[\w.\-]+/[\w.\-]+)/(?:resolve|blob)/(?P<rev>[^/]+)/(?P<path>.+?)(?:\?.*)?$")
 HF_REPO = re.compile(r"^(?:https?://(?:www\.)?huggingface\.co/)?(?P<repo>[\w.\-]+/[\w.\-]+)/?(?:tree/(?P<rev>[^/]+)/?(?P<sub>.*))?$")
-CIVITAI = re.compile(r"^https?://(?:www\.)?civitai\.com/(?:api/download/models/(?P<vid>\d+)|models/(?P<mid>\d+)(?:/[^?]*)?(?:\?modelVersionId=(?P<vid2>\d+))?)")
+CIVITAI = re.compile(r"^https?://(?:www\.)?civitai\.(?:com|red)/(?:api/download/models/(?P<vid>\d+)|models/(?P<mid>\d+)(?:/[^?]*)?(?:\?modelVersionId=(?P<vid2>\d+))?)")
 
 
 def parse_source(text: str) -> dict:

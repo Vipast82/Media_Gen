@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.17.0 (2026-11-11)
+- Krea 2 is a fourth engine for `private_image` and picture presets (`engine: "krea"`): the stock Krea 2 Turbo graph (8 steps, CFG 1, euler / simple, its qwen3vl text encoder and the Qwen-Image VAE) with a LoRA chain and reference pictures. "Suggest from installed models" offers a preset for it.
+- The model downloader accepts civitai.red links as well as civitai.com.
+
 ## 5.16.1 (2026-11-11)
 - Private tools: the adults-only check is now one narrow question asked on its own (`adult_check`), instead of a "refuse" exit built into the prompt writer and the clip planner. A planner that was allowed to say no used that exit on ideas that state adult ages. A flag from the LLM only counts when it quotes words that are in the idea, and the stop message shows those words. Stated ages under 18 and plain words for a child are caught without the LLM, at submit time, in all four private tools.
 - A start picture given to `create_private_video` is looked at by the vision LLM; the job stops if someone in it looks under 18.

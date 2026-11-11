@@ -69,8 +69,9 @@ ENGINE_DEFAULTS = {
     "checkpoint": (28, 5.5, "euler_ancestral", "normal", 64),
     "chroma": (26, 3.8, "euler", "beta", 16),
     "anima": (30, 4.0, "er_sde", "simple", 16),
+    "krea": (8, 1.0, "euler", "simple", 16),           # Krea 2 Turbo's own graph: 8 steps, CFG 1 (no negative prompt at CFG 1)
 }
-ENGINE_TITLES = {"checkpoint": "Checkpoint", "chroma": "Chroma", "anima": "Anima"}
+ENGINE_TITLES = {"checkpoint": "Checkpoint", "chroma": "Chroma", "anima": "Anima", "krea": "Krea 2"}
 # over MCP a chat model picks a preset; the settings a preset carries are left out of the listing
 MCP_KEEP = {
     "create_private_image": ("prompt", "library", "preset", "reference", "aspect_ratio", "candidates", "name"),
@@ -352,6 +353,10 @@ def suggest_presets() -> list[dict]:
         elif "chroma" in low:
             add("chroma", {"kind": "image", "engine": "chroma", "model": f, "prompt_style": "sentences",
                            "description": "any style or photo from a plain description (Chroma)"})
+        elif "krea" in low:
+            add("krea", {"kind": "image", "engine": "krea", "model": f, "prompt_style": "sentences",
+                         "description": "photos and realistic styles from a plain description (Krea 2, fast)",
+                         "note": "Krea 2 needs LoRAs made for it for adult content: put them in loras and add them to this preset."})
     stock = ""
     try:
         stock = json.loads((S.WORKFLOW_DIR / S.LTX25_FILE).read_text())["398:387"]["inputs"]["clip_name"]
@@ -646,6 +651,19 @@ def build_private_image(p: dict, prefix: str, names: dict) -> dict:
             g[nid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": name, "strength_model": strength}}
             model = [nid, 0]
         empty = "EmptyLatentImage"
+    elif p["engine"] == "krea":
+        # Krea 2 Turbo as in the stock krea_t2i graph: UNETLoader + qwen3vl text encoder (type krea2) + the Qwen-Image VAE
+        gguf = p["model"].lower().endswith(".gguf")
+        g["1"] = ({"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": p["model"]}} if gguf else
+                  {"class_type": "UNETLoader", "inputs": {"unet_name": p["model"], "weight_dtype": "default"}})
+        g["2"] = {"class_type": "CLIPLoader", "inputs": {"clip_name": p["text_encoder"], "type": "krea2", "device": "default"}}
+        g["4"] = {"class_type": "VAELoader", "inputs": {"vae_name": p["vae"]}}
+        model, clip, vae = ["1", 0], ["2", 0], ["4", 0]
+        for i, (name, strength) in enumerate(p.get("loras") or []):
+            nid = f"1{i}"
+            g[nid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": name, "strength_model": strength}}
+            model = [nid, 0]
+        empty = "EmptyLatentImage"
     else:
         g["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": p["model"]}}
         model, clip, vae = ["1", 0], ["1", 1], ["1", 2]
@@ -716,15 +734,16 @@ def options(library: Optional[str] = None) -> dict:
 
 # ================================================================== tools
 DOC_IMAGE = """Make a picture with a model you installed yourself: an SDXL-class checkpoint (anime or photo styles, with
-LoRAs), Chroma or Anima. Private libraries only. The prompt goes to the model as written, after the preset's quality tags.
+LoRAs), Chroma, Anima or Krea 2. Private libraries only. The prompt goes to the model as written, after the preset's quality tags.
 
 prompt: what to draw. Checkpoints trained on tags (Illustrious, NoobAI, Pony) and Anima want comma-separated tags;
   Chroma and photo checkpoints take plain sentences.
 library: a private library.
 preset: a saved model with its settings (Private page). It fills in everything below that is left empty.
 engine: "checkpoint" (one .safetensors file from ComfyUI's checkpoints folder), "chroma" (Chroma from
-  diffusion_models, with a T5 text encoder and the FLUX VAE) or "anima" (Anima from diffusion_models, with its
-  qwen_3_06b text encoder and the Qwen-Image VAE).
+  diffusion_models, with a T5 text encoder and the FLUX VAE), "anima" (Anima from diffusion_models, with its
+  qwen_3_06b text encoder and the Qwen-Image VAE) or "krea" (Krea 2 from diffusion_models with LoRAs made for it;
+  8 steps at CFG 1, where a negative prompt has no effect).
 model: the model file. Can be left empty with a preset, or when only one is installed.
 negative_prompt: what to avoid.
 loras: LoRA files to apply, one per entry, as "file name" or "file name:strength" (strength 0-2, default 1).
@@ -1323,7 +1342,7 @@ def register(server) -> None:
         prompt: str,
         library: str,
         preset: Optional[str] = None,
-        engine: Optional[Literal["checkpoint", "chroma", "anima"]] = None,
+        engine: Optional[Literal["checkpoint", "chroma", "anima", "krea"]] = None,
         model: Optional[str] = None,
         negative_prompt: Optional[str] = None,
         loras: Optional[list[str]] = None,
@@ -1377,8 +1396,13 @@ def register(server) -> None:
             raise ValueError("sampler and scheduler are ComfyUI names such as euler_ancestral and karras")
         text_encoder, vae = pick(text_encoder, "text_encoder"), pick(vae, "vae")
         lora_list = loras if loras is not None else P.get("loras")
-        if engine in ("chroma", "anima"):
+        if engine in ("chroma", "anima", "krea"):
+            if engine == "krea" and not text_encoder:          # two copies of this encoder are usually installed; Krea's graph uses the fp8 one
+                mine = [f for f in model_files("text_encoders", "clip") if "qwen3vl" in f.lower()]
+                text_encoder = next((f for f in mine if "fp8" in f.lower()), mine[0] if mine else None)
             word, enc_word, enc_what, vae_names, vae_what = {
+                "krea": ("krea", "qwen3vl", "Krea 2 text encoder (qwen3vl_4b_fp8_scaled.safetensors)",
+                         ("qwen_image_vae.safetensors",), "Qwen-Image VAE (qwen_image_vae.safetensors)"),
                 "chroma": ("chroma", "t5", "T5-XXL text encoder (for example t5xxl_fp8_e4m3fn_scaled.safetensors)",
                            ("ae.safetensors", "ae.sft"), "FLUX VAE (ae.safetensors)"),
                 "anima": ("anima", "qwen_3_06b", "Anima text encoder (qwen_3_06b_base.safetensors)",

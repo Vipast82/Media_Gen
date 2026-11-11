@@ -1983,6 +1983,7 @@ async function pgPrivate(main) {
           ${yes(o.loras.length, `LoRAs: ${o.loras.length ? o.loras.length + " installed" : "none (optional)"}`)}
           ${yes(chroma.length && t5.length && ae.length, `Chroma: ${chroma.length && t5.length && ae.length ? "ready" : "needs " + [!chroma.length && "a Chroma model in diffusion_models", !t5.length && "a T5-XXL text encoder", !ae.length && "the FLUX VAE (ae.safetensors)"].filter(Boolean).join(", ")}`)}
           ${yes(modelList(o, "anima").length && o.text_encoders.some(f => /qwen_3_06b/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)), `Anima: ${modelList(o, "anima").length && o.text_encoders.some(f => /qwen_3_06b/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)) ? "ready" : "needs " + [!modelList(o, "anima").length && "an Anima model in diffusion_models", !o.text_encoders.some(f => /qwen_3_06b/i.test(f)) && "qwen_3_06b_base in text_encoders", !o.vae.some(f => /qwen_image_vae/i.test(f)) && "qwen_image_vae in vae"].filter(Boolean).join(", ")}`)}
+          ${yes(modelList(o, "krea").length && o.text_encoders.some(f => /qwen3vl/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)), `Krea 2: ${modelList(o, "krea").length && o.text_encoders.some(f => /qwen3vl/i.test(f)) && o.vae.some(f => /qwen_image_vae/i.test(f)) ? "ready (add LoRAs made for Krea 2 to a preset)" : "needs " + [!modelList(o, "krea").length && "a Krea 2 model in diffusion_models", !o.text_encoders.some(f => /qwen3vl/i.test(f)) && "qwen3vl_4b in text_encoders", !o.vae.some(f => /qwen_image_vae/i.test(f)) && "qwen_image_vae in vae"].filter(Boolean).join(", ")}`)}
           ${yes(o.ltx25 && o.ltx.length, `Video: ${!o.ltx25 ? "the LTX-2.5 graph isn't set up on this server" : o.ltx.length ? o.ltx.length + " LTX fine-tune(s) installed" : "no LTX-2.5 fine-tune in diffusion_models yet"}`)}
         </ul>
         ${o.mounted ? "" : `<div class="help" style="margin-top:10px">ComfyUI's models folder isn't connected to the console, so installed files can't be listed. Type file names by hand, or connect it (see Models).</div>`}
@@ -2096,7 +2097,7 @@ function presetModal(p0, o, done, editing = false) {
     <label class="f"><span class="l">Quality tags</span><input type="text" id="ppx" maxlength="300" value="${esc(p.prefix || "")}" placeholder="e.g. masterpiece, best quality"><div class="help">Put in front of every prompt. Leave empty for models that don't use them.</div></label>`}
     <label class="f"><span class="l">Negative prompt</span><textarea id="png" rows="2" placeholder="what this model should always avoid">${esc(p.negative || "")}</textarea></label>
     ${video ? "" : `<details class="more"><summary>Files found automatically</summary><div class="fields2">
-      <label class="f"><span class="l">Text encoder<span class="t">Chroma, Anima</span></span><select id="pte">${opt(o.text_encoders, p.text_encoder, "automatic")}</select></label>
+      <label class="f"><span class="l">Text encoder<span class="t">Chroma, Anima, Krea 2</span></span><select id="pte">${opt(o.text_encoders, p.text_encoder, "automatic")}</select></label>
       <label class="f"><span class="l">VAE</span><select id="pva">${opt(o.vae, p.vae, "automatic")}</select></label></div>
       <label class="toggle"><input type="checkbox" id="pvp" ${p.v_prediction ? "checked" : ""}><span>v-prediction checkpoint</span></label></details>`}
     <label class="toggle" style="margin-top:14px"><input type="checkbox" id="pdf" ${p.default ? "checked" : ""}><span>Use this one when no preset is named</span></label>`,
@@ -2140,7 +2141,7 @@ function privateControl(k, s, preVal, tool) {
   if (k === "engine") {
     let val = preVal || s.default || "checkpoint";
     const ctrl = {el: box, get: () => val, onChange: null};
-    box.innerHTML = `<div class="seg" role="radiogroup">${[["checkpoint", "Checkpoint (SDXL class)"], ["chroma", "Chroma"], ["anima", "Anima"]].map(([v, l]) => `<button type="button" role="radio" data-v="${v}" class="${val === v ? "on" : ""}" aria-checked="${val === v}">${l}</button>`).join("")}</div>`;
+    box.innerHTML = `<div class="seg" role="radiogroup">${[["checkpoint", "Checkpoint (SDXL class)"], ["chroma", "Chroma"], ["anima", "Anima"], ["krea", "Krea 2"]].map(([v, l]) => `<button type="button" role="radio" data-v="${v}" class="${val === v ? "on" : ""}" aria-checked="${val === v}">${l}</button>`).join("")}</div>`;
     $$("button", box).forEach(b => b.onclick = () => { val = b.dataset.v; $$("button", box).forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); }); ctrl.onChange && ctrl.onChange(val); });
     return ctrl;
   }
@@ -2153,7 +2154,7 @@ function privateControl(k, s, preVal, tool) {
       if (!o.mounted) { box.innerHTML = `<input type="text" value="${esc(val)}" placeholder="file name in ComfyUI's ${video || eng !== "checkpoint" ? "diffusion_models" : "checkpoints"} folder">`; $("input", box).oninput = e => { val = e.target.value.trim(); }; return; }
       if (!list.includes(val)) val = list.length === 1 ? list[0] : "";
       box.innerHTML = list.length ? pickFile(list, list.length === 1 ? "" : "choose a model", val)
-        : `<div class="err">Nothing installed for this yet. Add a ${video ? "LTX-2.5 fine-tune to diffusion_models" : eng === "chroma" ? "Chroma model to diffusion_models" : eng === "anima" ? "Anima model to diffusion_models" : "checkpoint to checkpoints"} on the <a href="#/models/add">Models</a> page.</div>`;
+        : `<div class="err">Nothing installed for this yet. Add a ${video ? "LTX-2.5 fine-tune to diffusion_models" : eng === "chroma" ? "Chroma model to diffusion_models" : eng === "anima" ? "Anima model to diffusion_models" : eng === "krea" ? "Krea 2 model to diffusion_models" : "checkpoint to checkpoints"} on the <a href="#/models/add">Models</a> page.</div>`;
       const sel = $("select", box);
       if (sel) { if (list.length === 1) sel.options[0].remove(); sel.onchange = () => { val = sel.value; }; }
     };
