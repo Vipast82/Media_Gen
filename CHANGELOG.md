@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.15.1 (2026-11-11)
+- The private picture forms and "Suggest from installed models" no longer list the video and audio models that share ComfyUI's checkpoints folder (LTX, Stable Audio, ACE-Step), or the LoRAs that belong to the built-in engines. Naming such a file outright still works.
+
 ## 5.15.0 (2026-11-11)
 - Two pipelines for private libraries, built like the other "create" tools: `create_private_image` and `create_private_video`. Give an idea and a preset; the server does the rest.
 - `create_private_image`: the prompt LLM writes the prompt in the preset's style (tags or sentences), the server renders several candidates, grades each one (prompt match, anatomy, quality, plus a sharpness and blank-frame check), renders a second round with a revised prompt when the best scores under `PRIVATE_MIN_SCORE` (default 6.5), and refines the winner at a higher resolution. Saves the picture, a sheet of the candidates and the prompt used.

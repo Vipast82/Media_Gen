@@ -315,8 +315,8 @@ def suggest_presets() -> list[dict]:
         names.add(name)
         out.append({"name": name, **rec})
 
-    loras = model_files("loras")
-    for f in model_files("checkpoints"):
+    loras = picture_loras()
+    for f in picture_checkpoints():
         if f in used_models:
             continue
         low = Path(f).stem.lower().replace(" ", "")
@@ -482,6 +482,20 @@ def _pick(label: str, want: Optional[str], have: list[str], what: str, folder: s
     if hits:
         raise ValueError(f"{label}: '{want}' matches several files: {', '.join(hits[:10])}")
     raise ValueError(f"{label}: '{want}' is not in ComfyUI's models/{folder} folder. Installed: {', '.join(have[:30]) or 'nothing'}")
+
+
+OTHER_CHECKPOINTS = ("ltx", "stable_audio", "stable-audio", "stableaudio", "acestep", "ace_step", "ace-step")
+OTHER_LORAS = ("ltx", "gemma", "krea2")
+
+
+def picture_checkpoints() -> list[str]:
+    """Checkpoints a picture can be made with: the video and audio models that share the folder are left out."""
+    return [f for f in model_files("checkpoints") if not Path(f).name.lower().startswith(OTHER_CHECKPOINTS)]
+
+
+def picture_loras() -> list[str]:
+    """LoRAs for the picture engines: the ones that belong to the built-in video and image engines are left out."""
+    return [f for f in model_files("loras") if not Path(f).name.lower().startswith(OTHER_LORAS)]
 
 
 def ltx_finetunes() -> list[str]:
@@ -682,8 +696,8 @@ def options(library: Optional[str] = None) -> dict:
                            "url": (j.get("files") or {}).get("png")})
     return {
         "mounted": _models_dir() is not None,
-        "checkpoints": model_files("checkpoints"),
-        "loras": model_files("loras"),
+        "checkpoints": picture_checkpoints(),
+        "loras": picture_loras(),
         "diffusion_models": model_files("diffusion_models", "unet"),
         "ltx": ltx_finetunes(),
         "text_encoders": model_files("text_encoders", "clip"),
