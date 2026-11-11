@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.13.1 (2026-11-11)
+- Console layout pass for small windows. The menu scrolls on its own (it was cut off in any window under about 1035 px tall), its Library and System groups fold and remember it, and it tightens up in short windows. Under 760 px wide the menu is a drawer behind a Menu button.
+- Jump to (Ctrl K or /): any page, any tool, or a job id.
+- Pages lay themselves out from the room they have: Voices and Uploads are reflowing lists instead of wide tables, long transcripts fold to two lines, the Jobs table drops columns and keeps the tool under the name, grids never force sideways scrolling, and the Create form keeps its Queue job button in view.
+
 ## 5.13.0 (2026-11-11)
 - Private libraries: a third library type that stays inside the console. It is never listed or reachable over MCP, its jobs and files are left out of the console's lists unless it is the selected library, log lines carry no job or file names from it, and its jobs are removed from ComfyUI's history when they finish. An optional PIN locks all private libraries (lists, files, previews).
 - Two console-only tools for models you install yourself: `private_image` (any SDXL-class checkpoint, or Chroma, with LoRAs and image-to-image) and `private_video` (an LTX-2.5 fine-tune picked by file name, on the built-in LTX-2.5 graph, text-to-video and image-to-video with sound). Prompts are passed through unchanged.

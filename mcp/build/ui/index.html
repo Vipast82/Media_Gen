@@ -25,24 +25,44 @@ a{color:inherit}
 button,input,select,textarea{font:inherit;color:inherit}
 code,.mono{font-family:var(--mono);font-size:.86em}
 :focus-visible{outline:2px solid var(--molten);outline-offset:2px}
-.app{display:grid;grid-template-columns:216px 1fr;min-height:100vh}
-/* rail */
-.rail{background:var(--rail);border-right:1px solid var(--line);padding:22px 14px;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:18px}
+.app{display:grid;grid-template-columns:216px minmax(0,1fr);min-height:100vh}
+/* rail: brand and pickers stay put, the menu scrolls on its own, the foot stays put */
+.rail{background:var(--rail);border-right:1px solid var(--line);padding:18px 12px 12px;position:sticky;top:0;height:100vh;height:100dvh;display:flex;flex-direction:column;gap:14px}
+.rail-top{display:flex;flex-direction:column;gap:10px;flex:none}
+.topbar,.railscrim{display:none}
 .mark{display:flex;align-items:center;gap:10px;padding:0 8px;text-decoration:none}
 .mark svg{flex:none}
 .mark b{white-space:nowrap;font-size:20px;font-weight:800;font-variation-settings:"wdth" 125;letter-spacing:-.01em;line-height:1}
 .mark small{display:block;color:var(--muted);font-size:12px;font-weight:500;margin-top:3px}
-.nav{display:flex;flex-direction:column;gap:2px}
+.nav{display:flex;flex-direction:column;gap:2px;flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scroll-padding:8px 0 44px;scrollbar-width:thin;scrollbar-color:var(--line2) transparent;margin:0 -6px;padding:0 6px 22px}
+.nav.more{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent)}
+.navg{display:flex;flex-direction:column;gap:2px}
+.navh{display:flex;align-items:center;justify-content:space-between;width:100%;background:none;border:0;margin:12px 0 2px;padding:4px 10px;font-size:12px;font-weight:600;color:var(--faint);letter-spacing:.02em;cursor:pointer;border-radius:var(--r-s);text-align:left}
+.navh:hover{color:var(--muted)}
+.navh::after{content:"";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg) translateY(-2px);transition:transform .12s}
+.navg.shut .navh::after{transform:rotate(-45deg)}
+.navg.shut .navl{display:none}
+.navl{display:flex;flex-direction:column;gap:2px}
+.navh .cnt{margin-left:auto;margin-right:8px;font-weight:500;display:none}
+.navg.shut .navh .cnt{display:inline}
 .nav a{display:flex;align-items:center;gap:0;padding:8px 10px;position:relative;border-radius:var(--r-s);text-decoration:none;color:var(--muted);font-weight:500}
 .nav a:hover{background:var(--panel);color:var(--text)}
 .nav a.on{background:var(--panel2);color:var(--text)}
 .nav a.on::before{content:"";position:absolute;left:0;top:9px;width:3px;height:18px;background:var(--molten);border-radius:2px}
 .nav a span.n{margin-left:auto;font-size:12px;color:var(--bg);background:var(--molten);border-radius:9px;padding:0 7px;font-weight:700}
 .nav hr{border:0;border-top:1px solid var(--line);margin:8px 4px}
-.rail .foot{margin-top:auto;color:var(--faint);font-size:12px;padding:0 8px}
-.rail .foot button{background:none;border:0;color:var(--muted);padding:0;cursor:pointer;text-decoration:underline}
+.rail .foot{flex:none;color:var(--faint);font-size:12px;display:flex;flex-direction:column;gap:8px}
+.rail .foot .row{justify-content:space-between;padding:0 8px;gap:6px}
+.rail .foot #logout{background:none;border:0;color:var(--muted);padding:0;cursor:pointer;text-decoration:underline}
+.jumpb{display:flex;align-items:center;justify-content:space-between;width:100%;background:var(--bg);border:1px solid var(--line);border-radius:var(--r-s);padding:6px 10px;color:var(--muted);cursor:pointer;font-size:13.5px}
+.jumpb:hover{border-color:var(--line2);color:var(--text)}
+kbd{font-family:var(--mono);font-size:11px;color:var(--faint);border:1px solid var(--line2);border-radius:4px;padding:0 5px}
+.jlist{display:flex;flex-direction:column;gap:2px;max-height:min(52vh,420px);overflow:auto;margin-top:10px}
+.jlist button{display:flex;justify-content:space-between;gap:12px;background:none;border:0;padding:8px 10px;border-radius:var(--r-s);cursor:pointer;text-align:left;color:var(--text)}
+.jlist button span{color:var(--faint);font-size:12.5px;white-space:nowrap}
+.jlist button.on,.jlist button:hover{background:var(--panel2)}
 /* main */
-main{padding:28px 34px 60px;min-width:0}
+main{padding:28px 34px 60px;min-width:0;container:main/inline-size;overflow-wrap:break-word}
 .head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px;flex-wrap:wrap}
 h1{font-size:30px;font-weight:750;font-variation-settings:"wdth" 118;letter-spacing:-.015em;margin:0;line-height:1.1}
 h2{font-size:17px;font-weight:650;margin:0 0 12px}
@@ -53,8 +73,9 @@ h3{font-size:15px;font-weight:650;margin:0 0 8px}
 .grow{flex:1}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-m);padding:18px}
 .stack>*+*{margin-top:18px}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:18px}
-.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:18px}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px}
+.grid2>*,.grid3>*{min-width:0}
 /* buttons */
 .btn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line2);background:var(--panel2);padding:7px 14px;border-radius:var(--r-s);cursor:pointer;font-weight:550;text-decoration:none;white-space:nowrap}
 .btn:hover{border-color:var(--muted)}
@@ -87,16 +108,15 @@ h3{font-size:15px;font-weight:650;margin:0 0 8px}
 .checkline input{margin-top:3px}
 .needs{margin:0;padding:0;list-style:none;display:grid;gap:6px}
 .needs li{display:flex;gap:8px;align-items:baseline}
-.libpick{display:flex;flex-direction:column;gap:5px;padding:0 4px}
+.libpick{display:grid;grid-template-columns:52px minmax(0,1fr);align-items:center;gap:6px;padding:0 2px}
 .libpick span{font-size:12px;color:var(--faint)}
-.libpick select{padding:6px 8px;font-size:14px}
-.nav h4{margin:14px 10px 4px;font-size:12px;font-weight:600;color:var(--faint);letter-spacing:.02em}
+.libpick select{padding:5px 26px 5px 8px;font-size:14px;text-overflow:ellipsis}
 .chars{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
 .char{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-m);overflow:hidden;display:flex;flex-direction:column}
 .char .ph{aspect-ratio:3/4;background:var(--panel2);display:flex;align-items:center;justify-content:center;color:var(--faint)}
 .char .ph img{width:100%;height:100%;object-fit:cover}
 .char .bd{padding:12px 14px;display:flex;flex-direction:column;gap:6px;flex:1}
-.libs{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+.libs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:14px}
 .libcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-m);padding:16px 18px;display:flex;flex-direction:column;gap:10px}
 .libcard h3{margin:0;font-size:19px;display:flex;gap:10px;align-items:center}
 .libcard .nums{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
@@ -119,7 +139,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--molten);outline:none}
 textarea{min-height:84px;resize:vertical;line-height:1.45}
 textarea.code{font-family:var(--mono);font-size:13px}
 select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 16px) 55%,calc(100% - 11px) 55%;background-size:5px 5px;background-repeat:no-repeat;padding-right:30px}
-.seg{display:inline-flex;border:1px solid var(--line2);border-radius:var(--r-s);overflow:hidden}
+.seg{display:inline-flex;flex-wrap:wrap;max-width:100%;border:1px solid var(--line2);border-radius:var(--r-s);overflow:hidden}
 .seg button{background:var(--bg);border:0;padding:7px 14px;cursor:pointer;color:var(--muted);font-weight:550}
 .seg button+button{border-left:1px solid var(--line2)}
 .seg button.on{background:var(--panel2);color:var(--text);box-shadow:inset 0 -2px 0 var(--molten)}
@@ -147,6 +167,28 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .thumb{width:54px;height:40px;border-radius:4px;background:var(--bg);object-fit:cover;display:block;border:1px solid var(--line)}
 .thumb.icon{display:grid;place-items:center;color:var(--faint)}
 .clip{max-width:46ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jtool{display:none;color:var(--faint);font-size:12.5px}
+.nowrap{white-space:nowrap}
+/* long text that would stretch a row: two lines, click for the rest */
+.clamp{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;cursor:pointer}
+.clamp.open{-webkit-line-clamp:unset;display:block}
+/* voices: one row per voice that reflows instead of a wide table */
+.vlist{display:flex;flex-direction:column}
+.vrow{display:grid;grid-template-columns:minmax(140px,210px) 236px minmax(0,1fr) auto;gap:6px 16px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+.vrow:last-child{border-bottom:0}
+.vrow .who b{display:block;font-size:15.5px;word-break:break-word}
+.vrow .who .muted{font-size:13px}
+.vrow .clipc{display:flex;align-items:center;gap:8px}
+.vrow audio{width:190px;height:34px}
+.vrow .said{font-size:14px;color:var(--text)}
+.vrow .act{display:flex;gap:2px;white-space:nowrap}
+.urow{display:grid;grid-template-columns:160px minmax(0,1fr) auto auto;gap:6px 16px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.urow:last-child{border-bottom:0}
+.urow .pvw audio{width:160px;height:34px;display:block}
+.urow .who b{display:block;word-break:break-word}
+.urow .who code{display:block;color:var(--muted);user-select:all;word-break:break-all;font-size:12.5px}
+.urow .act{display:flex;gap:2px;white-space:nowrap}
+.form .actions{position:sticky;bottom:0;z-index:5;margin-top:14px;padding:12px 0;background:var(--bg);border-top:1px solid var(--line)}
 /* the pour: the running job band */
 .pour{position:relative;border-radius:var(--r-m);padding:22px 24px 20px;background:radial-gradient(120% 140% at 0% 0%,#3a2a14 0%,#24221f 46%,var(--panel) 100%);border:1px solid #4a3a22;overflow:hidden}
 .pour.idle{background:var(--panel);border-color:var(--line)}
@@ -167,7 +209,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .ingot b{display:block;font-weight:600}
 .ingot span{color:var(--muted);font-size:12px}
 /* tiles */
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:12px}
 .tile{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-m);padding:14px 16px}
 .tile b{display:block;font-size:26px;font-weight:650;font-variation-settings:"wdth" 110;font-variant-numeric:tabular-nums;line-height:1.1}
 .tile span{color:var(--muted);font-size:13px}
@@ -233,7 +275,7 @@ pre.json{background:var(--bg);border:1px solid var(--line);border-radius:var(--r
 .bcard .assets{display:flex;gap:10px;flex-wrap:wrap}
 .bcard .assets figure{margin:0;font-size:12px;color:var(--muted);text-align:center}
 .bcard .assets img,.bcard .assets video{width:110px;height:62px;object-fit:contain;background:#0e0f12;border-radius:6px;display:block;margin-bottom:3px}
-.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:14px}
 .pres{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
 .pres a{display:block;border:1px solid var(--line);border-radius:var(--r-m);overflow:hidden;background:var(--panel);text-decoration:none;color:inherit}
 .pres .th{aspect-ratio:16/9;background:#0e0f12;display:flex;align-items:center;justify-content:center;overflow:hidden}
@@ -314,27 +356,69 @@ a.toast{color:inherit}
 .studio .side{position:sticky;top:20px}
 .facts{display:flex;gap:22px;flex-wrap:wrap;color:var(--muted);font-size:14px}
 .facts b{color:var(--text);font-weight:600}
-@media (max-width:900px){
-  .app{grid-template-columns:1fr}
-  .rail{position:static;height:auto;flex-direction:row;align-items:center;padding:10px 12px;overflow-x:auto;gap:12px}
-  .rail .foot,.mark small{display:none}
-  .nav{flex-direction:row}
-  .nav hr{display:none}
-  .nav h4,.libpick span{display:none}
-  .libpick{flex:0 0 auto;padding:0}
-  .libpick select{width:auto;min-width:118px}
-  .mtable.inst td:nth-child(3){display:none}
-  .nav a.on::before{display:none}
-  main{padding:20px 16px 50px}
+/* the page area decides its own layout from the room it has, whatever the window or sidebar are doing */
+@container main (max-width:860px){
   .create{grid-template-columns:1fr}
   .toolnav{display:none}
-  .toolsel{display:block}
-  .pour .clock{position:static;text-align:left;margin-top:10px}
-  .pour .title{font-size:26px}
-  .shot,.shot-h{grid-template-columns:1fr 1fr}
+  .toolsel{display:block;margin-bottom:4px}
   .studio{grid-template-columns:1fr}
   .studio .side{position:static}
+  #jt th:nth-child(4),#jt td:nth-child(4){display:none}
+  .jtool{display:block}
+  .vrow{grid-template-columns:minmax(0,1fr) auto}
+  .vrow .said{grid-column:1/-1}
+  .vrow .clipc{grid-column:1/-1;grid-row:2}
+  .vrow .act{grid-column:2;grid-row:1;align-self:start}
+  .urow{grid-template-columns:160px minmax(0,1fr) auto}
+  .urow .meta{grid-column:2;grid-row:2}
+  .urow .act{grid-column:3;grid-row:1/3}
 }
+@container main (max-width:640px){
+  #jt th:nth-child(n+7),#jt td:nth-child(n+7){display:none}
+  #jt table{table-layout:fixed}
+  #jt th:nth-child(2){width:74px} #jt th:nth-child(5){width:104px} #jt th:nth-child(6){width:96px}
+  #jt .clip{max-width:100%}
+  #jt td:nth-child(3) b{word-break:break-word}
+  .shot,.shot-h,.film .shot,.film .shot-h{grid-template-columns:1fr 1fr}
+  .pour .clock{position:static;text-align:left;margin-top:10px}
+  .pour .title{font-size:26px}
+  .mtable.inst td:nth-child(3){display:none}
+  .libcard .nums{grid-template-columns:repeat(2,1fr)}
+  .head{align-items:flex-start}
+  h1{font-size:26px}
+}
+@container main (max-width:500px){
+  #jt th:nth-child(6),#jt td:nth-child(6),#jt th:nth-child(2),#jt td:nth-child(2){display:none}
+  #jt th:nth-child(5){width:92px}
+  #jt td{padding:9px 6px}
+  .urow{grid-template-columns:minmax(0,1fr)}
+  .urow .meta,.urow .act{grid-column:1;grid-row:auto}
+  .urow .pvw audio{width:100%}
+  .vrow audio{width:100%}
+  .vrow .clipc{flex-wrap:wrap}
+}
+/* short windows: a tighter menu, so more of it shows before it has to scroll */
+@media (max-height:820px){
+  .rail{padding-top:12px;gap:10px}
+  .mark small{display:none}
+  .nav a{padding:6px 10px}
+  .nav a.on::before{top:7px}
+  .navh{margin-top:8px}
+}
+/* narrow windows: the menu becomes a drawer behind a Menu button */
+@media (max-width:760px){
+  .app{grid-template-columns:minmax(0,1fr)}
+  .topbar{display:flex;position:sticky;top:0;z-index:30;background:var(--rail);border-bottom:1px solid var(--line);padding:8px 12px;gap:8px;align-items:center}
+  .topbar b{font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .topbar .n{margin-left:6px;font-size:12px;color:var(--bg);background:var(--molten);border-radius:9px;padding:0 7px;font-weight:700}
+  .rail{position:fixed;left:0;top:0;bottom:0;width:min(290px,86vw);z-index:45;transform:translateX(-104%);transition:transform .18s ease;box-shadow:0 0 40px rgba(0,0,0,.5)}
+  .app.menu .rail{transform:none}
+  .app.menu .railscrim{display:block;position:fixed;inset:0;background:rgba(8,9,11,.62);z-index:44}
+  main{padding:18px 14px 50px}
+  .toasts{right:10px;left:10px;bottom:10px}
+  .toast{max-width:none}
+}
+@media (prefers-reduced-motion:reduce){.rail{transition:none}}
 </style>
 </head>
 <body>
@@ -534,17 +618,29 @@ const NAV = [
   "Library",["projects","Projects"],["files","Files"],["characters","Characters"],["brands","Brand kits"],["voices","Voices"],["uploads","Uploads"],["libraries","Libraries"],["private","Private"],
   "System",["models","Models"],["stats","Stats"],["health","Health"],["logs","Logs"],["connect","Connect"],
 ];
+const navGroups = () => { const out = [{key: "main", title: null, items: []}]; for (const n of NAV) typeof n === "string" ? out.push({key: n.toLowerCase(), title: n, items: []}) : out[out.length - 1].items.push(n); return out; };
+const navShut = () => { try { return new Set(JSON.parse(localStorage.getItem("mg_navshut") || "[]")); } catch { return new Set(); } };
+const pageLabel = page => (NAV.find(n => typeof n !== "string" && n[0] === page) || [])[1] || "";
 function shell() {
-  $("#root").innerHTML = `<div class="app">
-    <nav class="rail" aria-label="Main">
-      <a class="mark" href="#/dashboard">
+  const shut = navShut();
+  const hasPrivate = state.libs.some(l => l.type === "private");
+  const link = n => `<a href="#/${n[0]}" data-nav="${n[0]}">${n[1]}${n[0] === "jobs" ? '<span class="n" id="navq" hidden></span>' : ""}</a>`;
+  $("#root").innerHTML = `<div class="app" id="app">
+    <header class="topbar"><button class="btn sm" id="menub" aria-controls="rail" aria-expanded="false">Menu</button><b id="tbtitle"></b><span class="grow"></span>
+      <a class="btn ghost sm" href="#/jobs">Jobs<span class="n" id="navq2" hidden></span></a><button class="btn ghost sm" data-jump>Jump to</button></header>
+    <nav class="rail" id="rail" aria-label="Main">
+      <div class="rail-top"><a class="mark" href="#/dashboard">
         <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><rect x="4" y="15" width="24" height="11" rx="2" fill="#f0a43a"/><path d="M9 15 L13 6 H19 L23 15" fill="none" stroke="#f0a43a" stroke-width="2.6" stroke-linejoin="round"/></svg>
         <span><b>media-gen</b><small>Foundry console</small></span></a>
-      <label class="libpick"><span>Working in</span><select id="libsel" aria-label="Library"><option value="">All libraries</option>${state.libs.map(l => `<option value="${esc(l.name)}" ${state.lib === l.name ? "selected" : ""}>${esc(l.name)}${l.type === "commercial" ? " (commercial)" : l.type === "private" ? (l.locked ? " (private, locked)" : " (private)") : ""}</option>`).join("")}</select></label>
-      <label class="libpick"><span>Project</span><select id="projsel" aria-label="Project"><option value="">No project</option>${(state.projects || []).filter(p => !state.lib || p.library === state.lib).map(p => `<option value="${esc(p.name)}" ${state.project === p.name ? "selected" : ""}>${esc(p.title || p.name)}</option>`).join("")}</select></label>
-      <div class="nav">${NAV.filter(n => n[0] !== "private" || state.libs.some(l => l.type === "private")).map(n => typeof n === "string" ? `<h4>${n}</h4>` : `<a href="#/${n[0]}" data-nav="${n[0]}">${n[1]}${n[0] === "jobs" ? '<span class="n" id="navq" hidden></span>' : ""}</a>`).join("")}</div>
-      <div class="foot"><div id="ver"></div>${state.session && state.session.auth_required ? '<button id="logout">Sign out</button>' : ""}</div>
+      <label class="libpick" title="The library you are working in: lists show it, and new work is saved to it"><span>Library</span><select id="libsel" aria-label="Library"><option value="">All libraries</option>${state.libs.map(l => `<option value="${esc(l.name)}" ${state.lib === l.name ? "selected" : ""}>${esc(l.name)}${l.type === "commercial" ? " (commercial)" : l.type === "private" ? (l.locked ? " (private, locked)" : " (private)") : ""}</option>`).join("")}</select></label>
+      <label class="libpick" title="Optional: lists show this project, and new work is filed in it"><span>Project</span><select id="projsel" aria-label="Project"><option value="">No project</option>${(state.projects || []).filter(p => !state.lib || p.library === state.lib).map(p => `<option value="${esc(p.name)}" ${state.project === p.name ? "selected" : ""}>${esc(p.title || p.name)}</option>`).join("")}</select></label></div>
+      <div class="nav" id="nav">${navGroups().map(g => { const items = g.items.filter(n => n[0] !== "private" || hasPrivate); return g.title
+        ? `<div class="navg ${shut.has(g.key) ? "shut" : ""}" data-g="${g.key}"><button type="button" class="navh" aria-expanded="${!shut.has(g.key)}">${g.title}<span class="cnt">${items.length}</span></button><div class="navl">${items.map(link).join("")}</div></div>`
+        : `<div class="navg"><div class="navl">${items.map(link).join("")}</div></div>`; }).join("")}</div>
+      <div class="foot"><button type="button" class="jumpb" data-jump><span>Jump to…</span><kbd>Ctrl K</kbd></button>
+        <div class="row"><span id="ver"></span>${state.session && state.session.auth_required ? '<button id="logout">Sign out</button>' : ""}</div></div>
     </nav>
+    <div class="railscrim" id="railscrim"></div>
     <main id="main"></main></div>`;
   $("#ver").textContent = "server v" + (state.session?.version || "?");
   $("#libsel").onchange = async e => {
@@ -559,7 +655,68 @@ function shell() {
   $("#projsel").onchange = e => { setProject(e.target.value); const pr = projInfo(state.project); if (pr && state.lib && pr.library !== state.lib) setLib(pr.library); jobsState.project = filesState.project = state.project; jobsState.library = filesState.library = state.lib; shell(); route(); };
   const lo = $("#logout");
   lo && (lo.onclick = async () => { await api("/api/logout", {method: "POST", body: {}}); location.reload(); });
+  // menu groups fold; the choice is remembered
+  $$(".navh").forEach(h => h.onclick = () => {
+    const g = h.closest(".navg"), now = navShut();
+    g.classList.toggle("shut") ? now.add(g.dataset.g) : now.delete(g.dataset.g);
+    h.setAttribute("aria-expanded", !g.classList.contains("shut"));
+    try { localStorage.setItem("mg_navshut", JSON.stringify([...now])); } catch {}
+    navHint();
+  });
+  const nav = $("#nav");
+  nav.onscroll = navHint;
+  // drawer (narrow windows)
+  const setMenu = open => { $("#app").classList.toggle("menu", open); $("#menub").setAttribute("aria-expanded", open); };
+  $("#menub").onclick = () => setMenu(!$("#app").classList.contains("menu"));
+  $("#railscrim").onclick = () => setMenu(false);
+  $$("[data-jump]").forEach(b => b.onclick = () => { setMenu(false); jumpOpen(); });
+  if (state.qbadge) setQueueBadge(state.qbadge);
+  navHint();
 }
+/* a soft fade at the bottom of the menu while there is more of it below */
+function navHint() {
+  const nav = $("#nav");
+  nav && nav.classList.toggle("more", nav.scrollHeight - nav.scrollTop - nav.clientHeight > 6);
+}
+window.addEventListener("resize", navHint);
+/* Jump to: every page, every tool and any job id, from the keyboard (Ctrl K or /) */
+async function jumpOpen() {
+  if ($(".scrim .jlist")) return;
+  let tools = [];
+  try { tools = await loadTools(); } catch {}
+  const allowed = new Set(groupsNow().flatMap(g => g[1]));
+  const items = [
+    ...NAV.filter(n => typeof n !== "string" && (n[0] !== "private" || state.libs.some(l => l.type === "private"))).map(n => ({label: n[1], kind: "page", href: "#/" + n[0]})),
+    ...tools.filter(t => allowed.has(t.name)).map(t => ({label: toolName(t.name), kind: "create", href: "#/create/" + t.name, alt: t.name.replace(/_/g, " ")})),
+  ];
+  modal({title: "Jump to", small: true, body: `<input type="search" id="jq" placeholder="A page, a tool, or a job id" autocomplete="off"><div class="jlist" id="jl" role="listbox"></div>`,
+    onOpen: (el, close) => {
+      let hits = [], at = 0;
+      const go = h => { close(); location.hash = h.href; };
+      const draw = () => {
+        const q = $("#jq", el).value.trim().toLowerCase(), words = q.split(/\s+/).filter(Boolean);
+        hits = items.filter(i => words.every(w => (i.label + " " + (i.alt || "")).toLowerCase().includes(w)));
+        if (/^[0-9a-f]{12}$/.test(q)) hits.unshift({label: "Job " + q, kind: "job", href: "#/job/" + q});
+        at = Math.min(at, Math.max(0, hits.length - 1));
+        $("#jl", el).innerHTML = hits.length ? hits.slice(0, 60).map((h, i) => `<button type="button" role="option" data-i="${i}" class="${i === at ? "on" : ""}">${esc(h.label)}<span>${h.kind}</span></button>`).join("") : `<div class="muted" style="padding:10px">Nothing matches.</div>`;
+        $$("#jl button", el).forEach(b => b.onclick = () => go(hits[+b.dataset.i]));
+        const on = $("#jl .on", el); on && on.scrollIntoView({block: "nearest"});
+      };
+      $("#jq", el).oninput = () => { at = 0; draw(); };
+      $("#jq", el).onkeydown = e => {
+        if (e.key === "ArrowDown") { e.preventDefault(); at = Math.min(at + 1, hits.length - 1); draw(); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); at = Math.max(at - 1, 0); draw(); }
+        else if (e.key === "Enter" && hits[at]) { e.preventDefault(); go(hits[at]); }
+      };
+      draw();
+    }});
+}
+document.addEventListener("keydown", e => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target.tagName || "")) || e.target.isContentEditable;
+  if (!state.session || !state.session.ok || !$("#app")) return;
+  if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") || (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey)) { e.preventDefault(); jumpOpen(); }
+  else if (e.key === "Escape" && $("#app").classList.contains("menu")) $("#app").classList.remove("menu");
+});
 function showLogin() {
   stopTimer();
   $("#root").innerHTML = `<div class="login"><form class="panel" id="lf">
@@ -580,7 +737,15 @@ async function route() {
   const h = location.hash.replace(/^#\/?/, "") || "dashboard";
   const [page, ...rest] = h.split("/");
   state.route = page;
-  $$("[data-nav]").forEach(a => a.classList.toggle("on", a.dataset.nav === (page === "job" ? "jobs" : page)));
+  const navPage = page === "job" ? "jobs" : page === "project" ? "projects" : page;
+  $$("[data-nav]").forEach(a => { const on = a.dataset.nav === navPage; a.classList.toggle("on", on); on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); });
+  const cur = $("[data-nav].on");
+  if (cur) { const g = cur.closest(".navg.shut"); if (g) { g.classList.remove("shut"); $(".navh", g).setAttribute("aria-expanded", "true"); } cur.scrollIntoView({block: "nearest"}); }
+  $("#app") && $("#app").classList.remove("menu");
+  $("#tbtitle") && ($("#tbtitle").textContent = pageLabel(navPage) || "media-gen");
+  document.title = (pageLabel(navPage) ? pageLabel(navPage) + " · " : "") + "media-gen console";
+  watch.title = document.title;
+  navHint();
   // a fresh <main> per visit: a slow page that finishes after the user moved on writes into a detached node
   const old = $("#main");
   const main = document.createElement("main");
@@ -594,9 +759,8 @@ async function route() {
   catch (err) { if (err.status !== 401 && err.status !== 0) main.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 function setQueueBadge(n) {
-  const b = $("#navq");
-  if (!b) return;
-  b.hidden = !n; b.textContent = n || "";
+  if (n !== null) state.qbadge = n;
+  for (const b of [$("#navq"), $("#navq2")]) { if (b && n !== null) { b.hidden = !n; b.textContent = n || ""; } }
 }
 
 /* ------------------------------------------------------------------ dashboard */
@@ -711,7 +875,7 @@ async function pgCreate(main, [toolArg]) {
         <h2 style="font-size:22px;font-variation-settings:'wdth' 112" title="tool name in chat: ${name}">${esc(toolName(name))}</h2>
         <div class="intro">${intro.filter(p => !/^(Image\/video\/audio inputs accept|Returns a job_id|Media inputs:|Queues a job)/.test(p)).slice(0, 2).map(p => `<p style="margin:0 0 8px">${esc(p)}</p>`).join("")}</div>
         <div id="fields"></div>
-        <div class="row" style="margin-top:10px"><button class="btn primary" id="go">Queue job</button><span class="muted" id="gost"></span></div>
+        <div class="row actions"><button class="btn primary" id="go">Queue job</button><span class="muted" id="gost"></span></div>
         <div class="result" id="res"></div>
       </form></div>`;
   $(".toolsel").onchange = e => location.hash = "#/create/" + e.target.value;
@@ -1313,10 +1477,10 @@ async function pgJobs(main) {
       ${d.jobs.map(j => `<tr class="click" data-id="${j.id}">
         <td><input type="checkbox" data-ck="${j.id}" ${S.sel.has(j.id) ? "checked" : ""} aria-label="Select ${j.id}"></td>
         <td>${preview(j.thumb)}</td>
-        <td>${j.parent ? '<span class="faint" title="a step of another job">↳ </span>' : ""}<b>${esc(j.name)}</b> ${libTag(j.library)}${projTag(j.project)}${checkPill(j.checks)}${j.steps ? ` <span class="faint" style="font-size:12.5px">${j.steps} step${j.steps > 1 ? "s" : ""}</span>` : ""}<div class="muted clip" style="font-size:13px">${esc(j.error ? "Error: " + j.error : j.progress || j.prompt || "")}</div></td>
+        <td>${j.parent ? '<span class="faint" title="a step of another job">↳ </span>' : ""}<b>${esc(j.name)}</b> ${libTag(j.library)}${projTag(j.project)}${checkPill(j.checks)}${j.steps ? ` <span class="faint" style="font-size:12.5px">${j.steps} step${j.steps > 1 ? "s" : ""}</span>` : ""}<div class="muted clip" style="font-size:13px">${esc(j.error ? "Error: " + j.error : j.progress || j.prompt || "")}</div><div class="jtool">${esc(toolName(j.tool))}${j.model ? " · " + esc(j.model) : ""}</div></td>
         <td><div>${esc(toolName(j.tool))}</div><div class="faint" style="font-size:12.5px">${esc(j.model || "")}</div></td>
-        <td>${pill(j.status)}${j.status === "queued" ? ` <span class="faint">#${j.position}</span>` : ""}</td>
-        <td title="${esc(fullTime(j.created))}">${ago(j.created)}</td>
+        <td class="nowrap">${pill(j.status)}${j.status === "queued" ? ` <span class="faint">#${j.position}</span>` : ""}</td>
+        <td class="nowrap" title="${esc(fullTime(j.created))}">${ago(j.created)}</td>
         <td class="num">${fmtDur(j.wait_s)}</td><td class="num">${fmtDur(j.run_s)}</td></tr>`).join("")}</tbody></table>`
       : `<div class="empty" style="margin:16px">No jobs match these filters.</div>`;
     $("#pg").innerHTML = `<span class="muted">${d.total} job(s)${d.total > 50 ? ` · showing ${d.offset + 1}–${Math.min(d.offset + 50, d.total)}` : ""}</span>
@@ -1495,7 +1659,7 @@ async function pgFiles(main) {
       ${(state.projects || []).length ? `<select id="fproj" style="width:170px"><option value="">all projects</option>${state.projects.map(p => `<option value="${esc(p.name)}" ${S.project === p.name ? "selected" : ""}>${esc(p.title || p.name)}</option>`).join("")}</select>` : ""}
       <label class="toggle" title="Shots, keyframes, narration lines and other pieces a result was made from"><input type="checkbox" id="fparts" ${S.parts ? "checked" : ""}><span class="muted">show parts</span></label>
       <select id="ftype" style="width:170px"><option value="">every type</option></select>
-      <input type="search" id="fq" class="grow" placeholder="Search file names" value="${esc(S.q)}">
+      <input type="search" id="fq" class="grow" style="min-width:180px" placeholder="Search file names" value="${esc(S.q)}">
     </div><div id="fl"><p class="muted">Loading…</p></div>`;
   const load = async () => {
     const d = await api("/api/files?" + new URLSearchParams({library: S.library, project: S.project || "", type: S.type, q: S.q, limit: 400, parts: S.parts ? 1 : ""}));
@@ -1535,11 +1699,11 @@ async function pgUploads(main) {
   const load = async () => {
     const d = await api("/api/uploads");
     $("#ul").innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Uploaded files</h2><span class="muted">${d.uploads.length} · ${fmtBytes(d.total_bytes)} · max ${d.max_mb} MB each</span></div>`
-      + (d.uploads.length ? `<div class="tw"><table><thead><tr><th></th><th>File</th><th>Reference</th><th class="num">Size</th><th>Added</th><th></th></tr></thead><tbody>${d.uploads.map(u => `<tr>
-        <td>${u.kind === "audio" ? `<audio controls preload="none" src="${esc(u.url)}" style="width:170px;height:34px"></audio>` : preview({kind: u.kind, url: u.url})}</td>
-        <td>${esc(u.name.replace(/^[0-9a-f]{8}_/, ""))}${u.in_use ? ' <span class="pill s-running">in use</span>' : ""}</td>
-        <td><code style="user-select:all">${esc(u.ref)}</code></td><td class="num">${fmtBytes(u.size)}</td><td title="${esc(fullTime(u.mtime))}">${ago(u.mtime)}</td>
-        <td class="num"><button class="btn ghost sm" data-copy="${esc(u.ref)}">Copy</button><button class="btn ghost sm" data-del="${esc(u.name)}" ${u.in_use ? "disabled" : ""}>Delete</button></td></tr>`).join("")}</tbody></table></div>`
+      + (d.uploads.length ? `<div class="vlist ulist">${d.uploads.map(u => `<div class="urow">
+        <div class="pvw">${u.kind === "audio" ? `<audio controls preload="none" src="${esc(u.url)}"></audio>` : preview({kind: u.kind, url: u.url})}</div>
+        <div class="who"><b>${esc(u.name.replace(/^[0-9a-f]{8}_/, ""))}</b>${u.in_use ? ' <span class="pill s-running">in use</span>' : ""}<code title="The reference tools take for this file">${esc(u.ref)}</code></div>
+        <div class="muted nowrap meta" title="${esc(fullTime(u.mtime))}">${fmtBytes(u.size)} · ${ago(u.mtime)}</div>
+        <div class="act"><button class="btn sm" data-copy="${esc(u.ref)}" title="Copy ${esc(u.ref)}">Copy reference</button><button class="btn ghost sm" data-del="${esc(u.name)}" ${u.in_use ? "disabled" : ""}>Delete</button></div></div>`).join("")}</div>`
       : `<div class="empty">Nothing uploaded yet.</div>`);
     $$("[data-copy]").forEach(b => b.onclick = () => { navigator.clipboard?.writeText(b.dataset.copy); toast("Copied " + b.dataset.copy); });
     $$("[data-del]").forEach(b => b.onclick = async () => {
@@ -1569,13 +1733,13 @@ async function pgVoices(main) {
   const vs = (await loadVoices()).filter(v => !state.lib || v.library === state.lib);
   main.innerHTML = `<div class="head"><div><h1>Voices</h1><p class="sub">Registered voices keep a character sounding the same. Each library keeps its own voices${state.lib ? `; showing <b>${esc(state.lib)}</b> (change it in the sidebar)` : ""}.</p></div>
     <a class="btn primary" href="#/create/register_voice">Register a voice</a></div>
-    <div class="panel" style="padding:0">${vs.length ? `<div class="tw"><table><thead><tr><th>Name</th><th>Library</th><th>Clip</th><th>Transcript</th><th>Note</th><th></th></tr></thead><tbody>
-      ${vs.map(v => `<tr><td><b>${esc(v.name)}</b></td><td>${libTag(v.library)}</td>
-        <td><audio controls preload="none" src="${esc(v.audio_url)}" style="width:200px;vertical-align:middle"></audio> <span class="muted">${esc(v.seconds)} s</span></td>
-        <td style="max-width:320px">${v.transcript ? esc(v.transcript) : '<span class="muted">being transcribed</span>'}</td>
-        <td class="muted">${esc(v.description || "")}</td>
-        <td class="num" style="white-space:nowrap"><a class="btn ghost sm" href="#/create/generate_speech" data-use="${esc(v.name)}" data-lib="${esc(v.library)}">Speak</a><button class="btn ghost sm" data-del="${esc(v.library)}/${esc(v.key)}">Delete</button></td></tr>`).join("")}</tbody></table></div>`
+    <div class="panel" style="padding:0">${vs.length ? `<div class="vlist">
+      ${vs.map(v => `<div class="vrow"><div class="who"><b>${esc(v.name)}</b>${libTag(v.library)}${v.description ? ` <span class="muted clamp" title="Click to show all">${esc(v.description)}</span>` : ""}</div>
+        <div class="clipc"><audio controls preload="none" src="${esc(v.audio_url)}"></audio><span class="muted nowrap">${esc(v.seconds)} s</span></div>
+        <div class="said">${v.transcript ? `<span class="clamp" title="Click to show all">${esc(v.transcript)}</span>` : '<span class="muted">being transcribed</span>'}</div>
+        <div class="act"><a class="btn sm" href="#/create/generate_speech" data-use="${esc(v.name)}" data-lib="${esc(v.library)}">Speak</a><button class="btn ghost sm" data-del="${esc(v.library)}/${esc(v.key)}">Delete</button></div></div>`).join("")}</div>`
       : `<div class="empty" style="margin:16px">No voices yet. Register one from a clean 3–30 s clip or a good speech take.</div>`}</div>`;
+  $$(".clamp", main).forEach(c => c.onclick = () => c.classList.toggle("open"));
   $$("[data-use]").forEach(a => a.onclick = () => sessionStorage.setItem("mg_prefill", JSON.stringify({tool: "generate_speech", args: {voice: a.dataset.use, library: a.dataset.lib}})));
   $$("[data-del]").forEach(b => b.onclick = async () => {
     if (!(await confirmBox("Delete voice", `Delete the voice ${esc(b.dataset.del.split("/")[1])}? Lines already made keep their audio.`))) return;
@@ -2557,7 +2721,7 @@ async function pgLogs(main, [cont]) {
     <div class="row" style="margin-bottom:12px">
       <select id="lc" style="width:200px"></select>
       <select id="lt" style="width:130px">${[200, 400, 1000, 3000].map(n => `<option value="${n}" ${S.tail === n ? "selected" : ""}>last ${n}</option>`).join("")}</select>
-      <input type="search" id="lq" class="grow" placeholder="Show only lines containing…" value="${esc(S.filter)}">
+      <input type="search" id="lq" class="grow" style="min-width:200px" placeholder="Show only lines containing…" value="${esc(S.filter)}">
       <label class="toggle"><input type="checkbox" id="lfw" ${S.follow ? "checked" : ""}><span class="muted">Follow</span></label>
       <label class="toggle"><input type="checkbox" id="lw" ${S.wrap ? "checked" : ""}><span class="muted">Wrap</span></label>
     </div><div class="logs ${S.wrap ? "" : "nowrap"}" id="lg" tabindex="0">Loading…</div><p class="muted" id="ls" style="font-size:13px"></p>`;
