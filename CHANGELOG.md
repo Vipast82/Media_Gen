@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.16.1 (2026-11-11)
+- Private tools: the adults-only check is now one narrow question asked on its own (`adult_check`), instead of a "refuse" exit built into the prompt writer and the clip planner. A planner that was allowed to say no used that exit on ideas that state adult ages. A flag from the LLM only counts when it quotes words that are in the idea, and the stop message shows those words. Stated ages under 18 and plain words for a child are caught without the LLM, at submit time, in all four private tools.
+- A start picture given to `create_private_video` is looked at by the vision LLM; the job stops if someone in it looks under 18.
+- A clip planner that declines falls back to the prompt as written, with a warning, instead of stopping the job.
+
 ## 5.16.0 (2026-11-11)
 - Longer video. `generate_video`, `private_video` and `create_private_video` take `duration_seconds` up to 60 (`VIDEO_LONG_MAX_SECONDS`). Anything above one clip's limit is rendered as several clips, each starting on the last frame of the one before, and joined into one video. The prompt LLM writes one prompt per clip so the action carries on instead of starting over; the hand-over frame is the sharpest of the last few frames; each clip is checked (black, frozen, silent) and rendered again once if it fails; the sound of two clips crossfades at the join. Lip-sync clips stay single.
 - The single-clip limit is a setting: `VIDEO_MAX_SECONDS` (default 10, 5-20). A clip longer than 10 s gets proportionally more of `JOB_TIMEOUT_SECONDS`.

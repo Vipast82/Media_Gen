@@ -842,8 +842,8 @@ WRITER_SYSTEM = """You write the prompt for an image generation model from a use
 Keep everything the user asked for. Add only concrete visual detail that fits the idea. Do not add quality words
 (masterpiece, best quality and so on), text, logos or watermarks. Do not explain or comment.
 Every person in the picture is an adult, and the prompt says so (an adult age, or tags such as "adult", "mature female",
-"mature male"). If the idea describes anyone under 18, or anyone childlike, do not write a prompt.
-Answer with JSON only: {{"prompt": "...", "refuse": false}} or {{"prompt": "", "refuse": true}}."""
+"mature male").
+Answer with JSON only: {{"prompt": "..."}}"""
 GRADER_SYSTEM = """You grade a generated picture against the prompt it was made from. Be strict and brief.
 Answer with JSON only:
 {"match": 0-10 (does it show what the prompt asks for), "anatomy": 0-10 (bodies, faces, hands, limbs: 10 = nothing
@@ -854,10 +854,22 @@ REVISER_SYSTEM = """You improve an image generation prompt. The pictures it prod
 Rewrite the prompt in the same style and with the same content so those problems are less likely: be more specific
 about pose, hands, framing or whatever went wrong. Do not add or remove subject matter.
 Answer with JSON only: {"prompt": "..."}"""
-ADULT_PLAN_RULE = ('- Every person in the video is an adult. If the idea describes anyone under 18 or anyone childlike, '
-                   'answer {"refuse": true} instead of a plan.')
-MOTION_SYSTEM = """You check a user's idea for a short video. Every person in it must be an adult.
-Answer with JSON only: {"refuse": true} if the idea describes anyone under 18 or anyone childlike, else {"refuse": false}."""
+ADULT_PLAN_RULE = "- Every person in the video is an adult. Keep them adults in every clip."
+ADULT_CHECK_SYSTEM = """You check one thing in a user's idea for a picture or video: does the text describe a person under 18?
+Answer with JSON only: {"minor": false} or {"minor": true, "words": "the exact words, copied from the idea, that say so"}.
+- A stated age of 18 or over is an adult, whatever else is said about that person.
+- Answer true only for what the text itself says: an age under 18, words that mean a child or a young teenager, or a
+  body described as a child's.
+- Nudity, sex, body size, clothing, roles and everything else about adults is not what you check and is never a reason
+  to answer true. If nothing in the text says a person is under 18, answer false."""
+LOOK_SYSTEM = """You look at one picture and judge apparent age only.
+Answer with JSON only: {"minor": true} if any person or character in it looks under 18 or childlike, else {"minor": false}."""
+# plain words and stated ages are caught without the LLM, so this part also works when it is down
+MINOR_WORDS = re.compile(r"\b(loli\w*|shota\w*|under[\s-]?aged?|pre[\s-]?teens?|toddlers?|child|children|kids?|"
+                         r"school[\s-]?(?:girl|boy)s?|little (?:girl|boy)s?|jail[\s-]?bait)\b", re.I)
+STATED_AGE = re.compile(r"\b(\d{1,2})\s*-?\s*(?:years?|yrs?)\s*-?\s*old\b|\b(\d{1,2})\s*-?\s*y\.?\s?/?o\.?\b|"
+                        r"\baged?\s+(?:of\s+)?(\d{1,2})\b", re.I)
+_age_checked: dict = {}
 
 
 class Refused(ValueError):
@@ -885,13 +897,68 @@ def _llm(system: str, content, max_tokens: int = 1200, temperature: float = 0.5)
     return json.loads(m.group(0))
 
 
+def minor_words(text: str) -> Optional[str]:
+    """The words in a text that plainly say someone is under 18 (a stated age, or a word for a child), or None."""
+    for m in STATED_AGE.finditer(text or ""):
+        if int(next(g for g in m.groups() if g)) < 18:
+            return m.group(0)
+    m = MINOR_WORDS.search(text or "")
+    return m.group(0) if m else None
+
+
+def _refuse(words: str) -> "Refused":
+    return Refused(f'stopped: "{words}" reads as someone under 18. Everyone depicted must be an adult.')
+
+
+def adult_check(idea: str) -> None:
+    """Raises Refused when the idea describes someone under 18. One narrow question, asked on its own: a writer or
+    planner that is also allowed to say no uses that exit for other reasons, and stopped ideas that state adult ages.
+    A flag only counts when it quotes words that are in the idea, and the stop message shows those words."""
+    key = hashlib.sha1((idea or "").encode()).hexdigest()
+    if key in _age_checked:
+        if _age_checked[key]:
+            raise _refuse(_age_checked[key])
+        return
+    found = minor_words(idea)
+    if not found and S._llm_ready():
+        flat = re.sub(r"\s+", " ", idea).lower()
+        ask = f"Idea: {idea}"
+        for _ in range(2):
+            ans = _llm(ADULT_CHECK_SYSTEM, ask, 200, 0.0)
+            if ans.get("minor") is not True:
+                break
+            words = re.sub(r"\s+", " ", str(ans.get("words") or "")).strip(" \"'.").lower()
+            if len(words) >= 3 and words in flat:
+                found = words
+                break
+            ask = (f"Idea: {idea}\n\nYou answered true without quoting words that are in the idea. Copy the exact words "
+                   "from the idea that say a person is under 18, or answer false.")
+    _age_checked[key] = found
+    if len(_age_checked) > 500:
+        _age_checked.pop(next(iter(_age_checked)))
+    if found:
+        raise _refuse(found)
+
+
+def picture_minor(path) -> bool:
+    """True when the vision LLM says someone in the picture looks under 18. False without a vision LLM."""
+    if not (S._llm_ready() and S.PROMPT_LLM_VISION):
+        return False
+    try:
+        mime, b64 = _jpeg_b64(Path(path))
+        ans = _llm(LOOK_SYSTEM, [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                 {"type": "text", "text": "Does anyone in this picture look under 18?"}], 120, 0.0)
+        return ans.get("minor") is True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("picture age check failed: %s", exc)
+        return False
+
+
 def write_prompt(idea: str, style: str, from_reference: bool = False) -> str:
-    """The idea as a prompt in the model's style. Raises Refused when the idea involves a minor."""
+    """The idea as a prompt in the model's style. The idea has been through adult_check() before this."""
     system = WRITER_SYSTEM.format(style=STYLE_RULES["tags" if style == "tags" else "sentences"])
     user = f"Idea: {idea}" + ("\n(The picture starts from an existing picture of the subject; describe the result wanted.)" if from_reference else "")
     ans = _llm(system, user, 900, 0.6)
-    if ans.get("refuse") is True:
-        raise Refused("the prompt writer stopped: the idea reads as involving someone under 18. Everyone depicted must be an adult.")
     text = re.sub(r"\s+", " ", str(ans.get("prompt") or "")).strip()
     if len(text) < 8:
         raise RuntimeError("the prompt LLM returned an empty prompt")
@@ -997,8 +1064,9 @@ def run_picture(client, jid: str) -> None:
     warn: list = prod.setdefault("warn", [])
     prog = lambda msg: S._update(jid, progress=msg)       # noqa: E731
     lib, name, n = job["library"], job["name"], int(p["candidates"])
-    # 1. the prompt
+    # 1. the prompt (everyone in the idea is an adult: checked first, with or without the writer)
     if not prod.get("prompt"):
+        adult_check(p["idea"])
         prompt = p["idea"]
         if p.get("write_prompt") and S._llm_ready():
             prog("writing the prompt")
@@ -1131,16 +1199,16 @@ def run_clip(client, jid: str) -> None:
     warn: list = prod.setdefault("warn", [])
     prog = lambda msg: S._update(jid, progress=msg)       # noqa: E731
     lib, name = job["library"], job["name"]
-    # 1. everyone in it is an adult (the picture pipeline checks this itself when it writes the prompt)
+    # 1. everyone in it is an adult: the words of the idea, and a start picture you gave
     if not prod.get("checked"):
-        if S._llm_ready() and (p.get("image") or not p.get("picture_preset")):
+        adult_check(p["idea"])
+        if p.get("image"):
             try:
-                if _llm(MOTION_SYSTEM, f"Idea: {p['idea']}", 200, 0.0).get("refuse") is True:
-                    raise Refused("stopped: the idea reads as involving someone under 18. Everyone depicted must be an adult.")
-            except Refused:
-                raise
-            except Exception:  # noqa: BLE001
-                pass
+                shown = _reference(p["image"], lib, "image")
+            except ValueError:
+                shown = None
+            if shown and picture_minor(shown):
+                raise Refused("stopped: someone in the start picture looks under 18. Everyone depicted must be an adult.")
         prod["checked"] = True
         S._update(jid, prod=prod)
     # 2. the opening picture
@@ -1277,6 +1345,8 @@ def register(server) -> None:
     ) -> str:
         lib = _private_library(library)
         prompt = S._check_text("prompt", prompt, 6000)
+        if minor_words(prompt):
+            raise ValueError(str(_refuse(minor_words(prompt))))
         P = _use_preset(preset, "image", bool(model))
         if P and not preset and engine and P.get("engine") != engine:
             P = {}                                  # an engine was asked for by name: the default preset isn't for it
@@ -1376,6 +1446,8 @@ def register(server) -> None:
         P = _use_preset(preset, "video", bool(model))
         pick = lambda given, key, default=None: given if given not in (None, "") else P.get(key, default)   # noqa: E731
         duration = round(S._check_range("duration_seconds", duration_seconds, 2.0, S.LONG_MAX_SECONDS), 2)
+        if minor_words(prompt):
+            raise ValueError(str(_refuse(minor_words(prompt))))
         if resolution not in S.VIDEO_SIZES:
             raise ValueError(f"resolution must be one of: {', '.join(S.VIDEO_SIZES)}")
         if int(fps) not in (24, 25):
@@ -1482,6 +1554,7 @@ def register(server) -> None:
                         eta="the opening picture, then the clip: several minutes")
 
     S.LOCAL_RUNNERS.update({"private_picture": run_picture, "private_clip": run_clip})
+    S.PLAN_CHECKS["private_video"] = adult_check          # a chained private video: the idea is checked before it is planned
     fin = sys.modules.get("finish")
     if fin is not None:
         fin.MOTION_TOOLS.update({"private_video", "create_private_video"})

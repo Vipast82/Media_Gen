@@ -49,7 +49,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.16.0"
+SERVER_VERSION = "5.16.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2538,6 +2538,9 @@ class PlanRefused(ValueError):
     pass
 
 
+PLAN_CHECKS: dict = {}       # tool name -> function(idea) that raises ValueError when the idea must not be made
+
+
 def plan_long_video(prompt: str, n: int, secs: float, image: Optional[str] = None, rule: str = "") -> list[str]:
     """One prompt per clip of a chained video, written so the action carries on from clip to clip."""
     system = LONG_PLAN_SYSTEM.format(n=n, secs=secs).replace("RULE_LINE", (rule.strip() + "\n") if rule else "")
@@ -2549,8 +2552,8 @@ def plan_long_video(prompt: str, n: int, secs: float, image: Optional[str] = Non
         content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
                    {"type": "text", "text": text + "\nThe attached picture is the first frame of clip 1."}]
     data = _llm_json(system, content, 500 + 320 * n, 0.6)
-    if data.get("refuse") is True:
-        raise PlanRefused("stopped: the idea reads as involving someone under 18. Everyone depicted must be an adult.")
+    if data.get("refuse") is True or not data.get("clips"):
+        raise RuntimeError("the prompt LLM declined to plan the clips")      # not a verdict: the caller falls back
     clips = [str(c).strip() for c in (data.get("clips") or []) if str(c).strip()]
     if len(clips) != n or min(len(c) for c in clips) < 20:
         raise RuntimeError(f"the plan came back with {len(clips)} usable clip prompts instead of {n}")
@@ -2666,6 +2669,8 @@ def run_long_video(client: httpx.Client, jid: str) -> None:
     warn: list = []
     # 1. one prompt per clip, so the action carries on instead of starting over
     if "prompts" not in prod:
+        if job["tool"] in PLAN_CHECKS:
+            PLAN_CHECKS[job["tool"]](p["prompt"])
         prompts, why = None, None
         if p.get("plan") and _llm_ready():
             _update(jid, progress="planning the clips")
