@@ -623,6 +623,17 @@ def wan_prompt(prompt: str, image: Optional[str] = None) -> str:
     return text[:3000]
 
 
+def wan_weight_dtype(file: str) -> str:
+    """Keep each 14B Wan model at 8 bit in RAM. ComfyUI is started with --bf16-unet, which widens a plain 8-bit file to 16 bit
+    (about 28 GB per model, 63 GB for the high and low pair) and the host runs out of RAM. WAN_WEIGHT_DTYPE=default turns this off;
+    scaled 8-bit files carry their own scales and are left alone."""
+    want = os.environ.get("WAN_WEIGHT_DTYPE", "fp8_e4m3fn").strip() or "fp8_e4m3fn"
+    low = file.lower()
+    if want == "default" or low.endswith(".gguf") or "scaled" in low:
+        return "default"
+    return want
+
+
 def build_private_wan(p: dict, prefix: str, names: dict) -> dict:
     """Wan 2.2 14B as in ComfyUI's own template: the high-noise model does the first part of the steps and hands its
     unfinished latent to the low-noise model. Image to video with a start picture, text to video without."""
@@ -635,7 +646,7 @@ def build_private_wan(p: dict, prefix: str, names: dict) -> dict:
     def branch(key: str, file: str) -> list:
         gguf = file.lower().endswith(".gguf")
         g[key] = ({"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": file}} if gguf else
-                  {"class_type": "UNETLoader", "inputs": {"unet_name": file, "weight_dtype": "default"}})
+                  {"class_type": "UNETLoader", "inputs": {"unet_name": file, "weight_dtype": wan_weight_dtype(file)}})
         model = [key, 0]
         for i, (name, strength) in enumerate(p.get("loras") or []):
             nid = f"{key}{i}"

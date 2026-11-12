@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.19.3 (2026-11-11)
+- Wan 2.2: each 14B model is loaded at 8 bit. ComfyUI's `--bf16-unet` widened a plain 8-bit file to 16 bit (about 28 GB per model, over 60 GB for the high and low pair), which ran the host out of RAM and killed ComfyUI mid-job ("Connection refused"). Scaled 8-bit and GGUF files are left alone. Set `WAN_WEIGHT_DTYPE=default` to turn this off.
+
 ## 5.19.2 (2026-11-11)
 - Suggested presets: the line under each one names the LoRAs it found with their strengths (it always said "1 LoRA"), and plain notes are grey; only "Still needs" is highlighted.
 
