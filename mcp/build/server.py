@@ -1076,7 +1076,9 @@ def submit(*, variations: int = 1, eta: str = "15-90 seconds per job", **job) ->
         "\n".join(lines) + "\nSTATUS: queued\n"
         f"{where} and usually takes {eta}. "
         "Tell the user the job_id(s) and STOP. Do not poll in a loop: call media_check_job(job_id) once "
-        "later (or when the user asks), report the result, and stop."
+        "later (or when the user asks), report the result, and stop. "
+        "(If this reply goes on with a 'STATUS: done' or 'STATUS: failed' report for the job, the chat program "
+        "already waited for it: that report is the result, so present it and do not check again.)"
     )
 
 
@@ -2858,6 +2860,9 @@ mcp = FastMCP(
         "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
+        "Some chat programs wait for the job themselves and show its files under your reply: when a tool reply "
+        "already carries a 'STATUS: done' report, present that result at once, and when it says the files are "
+        "shown to the user, describe what was made instead of repeating the links. "
         "A finished job_id can be passed straight into another tool as its image/video/audio input. "
         f"Files the user wants to use (a face, a song, a voice clip) are uploaded at {PUBLIC_BASE_URL}/upload, "
         "which gives an 'upload:...' reference. Each library keeps its own files, voices and saved characters; "
@@ -4066,6 +4071,16 @@ def generate_parody_song(
 # ---------------------------------------------------------------- job tools
 
 
+def _file_gone(url) -> bool:
+    """A job's file that this server made and that is no longer on disk (deleted on the Files page, or with
+    its library). Anything that is not one of this server's /files/ links counts as still there."""
+    try:
+        path = _url_to_path(url) if isinstance(url, str) else None
+        return path is not None and not path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def _describe(job: dict) -> str:
     lines = [f"job_id: {job['id']}", f"STATUS: {job['status']}", f"tool: {job['tool']} ({job['model']})",
              f"library: {job.get('library')}" + (f", project: {job['project']}" if job.get("project") else "")]
@@ -4078,10 +4093,22 @@ def _describe(job: dict) -> str:
             lines.append(f"progress: {job['progress']}")
     if job["status"] == "done":
         files = job.get("files", {})
-        lines.append("Files (URLs on the remote server; download with curl or open in a browser, do not read them):")
         main = [k for k in ("ogg", "mp3", "flac", "png", "mp4") if k in files]
-        for k in main + [k for k in files if k not in main]:
-            lines.append(f"  {k}: {files[k]}")
+        order = main + [k for k in files if k not in main]
+        # A job stays "done" after its files are deleted on the Files page. Its old links then answer
+        # "not found", and a chat model handed them on as download links. Say what is gone instead.
+        gone = [k for k in order if _file_gone(files[k])]
+        kept = [k for k in order if k not in gone]
+        if kept:
+            lines.append("Files (URLs on the remote server; download with curl or open in a browser, do not read them):")
+            for k in kept:
+                lines.append(f"  {k}: {files[k]}")
+        if gone:
+            lines.append(("Deleted from the library since this job ran (no link works any more): " if kept
+                          else "FILES DELETED: every file of this job was deleted from the library since it ran: ")
+                         + ", ".join(gone) + ".")
+            if not kept or any(k in gone for k in main):
+                lines.append("Tell the user the result is no longer on the server; run the tool again to make a new one.")
         lines.extend(job.get("notes") or [])          # tool-specific summary lines (studio tools)
         if finisher is not None:
             lines.extend(finisher.describe_checks(job))
@@ -4146,7 +4173,8 @@ def _describe(job: dict) -> str:
             lines.append(f"enhanced prompt: {job['enhanced_prompt'][:400]}")
         if job.get("warning"):
             lines.append(f"WARNING: {job['warning']}")
-        lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")
+        if not files or any(not _file_gone(u) for u in files.values()):
+            lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")
     if job["status"] == "failed":
         lines.append(f"error: {job.get('error')}")
     return "\n".join(lines)
@@ -4182,7 +4210,8 @@ def media_check_job(job_id: str = "last") -> str:
     Call it ONCE per user request and report what it says; never call it in a loop. If the job is still queued or
     running, tell the user and stop.
     The download links point at the GPU server: give them to the user as they are (agents with a shell can download
-    them with curl). Never try to read, view or play the files yourself."""
+    them with curl), unless the reply says the files are already shown to the user. Never try to read, view or play
+    the files yourself. A file that was deleted from the library is listed as deleted, without a link."""
     job, ref = _job_ref(job_id, allow_latest=True)
     if not job:
         return (f"No job with id {ref}. Call media_list_jobs to see the job ids." if ref != "latest"
@@ -4233,6 +4262,16 @@ def media_cancel_job(job_id: str) -> str:
 
 
 PRIVATE_FILE_GATE: dict = {"fn": None}      # set by the console: may this request read a private library's files?
+
+# The types of the files this server makes. A slim container has no /etc/mime.types, so .ogg, .flac and
+# others were sent as application/octet-stream: a browser then downloads the file instead of playing it,
+# and a chat program that shows media by its type shows nothing.
+for _ext, _type in {".ogg": "audio/ogg", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+                    ".m4a": "audio/mp4", ".opus": "audio/ogg", ".mp4": "video/mp4", ".m4v": "video/mp4",
+                    ".mov": "video/quicktime", ".webm": "video/webm", ".png": "image/png", ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".srt": "application/x-subrip",
+                    ".vtt": "text/vtt", ".json": "application/json", ".txt": "text/plain"}.items():
+    mimetypes.add_type(_type, _ext)
 
 
 @mcp.custom_route("/files/{path:path}", methods=["GET", "HEAD"])
