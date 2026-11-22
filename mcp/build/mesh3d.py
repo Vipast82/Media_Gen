@@ -1,0 +1,338 @@
+"""3D models from one picture, all inside ComfyUI.
+
+Pipeline (after PixelArtistry's "Image to Hi3D" workflow and ComfyUI's own TRELLIS.2 / Pixal3D template):
+  picture -> BiRefNet cut-out -> TRELLIS.2 (or Pixal3D) coarse shape 512 -> 1024 -> remesh twice (solid, fill 20)
+  -> Hi3D refinement passes 512 -> 1024 (-> 1536) = the detailed mesh
+  -> game version: decimated to a face budget, UV-unwrapped, colours / metal / roughness baked from TRELLIS.2's texture
+     voxels, normal map and ambient occlusion baked from the Hi3D mesh, one textured GLB.
+
+TRELLIS.2, Pixal3D, MoGe, remesh, decimate, unwrap and the bakes are core ComfyUI nodes (0.42+). Hi3D needs AeroX's
+custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D, no extra Python packages). Outputs are GLB files.
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Literal, Optional
+
+import httpx
+
+log = logging.getLogger("media-mcp.mesh3d")
+S = None            # server module, set by register()
+
+HF = "https://huggingface.co"
+# role -> (folder, [accepted files, preferred first], file to download if none is there, repo, size GB)
+FILES = {
+    "birefnet": ("background_removal", ["birefnet.safetensors"], "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", 0.44),
+    "trellis2": ("diffusion_models", ["trellis_2_bf16.safetensors", "trellis_2_int8_convrot.safetensors"],
+                 "Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_int8_convrot.safetensors", 5.25),
+    "pixal3d": ("diffusion_models", ["pixal3d_bf16.safetensors", "pixal3d_int8_convrot.safetensors"],
+                "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors", 5.58),
+    "dino3": ("clip_vision", ["dino_v3_L_naf_fp32.safetensors", "dino_v3_vit_l.safetensors"],
+              "Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors", 1.22),
+    "shape_vae": ("vae", ["trellis_2_shape_vae_bf16.safetensors"], "Comfy-Org/TRELLIS.2", "vae/trellis_2_shape_vae_bf16.safetensors", 1.10),
+    "texture_vae": ("vae", ["trellis_2_texture_vae_bf16.safetensors"], "Comfy-Org/TRELLIS.2", "vae/trellis_2_texture_vae_bf16.safetensors", 0.95),
+    "moge": ("geometry_estimation", ["moge_2_vitl_normal_fp16.safetensors"], "Comfy-Org/MoGe",
+             "geometry_estimation/moge_2_vitl_normal_fp16.safetensors", 0.66),
+    "hi3d": ("checkpoints", ["hi3d_v1.safetensors", "hi3d_v1_int8.safetensors"], "Aero-Ex/ComfyUI-Hi3D",
+             "checkpoints/hi3d_v1.safetensors", 7.73),
+    "dinov2": ("clip_vision", ["dinov2-large.safetensors"], "Aero-Ex/ComfyUI-Hi3D", "clip_vision/dinov2-large.safetensors", 1.22),
+    "clip_l": ("clip_vision", ["clip-vit-large-patch14.safetensors"], "Aero-Ex/ComfyUI-Hi3D", "clip_vision/clip-vit-large-patch14.safetensors", 1.71),
+}
+HI3D_NODES = ["Hi3DCheckpointLoader", "Hi3DConditioning", "Hi3DRefineStage", "Hi3DSampler", "VAEDecodeHi3D"]
+CORE_NODES = ["Trellis2Conditioning", "Trellis2UpsampleStage", "Trellis2TextureStage", "RemeshMesh", "DecimateMesh",
+              "UnwrapMesh", "BakeTextureFromVoxel", "BakeNormalMapFromMesh", "BakeAmbientOcclusion", "ApplyTextureToMesh", "SaveGLB"]
+HI3D_NODES_REPO = "https://github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D"
+PASSES = {"512": ["512"], "1024": ["512", "1024"], "1536": ["512", "1024", "1536"]}
+BAKE_SOURCE_FACES = 2_000_000       # the bakes read the detailed mesh; a 1536 one has 8-17M faces, so cap it first
+MODEL_LABELS = {"trellis2": "TRELLIS.2 + Hi3D 1.0", "pixal3d": "Pixal3D + Hi3D 1.0"}
+LICENSES = {
+    "TRELLIS.2": "MIT", "Pixal3D": "MIT",
+    "Hi3D": "Hi3D Open License v1.0 (outputs may be used and sold freely; the weights carry the Acceptable Use Policy)",
+}
+
+
+def roles(model: str, texture: bool) -> list[str]:
+    need = ["birefnet", model, "dino3", "shape_vae", "hi3d", "dinov2", "clip_l"]
+    if model == "pixal3d":
+        need.append("moge")
+    if texture:
+        need.append("texture_vae")
+    return need
+
+
+def _installed(folder: str) -> list[str]:
+    return S._available_models(folder) if S else []
+
+
+def pick_files(model: str, texture: bool) -> tuple[dict, list[dict]]:
+    """(role -> installed file, missing downloads). The Pixal3D model needs the NAF DINOv3 file."""
+    lists: dict = {}
+    chosen, missing = {}, []
+    for role in roles(model, texture):
+        folder, accepted, repo, path, size = FILES[role]
+        if role == "dino3" and model == "pixal3d":
+            accepted = accepted[:1]
+        have = lists.setdefault(folder, {Path(f).name: f for f in _installed(folder)})
+        found = next((have[a] for a in accepted if a in have), None)
+        if found:
+            chosen[role] = found
+        else:
+            missing.append({"role": role, "file": Path(path).name, "folder": folder, "size_gb": size,
+                            "url": f"{HF}/{repo}/resolve/main/{path}"})
+    return chosen, missing
+
+
+def missing_nodes() -> list[str]:
+    out = []
+    try:
+        with httpx.Client(base_url=S.COMFY_URL, timeout=8) as c:
+            for cls in HI3D_NODES + CORE_NODES:
+                r = c.get(f"/object_info/{cls}")
+                if r.status_code != 200 or cls not in (r.json() or {}):
+                    out.append(cls)
+    except Exception as exc:  # noqa: BLE001
+        return [f"ComfyUI unreachable ({type(exc).__name__})"]
+    return out
+
+
+def status(model: str = "trellis2", texture: bool = True) -> dict:
+    _, missing = pick_files(model, texture)
+    nodes = missing_nodes()
+    hi3d_missing = [n for n in nodes if n in HI3D_NODES]
+    core_missing = [n for n in nodes if n not in HI3D_NODES]
+    notes = []
+    if hi3d_missing:
+        notes.append(f"install the Hi3D custom nodes ({HI3D_NODES_REPO}) and restart ComfyUI")
+    if core_missing:
+        notes.append("update ComfyUI (missing core 3D nodes: " + ", ".join(core_missing) + ")")
+    return {"ready": not missing and not nodes, "missing_files": missing, "missing_nodes": nodes, "notes": notes,
+            "download_gb": round(sum(m["size_gb"] for m in missing), 2)}
+
+
+def _not_ready(st: dict) -> str:
+    parts = []
+    if st["missing_files"]:
+        parts.append("missing model files (Models page, or download into the ComfyUI models folder): " +
+                     "; ".join(f"{m['folder']}/{m['file']} ({m['size_gb']} GB) from {m['url']}" for m in st["missing_files"]))
+    parts += st["notes"]
+    return "3D models are not set up yet: " + ". ".join(parts)
+
+
+# ---------------------------------------------------------------- graph
+
+def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
+    f = p["files"]
+    seed = int(p["seed"])
+    g: dict = {}
+
+    def n(nid: str, cls: str, **inputs) -> str:
+        g[nid] = {"class_type": cls, "inputs": inputs}
+        return nid
+
+    # picture -> cut-out, square crops (black for TRELLIS.2 / Pixal3D, white with 1.2x padding for Hi3D)
+    n("1", "LoadImage", image=names["image"])
+    n("2", "LoadBackgroundRemovalModel", bg_removal_name=f["birefnet"])
+    n("3", "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
+    n("4", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.1, grow_mask=0, background="#000000")
+    n("5", "CLIPVisionLoader", clip_name=f["dino3"])
+    n("10", "UNETLoader", unet_name=f[p["model"]], weight_dtype="default")
+    if p["model"] == "pixal3d":
+        n("11", "LoadMoGeModel", model_name=f["moge"])
+        n("12", "MoGeInference", moge_model=["11", 0], image=["4", 0], resolution_level=9, fov_x_degrees=0.0, batch_size=4,
+          force_projection=True, apply_mask=True, refine_steps=3)
+        n("13", "MoGeGeometryToFOV", moge_geometry=["12", 0], axis="horizontal", unit="degrees")
+        n("14", "Pixal3DConditioning", clip_vision_model=["5", 0], image=["4", 0], camera_angle_x=["13", 0])
+    else:
+        n("14", "Trellis2Conditioning", clip_vision_model=["5", 0], image=["4", 0])
+
+    # coarse shape: structure, shape 512, upsample to the shape resolution
+    n("20", "CFGOverride", model=["10", 0], cfg=1.0, start_percent=0.667, end_percent=1.0)
+    n("21", "RescaleCFG", model=["20", 0], multiplier=0.7)
+    n("22", "ModelSamplingSD3", model=["21", 0], shift=5.0)
+    n("23", "EmptyTrellis2LatentStructure", batch_size=1)
+    ks = dict(cfg=7.5, sampler_name="euler", denoise=1.0)
+    n("24", "KSampler", model=["22", 0], positive=["14", 0], negative=["14", 1], latent_image=["23", 0],
+      seed=seed, steps=12, scheduler="normal", **ks)
+    n("25", "VAELoader", vae_name=f["shape_vae"])
+    n("26", "VaeDecodeStructureTrellis2", samples=["24", 0], vae=["25", 0], resolution="32")
+    n("27", "CFGOverride", model=["10", 0], cfg=1.0, start_percent=0.769, end_percent=1.0)
+    n("28", "RescaleCFG", model=["27", 0], multiplier=0.5)
+    n("29", "Trellis2ShapeStage", positive=["14", 0], negative=["14", 1], voxel=["26", 0])
+    n("30", "KSampler", model=["28", 0], positive=["29", 0], negative=["29", 1], latent_image=["29", 2],
+      seed=seed + 1, steps=20, scheduler="normal", **ks)
+    n("31", "Trellis2UpsampleStage", positive=["29", 0], negative=["29", 1], shape_latent=["30", 0], vae=["25", 0],
+      target_resolution=int(p["shape_resolution"]))
+    n("32", "KSampler", model=["28", 0], positive=["31", 0], negative=["31", 1], latent_image=["31", 2],
+      seed=seed + 1, steps=12, scheduler="simple", **ks)
+    n("33", "VaeDecodeShapeTrellis", samples=["32", 0], vae=["25", 0])
+    if p.get("keep_coarse"):
+        n("34", "SaveGLB", mesh=["33", 0], filename_prefix=f"{prefix}_coarse")
+
+    # two solid remeshes clean stair-steps and broken thin parts before Hi3D (AeroX's advice)
+    remesh = {"resolution": 1024, "sign_mode": "solid", "sign_mode.fill": 20.0, "sign_mode.qef": False, "band": 1.0,
+              "project_back": 0.0, "fix_poles": False, "smooth_iters": 0, "drop_small_components": 0.01,
+              "precluster_max_verts": 20_000_000}
+    n("35", "RemeshMesh", mesh=["33", 0], **remesh)
+    n("36", "RemeshMesh", mesh=["35", 0], **remesh)
+
+    # Hi3D refinement chain
+    n("40", "Hi3DCheckpointLoader", ckpt_name=f["hi3d"])
+    n("41", "CLIPVisionLoader", clip_name=f["dinov2"])
+    n("42", "CLIPVisionLoader", clip_name=f["clip_l"])
+    n("43", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.2, grow_mask=0, background="#ffffff")
+    n("44", "Hi3DConditioning", dino_vision=["41", 0], clip_vision=["42", 0], image=["43", 0])
+    mesh = ["36", 0]
+    for i, res in enumerate(PASSES[p["detail"]]):
+        b = 100 + 10 * i
+        n(str(b), "Hi3DRefineStage", positive=["44", 0], negative=["44", 1], mesh=mesh, resolution=res)
+        n(str(b + 1), "Hi3DSampler", model=["40", 0], positive=[str(b), 0], negative=[str(b), 1], latent=[str(b), 2],
+          seed=seed, steps=int(p["steps"]))
+        n(str(b + 2), "VAEDecodeHi3D", samples=[str(b + 1), 0], vae=["40", 1])
+        mesh = [str(b + 2), 0]
+    if p.get("keep_detail", True) or not p.get("game_faces"):
+        n("50", "SaveGLB", mesh=mesh, filename_prefix=f"{prefix}_detail")
+
+    # game version: decimate, unwrap, bake, one textured GLB
+    if p.get("game_faces"):
+        tex = int(p["texture_size"])
+        n("60", "DecimateMesh", mesh=mesh, target_face_count=BAKE_SOURCE_FACES, placement_mode="midpoint")
+        high = ["60", 0]
+        n("61", "DecimateMesh", mesh=mesh, target_face_count=int(p["game_faces"]), placement_mode="midpoint")
+        n("62", "MeshSmoothNormals", mesh=["61", 0], crease_angle=180.0)
+        n("63", "UnwrapMesh", mesh=["62", 0], segmenter="pec", resolution=tex, padding=1, weld_distance=0.0002)
+        low = ["63", 0]
+        n("64", "BakeNormalMapFromMesh", low_poly=low, high_poly=high, resolution=tex, cage_distance=0.05, ignore_backfaces=True)
+        n("65", "BakeAmbientOcclusion", low_poly=low, high_poly=high, resolution=min(tex, 2048), samples=64,
+          max_distance=0.71, strength=1.0, bias=0.01)
+        if p.get("texture"):
+            n("70", "VAELoader", vae_name=f["texture_vae"])
+            n("71", "Trellis2TextureStage", positive=["31", 0], negative=["31", 1], shape_latent=["32", 0])
+            n("72", "KSampler", model=["10", 0], positive=["71", 0], negative=["71", 1], latent_image=["71", 2],
+              seed=seed + 2, steps=12, cfg=1.0, sampler_name="euler", scheduler="normal", denoise=1.0)
+            n("73", "VaeDecodeTextureTrellis", samples=["72", 0], vae=["70", 0], shape_subdivides=["33", 1])
+            # the voxel colours sit in the TRELLIS.2 mesh's frame; Hi3D fits its meshes to that frame
+            n("74", "BakeTextureFromVoxel", mesh=low, voxel_colors=["73", 0], texture_size=tex, reference_mesh=["33", 0])
+            n("80", "ApplyTextureToMesh", mesh=low, base_color=["74", 0], metallic=["74", 1], roughness=["74", 2],
+              occlusion=["65", 0], normal_map=["64", 0])
+        else:
+            n("75", "EmptyImage", width=tex, height=tex, batch_size=1, color=0xB4B4B4)
+            n("80", "ApplyTextureToMesh", mesh=low, base_color=["75", 0], occlusion=["65", 0], normal_map=["64", 0])
+        n("81", "MeshSmoothNormals", mesh=["80", 0], crease_angle=180.0)
+        n("82", "SaveGLB", mesh=["81", 0], filename_prefix=f"{prefix}_game")
+    return g
+
+
+# ---------------------------------------------------------------- finishing
+
+ROLE_ORDER = ("game", "detail", "coarse")
+
+
+def finish_mesh3d(jid: str, entry: dict) -> None:
+    job = S._get(jid)
+    items = S._outputs(entry, "3d")
+    if not items:
+        raise RuntimeError("ComfyUI finished but saved no 3D model")
+    dest_dir = S._dest(job["library"], "3d")
+    base = f"{job['name']}_{jid[:8]}"
+    found: dict = {}
+    for item in items:                      # SaveGLB names files <prefix>_<role>_00001_.glb
+        fname = item.get("filename", "")
+        role = next((r for r in ROLE_ORDER if f"_{r}_" in fname), f"extra{len(found)}")
+        found.setdefault(role, item)
+    files, sizes = {}, {}
+    main_role = "game" if "game" in found else "detail" if "detail" in found else next(iter(found))
+    for role in sorted(found, key=lambda r: (r != main_role, r)):     # the main file first: game, else detail
+        out = S._take(found[role], dest_dir / (f"{base}.glb" if role == "game" else f"{base}_{role}.glb"))
+        key = "glb" if role == main_role else f"glb_{role}"
+        files[key] = S._url(out)
+        sizes[key] = out.stat().st_size
+    ordered = files
+    p = job["params"]
+    for key, url in files.items():         # every file gets its record, so the Files page links each one to the job
+        S._sidecar(S._url_to_path(url), job, part=key, faces_target=p.get("game_faces"), detail=p.get("detail"), sizes=sizes)
+    S._update(jid, status="done", finished=S.now(), files=ordered, warning=job.get("warning"))
+    with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
+        S._comfy_free(c)
+    log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
+
+
+# ---------------------------------------------------------------- tool
+
+DOC = """Make a 3D model (GLB) from ONE picture of a single object or character: TRELLIS.2 (or Pixal3D) builds the shape,
+Hi3D 1.0 refines it into a detailed mesh, and a game-ready version is decimated, UV-unwrapped and textured
+(colour, metal, roughness from TRELLIS.2, normal map and ambient occlusion from the Hi3D detail). All local.
+image: one image reference; a square picture with one subject works best, any background (it is cut out).
+model: "trellis2" (default, all-rounder) or "pixal3d" (follows the picture's camera more closely; needs MoGe).
+detail: Hi3D refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow).
+game_faces: triangle budget of the textured game version (default 20000; 0 = no game version, detailed mesh only).
+texture: true (default) bakes colours from the picture; false gives a grey model with normal and AO maps.
+texture_size: 1024, 2048 (default) or 4096. keep_detail: also save the detailed (untextured) mesh (default true).
+Takes about 10-25 minutes on a 16 GB card. Files: <name>.glb (game version), <name>_detail.glb.
+"""+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
+
+
+def register(server) -> None:
+    global S
+    S = server
+    mcp = S.mcp
+    S.BUILDERS["mesh3d"] = build_mesh3d
+    S.FINISHERS["model3d"] = finish_mesh3d
+    S.RUN_TIMEOUTS["mesh3d"] = max(S.JOB_TIMEOUT, 5400)
+    S.MODEL_LICENSES.update(LICENSES)
+    S.HEALTH_EXTRA.append(health)
+    doc = DOC.replace("{LIBRARY_NOTE}", S.LIBRARY_NOTE).replace("{MEDIA_NOTE}", S.MEDIA_NOTE).replace("{REMOTE_NOTE}", S.REMOTE_NOTE)
+
+    @mcp.tool(description=doc)
+    def generate_3d_model(
+        image: str,
+        library: str,
+        model: Literal["trellis2", "pixal3d"] = "trellis2",
+        detail: Literal["512", "1024", "1536"] = "1024",
+        game_faces: int = 20000,
+        texture: bool = True,
+        texture_size: Literal[1024, 2048, 4096] = 2048,
+        keep_detail: bool = True,
+        seed: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> str:
+        lib = S._check_library(library)
+        game_faces = int(game_faces or 0)
+        if game_faces and not 500 <= game_faces <= 500_000:
+            raise ValueError("game_faces must be 0 (no game version) or between 500 and 500000")
+        if int(texture_size) not in (1024, 2048, 4096):
+            raise ValueError("texture_size must be 1024, 2048 or 4096")
+        if detail not in PASSES:
+            raise ValueError("detail must be 512, 1024 or 1536")
+        st = status(model, bool(texture) and bool(game_faces))
+        if not st["ready"]:
+            raise ValueError(_not_ready(st))
+        files, _ = pick_files(model, bool(texture) and bool(game_faces))
+        local = S._media(image, "image", "image")
+        params = {"inputs": {"image": local}, "model": model, "detail": detail, "game_faces": game_faces,
+                  "texture": bool(texture) and bool(game_faces), "texture_size": int(texture_size),
+                  "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
+                  "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files}
+        return S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib,
+                        name=S.slug(name or Path(local).stem + "_3d", "model3d"), params=params,
+                        model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
+
+
+_HEALTH_CACHE: dict = {"at": 0.0, "st": None}
+
+
+def health(info: dict) -> None:
+    """The /health line. Cached for a minute: the console and chat clients poll /health often."""
+    import time
+    try:
+        if _HEALTH_CACHE["st"] is None or time.time() - _HEALTH_CACHE["at"] > 60:
+            _HEALTH_CACHE.update(st=status(), at=time.time())
+        st = _HEALTH_CACHE["st"]
+    except Exception as exc:  # noqa: BLE001
+        info["3d_models"] = f"unknown ({type(exc).__name__})"
+        return
+    if st["ready"]:
+        info["3d_models"] = "ok"
+    else:
+        bits = [f"{m['folder']}/{m['file']}" for m in st["missing_files"]] + st["notes"]
+        info["3d_models"] = "not set up: " + "; ".join(bits)

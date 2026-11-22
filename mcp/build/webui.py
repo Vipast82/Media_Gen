@@ -54,6 +54,7 @@ EXT_KIND = {
     **{e: "image" for e in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")},
     **{e: "audio" for e in (".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac")},
     **{e: "video" for e in (".mp4", ".webm", ".mov", ".mkv")},
+    ".glb": "model",
 }
 
 
@@ -485,7 +486,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             "version": S.SERVER_VERSION, "paused": S.QUEUE_PAUSED.is_set(), "counts": counts,
             "last24": {s: sum(1 for j in last24 if j["status"] == s) for s in counts},
             "active": [_summary(j) for j in active], "recent": [_summary(j) for j in recent],
-            "health": {k: hs.get(k) for k in ("healthy", "comfyui", "levo", "voice_nodes", "prompt_llm", "error")},
+            "health": {k: hs.get(k) for k in ("healthy", "comfyui", "levo", "voice_nodes", "3d_models", "prompt_llm", "error")},
             "max_queue": S.MAX_QUEUE, "worker_alive": any(t.name == "job-worker" and t.is_alive() for t in threading.enumerate()),
         }
 
@@ -1833,6 +1834,16 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def models_downloads(request: Request):
         mm = _mm()
         return {"downloads": mm.list_downloads(), "disk": mm.disk()}
+
+    @api("/api/mesh3d/status")
+    async def mesh3d_status(request: Request):
+        m3 = sys.modules.get("mesh3d")
+        if m3 is None:
+            raise ApiError("mesh3d.py isn't loaded in this build", 404)
+        model = request.query_params.get("model") or "trellis2"
+        if model not in ("trellis2", "pixal3d"):
+            raise ApiError("model must be trellis2 or pixal3d")
+        return await _thread(lambda: m3.status(model, True))
 
     @api("/api/models/describe", methods=("POST",))
     async def models_describe(request: Request):

@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.20.0 (2026-11-22)
+- New tool `generate_3d_model`: one picture in, GLB files out. BiRefNet cuts the subject out, TRELLIS.2 (or Pixal3D) builds the coarse shape (512, then 1024), two solid remeshes clean it, and Hi3D 1.0 refines it in passes (512, 1024, optionally 1536) into a detailed mesh. The game version is decimated to a triangle budget (default 20000), UV-unwrapped, given colour, metal and roughness from TRELLIS.2's texture stage, and a normal map and ambient occlusion baked from the Hi3D mesh. Files: `<name>.glb` (game version) and `<name>_detail.glb`.
+- Based on PixelArtistry's "Image to Hi3D" workflow and ComfyUI's own TRELLIS.2 / Pixal3D template. Everything but Hi3D is core ComfyUI (0.42 or newer); Hi3D uses AeroX's custom nodes (no extra Python packages).
+- The 3D form in the console says which model files and nodes are missing and downloads the files in one click. Health shows a "3D models" line.
+- GLB files open in a 3D viewer in the console (Files and job pages) and are served as `model/gltf-binary`.
+- Model manager: `background_removal` and `geometry_estimation` are known folders. Hi3D checkpoints are kept out of the private picture model lists.
+- Numeric choices in console forms (such as 1024 / 2048 / 4096) are sent as numbers.
+
 ## 5.19.3 (2026-11-11)
 - Wan 2.2: each 14B model is loaded at 8 bit. ComfyUI's `--bf16-unet` widened a plain 8-bit file to 16 bit (about 28 GB per model, over 60 GB for the high and low pair), which ran the host out of RAM and killed ComfyUI mid-job ("Connection refused"). Scaled 8-bit and GGUF files are left alone. Set `WAN_WEIGHT_DTYPE=default` to turn this off.
 

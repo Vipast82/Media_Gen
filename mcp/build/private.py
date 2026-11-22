@@ -543,7 +543,7 @@ def _pick(label: str, want: Optional[str], have: list[str], what: str, folder: s
     raise ValueError(f"{label}: '{want}' is not in ComfyUI's models/{folder} folder. Installed: {', '.join(have[:30]) or 'nothing'}")
 
 
-OTHER_CHECKPOINTS = ("ltx", "stable_audio", "stable-audio", "stableaudio", "acestep", "ace_step", "ace-step")
+OTHER_CHECKPOINTS = ("ltx", "stable_audio", "stable-audio", "stableaudio", "acestep", "ace_step", "ace-step", "hi3d")
 OTHER_LORAS = ("ltx", "gemma", "krea2")
 
 

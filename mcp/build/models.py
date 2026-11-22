@@ -34,7 +34,7 @@ UNSAFE_EXT = (".ckpt", ".pt", ".pth", ".bin", ".pkl")
 KNOWN_FOLDERS = ["checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "clip_vision", "vae", "loras",
                  "latent_upscale_models", "upscale_models", "controlnet", "model_patches", "audio_encoders",
                  "style_models", "embeddings", "hypernetworks", "photomaker", "gligen", "sams", "ultralytics",
-                 "vae_approx", "diffusers", "tts"]
+                 "vae_approx", "diffusers", "tts", "background_removal", "geometry_estimation"]
 SKIP_DIRS = {".cache", ".git", "__pycache__", ".locks", ".huggingface"}
 FREE_MARGIN = 2 * 1024 ** 3
 HF = "https://huggingface.co"

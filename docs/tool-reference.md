@@ -901,6 +901,30 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 
 **Uploading from code.** Besides the multipart form, `POST /upload` accepts JSON: `{"files": [{"name": "photo.png", "type": "image/png", "data": "<base64 or data: URL>"}]}` (up to 20 files, 64 MB per request). The answer is `{"uploads": [{"ref": "upload:...", "kind", "file", "sha256"}], "errors": [...]}`; the same file always gets the same reference.
 
+### 3D models (server v5.20)
+
+**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size=2048, keep_detail=true, seed, name)
+
+One picture of a single object or character in, GLB files out. BiRefNet cuts the subject out; TRELLIS.2 (`model="trellis2"`, the all-rounder) or Pixal3D (`"pixal3d"`, follows the picture's camera more closely and needs MoGe) builds the coarse shape; two solid remeshes clean it; Hi3D 1.0 refines it in passes up to `detail` (512, 1024, or 1536, which has 8-17 million faces). The game version is decimated to `game_faces` triangles, UV-unwrapped, textured with colour, metal and roughness from TRELLIS.2's texture stage, and given a normal map and ambient occlusion baked from the Hi3D mesh. `game_faces=0` skips it and keeps only the detailed mesh; `texture=false` gives a grey model with the normal and AO maps.
+
+Files: `glb` (the game version, or the detailed mesh when there is none) and `glb_detail`. Square pictures with one subject on a plain background work best. Typical time on the 4060 Ti: 10-25 minutes (not yet measured).
+
+Setup: the Hi3D custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D) in ComfyUI, and these files (the console's 3D form lists what is missing and downloads it):
+
+| Folder | File | Size | From |
+| --- | --- | --- | --- |
+| diffusion_models | trellis_2_int8_convrot.safetensors (or trellis_2_bf16) | 5.3 GB | Comfy-Org/TRELLIS.2 |
+| vae | trellis_2_shape_vae_bf16.safetensors | 1.1 GB | Comfy-Org/TRELLIS.2 |
+| vae | trellis_2_texture_vae_bf16.safetensors | 1.0 GB | Comfy-Org/TRELLIS.2 |
+| clip_vision | dino_v3_L_naf_fp32.safetensors | 1.2 GB | Comfy-Org/Pixal3D |
+| checkpoints | hi3d_v1.safetensors (or hi3d_v1_int8, 4.3 GB) | 7.7 GB | Aero-Ex/ComfyUI-Hi3D |
+| clip_vision | dinov2-large.safetensors | 1.2 GB | Aero-Ex/ComfyUI-Hi3D |
+| clip_vision | clip-vit-large-patch14.safetensors | 1.7 GB | Aero-Ex/ComfyUI-Hi3D |
+| background_removal | birefnet.safetensors | 0.4 GB | Comfy-Org/BiRefNet (already used by remove_background) |
+| diffusion_models, geometry_estimation | pixal3d_int8_convrot.safetensors, moge_2_vitl_normal_fp16.safetensors | 5.6 + 0.7 GB | Pixal3D only |
+
+Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D Open License v1.0: generated meshes can be used, edited and sold freely; the weights themselves carry its Acceptable Use Policy.
+
 ### Jobs
 
 These three answer at once; they do not create jobs.
@@ -1026,4 +1050,4 @@ All jobs share one RTX 4060 Ti and run one at a time, so wait time = your job + 
 | New tools missing in chat | Foundry Router still has the old tool list | press test on Media\_Gen in Foundry Router, start a new chat |
 | Files not in ComfyUI's asset panel | expected: outputs are moved to the library | use the /files links from media\_check\_job |
 
-**Health check.** `curl -s http://SERVER_IP:8190/health` returns JSON with `comfyui`, `workflows`, `voice_nodes`, `levo`, `prompt_llm` and `active_jobs`. HTTP 200 means ComfyUI and all workflows are ready.
+**Health check.** `curl -s http://SERVER_IP:8190/health` returns JSON with `comfyui`, `workflows`, `voice_nodes`, `3d_models`, `levo`, `prompt_llm` and `active_jobs`. HTTP 200 means ComfyUI and all workflows are ready.

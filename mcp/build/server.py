@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import unquote, urlparse
 
+import anyio
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -49,8 +50,9 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.19.3"
+SERVER_VERSION = "5.20.0"
 STARTED_AT = time.time()
+mimetypes.add_type("model/gltf-binary", ".glb")        # 3D models (mesh3d.py) download and preview with the right type
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
 PORT = int(os.environ.get("PORT", "8190"))
@@ -618,6 +620,9 @@ BUILDERS = {
     "seedvr2": build_seedvr2, "film": build_film, "ltx": build_ltx,
 }
 AUDIO_KINDS = ("music", "bgm", "sfx")
+FINISHERS: dict = {}             # job kind -> function(jid, history entry) for kinds added by modules (mesh3d: model3d)
+RUN_TIMEOUTS: dict = {}          # workflow -> seconds one ComfyUI run may take (default JOB_TIMEOUT)
+HEALTH_EXTRA: list = []          # functions(info) that add lines to /health (run in a worker thread)
 PROMPT_REWRITERS: dict = {}      # workflow name -> function(prompt, start picture path or None) -> prompt (other video engines)
 
 # ---------------------------------------------------------------- job store
@@ -1445,7 +1450,7 @@ def _run_timeout(job: dict) -> int:
             return int(JOB_TIMEOUT * max(1.0, float((job.get("params") or {}).get("duration") or 0) / 10.0))
         except (TypeError, ValueError):
             pass
-    return JOB_TIMEOUT
+    return RUN_TIMEOUTS.get(job.get("workflow"), JOB_TIMEOUT)
 
 
 def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
@@ -1685,6 +1690,8 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
         finish_audio(jid, entry)
     elif job["kind"] == "image":
         finish_image(jid, _retry_for_text(client, jid, job, entry, make_graph))
+    elif job["kind"] in FINISHERS:
+        FINISHERS[job["kind"]](jid, entry)
     else:
         finish_video(jid, entry)
 
@@ -4404,6 +4411,11 @@ async def health_info() -> tuple[dict, bool]:
             info["singer"] = f"unreachable: {exc}"
     else:
         info["singer"] = "not configured"
+    for extra in HEALTH_EXTRA:
+        try:
+            await anyio.to_thread.run_sync(extra, info)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("health check %s failed: %s", getattr(extra, "__name__", extra), exc)
     healthy = info["comfyui"] == "ok" and all(v == "ok" for v in info["workflows"].values())
     return info, healthy
 
@@ -4461,6 +4473,14 @@ try:
 except ImportError as exc:
     private = None
     log.warning("private.py not loaded (%s); private libraries have no tools of their own", exc)
+
+# ---------------------------------------------------------------- 3D models from a picture (mesh3d.py)
+try:
+    import mesh3d  # noqa: E402
+    mesh3d.register(sys.modules[__name__])
+except ImportError as exc:
+    mesh3d = None
+    log.warning("mesh3d.py not loaded (%s); generate_3d_model is off", exc)
 
 # ---------------------------------------------------------------- what MCP clients see (mcp_compat.py)
 try:

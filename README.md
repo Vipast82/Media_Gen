@@ -1,6 +1,6 @@
 # Media_Gen
 
-A self-hosted, one-stop media generator: one MCP server and web console that make music, sound, speech, images and video on a single 16 GB NVIDIA GPU, and assemble them into finished pieces (music videos, explainers, tutorials, Shorts and Reels, short films, comics, parody songs).
+A self-hosted, one-stop media generator: one MCP server and web console that make music, sound, speech, images, video and 3D models on a single 16 GB NVIDIA GPU, and assemble them into finished pieces (music videos, explainers, tutorials, Shorts and Reels, short films, comics, parody songs).
 
 Any MCP client can drive it (it was built for a local LLM router with AnythingLLM and Open WebUI in front), and everything can also be done by hand in the console.
 
@@ -14,6 +14,7 @@ Any MCP client can drive it (it was built for a local LLM router with AnythingLL
 | Voice | `generate_speech`, `generate_dialogue`, `register_voice`, `convert_voice`, `list_voices` |
 | Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
 | Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
+| 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
 
 Every generation tool queues a job and returns a job id at once; the result is fetched later. One GPU job runs at a time, and editing, captions and graphics run on the CPU beside it.
