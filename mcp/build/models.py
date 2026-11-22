@@ -526,8 +526,17 @@ def _persist():
 
 
 def list_downloads() -> list:
+    """Newest first. A finished download whose file is gone (deleted since) is marked missing: it can be fetched again."""
     with _lock:
-        return [dict(i) for i in reversed(_items)]
+        items = [dict(i) for i in reversed(_items)]
+    if available():
+        for i in items:
+            if i["status"] == "done":
+                try:
+                    i["missing"] = not _abs(i["dest"]).exists()
+                except ModelError:
+                    i["missing"] = False
+    return items
 
 
 def add_download(link: str, folder: str, filename: Optional[str] = None, sha256: Optional[str] = None,
@@ -625,8 +634,11 @@ def cancel_download(did: str) -> dict:
 def retry_download(did: str) -> dict:
     with _lock:
         it = next((i for i in _items if i["id"] == did), None)
-        if not it or it["status"] not in ("failed", "cancelled"):
-            raise ModelError("only a failed or cancelled download can be retried")
+        gone = bool(it) and it["status"] == "done" and not _abs(it["dest"]).exists()
+        if not it or (it["status"] not in ("failed", "cancelled") and not gone):
+            raise ModelError("only a failed, cancelled or since-deleted download can be fetched again")
+        if gone:                                        # finished once, file deleted since: fetch it again from the start
+            it.update(done=0, replace=False, started=None)
         it.update(status="queued", error=None, finished=None)
     _persist()
     _wake.set()

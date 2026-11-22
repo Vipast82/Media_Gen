@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.22.0 (2026-11-22)
+- **Fix (clean-up):** LoRAs named in private presets were shown as unused. Presets store them as `file.safetensors:strength` and the check compared the whole string with the file name. Those LoRAs could be deleted from the Clean up tab. Fixed; preset files are always "in use".
+- Clean up no longer deletes: "Move to trash" moves files into the models folder's `.trash` (a rename on the same dataset; ComfyUI and the lists skip it). The Trash section restores files or deletes them for good (that frees the space). Your own checkpoints, diffusion models and LoRAs that no preset or job uses yet are listed apart from truly unused files, and "Select all" never includes them.
+- Downloads: a finished download whose file was deleted since is marked "deleted since it was downloaded" with a **Download again** button (same link, same checksum).
+- Private tools get the same model panel as the others: every file the chosen preset needs (model, low-noise partner, LoRAs, VAE, text encoder, the engine's support files such as T5 / ae / Anima's encoder / umt5 / Wan VAE, the LTX-2.5 files a fine-tune runs on, and the picture preset of create_private_video). Missing files download from the console's own download record or the catalog, a file in the trash says so, and a file with no source on record points to Models > Add models.
+- Updates cover your own downloads too: Hugging Face files downloaded through the console are compared with the same repo and path (and update in place like the catalog files, automatically if that switch is on). Civitai files show "newer version on Civitai" with a link and **Get newer version**, which downloads it as a new file: presets keep using the old file until you change them, so nothing switches under you.
+- The catalog knows the Chroma, Anima and Wan support files (T5-XXL fp8, ae, qwen_3_06b_base, umt5-xxl fp8, Wan 2.1 VAE).
+
 ## 5.21.1 (2026-11-22)
 - Create forms: a required field left empty is named with a hint (for Library: the libraries to pick from), outlined, opened if it sits under More options, and scrolled to. Was a bare "Library is required" at the bottom.
 - Queue job with model files missing for the chosen settings lists them with "Install now" (downloads with progress at the top of the form) and "Check again", instead of sending a job that would fail.

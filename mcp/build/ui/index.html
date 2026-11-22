@@ -1818,7 +1818,10 @@ function readyPanel(fields, tool, getArgs) {
     const state = d.status === "downloading" ? `${pct.toFixed(0)}% · ${fmtBytes(d.done)} of ${fmtBytes(d.size || f.size)}${d.speed ? ` · ${fmtBytes(d.speed)}/s` : ""}`
       : d.status === "checking" ? "checking the download…" : d.status === "queued" ? "waiting its turn"
       : d.status === "failed" ? `<span style="color:var(--slag)">failed: ${esc(d.error || "")}</span>` : d.status === "cancelled" ? "stopped"
-      : f.installed ? (f.update ? '<span style="color:var(--molten)">newer copy available</span>' : "installed") : (f.size ? fmtBytes(f.size) : "");
+      : f.installed ? (f.update ? '<span style="color:var(--molten)">newer copy available</span>' : "installed")
+      : f.in_trash ? '<span style="color:var(--molten)">in the trash: restore it under <a href="#/models/cleanup">Models, Clean up</a></span>'
+      : f.no_source ? '<span style="color:var(--molten)">no download on record: add it under <a href="#/models/add">Models</a></span>'
+      : (f.redo ? "deleted since its download · " : "") + (f.size ? fmtBytes(f.size) : "");
     const bar = ["downloading", "checking", "queued"].includes(d.status)
       ? `<div class="bar" style="margin-top:4px"><i style="width:${d.status === "checking" ? 100 : pct.toFixed(1)}%"></i></div>` : "";
     return `<div class="rf ${f.installed ? "ok" : ""}"><div class="row" style="justify-content:space-between;gap:10px;flex-wrap:nowrap"><span class="mono">${esc(f.folder)}/${esc(f.file)}</span><span class="muted" style="white-space:nowrap">${state}</span></div>${bar}</div>`;
@@ -1838,9 +1841,10 @@ function readyPanel(fields, tool, getArgs) {
     else if (active.length) head = `<b>Downloading ${active.length} file${active.length > 1 ? "s" : ""}</b> for ${esc(uses)}. You can leave this page; downloads continue on the server.`;
     else head = `<span style="color:var(--molten)">Still needs</span> ${esc(uses)}: ${missing.length} file${missing.length === 1 ? "" : "s"}${st.download_bytes ? `, ${fmtBytes(st.download_bytes)}` : ""}.`;
     const rows = (active.length || failed.length || !st.ready) ? st.files.filter(f => !f.installed || f.download).map(fileRow).join("") : "";
+    const fetchable = missing.filter(f => f.url && !f.no_source);
     const optRows = (st.optional || []).filter(f => f.download && !f.installed).map(fileRow).join("");
     const btns = [];
-    if (missing.some(f => f.url && !(f.download && ["queued", "downloading", "checking"].includes(f.download.status))))
+    if (fetchable.some(f => !(f.download && ["queued", "downloading", "checking"].includes(f.download.status))))
       btns.push(`<button type="button" class="btn sm primary" data-rdl>${failed.length ? "Try the downloads again" : `Download the missing files${st.download_bytes ? ` (${fmtBytes(st.download_bytes)})` : ""}`}</button>`);
     if (optMissing.length && !optMissing.every(f => f.download))
       btns.push(`<button type="button" class="btn sm" data-rdo title="${esc(optMissing.map(f => f.file).join(", "))}">Also get ${esc((st.optional_uses || []).join(" + "))}${st.optional_bytes ? ` (${fmtBytes(st.optional_bytes)})` : ""}</button>`);
@@ -2729,9 +2733,10 @@ function drawDownloads(el) {
         <div class="row" style="gap:8px">${pill(x.status === "downloading" ? "running" : x.status === "checking" ? "running" : x.status)}
           ${live(x) ? `<button class="btn ghost sm" data-dlc="${x.id}">${x.status === "queued" ? "Remove" : "Stop"}</button>` : ""}
           ${["failed", "cancelled"].includes(x.status) ? `<button class="btn sm" data-dlr="${x.id}">${x.done ? "Continue" : "Retry"}</button>` : ""}
+          ${x.status === "done" && x.missing ? `<button class="btn sm primary" data-dlr="${x.id}" title="The file was deleted since; fetch it again from the same link">Download again</button>` : ""}
           ${!live(x) ? `<button class="btn ghost sm" data-dlx="${x.id}" title="${x.status === "done" ? "Take it off this list. The file stays installed." : "Take it off this list and delete the part that was downloaded"}">Remove</button>` : ""}</div></div>
       ${x.status !== "queued" && x.status !== "done" ? `<div class="bar ${x.status === "failed" ? "full" : "hot"}"><i style="width:${pc.toFixed(1)}%"></i></div>` : ""}
-      <div class="muted" style="font-size:13px">${x.status === "checking" ? "Checking the file against its checksum" : x.status === "done" ? `${fmtBytes(x.size)} · finished ${ago(x.finished)}` : `${fmtBytes(x.done)}${x.size ? " of " + fmtBytes(x.size) + ` (${pc.toFixed(0)}%)` : ""}${x.speed ? " · " + fmtBytes(x.speed) + "/s · " + eta(x) : ""}`}</div>
+      <div class="muted" style="font-size:13px">${x.status === "checking" ? "Checking the file against its checksum" : x.status === "done" && x.missing ? `<span style="color:var(--molten)">deleted since it was downloaded</span> · ${fmtBytes(x.size)}` : x.status === "done" ? `${fmtBytes(x.size)} · finished ${ago(x.finished)}` : `${fmtBytes(x.done)}${x.size ? " of " + fmtBytes(x.size) + ` (${pc.toFixed(0)}%)` : ""}${x.speed ? " · " + fmtBytes(x.speed) + "/s · " + eta(x) : ""}`}</div>
       ${x.error ? `<div class="err" style="margin-top:8px">${esc(x.error)}</div>` : ""}${x.warning ? `<div class="help" style="color:var(--molten);margin-top:6px">${esc(x.warning)}</div>` : ""}</div>`; }).join("")
       : `<div class="panel"><div class="empty">No downloads yet. Start one under Add models.</div></div>`}`;
   $$("[data-dlc]", el).forEach(b => b.onclick = async () => { try { await api(`/api/models/downloads/${b.dataset.dlc}/cancel`, {method: "POST", body: {}}); } catch (err) { toast(err.message, true); } refreshDl(); });
@@ -2739,59 +2744,89 @@ function drawDownloads(el) {
   $$("[data-dlx]", el).forEach(b => b.onclick = async () => { try { const r = await api(`/api/models/downloads/${b.dataset.dlx}`, {method: "DELETE", body: {}}); toast(r.freed ? `Removed, ${fmtBytes(r.freed)} freed` : "Removed"); } catch (err) { toast(err.message, true); } refreshDl(); });
   const c = $("#dlclr"); c && (c.onclick = async () => { const r = await api("/api/models/downloads/clear", {method: "POST", body: {}}); toast(`Cleared ${r.cleared}` + (r.freed ? `, ${fmtBytes(r.freed)} of partial files freed` : "")); refreshDl(); });
 }
-// Clean up: every installed model file with what uses it; files nothing uses (and leftover partial downloads) can go
+// Clean up: every installed model file with what uses it. Removing moves files to the models folder's trash, so a
+// mistake can be undone until the trash is emptied.
 async function drawCleanup(el) {
   el.innerHTML = `<p class="muted">Checking what uses each model file…</p>`;
   let u;
   try { u = await api("/api/models/usage"); } catch (err) { el.innerHTML = `<div class="err">${esc(err.message)}</div>`; return; }
   const by = c => u.files.filter(f => f.category === c).sort((a, b) => b.size - a.size);
-  const unused = [...by("unused"), ...by("partial")], used = by("used"), packs = by("node_pack");
+  const unused = [...by("unused"), ...by("partial")], own = by("own"), used = by("used"), packs = by("node_pack");
+  const trash = u.trash || [], trashBytes = trash.reduce((a, f) => a + f.size, 0);
   const row = (f, ck) => `<tr data-p="${esc(f.path)}">${ck ? `<td style="width:28px"><input type="checkbox" class="cuck" aria-label="Select ${esc(f.name)}"></td>` : ""}
     <td class="nm">${esc(f.name)}<small>${esc(f.path.slice(0, f.path.length - f.name.length - 1) || f.folder)}${f.category === "partial" ? " · unfinished download" : ""}</small></td>
-    <td class="num">${fmtBytes(f.size)}</td><td>${f.uses.length ? f.uses.map(esc).join("<br>") : '<span class="muted">nothing uses it</span>'}</td></tr>`;
+    <td class="num">${fmtBytes(f.size)}</td><td>${f.uses.length ? f.uses.map(esc).join("<br>") : f.category === "own" ? '<span class="muted">not in a preset or job yet</span>' : '<span class="muted">nothing uses it</span>'}</td></tr>`;
+  const table = (list, ck) => `<div style="overflow-x:auto"><table class="mtable"><tbody>${list.map(f => row(f, ck)).join("")}</tbody></table></div>`;
   el.innerHTML = `<div class="panel" style="margin-bottom:14px">
-      <p style="margin-top:0">Each model file and what uses it: a built-in tool, a private preset or engine, or a job (even an old one). Files nothing uses, and unfinished downloads with nothing to continue, can be deleted here. Files you only use directly in ComfyUI's own page also show as unused, so check the list before deleting.</p>
-      <div class="row" style="gap:18px;flex-wrap:wrap"><span><b>${u.counts.used}</b> in use</span><span><b>${u.counts.unused}</b> unused (${fmtBytes(u.unused_bytes)})</span>${u.counts.partial ? `<span><b>${u.counts.partial}</b> unfinished (${fmtBytes(u.partial_bytes)})</span>` : ""}<span><b>${u.counts.node_pack}</b> node pack files</span>${u.disk && u.disk.free != null ? `<span class="muted">${fmtBytes(u.disk.free)} free</span>` : ""}</div></div>
-    <section class="panel" style="padding:0;margin-bottom:14px"><div class="row" style="justify-content:space-between;padding:12px 14px;gap:10px;flex-wrap:wrap">
+      <p style="margin-top:0">Each model file and what uses it: a built-in tool, a private preset or engine, or a job (even an old one). Removing moves files to the trash inside the models folder (instant, no copy): ComfyUI no longer sees them, and Restore puts them back. The space is freed when you empty the trash. Files you only use in ComfyUI's own page show as unused, so check before removing.</p>
+      <div class="row" style="gap:18px;flex-wrap:wrap"><span><b>${u.counts.used}</b> in use</span><span><b>${u.counts.unused}</b> unused (${fmtBytes(u.unused_bytes)})</span><span><b>${u.counts.own}</b> of your own not in a preset or job (${fmtBytes(u.own_bytes)})</span>${u.counts.partial ? `<span><b>${u.counts.partial}</b> unfinished (${fmtBytes(u.partial_bytes)})</span>` : ""}${trash.length ? `<span><b>${trash.length}</b> in the trash (${fmtBytes(trashBytes)})</span>` : ""}${u.disk && u.disk.free != null ? `<span class="muted">${fmtBytes(u.disk.free)} free</span>` : ""}</div></div>
+    <section class="panel" style="padding:0;margin-bottom:14px" data-sec="unused"><div class="row" style="justify-content:space-between;padding:12px 14px;gap:10px;flex-wrap:wrap">
         <h2 style="margin:0;font-size:16px">Not used by anything (${unused.length})</h2>
-        ${unused.length ? `<div class="row" style="gap:8px"><label class="toggle"><input type="checkbox" id="cuall"><span>Select all</span></label><button class="btn sm danger" id="cudel" disabled>Delete selected</button></div>` : ""}</div>
-      ${unused.length ? `<div style="overflow-x:auto"><table class="mtable"><tbody>${unused.map(f => row(f, true)).join("")}</tbody></table></div>` : `<div class="empty" style="margin:0 14px 14px">Every model file is used by something.</div>`}</section>
-    <details class="more"><summary>In use (${used.length}, ${fmtBytes(used.reduce((a, f) => a + f.size, 0))})</summary><div class="panel" style="padding:0;overflow-x:auto"><table class="mtable"><tbody>${used.map(f => row(f, false)).join("")}</tbody></table></div></details>
-    ${packs.length ? `<details class="more"><summary>Node pack files (${packs.length}, ${fmtBytes(packs.reduce((a, f) => a + f.size, 0))}): managed by their node packs, left alone</summary><div class="panel" style="padding:0;overflow-x:auto"><table class="mtable"><tbody>${packs.map(f => row(f, false)).join("")}</tbody></table></div></details>` : ""}`;
-  const boxes = () => $$(".cuck", el);
-  const sel = () => boxes().filter(b => b.checked).map(b => b.closest("tr").dataset.p);
-  const upd = () => { const n = sel(); const bytes = unused.filter(f => n.includes(f.path)).reduce((a, f) => a + f.size, 0); const b = $("#cudel"); if (b) { b.disabled = !n.length; b.textContent = n.length ? `Delete ${n.length} (${fmtBytes(bytes)})` : "Delete selected"; } };
-  boxes().forEach(b => b.addEventListener("change", upd));
-  rangeClicks(boxes());                                  // Shift-click ticks a range, like the other lists
-  $("#cuall") && ($("#cuall").onchange = e => { boxes().forEach(b => b.checked = e.target.checked); upd(); });
-  $("#cudel") && ($("#cudel").onclick = async () => {
-    const n = sel(), bytes = unused.filter(f => n.includes(f.path)).reduce((a, f) => a + f.size, 0);
-    if (!(await confirmBox("Delete model files", `Delete ${n.length} model file${n.length > 1 ? "s" : ""} (${fmtBytes(bytes)}) from ComfyUI's models folder? This can't be undone; you can download them again later.`))) return;
-    try {
-      const r = await api("/api/models/cleanup", {method: "POST", body: {files: n}});
-      toast(`Deleted ${r.deleted.length} file(s), ${fmtBytes(r.freed)} freed` + (r.skipped.length ? `. Skipped: ${r.skipped.join("; ")}` : ""), r.skipped.length > 0);
-    } catch (err) { toast(err.message, true); }
-    drawCleanup(el);
+        ${unused.length ? `<div class="row" style="gap:8px"><label class="toggle"><input type="checkbox" class="cuall"><span>Select all</span></label><button class="btn sm danger cudel" disabled>Move to trash</button></div>` : ""}</div>
+      ${unused.length ? table(unused, true) : `<div class="empty" style="margin:0 14px 14px">Nothing here: every model file is used by something.</div>`}</section>
+    ${own.length ? `<section class="panel" style="padding:0;margin-bottom:14px" data-sec="own"><div class="row" style="justify-content:space-between;padding:12px 14px;gap:10px;flex-wrap:wrap">
+        <div><h2 style="margin:0;font-size:16px">Your own models not in a preset or job (${own.length})</h2><div class="muted" style="font-size:13px">Checkpoints, diffusion models and LoRAs you installed yourself. Nothing has used them yet, which doesn't mean you don't want them: tick only the ones you are sure about.</div></div>
+        <button class="btn sm danger cudel" disabled>Move to trash</button></div>${table(own, true)}</section>` : ""}
+    ${trash.length ? `<section class="panel" style="padding:0;margin-bottom:14px" data-sec="trash"><div class="row" style="justify-content:space-between;padding:12px 14px;gap:10px;flex-wrap:wrap">
+        <h2 style="margin:0;font-size:16px">Trash (${trash.length}, ${fmtBytes(trashBytes)})</h2>
+        <div class="row" style="gap:8px"><label class="toggle"><input type="checkbox" class="trall"><span>Select all</span></label><button class="btn sm" id="trres" disabled>Restore</button><button class="btn sm danger" id="trdel" disabled>Delete for good</button><button class="btn sm ghost" id="tremp">Empty the trash</button></div></div>
+      <div style="overflow-x:auto"><table class="mtable"><tbody>${trash.map(t => `<tr data-t="${esc(t.id)}"><td style="width:28px"><input type="checkbox" class="trck" aria-label="Select ${esc(t.name)}"></td><td class="nm">${esc(t.name)}<small>${esc(t.path)}</small></td><td class="num">${fmtBytes(t.size)}</td><td class="muted">removed ${esc(t.removed.replace(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d).*/, "$1-$2-$3 $4:$5"))}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
+    <details class="more"><summary>In use (${used.length}, ${fmtBytes(used.reduce((a, f) => a + f.size, 0))})</summary><div class="panel" style="padding:0">${table(used, false)}</div></details>
+    ${packs.length ? `<details class="more"><summary>Node pack files (${packs.length}, ${fmtBytes(packs.reduce((a, f) => a + f.size, 0))}): managed by their node packs, left alone</summary><div class="panel" style="padding:0">${table(packs, false)}</div></details>` : ""}`;
+  // one selection per section, so "Select all" never reaches your own models by accident
+  $$("[data-sec=unused],[data-sec=own]", el).forEach(sec => {
+    const list = sec.dataset.sec === "own" ? own : unused;
+    const boxes = $$(".cuck", sec), btn = $(".cudel", sec), all = $(".cuall", sec);
+    const sel = () => boxes.filter(b => b.checked).map(b => b.closest("tr").dataset.p);
+    const upd = () => { const n = sel(); const bytes = list.filter(f => n.includes(f.path)).reduce((a, f) => a + f.size, 0); btn.disabled = !n.length; btn.textContent = n.length ? `Move ${n.length} to trash (${fmtBytes(bytes)})` : "Move to trash"; };
+    boxes.forEach(b => b.addEventListener("change", upd));
+    rangeClicks(boxes);
+    all && (all.onchange = e => { boxes.forEach(b => b.checked = e.target.checked); upd(); });
+    btn.onclick = async () => {
+      const n = sel();
+      if (!(await confirmBox("Move to trash", `Move ${n.length} model file${n.length > 1 ? "s" : ""} to the trash? ComfyUI won't see them; Restore in the Trash section puts them back until you empty it.`, "Move to trash"))) return;
+      try { const r = await api("/api/models/cleanup", {method: "POST", body: {files: n}}); toast(`Moved ${r.moved.length} to the trash` + (r.skipped.length ? `. Skipped: ${r.skipped.join("; ")}` : ""), r.skipped.length > 0); }
+      catch (err) { toast(err.message, true); }
+      drawCleanup(el);
+    };
   });
+  const tsec = $("[data-sec=trash]", el);
+  if (tsec) {
+    const boxes = $$(".trck", tsec), ids = () => boxes.filter(b => b.checked).map(b => b.closest("tr").dataset.t);
+    const upd = () => { const n = ids().length; $("#trres").disabled = !n; $("#trdel").disabled = !n; };
+    boxes.forEach(b => b.addEventListener("change", upd)); rangeClicks(boxes);
+    $(".trall", tsec).onchange = e => { boxes.forEach(b => b.checked = e.target.checked); upd(); };
+    $("#trres").onclick = async () => { try { const r = await api("/api/models/trash/restore", {method: "POST", body: {ids: ids()}}); toast(`Restored ${r.restored.length}` + (r.errors.length ? `. ${r.errors.join("; ")}` : ""), r.errors.length > 0); } catch (err) { toast(err.message, true); } drawCleanup(el); };
+    const del = async (sel) => {
+      const list = sel || trash.map(t => t.id), bytes = trash.filter(t => list.includes(t.id)).reduce((a, t) => a + t.size, 0);
+      if (!(await confirmBox("Delete for good", `Delete ${list.length} file${list.length > 1 ? "s" : ""} (${fmtBytes(bytes)}) for good? This frees the space and can't be undone; you could only download them again.`))) return;
+      try { const r = await api("/api/models/trash/empty", {method: "POST", body: sel ? {ids: sel} : {}}); toast(`Deleted ${r.deleted}, ${fmtBytes(r.freed)} freed`); } catch (err) { toast(err.message, true); }
+      drawCleanup(el);
+    };
+    $("#trdel").onclick = () => del(ids());
+    $("#tremp").onclick = () => del(null);
+  }
 }
 // Updates: every model file the built-in tools use, compared with its copy on Hugging Face (same file, same repo)
 async function drawUpdates(el, quiet = false) {
   if (!el) return;
   let u;
   try { u = await api("/api/models/updates"); } catch (err) { if (!quiet) el.innerHTML = `<div class="err">${esc(err.message)}</div>`; return; }
-  const LABEL = {current: "up to date", update: '<span style="color:var(--molten)">newer copy available</span>', same_size: "same size (probably current)", unknown: "couldn't check"};
+  const LABEL = {current: "up to date", update: '<span style="color:var(--molten)">newer copy available</span>', same_size: "same size (probably current)", unknown: "couldn't check",
+    newer_version: '<span style="color:var(--molten)">newer version on Civitai</span>'};
   const v = u.verify || {};
   const rows = u.files.map(f => {
     const d = f.download;
     const pct = d && d.size ? 100 * (d.done || 0) / d.size : 0;
     const st = d ? (d.status === "downloading" ? `updating ${pct.toFixed(0)}%` : d.status === "checking" ? "checking the new copy" : d.status === "queued" ? "update waiting" : `<span style="color:var(--slag)">update failed: ${esc(d.error || "")}</span>`)
-      : (LABEL[f.state] || f.state) + (f.reason ? `<small>${esc(f.reason)}</small>` : "");
+      : (LABEL[f.state] || f.state) + (f.reason ? `<small>${esc(f.reason)}</small>` : "")
+        + (f.state === "newer_version" && f.newer ? `<small><a href="${esc(f.newer.page)}" target="_blank" rel="noopener">${esc(f.newer.name || "newer version")}${f.newer.base ? " · " + esc(f.newer.base) : ""}</a>. Downloads as a new file; your presets keep the old one until you change them.</small>` : "");
     return `<tr><td class="nm">${esc(f.file)}<small>${esc(f.folder)} · ${esc(f.repo)}</small>${d && ["downloading", "checking", "queued"].includes(d.status) ? `<div class="bar" style="margin-top:5px"><i style="width:${d.status === "checking" ? 100 : pct.toFixed(1)}%"></i></div>` : ""}</td>
       <td class="num">${fmtBytes(f.local_size)}${f.state === "update" && f.remote_size && f.remote_size !== f.local_size ? `<small>new: ${fmtBytes(f.remote_size)}</small>` : ""}</td>
-      <td>${st}</td><td style="text-align:right">${f.state === "update" && !d ? `<button class="btn sm" data-upd="${esc(f.file)}">Update</button>` : ""}</td></tr>`;
+      <td>${st}</td><td style="text-align:right">${f.state === "update" && !d ? `<button class="btn sm" data-upd="${esc(f.file)}">Update</button>` : ""}${f.state === "newer_version" ? `<button class="btn sm" data-newer="${esc(f.file)}">Get newer version</button>` : ""}</td></tr>`;
   }).join("");
   el.innerHTML = `<div class="panel" style="margin-bottom:14px">
-      <p style="margin-top:0">The model files the built-in tools use, compared with the same file in the same Hugging Face repo. An update is the maker's newer copy of that exact file, so it fits the existing workflows. A new model line (a new file name) is never swapped in by itself. The old file stays until the new copy is complete and its checksum matches.</p>
+      <p style="margin-top:0">The model files the built-in tools use, plus everything you downloaded through this console (your private models too), compared with their source. Hugging Face files: an update is the maker's newer copy of that exact file, so it fits the existing workflows and presets; the old file stays until the new copy is complete and its checksum matches. Civitai models: a newer version is a new file, so it is offered as a separate download and never replaces the one your presets use. Files added outside the console have no source on record and aren't listed.</p>
       <div class="row" style="gap:8px;flex-wrap:wrap">
         <button class="btn sm primary" id="ucheck">Check now</button>
         ${u.updates ? `<button class="btn sm" id="uall">Update all (${u.updates})</button>` : ""}
@@ -2806,6 +2841,7 @@ async function drawUpdates(el, quiet = false) {
   $("#uver").onclick = () => act("/api/models/updates/verify", {});
   $("#uauto").onchange = e => act("/api/models/updates/auto", {auto: e.target.checked}, e.target.checked ? "Updates will install by themselves" : "Updates wait for you");
   $$("[data-upd]", el).forEach(b => b.onclick = () => act("/api/models/updates/install", {files: [b.dataset.upd]}, "Update queued"));
+  $$("[data-newer]", el).forEach(b => b.onclick = () => act("/api/models/updates/newer", {files: [b.dataset.newer]}, "Newer version downloading as a new file"));
 }
 async function refreshDl() { const x = await api("/api/models/downloads"); modelsState.data.downloads = x.downloads; if (modelsState.tab === "downloads") drawDownloads($("#mt")); }
 function drawTokens(el) {

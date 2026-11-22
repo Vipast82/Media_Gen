@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import logging
 import threading
 import time
@@ -83,6 +84,12 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "hi3d_v1_int8.safetensors": ("checkpoints", "Aero-Ex/ComfyUI-Hi3D", "checkpoints/hi3d_v1_int8.safetensors"),
     "dinov2-large.safetensors": ("clip_vision", "Aero-Ex/ComfyUI-Hi3D", "clip_vision/dinov2-large.safetensors"),
     "clip-vit-large-patch14.safetensors": ("clip_vision", "Aero-Ex/ComfyUI-Hi3D", "clip_vision/clip-vit-large-patch14.safetensors"),
+    # support files the private engines find by name (Chroma, Anima, Wan)
+    "t5xxl_fp8_e4m3fn_scaled.safetensors": ("text_encoders", "comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn_scaled.safetensors"),
+    "ae.safetensors": ("vae", "Comfy-Org/Lumina-Image-2", "split_files/vae/ae.safetensors"),
+    "qwen_3_06b_base.safetensors": ("text_encoders", "circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors"),
+    "umt5_xxl_fp8_e4m3fn_scaled.safetensors": ("text_encoders", "Comfy-Org/Wan-2.2", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+    "wan_2.1_vae.safetensors": ("vae", "Comfy-Org/Wan-2.2", "split_files/vae/wan_2.1_vae.safetensors"),
 }
 
 # the file sets of the built-in engines
@@ -281,6 +288,8 @@ def status(tool: str, args: dict) -> dict:
     """What the console's form shows above a tool: ready, missing files with sizes, running downloads, updates."""
     if tool == "generate_3d_model" and "mesh3d" in __import__("sys").modules:
         return _status_3d(args)
+    if tool in PRIVATE_TOOLS and "private" in __import__("sys").modules:
+        return _status_private(tool, args)
     n = needs(tool, args)
     if n is None:
         return {"known": False}
@@ -386,26 +395,113 @@ def _local_sha(dest: str, path: Path) -> Optional[str]:
     return None
 
 
+def _history() -> dict:
+    """dest -> the newest finished download of that file (link, size, sha256), from the download list and the record."""
+    out = {}
+    for it in reversed(M.list_downloads()):          # oldest first, so newer ones win
+        if it["status"] == "done" and it.get("url"):
+            out[it["dest"]] = {"url": it["url"], "size": it.get("size"), "sha256": it.get("sha256"), "id": it["id"],
+                               "missing": it.get("missing")}
+    for dest, rec in M.source_records().items():
+        out.setdefault(dest, {"url": rec.get("url"), "size": rec.get("size"), "sha256": rec.get("sha256")})
+    return out
+
+
+def _targets() -> dict:
+    """Installed files the update check can follow: the catalog, and anything downloaded through the console from a
+    Hugging Face file link (same repo and path) or a Civitai version (newer versions of the same model)."""
+    out = {}
+    for name, (folder, repo, path) in SOURCES.items():
+        if (M.MODELS_DIR / folder / name).is_file():
+            out[f"{folder}/{name}"] = {"file": name, "folder": folder, "kind": "hf", "repo": repo, "path": path,
+                                       "url": file_url(name)}
+    for dest, h in _history().items():
+        if dest in out or not h.get("url"):
+            continue
+        try:
+            if not M._abs(dest).is_file():
+                continue
+        except M.ModelError:
+            continue
+        name, folder = Path(dest).name, dest.rsplit("/", 1)[0] if "/" in dest else ""
+        m = M.HF_FILE.match(h["url"])
+        if m and m["rev"] == "main":
+            out[dest] = {"file": name, "folder": folder, "kind": "hf", "repo": m["repo"], "path": m["path"], "url": h["url"]}
+            continue
+        c = M.CIVITAI.match(h["url"])
+        if c and (c["vid"] or c["vid2"]):
+            out[dest] = {"file": name, "folder": folder, "kind": "civitai", "version": c["vid"] or c["vid2"], "url": h["url"]}
+    return out
+
+
+_CIVITAI: dict = {}          # model id -> (time, [version dicts newest first])
+
+
+def _civitai_versions(version: str) -> tuple[Optional[str], list]:
+    hdr = {**M.UA, **({"Authorization": f"Bearer {M.token('civitai')}"} if M.token("civitai") else {})}
+    key = f"v{version}"
+    hit = _CIVITAI.get(key)
+    if hit and time.time() - hit[0] < _REMOTE_TTL:
+        mid = hit[1]
+    else:
+        r = httpx.get(f"https://civitai.com/api/v1/model-versions/{version}", headers=hdr, timeout=20)
+        if r.status_code != 200:
+            raise RuntimeError(f"Civitai answered HTTP {r.status_code} for version {version}")
+        mid = str(r.json().get("modelId") or "")
+        _CIVITAI[key] = (time.time(), mid)
+    if not mid:
+        return None, []
+    hit = _CIVITAI.get(mid)
+    if hit and time.time() - hit[0] < _REMOTE_TTL:
+        return mid, hit[1]
+    r = httpx.get(f"https://civitai.com/api/v1/models/{mid}", headers=hdr, timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"Civitai answered HTTP {r.status_code} for model {mid}")
+    vs = [{"id": str(v.get("id")), "name": v.get("name"), "base": v.get("baseModel"), "published": v.get("publishedAt")}
+          for v in (r.json().get("modelVersions") or [])]
+    _CIVITAI[mid] = (time.time(), vs)
+    return mid, vs
+
+
 def check_updates(refresh: bool = True) -> dict:
-    """Compare every catalog file that is installed with its copy on Hugging Face."""
+    """Compare every installed file the console can follow with its source: Hugging Face files by size and sha256
+    (same repo and path), Civitai files by whether the model page has a newer version."""
     if not (M and M.available()):
         raise RuntimeError("the models folder isn't connected to the console (see Models)")
     with _check_lock:
         files = {}
-        for name, (folder, repo, path) in SOURCES.items():
-            local = M.MODELS_DIR / folder / name
-            if not local.is_file():
+        for dest, t in _targets().items():
+            local = M._abs(dest)
+            info = {k: t.get(k) for k in ("file", "folder", "kind", "repo", "url")}
+            info["local_size"] = local.stat().st_size
+            if t["kind"] == "civitai":
+                try:
+                    mid, vs = _civitai_versions(t["version"])
+                except (RuntimeError, httpx.HTTPError) as exc:
+                    info.update(state="unknown", reason=str(exc)[:160])
+                    files[dest] = info
+                    continue
+                info["repo"] = f"Civitai model {mid}" if mid else "Civitai"
+                ids = [v["id"] for v in vs]
+                mine = ids.index(t["version"]) if t["version"] in ids else None
+                newest = vs[0] if vs else None
+                if newest and mine is not None and mine > 0:
+                    info.update(state="newer_version", newer={"id": newest["id"], "name": newest["name"], "base": newest["base"],
+                                                              "page": f"https://civitai.com/models/{mid}?modelVersionId={newest['id']}"})
+                elif mine is None and vs:
+                    info.update(state="unknown", reason="this version is no longer listed on its Civitai page")
+                else:
+                    info["state"] = "current"
+                files[dest] = info
                 continue
-            dest = f"{folder}/{name}"
-            info = {"file": name, "folder": folder, "repo": repo, "local_size": local.stat().st_size}
             try:
-                r = remote_files(repo, refresh=refresh).get(path)
+                r = remote_files(t["repo"], refresh=refresh).get(t["path"])
             except RuntimeError as exc:
                 info.update(state="unknown", reason=str(exc))
                 files[dest] = info
                 continue
             if not r:
-                info.update(state="unknown", reason=f"no longer in {repo} under this name")
+                info.update(state="unknown", reason=f"no longer in {t['repo']} under this name")
                 files[dest] = info
                 continue
             info.update(remote_size=r["size"], remote_sha256=r["sha256"])
@@ -431,20 +527,45 @@ def updates_report() -> dict:
         dl = dls.get(f"{f['folder']}/{f['file']}")
         if dl and dl.get("replace") and dl["status"] in ("queued", "downloading", "checking", "failed"):
             f["download"] = {k: dl.get(k) for k in ("id", "status", "done", "size", "speed", "error")}
-    return {"checked": _UPDATES.get("checked"), "auto": auto_enabled(), "files": sorted(files, key=lambda f: (f["state"] != "update", f["file"])),
-            "updates": sum(1 for f in files if f["state"] == "update"), "verify": dict(_verify)}
+    order = {"update": 0, "newer_version": 1}
+    return {"checked": _UPDATES.get("checked"), "auto": auto_enabled(),
+            "files": sorted(files, key=lambda f: (order.get(f["state"], 2), f["file"])),
+            "updates": sum(1 for f in files if f["state"] == "update"),
+            "newer_versions": sum(1 for f in files if f["state"] == "newer_version"), "verify": dict(_verify)}
 
 
 def start_update(names: list[str]) -> dict:
-    """Download the newer copy of each named file; it replaces the old one once its checksum matches."""
+    """Download the newer copy of each named file (same file, same source); it replaces the old one once its
+    checksum matches."""
     queued, errors = [], []
+    by_name = {f["file"]: f for f in (_UPDATES.get("files") or {}).values()}
     for name in names:
-        if name not in SOURCES:
-            errors.append(f"{name}: not a file this console manages")
-            continue
-        folder, repo, path = SOURCES[name]
+        f = by_name.get(name)
         try:
-            queued.append(queue_download(name, replace=True)["id"])
+            if name in SOURCES:
+                queued.append(queue_download(name, replace=True)["id"])
+            elif f and f.get("kind") == "hf" and f.get("url"):
+                queued.append(M.add_download(f["url"], f["folder"], name, sha256=f.get("remote_sha256"),
+                                             size=f.get("remote_size"), replace=True)["id"])
+            else:
+                errors.append(f"{name}: no newer copy of this exact file to fetch")
+        except M.ModelError as exc:
+            errors.append(f"{name}: {exc}")
+    return {"queued": queued, "errors": errors}
+
+
+def get_newer_versions(names: list[str]) -> dict:
+    """Civitai: download the newer version of each named file's model as a NEW file beside the old one (its name
+    differs, so presets keep using the old file until they are changed)."""
+    queued, errors = [], []
+    by_name = {f["file"]: f for f in (_UPDATES.get("files") or {}).values()}
+    for name in names:
+        f = by_name.get(name)
+        if not f or f.get("state") != "newer_version":
+            errors.append(f"{name}: no newer version on record")
+            continue
+        try:
+            queued.append(M.add_download(f"https://civitai.com/api/download/models/{f['newer']['id']}", f["folder"])["id"])
         except M.ModelError as exc:
             errors.append(f"{name}: {exc}")
     return {"queued": queued, "errors": errors}
@@ -455,12 +576,12 @@ def verify(names: Optional[list[str]] = None) -> dict:
     if _verify["running"]:
         return dict(_verify)
     todo = []
-    for name, (folder, repo, path) in SOURCES.items():
-        if names and name not in names:
+    for dest, t in _targets().items():
+        if t["kind"] != "hf" or (names and t["file"] not in names):
             continue
-        p = M.MODELS_DIR / folder / name
-        if p.is_file() and not _local_sha(f"{folder}/{name}", p):
-            todo.append((f"{folder}/{name}", p))
+        p = M._abs(dest)
+        if p.is_file() and not _local_sha(dest, p):
+            todo.append((dest, p))
     _verify.update(running=bool(todo), done=0, total=len(todo), file=None)
 
     def run():
@@ -527,6 +648,7 @@ def init(server, models_module) -> None:
 PRIVATE_SUPPORT = (("t5xxl", "Chroma text encoder"), ("=ae.safetensors", "Chroma VAE"), ("=ae.sft", "Chroma VAE"),
                    ("qwen_3_06b", "Anima text encoder"), ("umt5", "Wan text encoder"), ("wan_2.1_vae", "Wan VAE"))
 # "=name" matches the whole file name; the others match part of it
+OWN_FOLDERS = {"checkpoints", "diffusion_models", "unet", "loras"}    # where self-installed models live
 STANDARD_FOLDERS = {"checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "clip_vision", "vae", "loras",
                     "latent_upscale_models", "upscale_models", "controlnet", "model_patches", "audio_encoders",
                     "style_models", "embeddings", "hypernetworks", "photomaker", "gligen", "vae_approx", "diffusers",
@@ -536,7 +658,11 @@ STANDARD_FOLDERS = {"checkpoints", "diffusion_models", "unet", "text_encoders", 
 def _strings(obj, out: set) -> None:
     if isinstance(obj, str):
         if len(obj) < 400:
-            out.add(Path(obj).name)
+            name = Path(obj).name
+            out.add(name)
+            head, sep, tail = name.rpartition(":")     # presets keep LoRAs as "file.safetensors:0.8"
+            if sep and head:
+                out.add(head)
     elif isinstance(obj, dict):
         for v in obj.values():
             _strings(v, out)
@@ -605,34 +731,117 @@ def usage_report() -> dict:
                     uses.append("last used by a job " + jobs_of[name][:10])
                 if uses:
                     cat = "used"
+                elif top in OWN_FOLDERS:
+                    cat = "own"            # a model of the user's own choice, just not in a preset or job: never "unused"
             out.append({"path": f["path"], "name": name, "folder": top, "size": f["size"], "modified": f["modified"],
                         "category": cat, "uses": uses, "last_job": jobs_of.get(name)})
     total = lambda c: sum(x["size"] for x in out if x["category"] == c)   # noqa: E731
     return {"files": out, "disk": inst["disk"],
             "unused_bytes": total("unused"), "partial_bytes": total("partial"),
-            "counts": {c: sum(1 for x in out if x["category"] == c) for c in ("used", "unused", "partial", "node_pack", "downloading")}}
+            "own_bytes": total("own"), "trash": trash_list(),
+            "counts": {c: sum(1 for x in out if x["category"] == c) for c in ("used", "unused", "own", "partial", "node_pack", "downloading")}}
+
+
+TRASH = ".trash"          # inside the models folder; ComfyUI and the console's lists skip dot folders
+
+
+def _trash_root() -> Path:
+    return M.MODELS_DIR / TRASH
 
 
 def cleanup(paths: list[str]) -> dict:
-    """Delete the given files, but only ones the usage report calls unused or a leftover partial download."""
+    """Move the given files to the models folder's trash (restore or empty it later). Only files the usage report
+    calls unused, the user's own models outside presets and jobs, or leftover partial downloads; never one in use."""
     rep = {f["path"]: f for f in usage_report()["files"]}
-    deleted, skipped, freed = [], [], 0
+    moved, skipped, size = [], [], 0
+    stamp = time.strftime("%Y%m%d-%H%M%S")
     for p in paths:
         f = rep.get(p)
         if not f:
             skipped.append(f"{p}: not found")
             continue
-        if f["category"] not in ("unused", "partial"):
+        if f["category"] not in ("unused", "own", "partial"):
             skipped.append(f"{p}: in use ({'; '.join(f['uses']) or f['category']})")
             continue
+        src = M._abs(p)
+        dst = _trash_root() / stamp / p
         try:
-            r = M.delete_file(p)
-            deleted.append(p)
-            freed += r["bytes"]
-        except M.ModelError as exc:
-            skipped.append(f"{p}: {exc}")
-    log.info("model clean-up: %d files deleted, %.1f GB freed", len(deleted), freed / 1e9)
-    return {"deleted": deleted, "skipped": skipped, "freed": freed}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dst)                     # same dataset: a rename, instant, nothing copied
+            moved.append(p)
+            size += f["size"]
+        except OSError as exc:
+            skipped.append(f"{p}: {exc.strerror or exc}")
+    log.info("model clean-up: %d files moved to the trash (%.1f GB)", len(moved), size / 1e9)
+    return {"moved": moved, "skipped": skipped, "bytes": size}
+
+
+def trash_list() -> list[dict]:
+    root = _trash_root() if M and M.available() else None
+    out = []
+    if root and root.is_dir():
+        for stamp in sorted(root.iterdir(), reverse=True):
+            if not stamp.is_dir():
+                continue
+            for f in stamp.rglob("*"):
+                if f.is_file():
+                    out.append({"id": f"{stamp.name}/{f.relative_to(stamp).as_posix()}", "path": f.relative_to(stamp).as_posix(),
+                                "name": f.name, "size": f.stat().st_size, "removed": stamp.name})
+    return out
+
+
+def _trash_file(tid: str) -> Path:
+    root = _trash_root().resolve()
+    p = (root / tid).resolve()
+    if not p.is_relative_to(root) or not p.is_file():
+        raise M.ModelError(f"{tid} is not in the trash")
+    return p
+
+
+def trash_restore(ids: list[str]) -> dict:
+    done, errors = [], []
+    for tid in ids:
+        try:
+            src = _trash_file(tid)
+            rel = tid.split("/", 1)[1]
+            dst = M._abs(rel)
+            if dst.exists():
+                raise M.ModelError(f"{rel} exists again (downloaded since); delete one of them first")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dst)
+            done.append(rel)
+        except (M.ModelError, OSError, IndexError) as exc:
+            errors.append(f"{tid}: {exc}")
+    _tidy_trash()
+    return {"restored": done, "errors": errors}
+
+
+def trash_empty(ids: Optional[list[str]] = None) -> dict:
+    """Delete files in the trash for good (all of them, or the given ones). This frees the space."""
+    freed, n = 0, 0
+    targets = [_trash_file(t) for t in ids] if ids else [f for f in _trash_root().rglob("*") if f.is_file()] if _trash_root().is_dir() else []
+    for f in targets:
+        try:
+            freed += f.stat().st_size
+            f.unlink()
+            n += 1
+        except OSError:
+            pass
+    _tidy_trash()
+    log.info("model trash emptied: %d files, %.1f GB", n, freed / 1e9)
+    return {"deleted": n, "freed": freed}
+
+
+def _tidy_trash() -> None:
+    root = _trash_root()
+    if not root.is_dir():
+        return
+    for d in sorted(root.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+        if d.is_dir():
+            try:
+                d.rmdir()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- refuse a job whose model files are missing
@@ -685,3 +894,119 @@ def check_job(tool: str, workflow: str, params: dict) -> None:
         f"{uses} is not installed on the media server: missing " + ", ".join(f"{SOURCES[f][0]}/{f}" for f in missing)
         + (f" ({total / 1e9:.1f} GB)" if total else "") + ". Tell the user to install it in the media-gen console "
         "(the tool's form has a 'Download the missing files' button, or Models). Nothing was queued.")
+
+
+# ---------------------------------------------------------------- private presets: every file the chosen preset needs
+
+PRIVATE_TOOLS = ("private_image", "private_video", "create_private_image", "create_private_video")
+MODEL_FOLDERS = ("checkpoints", "diffusion_models", "unet")
+# engine -> support files found by keyword when the preset leaves them empty: (folders, keyword, file to get if none)
+ENGINE_SUPPORT = {
+    "chroma": [(("text_encoders", "clip"), "t5", "t5xxl_fp8_e4m3fn_scaled.safetensors"), (("vae",), "=ae.safetensors", "ae.safetensors")],
+    "anima": [(("text_encoders", "clip"), "qwen_3_06b", "qwen_3_06b_base.safetensors"), (("vae",), "qwen_image_vae", "qwen_image_vae.safetensors")],
+    "krea": [(("text_encoders", "clip"), "qwen3vl_4b_fp8", "qwen3vl_4b_fp8_scaled.safetensors"), (("vae",), "qwen_image_vae", "qwen_image_vae.safetensors")],
+    "wan": [(("text_encoders", "clip"), "umt5", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"), (("vae",), "wan_2.1_vae", "wan_2.1_vae.safetensors")],
+}
+ENGINE_FOLDER_TE = ("text_encoders", "clip")
+
+
+def _name_only(v) -> str:
+    s = Path(str(v or "")).name
+    head, sep, tail = s.rpartition(":")
+    return head if sep and head and re.fullmatch(r"-?[\d.]+", tail or "") else s
+
+
+def _entry_any(name: str, folders: tuple, inst: dict, dls: dict, hist_by_name: dict, role: str) -> dict:
+    """An entry for any file: the catalog's source when it has one, else the console's own download record."""
+    if name in SOURCES:
+        e = _entry(name, inst, dls)
+        e["role"] = role
+        return e
+    have = next(((f, inst.get(f, {}).get(name)) for f in folders if inst.get(f, {}).get(name)), None)
+    h = hist_by_name.get(name)
+    folder = have[0] if have else (h["dest"].rsplit("/", 1)[0] if h else folders[0])
+    e = {"file": name, "folder": folder, "installed": bool(have), "url": h["url"] if h else None,
+         "size": h.get("size") if h else None, "role": role}
+    dl = dls.get(f"{folder}/{name}")
+    if dl and dl["status"] in ("queued", "downloading", "checking", "failed", "cancelled"):
+        e["download"] = {k: dl.get(k) for k in ("id", "status", "done", "size", "speed", "error")}
+    elif h and h.get("missing") and not have:
+        e["redo"] = h["id"]                 # finished once, deleted since: "download again" re-runs that download
+    if not have:
+        trashed = next((t["id"] for t in trash_list() if t["name"] == name), None)
+        if trashed:
+            e["in_trash"] = trashed          # removed by the clean-up: restoring beats downloading again
+    if not have and not (h and h.get("url")) and not e.get("in_trash"):
+        e["no_source"] = True
+    return e
+
+
+def _status_private(tool: str, args: dict) -> dict:
+    import sys as _sys
+    pv = _sys.modules["private"]
+    kind = "video" if tool.endswith("_video") else "image"
+    name = str(args.get("preset") or "").strip().lower()
+    try:
+        P = pv.preset(name, kind) if name else (next((p for p in pv.presets(kind) if p.get("default")), None)
+                                                 or (pv.presets(kind) or [None])[0])
+    except Exception:  # noqa: BLE001
+        P = None
+    P = dict(P or {})
+    # what the form says wins over the preset, as in the tools themselves
+    for k in ("model", "model_low", "vae", "text_encoder", "engine"):
+        if args.get(k):
+            P[k] = args[k]
+    if args.get("loras"):
+        P["loras"] = args["loras"] if isinstance(args["loras"], list) else [args["loras"]]
+    if not P.get("model"):
+        return {"known": True, "ready": False, "uses": ["a private preset"], "optional_uses": [], "files": [], "optional": [],
+                "missing_nodes": [], "download_bytes": 0, "optional_bytes": 0, "downloading": False, "updates": [],
+                "notes": ["Pick a preset (or a model) to check its files. Presets are on the Private page."]}
+    folders_needed = set(MODEL_FOLDERS) | {"loras", "vae"} | set(ENGINE_FOLDER_TE)
+    sets = [(P, kind)]
+    if tool == "create_private_video" and not args.get("image") and args.get("first_frame") is not False:
+        pp = str(args.get("picture_preset") or "").strip().lower()
+        pic = pv.preset(pp, "image") if pp else (next((p for p in pv.presets("image") if p.get("default")), None)
+                                                 or (pv.presets("image") or [None])[0])
+        if pic:
+            sets.append((dict(pic), "image"))
+    inst = _installed(folders_needed | {"latent_upscale_models"})
+    dls = _downloads()
+    hist = {}
+    for dest, h in _history().items():
+        hist[Path(dest).name] = dict(h, dest=dest)
+    req, labels, notes, seen = [], [], [], set()
+
+    def add(n: str, folders: tuple, role: str):
+        if n and n not in seen:
+            seen.add(n)
+            req.append(_entry_any(n, folders, inst, dls, hist, role))
+
+    for p, k in sets:
+        engine = p.get("engine") or ("checkpoint" if k == "image" else "ltx")
+        labels.append(f"preset {p['name']}" if p.get("name") else f"{engine} model")
+        add(_name_only(p["model"]), MODEL_FOLDERS, "model")
+        if p.get("model_low"):
+            add(_name_only(p["model_low"]), MODEL_FOLDERS, "low-noise model")
+        for lo in p.get("loras") or []:
+            add(_name_only(lo[0] if isinstance(lo, (list, tuple)) else lo), ("loras",), "LoRA")
+        if p.get("vae"):
+            add(_name_only(p["vae"]), ("vae",), "VAE")
+        if p.get("text_encoder"):
+            add(_name_only(p["text_encoder"]), ENGINE_FOLDER_TE, "text encoder")
+        for folders, key, fallback in ENGINE_SUPPORT.get(engine, []):
+            if (key.startswith("=") and p.get("vae")) or (not key.startswith("=") and folders == ENGINE_FOLDER_TE and p.get("text_encoder")) \
+                    or (folders == ("vae",) and p.get("vae")):
+                continue
+            match = next((n for f in folders for n in inst.get(f, {})
+                          if (n.lower() == key[1:] if key.startswith("=") else key in n.lower())), None)
+            add(match or fallback, folders, f"{engine} support file")
+        if engine == "ltx":                  # an LTX-2.5 fine-tune runs on the stock LTX-2.5 graph and its other files
+            for f in SETS["ltx25"][1:]:
+                if f.startswith("gemma4") and p.get("text_encoder"):
+                    continue
+                add(f, (SOURCES[f][0],), "LTX-2.5 file")
+    if any(e.get("no_source") for e in req if not e["installed"]):
+        notes.append("Files with no download on record have to be added once under Models > Add models (paste their "
+                     "Hugging Face or Civitai link); after that the console can fetch them again and check for updates.")
+    return _summary(req, [], notes, labels, [])

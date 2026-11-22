@@ -1869,6 +1869,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             try:
                 if dl.get("status") in ("failed", "cancelled"):
                     out.append(await _thread(lambda d=dl["id"]: mm.retry_download(d)))
+                elif e.get("redo"):                      # downloaded once, deleted since: run that download again
+                    out.append(await _thread(lambda d=e["redo"]: mm.retry_download(d)))
                 elif e["file"] in rq.SOURCES:
                     out.append(await _thread(lambda e=e: rq.queue_download(e["file"])))
                 else:
@@ -1896,6 +1898,22 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         rq = _req()
         return await _thread(lambda: rq.cleanup([str(x) for x in paths]))
 
+    @api("/api/models/trash/restore", methods=("POST",))
+    async def models_trash_restore(request: Request):
+        body = await _json(request)
+        ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+        return await _thread(lambda: _req().trash_restore([str(x) for x in ids][:500]))
+
+    @api("/api/models/trash/empty", methods=("POST",))
+    async def models_trash_empty(request: Request):
+        body = await _json(request)
+        ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+        rq = _req()
+        try:
+            return await _thread(lambda: rq.trash_empty([str(x) for x in ids] if ids else None))
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(str(exc))
+
     @api("/api/models/updates")
     async def models_updates(request: Request):
         return _req().updates_report()
@@ -1916,6 +1934,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if names is None:
             names = [f["file"] for f in rq.updates_report()["files"] if f["state"] == "update"]
         return await _thread(lambda: rq.start_update([str(n) for n in names][:60]))
+
+    @api("/api/models/updates/newer", methods=("POST",))
+    async def models_updates_newer(request: Request):
+        body = await _json(request)
+        names = body.get("files") if isinstance(body.get("files"), list) else []
+        return await _thread(lambda: _req().get_newer_versions([str(n) for n in names][:60]))
 
     @api("/api/models/updates/verify", methods=("POST",))
     async def models_updates_verify(request: Request):
