@@ -4550,7 +4550,9 @@ except ImportError:
 
 
 def main() -> None:
+    t0 = time.time()
     load_state()
+    log.info("startup: modules loaded in %.1f s, jobs read in %.1f s", t0 - STARTED_AT, time.time() - t0)
     if model_manager:
         model_manager.init(sys.modules[__name__])
         try:
