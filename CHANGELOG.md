@@ -7,6 +7,9 @@
 - GLB files open in a 3D viewer in the console (Files and job pages) and are served as `model/gltf-binary`.
 - Model manager: `background_removal` and `geometry_estimation` are known folders. Hi3D checkpoints are kept out of the private picture model lists.
 - Numeric choices in console forms (such as 1024 / 2048 / 4096) are sent as numbers.
+- `media_check_job`: a file that was deleted on the Files page is no longer reported as a download link. A job stays "done" after its files are deleted, and its old links answered "not found"; a chat model handed them on anyway. The report now lists what is still there with links, names what was deleted, and when the main result is gone tells the model to say so and make a new one. The "pass this job_id to another tool" line is left out when nothing of the job is left.
+- `/files/...` sends the real file type (audio/ogg, audio/flac, video/mp4, text/vtt and the rest). The container has no system type table, so several types went out as `application/octet-stream`: a browser downloaded the file instead of playing it.
+- Tool texts fit a chat program that waits for a queued job and shows its files itself (Foundry Router from v0.181.136): a reply that already carries a `STATUS: done` report is the result, and links are not repeated when the reply says the files are already shown.
 
 ## 5.19.3 (2026-11-11)
 - Wan 2.2: each 14B model is loaded at 8 bit. ComfyUI's `--bf16-unet` widened a plain 8-bit file to 16 bit (about 28 GB per model, over 60 GB for the high and low pair), which ran the host out of RAM and killed ComfyUI mid-job ("Connection refused"). Scaled 8-bit and GGUF files are left alone. Set `WAN_WEIGHT_DTYPE=default` to turn this off.
