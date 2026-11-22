@@ -329,7 +329,12 @@ def _status_3d(args: dict) -> dict:
         notes.append(f"Install the Hi3D custom nodes ({m3.HI3D_NODES_REPO}) and restart ComfyUI.")
     if any(n not in m3.HI3D_NODES for n in nodes):
         notes.append("Update ComfyUI: some core 3D nodes are missing.")
-    return _summary(req, [], [], [m3.MODEL_LABELS[model]], [], nodes=nodes, extra_notes=notes)
+    labels = [m3.MODEL_LABELS[model]]
+    if str(args.get("change_picture") or "").strip():         # the optional first step edits the picture with Klein
+        inst = _installed({SOURCES[f][0] for f in SETS["klein"]})
+        req = [_entry(f, inst, dls) for f in SETS["klein"]] + req
+        labels.insert(0, SET_LABELS["klein"])
+    return _summary(req, [], [], labels, [], nodes=nodes, extra_notes=notes)
 
 
 # ---------------------------------------------------------------- update check

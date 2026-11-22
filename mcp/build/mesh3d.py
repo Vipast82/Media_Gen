@@ -257,6 +257,53 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
 
 
+# ---------------------------------------------------------------- optional first step: change the picture
+
+PREP_SUFFIX = ("Keep the same character or object, its design, colours and art style. The whole subject in view, "
+               "facing the viewer, on a plain white background.")
+
+
+def prep_prompt(text: str) -> str:
+    # no double quotes: edit_image treats words in quotes as lettering to check and re-render
+    return f"{text.replace(chr(34), '').strip().rstrip('.')}. {PREP_SUFFIX}"
+
+
+def run_mesh3d_prep(client, jid: str) -> None:
+    """change_picture set: FLUX 3 Klein edits the picture to the instruction first, then the 3D model is built from
+    the edited picture. Both steps are child jobs (resumed after a restart); this job keeps all their files."""
+    job = S._get(jid)
+    p = job["params"]
+    prod = dict(job.get("prod") or {})
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+
+    def child(key: str, tool: str, **kwargs) -> str:
+        if not prod.get(key):
+            prod[key] = S.create_child(jid, S.capture_job(tool, **kwargs))
+            kids = list((S._get(jid) or {}).get("children") or [])
+            S._update(jid, prod=prod, children=kids + [prod[key]])
+        return prod[key]
+
+    S._update(jid, progress="step 1 of 2: changing the picture (FLUX 3 Klein)")
+    pic = child("picture", "edit_image", prompt=prep_prompt(p["prepare"]), images=[p["image_ref"]], library=job["library"],
+                aspect_ratio="1:1", megapixels=1.0, seed=p["seed"], name=f"{job['name']}_picture")
+    pjob = S.run_child(client, pic, "the picture step")
+    if (S._get(jid) or {}).get("status") == "cancelled":
+        raise S.JobCancelled()
+    S._update(jid, progress="step 2 of 2: building the 3D model from the changed picture")
+    mesh = child("mesh", "generate_3d_model", image=pic, library=job["library"], model=p["model"], detail=p["detail"],
+                 game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
+                 keep_detail=p["keep_detail"], seed=p["seed"], name=job["name"])
+    mjob = S.run_child(client, mesh, "the 3D step")
+    files = dict(mjob.get("files") or {})
+    picture = (pjob.get("files") or {}).get("png")
+    if picture:
+        files["picture_png"] = picture
+    notes = [f"picture changed first: \"{p['prepare'][:200]}\" (the picture the model was built from is picture_png)"]
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod)
+    log.info("job %s done: picture %s, 3D %s", jid, pic, mesh)
+
+
 # ---------------------------------------------------------------- tool
 
 DOC = """Make a 3D model (GLB) from ONE picture of a single object or character: TRELLIS.2 (or Pixal3D) builds the shape,
@@ -268,6 +315,9 @@ detail: Hi3D refinement grid "512", "1024" (default) or "1536" (8-17 million fac
 game_faces: triangle budget of the textured game version (default 20000; 0 = no game version, detailed mesh only).
 texture: true (default) bakes colours from the picture; false gives a grey model with normal and AO maps.
 texture_size: 1024, 2048 (default) or 4096. keep_detail: also save the detailed (untextured) mesh (default true).
+change_picture: optional instruction to change the picture first (FLUX 3 Klein edits it, then the model is built from
+the edited picture), e.g. "exactly one tail, standing straight, arms slightly away from the body". The 3D models only
+see the picture, so this is how to fix extra limbs, crossed legs or a busy background. The changed picture is kept.
 Takes about 10-25 minutes on a 16 GB card. Files: <name>.glb (game version), <name>_detail.glb.
 """+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
 
@@ -279,6 +329,7 @@ def register(server) -> None:
     S.BUILDERS["mesh3d"] = build_mesh3d
     S.FINISHERS["model3d"] = finish_mesh3d
     S.RUN_TIMEOUTS["mesh3d"] = max(S.JOB_TIMEOUT, 5400)
+    S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
     S.MODEL_LICENSES.update(LICENSES)
     S.HEALTH_EXTRA.append(health)
     doc = DOC.replace("{LIBRARY_NOTE}", S.LIBRARY_NOTE).replace("{MEDIA_NOTE}", S.MEDIA_NOTE).replace("{REMOTE_NOTE}", S.REMOTE_NOTE)
@@ -293,6 +344,7 @@ def register(server) -> None:
         texture: bool = True,
         texture_size: Literal[1024, 2048, 4096] = 2048,
         keep_detail: bool = True,
+        change_picture: Optional[str] = None,
         seed: Optional[int] = None,
         name: Optional[str] = None,
     ) -> str:
@@ -308,14 +360,28 @@ def register(server) -> None:
         if not st["ready"]:
             raise ValueError(_not_ready(st))
         files, _ = pick_files(model, bool(texture) and bool(game_faces))
+        prepare = (change_picture or "").strip()
+        if prepare:
+            S._check_text("change_picture", prepare, 1500)
+            rq = __import__("sys").modules.get("requirements")
+            if rq is not None and rq.M is not None:
+                kst = rq.status("edit_image", {})
+                if kst.get("known") and not kst.get("ready"):
+                    raise ValueError("change_picture uses FLUX 3 Klein, which is not installed: "
+                                     + ", ".join(f"{e['folder']}/{e['file']}" for e in kst["files"] if not e["installed"]))
         local = S._media(image, "image", "image")
         params = {"inputs": {"image": local}, "model": model, "detail": detail, "game_faces": game_faces,
                   "texture": bool(texture) and bool(game_faces), "texture_size": int(texture_size),
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files}
-        return S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib,
-                        name=S.slug(name or Path(local).stem + "_3d", "model3d"), params=params,
-                        model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
+        nm = S.slug(name or Path(local).stem + "_3d", "model3d")
+        if prepare:
+            params.update(prepare=prepare, change_picture=prepare, image_ref=image)   # change_picture: "Edit and run again" refills it
+            return S.submit(tool="generate_3d_model", workflow="mesh3d_prep", kind="model3d", library=lib, name=nm,
+                            params=params, model_label="FLUX 3 Klein Edit + " + MODEL_LABELS[model],
+                            eta="about 1 minute for the picture, then 10-25 minutes for the model")
+        return S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib, name=nm,
+                        params=params, model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
 
 
 _HEALTH_CACHE: dict = {"at": 0.0, "st": None}

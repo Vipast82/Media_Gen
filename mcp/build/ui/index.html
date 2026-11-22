@@ -1021,7 +1021,7 @@ async function pgCreate(main, [toolArg]) {
   const main1 = PRIVATE_TOOLS.has(name)
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
-    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis"].includes(k));
+    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
   const ctl = {};

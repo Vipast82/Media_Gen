@@ -903,7 +903,9 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 
 ### 3D models (server v5.20)
 
-**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size=2048, keep_detail=true, seed, name)
+**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size=2048, keep_detail=true, change_picture, seed, name)
+
+`change_picture` (optional): an instruction that changes the picture first with FLUX 3 Klein (e.g. "exactly one tail, standing straight, arms slightly away from the body"); the model is built from the edited picture, which is kept as `picture_png`. The 3D models take no text, so this is how to correct what they would misread.
 
 One picture of a single object or character in, GLB files out. BiRefNet cuts the subject out; TRELLIS.2 (`model="trellis2"`, the all-rounder) or Pixal3D (`"pixal3d"`, follows the picture's camera more closely and needs MoGe) builds the coarse shape; two solid remeshes clean it; Hi3D 1.0 refines it in passes up to `detail` (512, 1024, or 1536, which has 8-17 million faces). The game version is decimated to `game_faces` triangles, UV-unwrapped, textured with colour, metal and roughness from TRELLIS.2's texture stage, and given a normal map and ambient occlusion baked from the Hi3D mesh. `game_faces=0` skips it and keeps only the detailed mesh; `texture=false` gives a grey model with the normal and AO maps.
 
