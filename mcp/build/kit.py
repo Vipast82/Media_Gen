@@ -14,7 +14,6 @@ kit: parody and comedy kit (v5.7).
 """
 from __future__ import annotations
 
-import json
 import math
 import re
 import shutil

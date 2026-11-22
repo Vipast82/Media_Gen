@@ -885,10 +885,10 @@ def assemble_tutorial(jid: str) -> None:
                         "transition_seconds": XFADE, "volume": 0.0, "fit": "cover", "kind": "video"}
                 if sc["kind"] == "intro":
                     gs = {"template": "title", "title": p["title"], "subtitle": p.get("subtitle")}
-                    clip["src"] = str(scene_graphic(renderer, gs, w, h, slot, work, f"intro", p))
+                    clip["src"] = str(scene_graphic(renderer, gs, w, h, slot, work, "intro", p))
                 elif sc["kind"] == "outro":
                     gs = {"template": "end_card", "title": p["outro"], "subtitle": p.get("outro_subtitle")}
-                    clip["src"] = str(scene_graphic(renderer, gs, w, h, slot, work, f"outro", p))
+                    clip["src"] = str(scene_graphic(renderer, gs, w, h, slot, work, "outro", p))
                 else:
                     seg, warn = tutorial_segment(sc, i, w, h, fps, length, work, renderer, p)
                     if fmt == p["formats"][0]:

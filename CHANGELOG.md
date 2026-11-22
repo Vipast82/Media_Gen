@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.20.2 (2026-11-22)
+- Code review fixes: `media_check_job` on a 3D job says the result is gone when the game GLB was deleted (it only checked sound, picture and video files), and no longer suggests passing a 3D job into another tool (none takes a GLB).
+- Unused imports and placeholder-less f-strings removed (no change in behaviour).
+
 ## 5.20.1 (2026-11-22)
 (Numbered 5.20.1 because a different package named 5.20.0 was already on the server; this one is the first release with these changes.)
 

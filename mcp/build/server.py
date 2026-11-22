@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.20.1"
+SERVER_VERSION = "5.20.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4099,7 +4099,7 @@ def _describe(job: dict) -> str:
             lines.append(f"progress: {job['progress']}")
     if job["status"] == "done":
         files = job.get("files", {})
-        main = [k for k in ("ogg", "mp3", "flac", "png", "mp4") if k in files]
+        main = [k for k in ("ogg", "mp3", "flac", "png", "mp4", "glb") if k in files]
         order = main + [k for k in files if k not in main]
         # A job stays "done" after its files are deleted on the Files page. Its old links then answer
         # "not found", and a chat model handed them on as download links. Say what is gone instead.
@@ -4179,8 +4179,8 @@ def _describe(job: dict) -> str:
             lines.append(f"enhanced prompt: {job['enhanced_prompt'][:400]}")
         if job.get("warning"):
             lines.append(f"WARNING: {job['warning']}")
-        if not files or any(not _file_gone(u) for u in files.values()):
-            lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")
+        if job.get("kind") != "model3d" and (not files or any(not _file_gone(u) for u in files.values())):
+            lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")   # no tool takes a 3D model
     if job["status"] == "failed":
         lines.append(f"error: {job.get('error')}")
     return "\n".join(lines)

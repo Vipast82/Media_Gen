@@ -1,7 +1,6 @@
 """Check of the job report and the /files route against the real server module, with temp folders
 (no GPU, no ComfyUI, no network). Run:  python mcp/tests/check_job_report.py
 Needs the packages of mcp/build/Dockerfile's first pip line (mcp, httpx, python-multipart)."""
-import asyncio
 import os
 import sys
 import tempfile
