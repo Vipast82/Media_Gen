@@ -1,0 +1,515 @@
+"""Which model files each tool needs, where to get them, and whether a newer copy exists.
+
+The catalog pins the exact file each built-in workflow loads (the file name in the graph), with the Hugging Face repo
+and path it comes from (taken from the model lists embedded in ComfyUI's own templates, or the model's repo page).
+"Compatible update" means: the same file at the same place in the same repo, changed upstream. A model with a new
+file name (a new version line) is a different model and needs its graph checked first, so it is never swapped in.
+
+Update check: Hugging Face's file list gives each file's size and sha256. A file downloaded by the console has its
+sha256 on record; others are compared by size, and "Verify" hashes them once (cached by size and modification time).
+Updating downloads the new copy beside the old one and swaps it in only after its checksum matches.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
+
+import httpx
+
+log = logging.getLogger("media-mcp.requirements")
+S = None            # server module
+M = None            # models module
+HF = "https://huggingface.co"
+
+# file name -> (ComfyUI models folder, Hugging Face repo, path in the repo)
+SOURCES: dict[str, tuple[str, str, str]] = {
+    # ACE-Step 1.5 XL (generate_music)
+    "acestep_v1.5_xl_turbo_bf16.safetensors": ("diffusion_models", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/diffusion_models/acestep_v1.5_xl_turbo_bf16.safetensors"),
+    "acestep_v1.5_xl_sft_bf16.safetensors": ("diffusion_models", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors"),
+    "qwen_0.6b_ace15.safetensors": ("text_encoders", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/text_encoders/qwen_0.6b_ace15.safetensors"),
+    "qwen_4b_ace15.safetensors": ("text_encoders", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/text_encoders/qwen_4b_ace15.safetensors"),
+    "ace_1.5_vae.safetensors": ("vae", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/vae/ace_1.5_vae.safetensors"),
+    # Stable Audio 3 (generate_bgm, generate_sfx)
+    "stable_audio_3_medium.safetensors": ("checkpoints", "Comfy-Org/stable-audio-3", "checkpoints/stable_audio_3_medium.safetensors"),
+    "stable_audio_3_small_sfx.safetensors": ("checkpoints", "Comfy-Org/stable-audio-3", "checkpoints/stable_audio_3_small_sfx.safetensors"),
+    "t5gemma_b_b_ul2.safetensors": ("text_encoders", "Comfy-Org/stable-audio-3", "text_encoders/t5gemma_b_b_ul2.safetensors"),
+    "qwen3.5_2b_bf16.safetensors": ("text_encoders", "Comfy-Org/Qwen3.5", "text_encoders/qwen3.5_2b_bf16.safetensors"),
+    # FLUX 3 Klein (generate_image, edit_image, scene pictures)
+    "flux3-image-klein-int8-convrot.safetensors": ("diffusion_models", "black-forest-labs/flux-3-image-klein-comfy", "diffusion_models/flux3-image-klein-int8-convrot.safetensors"),
+    "qwen3vl_4b_int8_convrot.safetensors": ("text_encoders", "black-forest-labs/flux-3-image-klein-comfy", "text_encoders/qwen3vl_4b_int8_convrot.safetensors"),
+    "qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors": ("text_encoders", "black-forest-labs/flux-3-image-klein-comfy", "text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors"),
+    "flux2-vae.safetensors": ("vae", "black-forest-labs/flux-3-image-klein-comfy", "vae/flux2-vae.safetensors"),
+    # Krea 2 Turbo (generate_image model krea, style reference)
+    "krea2_turbo_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Krea-2", "diffusion_models/krea2_turbo_int8_convrot.safetensors"),
+    "qwen3vl_4b_fp8_scaled.safetensors": ("text_encoders", "Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_fp8_scaled.safetensors"),
+    "qwen_image_vae.safetensors": ("vae", "Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors"),
+    "krea2_darkbrush.safetensors": ("loras", "Comfy-Org/Krea-2", "loras/krea2_darkbrush.safetensors"),
+    "krea2_style_reference.safetensors": ("loras", "Comfy-Org/Krea-2", "loras/krea2_style_reference.safetensors"),
+    # BiRefNet, SeedVR2, FILM
+    "birefnet.safetensors": ("background_removal", "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors"),
+    "seedvr2_7b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
+    "seedvr2_3b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SeedVR2", "diffusion_models/seedvr2_3b_int8_convrot.safetensors"),
+    "seedvr2_ema_vae_fp16.safetensors": ("vae", "Comfy-Org/SeedVR2", "vae/seedvr2_ema_vae_fp16.safetensors"),
+    "film_net_fp16.safetensors": ("frame_interpolation", "Comfy-Org/frame_interpolation", "frame_interpolation/film_net_fp16.safetensors"),
+    # LTX-2.5 (video), LTX-2.3 (video, lip-sync)
+    "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors": ("diffusion_models", "Lightricks/LTX-2.5", "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"),
+    "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors": ("text_encoders", "Lightricks/LTX-2.5", "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"),
+    "ltx-2.5-video-vae-bf16.safetensors": ("vae", "Lightricks/LTX-2.5", "vae/ltx-2.5-video-vae-bf16.safetensors"),
+    "ltx-2.5-audio-vae-bf16.safetensors": ("vae", "Lightricks/LTX-2.5", "vae/ltx-2.5-audio-vae-bf16.safetensors"),
+    "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors": ("latent_upscale_models", "Lightricks/LTX-2.5", "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"),
+    "ltx-2.3-22b-dev-fp8.safetensors": ("checkpoints", "Lightricks/LTX-2.3-fp8", "ltx-2.3-22b-dev-fp8.safetensors"),
+    "gemma_3_12B_it_fp4_mixed.safetensors": ("text_encoders", "Comfy-Org/ltx-2", "split_files/text_encoders/gemma_3_12B_it_fp4_mixed.safetensors"),
+    "ltx-2.3-spatial-upscaler-x2-1.1.safetensors": ("latent_upscale_models", "Lightricks/LTX-2.3", "ltx-2.3-spatial-upscaler-x2-1.1.safetensors"),
+    "gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors": ("loras", "Comfy-Org/ltx-2", "split_files/loras/gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors"),
+    "ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors": ("loras", "Comfy-Org/ltx-2.3", "split_files/loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors"),
+    # 3D (mesh3d.py): the files and their alternatives
+    "trellis_2_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_int8_convrot.safetensors"),
+    "trellis_2_bf16.safetensors": ("diffusion_models", "Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_bf16.safetensors"),
+    "trellis_2_shape_vae_bf16.safetensors": ("vae", "Comfy-Org/TRELLIS.2", "vae/trellis_2_shape_vae_bf16.safetensors"),
+    "trellis_2_texture_vae_bf16.safetensors": ("vae", "Comfy-Org/TRELLIS.2", "vae/trellis_2_texture_vae_bf16.safetensors"),
+    "dino_v3_vit_l.safetensors": ("clip_vision", "Comfy-Org/TRELLIS.2", "clip_vision/dino_v3_vit_l.safetensors"),
+    "dino_v3_L_naf_fp32.safetensors": ("clip_vision", "Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors"),
+    "pixal3d_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors"),
+    "pixal3d_bf16.safetensors": ("diffusion_models", "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_bf16.safetensors"),
+    "moge_2_vitl_normal_fp16.safetensors": ("geometry_estimation", "Comfy-Org/MoGe", "geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
+    "hi3d_v1.safetensors": ("checkpoints", "Aero-Ex/ComfyUI-Hi3D", "checkpoints/hi3d_v1.safetensors"),
+    "hi3d_v1_int8.safetensors": ("checkpoints", "Aero-Ex/ComfyUI-Hi3D", "checkpoints/hi3d_v1_int8.safetensors"),
+    "dinov2-large.safetensors": ("clip_vision", "Aero-Ex/ComfyUI-Hi3D", "clip_vision/dinov2-large.safetensors"),
+    "clip-vit-large-patch14.safetensors": ("clip_vision", "Aero-Ex/ComfyUI-Hi3D", "clip_vision/clip-vit-large-patch14.safetensors"),
+}
+
+# the file sets of the built-in engines
+SETS = {
+    "klein": ["flux3-image-klein-int8-convrot.safetensors", "qwen3vl_4b_int8_convrot.safetensors",
+              "qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors", "flux2-vae.safetensors"],
+    "krea": ["krea2_turbo_int8_convrot.safetensors", "qwen3vl_4b_fp8_scaled.safetensors", "qwen_image_vae.safetensors",
+             "krea2_darkbrush.safetensors"],
+    "krea_style": ["krea2_turbo_int8_convrot.safetensors", "qwen3vl_4b_fp8_scaled.safetensors", "qwen_image_vae.safetensors",
+                   "krea2_style_reference.safetensors"],
+    "birefnet": ["birefnet.safetensors"],
+    "seedvr2_7b": ["seedvr2_7b_int8_convrot.safetensors", "seedvr2_ema_vae_fp16.safetensors"],
+    "seedvr2_3b": ["seedvr2_3b_int8_convrot.safetensors", "seedvr2_ema_vae_fp16.safetensors"],
+    "film": ["film_net_fp16.safetensors"],
+    "ace_fast": ["acestep_v1.5_xl_turbo_bf16.safetensors", "qwen_0.6b_ace15.safetensors", "qwen_4b_ace15.safetensors",
+                 "ace_1.5_vae.safetensors"],
+    "ace_high": ["acestep_v1.5_xl_sft_bf16.safetensors", "qwen_0.6b_ace15.safetensors", "qwen_4b_ace15.safetensors",
+                 "ace_1.5_vae.safetensors"],
+    "sa3_medium": ["stable_audio_3_medium.safetensors", "t5gemma_b_b_ul2.safetensors", "qwen3.5_2b_bf16.safetensors"],
+    "sa3_small": ["stable_audio_3_small_sfx.safetensors", "t5gemma_b_b_ul2.safetensors", "qwen3.5_2b_bf16.safetensors"],
+    "ltx25": ["ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+              "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors", "ltx-2.5-video-vae-bf16.safetensors",
+              "ltx-2.5-audio-vae-bf16.safetensors", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"],
+    "ltx23": ["ltx-2.3-22b-dev-fp8.safetensors", "gemma_3_12B_it_fp4_mixed.safetensors",
+              "ltx-2.3-spatial-upscaler-x2-1.1.safetensors", "gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors",
+              "ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors"],
+}
+SET_LABELS = {"klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Krea 2 style reference", "birefnet": "BiRefNet",
+              "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
+              "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium",
+              "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)"}
+VOICE_NOTE = "Voice models (VoxCPM2, Breeze, Whisper) download by themselves the first time they are used."
+NO_FILES = {"make_graphic", "edit_video", "add_captions", "reformat_video", "check_text", "stitch_videos",
+            "add_audio_to_video", "media_check_job", "media_list_jobs", "media_cancel_job", "list_voices"}
+
+
+def _b(args: dict, key: str) -> bool:
+    v = args.get(key)
+    return v is True or str(v).lower() in ("true", "1", "yes", "on")
+
+
+def needs(tool: str, args: dict) -> Optional[dict]:
+    """{required: [set names], optional: [set names], notes: [..]} for a tool and its current settings; None when
+    the tool needs no model files this catalog knows (its own node packs fetch theirs, or it runs without models)."""
+    a = args or {}
+    req: list[str] = []
+    opt: list[str] = []
+    notes: list[str] = []
+    if tool == "generate_image":
+        req.append("krea_style" if a.get("style_reference") else "krea" if a.get("model") == "krea" else "klein")
+        if _b(a, "transparent_background"):
+            req.append("birefnet")
+    elif tool == "edit_image":
+        req.append("klein")
+    elif tool == "remove_background":
+        req.append("birefnet")
+    elif tool == "upscale_image":
+        req.append("seedvr2_3b" if a.get("model") == "3b" else "seedvr2_7b")
+    elif tool == "interpolate_video":
+        req.append("film")
+    elif tool == "generate_music":
+        req.append("ace_high" if a.get("quality") == "high" else "ace_fast")
+    elif tool == "generate_bgm":
+        req.append("sa3_small" if a.get("model") == "small" else "sa3_medium")
+    elif tool == "generate_sfx":
+        req.append("sa3_small" if (a.get("model") or getattr(S, "SFX_DEFAULT_MODEL", "medium")) == "small" else "sa3_medium")
+    elif tool == "generate_video":
+        eng = a.get("engine") or "auto"
+        if a.get("audio") or eng == "ltx2.3":
+            req.append("ltx23")
+        else:
+            req.append("ltx25")
+            if eng == "auto":
+                opt.append("ltx23")
+                notes.append("LTX-2.3 is only needed for lip-sync (a picture with a song or voice).")
+    elif tool in ("create_music_video", "create_parody_music_video"):
+        req += ["klein", "ltx23"]
+        opt.append("ltx25")
+        notes.append("LTX-2.5 renders the b-roll shots when it is installed (LTX-2.3 otherwise).")
+    elif tool == "create_presenter_video":
+        req += ["ltx23"]
+        opt.append("sa3_medium")
+    elif tool == "create_short_film":
+        req += ["klein", "ltx23", "sa3_small", "sa3_medium"]
+        opt.append("ltx25")
+    elif tool == "create_explainer_video":
+        req.append("klein")
+        opt.append("sa3_medium")
+    elif tool == "create_tutorial_video":
+        opt.append("sa3_medium")
+    elif tool == "create_comic":
+        req.append("klein")
+        opt.append("sa3_small")
+    else:
+        return None
+    if tool.startswith("create_") or tool in ("generate_speech", "generate_dialogue"):
+        notes.append(VOICE_NOTE)
+    return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes}
+
+
+# ---------------------------------------------------------------- what is installed, downloading, newer
+
+def _installed(folders: set) -> dict:
+    """folder -> {file name: listed path} as ComfyUI sees them (falls back to the mounted models folder)."""
+    out = {}
+    for f in folders:
+        names = S._available_models(f) if S else []
+        if not names and M and M.available():
+            d = M.MODELS_DIR / f
+            names = [str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()] if d.is_dir() else []
+        out[f] = {Path(n).name: n for n in names}
+    return out
+
+
+def _downloads() -> dict:
+    """file dest -> newest download record."""
+    out = {}
+    for it in reversed(M.list_downloads() if M else []):
+        out[it["dest"]] = it
+    return out
+
+
+_REMOTE: dict = {}            # repo -> (time, {path: {size, sha256}} or error text)
+_REMOTE_TTL = 6 * 3600
+
+
+def remote_files(repo: str, refresh: bool = False) -> dict:
+    """Size and sha256 of every file in a Hugging Face repo (one API call, cached for 6 hours)."""
+    hit = _REMOTE.get(repo)
+    if hit and not refresh and time.time() - hit[0] < _REMOTE_TTL:
+        if isinstance(hit[1], str):
+            raise RuntimeError(hit[1])
+        return hit[1]
+    try:
+        files: dict = {}
+        url = f"{HF}/api/models/{repo}/tree/main?recursive=true"
+        with httpx.Client(headers=M._hf_headers() if M else {}, timeout=30, follow_redirects=True) as c:
+            for _ in range(20):                 # renamed repos redirect; long listings come in pages
+                r = c.get(url)
+                if r.status_code in (401, 403):
+                    raise RuntimeError(f"no access to {repo} (accept its licence on Hugging Face and add a token under Tokens)")
+                if r.status_code != 200:
+                    raise RuntimeError(f"Hugging Face answered HTTP {r.status_code} for {repo}")
+                files.update({f["path"]: {"size": f.get("size"), "sha256": ((f.get("lfs") or {}).get("oid") or "").lower() or None}
+                              for f in r.json() if f.get("type") == "file"})
+                nxt = r.links.get("next", {}).get("url")
+                if not nxt:
+                    break
+                url = nxt
+    except httpx.HTTPError as exc:
+        _REMOTE[repo] = (time.time() - _REMOTE_TTL + 300, f"couldn't reach Hugging Face ({type(exc).__name__})")
+        raise RuntimeError(_REMOTE[repo][1])
+    except RuntimeError as exc:
+        _REMOTE[repo] = (time.time(), str(exc))
+        raise
+    _REMOTE[repo] = (time.time(), files)
+    return files
+
+
+def file_url(name: str) -> str:
+    folder, repo, path = SOURCES[name]
+    return f"{HF}/{repo}/resolve/main/{quote(path)}"
+
+
+def queue_download(name: str, replace: bool = False) -> dict:
+    """Queue a catalog file with the size and sha256 from Hugging Face's file list (checked after the download)."""
+    folder, repo, path = SOURCES[name]
+    try:
+        info = remote_files(repo).get(path) or {}
+    except RuntimeError:
+        info = {}
+    return M.add_download(file_url(name), folder, name, sha256=info.get("sha256"), size=info.get("size"), replace=replace)
+
+
+def _entry(name: str, inst: dict, dls: dict) -> dict:
+    folder, repo, path = SOURCES[name]
+    listed = inst.get(folder, {}).get(name)
+    dest = f"{folder}/{name}"
+    dl = dls.get(dest)
+    e = {"file": name, "folder": folder, "repo": repo, "installed": bool(listed), "url": file_url(name)}
+    try:
+        e["size"] = (remote_files(repo).get(path) or {}).get("size")
+    except RuntimeError:
+        e["size"] = None
+    if dl and dl["status"] in ("queued", "downloading", "checking", "failed", "cancelled"):
+        e["download"] = {k: dl.get(k) for k in ("id", "status", "done", "size", "speed", "error")}
+        e["download"]["replacing"] = bool(dl.get("replace"))
+    upd = (_UPDATES.get("files") or {}).get(dest)
+    active = (e.get("download") or {}).get("status") in ("queued", "downloading", "checking")
+    if listed and upd and upd.get("state") == "update" and not active:
+        e["update"] = True
+    return e
+
+
+def status(tool: str, args: dict) -> dict:
+    """What the console's form shows above a tool: ready, missing files with sizes, running downloads, updates."""
+    if tool == "generate_3d_model" and "mesh3d" in __import__("sys").modules:
+        return _status_3d(args)
+    n = needs(tool, args)
+    if n is None:
+        return {"known": False}
+    names_req = list(dict.fromkeys(f for s in n["required"] for f in SETS[s]))
+    names_opt = [f for f in dict.fromkeys(f for s in n["optional"] for f in SETS[s]) if f not in names_req]
+    inst = _installed({SOURCES[f][0] for f in names_req + names_opt})
+    dls = _downloads()
+    req = [_entry(f, inst, dls) for f in names_req]
+    opt = [_entry(f, inst, dls) for f in names_opt]
+    return _summary(req, opt, n["notes"], [SET_LABELS[s] for s in n["required"]], [SET_LABELS[s] for s in n["optional"]])
+
+
+def _summary(req, opt, notes, labels, opt_labels, nodes=None, extra_notes=None) -> dict:
+    missing = [e for e in req if not e["installed"]]
+    return {
+        "known": True, "ready": not missing and not nodes, "uses": labels, "optional_uses": opt_labels,
+        "files": req, "optional": opt, "missing_nodes": nodes or [],
+        "download_bytes": sum(e.get("size") or 0 for e in missing if not e.get("download")),
+        "optional_bytes": sum(e.get("size") or 0 for e in opt if not e["installed"] and not e.get("download")),
+        "downloading": any((e.get("download") or {}).get("status") in ("queued", "downloading", "checking")
+                           for e in req + opt),
+        "updates": [e["file"] for e in req + opt if e.get("update")],
+        "notes": list(notes) + list(extra_notes or []),
+    }
+
+
+def _status_3d(args: dict) -> dict:
+    m3 = __import__("sys").modules["mesh3d"]
+    model = args.get("model") if args.get("model") in ("trellis2", "pixal3d") else "trellis2"
+    faces = args.get("game_faces")
+    texture = (faces is None or str(faces) not in ("0", "")) and not (args.get("texture") is False or str(args.get("texture")).lower() == "false")
+    chosen, missing = m3.pick_files(model, texture)
+    inst_names = set(chosen.values())
+    dls = _downloads()
+    req = []
+    for role in m3.roles(model, texture):
+        folder, accepted, *_ = m3.FILES[role]
+        have = next((f for f in accepted if f in {Path(x).name for x in inst_names}), None)
+        name = have or next(m["file"] for m in missing if m["role"] == role)
+        e = _entry(name, {folder: {have: have}} if have else {}, dls) if name in SOURCES else \
+            {"file": name, "folder": folder, "installed": bool(have), "url": None, "size": None}
+        e["role"] = role
+        req.append(e)
+    nodes = [n for n in m3.missing_nodes()]
+    notes = []
+    if any(n in m3.HI3D_NODES for n in nodes):
+        notes.append(f"Install the Hi3D custom nodes ({m3.HI3D_NODES_REPO}) and restart ComfyUI.")
+    if any(n not in m3.HI3D_NODES for n in nodes):
+        notes.append("Update ComfyUI: some core 3D nodes are missing.")
+    return _summary(req, [], [], [m3.MODEL_LABELS[model]], [], nodes=nodes, extra_notes=notes)
+
+
+# ---------------------------------------------------------------- update check
+
+_UPDATES: dict = {}          # {"checked": ts, "files": {dest: {state, local_size, remote_size, ...}}, "auto": bool}
+_HASHES: dict = {}           # dest -> {"size", "mtime", "sha256"} for files hashed here
+_check_lock = threading.Lock()
+_verify = {"running": False, "file": None, "done": 0, "total": 0}
+
+
+def _state_file() -> Path:
+    return S.STATE_DIR / "model_updates.json"
+
+
+def _load():
+    try:
+        d = json.loads(_state_file().read_text())
+    except (OSError, ValueError):
+        d = {}
+    _UPDATES.update(d.get("updates") or {})
+    _HASHES.update(d.get("hashes") or {})
+
+
+def _save():
+    tmp = _state_file().with_suffix(".tmp")
+    tmp.write_text(json.dumps({"updates": _UPDATES, "hashes": _HASHES}, indent=1))
+    tmp.replace(_state_file())
+
+
+def auto_enabled() -> bool:
+    return bool(_UPDATES.get("auto"))
+
+
+def set_auto(on: bool) -> dict:
+    _UPDATES["auto"] = bool(on)
+    _save()
+    return {"auto": auto_enabled()}
+
+
+def _local_sha(dest: str, path: Path) -> Optional[str]:
+    rec = (M.source_records().get(dest) or {}) if M else {}
+    st = path.stat()
+    if rec.get("sha256") and rec.get("size") == st.st_size:
+        return rec["sha256"]
+    h = _HASHES.get(dest)
+    if h and h.get("size") == st.st_size and h.get("mtime") == int(st.st_mtime):
+        return h["sha256"]
+    return None
+
+
+def check_updates(refresh: bool = True) -> dict:
+    """Compare every catalog file that is installed with its copy on Hugging Face."""
+    if not (M and M.available()):
+        raise RuntimeError("the models folder isn't connected to the console (see Models)")
+    with _check_lock:
+        files = {}
+        for name, (folder, repo, path) in SOURCES.items():
+            local = M.MODELS_DIR / folder / name
+            if not local.is_file():
+                continue
+            dest = f"{folder}/{name}"
+            info = {"file": name, "folder": folder, "repo": repo, "local_size": local.stat().st_size}
+            try:
+                r = remote_files(repo, refresh=refresh).get(path)
+            except RuntimeError as exc:
+                info.update(state="unknown", reason=str(exc))
+                files[dest] = info
+                continue
+            if not r:
+                info.update(state="unknown", reason=f"no longer in {repo} under this name")
+                files[dest] = info
+                continue
+            info.update(remote_size=r["size"], remote_sha256=r["sha256"])
+            sha = _local_sha(dest, local)
+            if r["size"] and r["size"] != info["local_size"]:
+                info["state"] = "update"
+            elif sha and r["sha256"]:
+                info["state"] = "current" if sha == r["sha256"] else "update"
+            else:
+                info["state"] = "same_size"     # very likely current; "Verify" hashes it to be sure
+            files[dest] = info
+        _UPDATES.update(checked=time.time(), files=files)
+        _save()
+    return updates_report()
+
+
+def updates_report() -> dict:
+    files = list((_UPDATES.get("files") or {}).values())
+    for f in files:
+        f["download"] = None
+    dls = _downloads()
+    for f in files:
+        dl = dls.get(f"{f['folder']}/{f['file']}")
+        if dl and dl.get("replace") and dl["status"] in ("queued", "downloading", "checking", "failed"):
+            f["download"] = {k: dl.get(k) for k in ("id", "status", "done", "size", "speed", "error")}
+    return {"checked": _UPDATES.get("checked"), "auto": auto_enabled(), "files": sorted(files, key=lambda f: (f["state"] != "update", f["file"])),
+            "updates": sum(1 for f in files if f["state"] == "update"), "verify": dict(_verify)}
+
+
+def start_update(names: list[str]) -> dict:
+    """Download the newer copy of each named file; it replaces the old one once its checksum matches."""
+    queued, errors = [], []
+    for name in names:
+        if name not in SOURCES:
+            errors.append(f"{name}: not a file this console manages")
+            continue
+        folder, repo, path = SOURCES[name]
+        try:
+            queued.append(queue_download(name, replace=True)["id"])
+        except M.ModelError as exc:
+            errors.append(f"{name}: {exc}")
+    return {"queued": queued, "errors": errors}
+
+
+def verify(names: Optional[list[str]] = None) -> dict:
+    """Hash the installed catalog files whose sha256 isn't known yet, in the background (big files take minutes)."""
+    if _verify["running"]:
+        return dict(_verify)
+    todo = []
+    for name, (folder, repo, path) in SOURCES.items():
+        if names and name not in names:
+            continue
+        p = M.MODELS_DIR / folder / name
+        if p.is_file() and not _local_sha(f"{folder}/{name}", p):
+            todo.append((f"{folder}/{name}", p))
+    _verify.update(running=bool(todo), done=0, total=len(todo), file=None)
+
+    def run():
+        try:
+            for i, (dest, p) in enumerate(todo):
+                _verify.update(file=p.name, done=i)
+                h = hashlib.sha256()
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(16 << 20), b""):
+                        h.update(chunk)
+                st = p.stat()
+                _HASHES[dest] = {"size": st.st_size, "mtime": int(st.st_mtime), "sha256": h.hexdigest()}
+                _save()
+            check_updates(refresh=False)
+        except Exception:  # noqa: BLE001
+            log.exception("model verify failed")
+        finally:
+            _verify.update(running=False, file=None, done=len(todo))
+    if todo:
+        threading.Thread(target=run, name="model-verify", daemon=True).start()
+    return dict(_verify)
+
+
+def _loop():
+    """Check for newer copies once a day; with automatic updates on, install them while the GPU queue is idle."""
+    time.sleep(120)
+    while True:
+        try:
+            if M and M.available() and time.time() - (_UPDATES.get("checked") or 0) > 24 * 3600:
+                check_updates()
+            if auto_enabled() and S._active_count() == 0:
+                busy = {d["dest"] for d in M.list_downloads() if d["status"] in ("queued", "downloading", "checking")}
+                todo = [f["file"] for dest, f in (_UPDATES.get("files") or {}).items()
+                        if f.get("state") == "update" and dest not in busy]
+                if todo:
+                    log.info("automatic model updates: %s", ", ".join(todo))
+                    start_update(todo)
+        except Exception:  # noqa: BLE001
+            log.exception("model update check failed")
+        time.sleep(1800)
+
+
+def on_replaced(dest: str) -> None:
+    """A downloaded update replaced an installed file: mark it current and unload ComfyUI's copy when idle."""
+    f = (_UPDATES.get("files") or {}).get(dest)
+    if f:
+        f.update(state="current", local_size=f.get("remote_size"))
+        _save()
+    if S and S._active_count() == 0:
+        with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:
+            S._comfy_free(c)
+
+
+def init(server, models_module) -> None:
+    global S, M
+    S, M = server, models_module
+    _load()
+    threading.Thread(target=_loop, name="model-updates", daemon=True).start()

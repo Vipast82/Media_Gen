@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.21.0 (2026-11-22)
+- Every tool form that needs model files shows what it needs for the options picked (engine, model, quality, transparent background, lip-sync...), whether they are installed, and a "Download the missing files" button. Progress shows right there, per file (percent, size, speed, checking), and the panel turns to "Ready" when done. Optional extras (LTX-2.3 for lip-sync, music beds) have their own button. Replaces the 3D form's own check.
+- New `requirements.py`: a catalog of the 46 files the built-in workflows load, each with its Hugging Face repo and path (taken from the model lists in ComfyUI's own templates), and which engine sets each tool and option uses. Voice models are not listed: their node packs fetch them on first use.
+- Model updates (Models, Updates tab): every catalog file that is installed is compared with the same file in the same repo (size and sha256 from Hugging Face's file list, once a day and on "Check now"). "Update" downloads the newer copy beside the old file and swaps it in only after its checksum matches; ComfyUI's memory is freed afterwards when the queue is idle. "Verify with checksums" hashes files whose checksum isn't known yet. An optional switch installs updates by themselves while the GPU queue is idle (off by default). Only a newer copy of the same file counts as an update: a new model line with a new file name is never swapped in.
+- Downloads remember where each file came from (`state/model_sources.json`), follow renamed Hugging Face repos, and take the size and checksum from the catalog.
+
 ## 5.20.2 (2026-11-22)
 - Code review fixes: `media_check_job` on a 3D job says the result is gone when the game GLB was deleted (it only checked sound, picture and video files), and no longer suggests passing a 3D job into another tool (none takes a GLB).
 - Unused imports and placeholder-less f-strings removed (no change in behaviour).

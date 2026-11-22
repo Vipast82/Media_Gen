@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.20.2"
+SERVER_VERSION = "5.21.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4550,6 +4550,11 @@ def main() -> None:
     load_state()
     if model_manager:
         model_manager.init(sys.modules[__name__])
+        try:
+            import requirements  # noqa: E402      model files per tool, update checks (requirements.py)
+            requirements.init(sys.modules[__name__], model_manager)
+        except ImportError as exc:
+            log.warning("requirements.py not loaded (%s); tool forms won't show missing models", exc)
     threading.Thread(target=worker, name="job-worker", daemon=True).start()
     threading.Thread(target=worker, args=(_light_queue, "light"), name="light-worker", daemon=True).start()
     threading.Thread(target=idle_free_loop, name="comfy-idle-free", daemon=True).start()

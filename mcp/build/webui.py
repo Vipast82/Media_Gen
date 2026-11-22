@@ -1835,6 +1835,80 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         mm = _mm()
         return {"downloads": mm.list_downloads(), "disk": mm.disk()}
 
+    def _req():
+        rq = sys.modules.get("requirements")
+        if rq is None or rq.M is None:
+            raise ApiError("model checks aren't available in this build (models folder not connected?)", 404)
+        return rq
+
+    @api("/api/requirements", methods=("POST",))
+    async def requirements_status(request: Request):
+        """What a tool needs for the settings in its form: {known, ready, files, optional, downloading, ...}."""
+        body = await _json(request)
+        rq = _req()
+        tool = str(body.get("tool") or "")
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        return await _thread(lambda: rq.status(tool, args))
+
+    @api("/api/requirements/download", methods=("POST",))
+    async def requirements_download(request: Request):
+        """Queue the missing files of a tool (and the optional ones when asked)."""
+        body = await _json(request)
+        rq = _req()
+        tool = str(body.get("tool") or "")
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        st = await _thread(lambda: rq.status(tool, args))
+        if not st.get("known"):
+            raise ApiError("this tool needs no model files")
+        want = [e for e in st["files"] + (st["optional"] if body.get("optional") else [])
+                if not e["installed"] and e.get("url") and (e.get("download") or {}).get("status") not in ("queued", "downloading", "checking")]
+        out, errors = [], []
+        mm = _mm()
+        for e in want:
+            dl = e.get("download") or {}
+            try:
+                if dl.get("status") in ("failed", "cancelled"):
+                    out.append(await _thread(lambda d=dl["id"]: mm.retry_download(d)))
+                elif e["file"] in rq.SOURCES:
+                    out.append(await _thread(lambda e=e: rq.queue_download(e["file"])))
+                else:
+                    out.append(await _thread(lambda e=e: mm.add_download(e["url"], e["folder"], e["file"])))
+            except mm.ModelError as exc:
+                errors.append(f"{e['file']}: {exc}")
+        if not out and errors:
+            raise ApiError("; ".join(errors))
+        return {"queued": [o["id"] for o in out], "errors": errors}
+
+    @api("/api/models/updates")
+    async def models_updates(request: Request):
+        return _req().updates_report()
+
+    @api("/api/models/updates/check", methods=("POST",))
+    async def models_updates_check(request: Request):
+        rq = _req()
+        try:
+            return await _thread(lambda: rq.check_updates(refresh=True))
+        except RuntimeError as exc:
+            raise ApiError(str(exc))
+
+    @api("/api/models/updates/install", methods=("POST",))
+    async def models_updates_install(request: Request):
+        body = await _json(request)
+        rq = _req()
+        names = body.get("files") if isinstance(body.get("files"), list) else None
+        if names is None:
+            names = [f["file"] for f in rq.updates_report()["files"] if f["state"] == "update"]
+        return await _thread(lambda: rq.start_update([str(n) for n in names][:60]))
+
+    @api("/api/models/updates/verify", methods=("POST",))
+    async def models_updates_verify(request: Request):
+        return await _thread(lambda: _req().verify())
+
+    @api("/api/models/updates/auto", methods=("POST",))
+    async def models_updates_auto(request: Request):
+        body = await _json(request)
+        return _req().set_auto(bool(body.get("auto")))
+
     @api("/api/mesh3d/status")
     async def mesh3d_status(request: Request):
         m3 = sys.modules.get("mesh3d")

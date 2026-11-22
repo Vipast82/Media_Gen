@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -530,19 +531,29 @@ def list_downloads() -> list:
 
 
 def add_download(link: str, folder: str, filename: Optional[str] = None, sha256: Optional[str] = None,
-                 size: Optional[int] = None, subfolder: str = "") -> dict:
+                 size: Optional[int] = None, subfolder: str = "", replace: bool = False) -> dict:
+    """Queue a download. replace=True fetches a newer copy of an installed file: it is written beside the old one
+    and swapped in only after it is complete and its checksum matches, so a failed update leaves the old file."""
     _require()
     src = parse_source(link)
     if src["kind"] == "hf_repo":
         raise ModelError("that's a whole repo: pick the files to download from the list")
     title = None
+    source = None
     if src["kind"] == "hf_file":
+        source = {"repo": src["repo"], "path": src["path"], "rev": src["rev"]}
         url = f"{HF}/{src['repo']}/resolve/{quote(src['rev'], safe='')}/{quote(src['path'])}"
         filename = filename or Path(src["path"]).name
         auth = "hf"
         if not sha256 or not size:
             try:
                 h = httpx.head(url, headers=_hf_headers(), timeout=20)
+                for _ in range(3):              # a renamed repo answers 307 to its new name (still on huggingface.co)
+                    loc = h.headers.get("location", "")
+                    if h.status_code not in (301, 307, 308) or not loc:
+                        break
+                    url = loc if loc.startswith("http") else HF + loc
+                    h = httpx.head(url, headers=_hf_headers(), timeout=20)
             except httpx.HTTPError as exc:
                 raise ModelError(f"couldn't reach Hugging Face: {type(exc).__name__}")
             if h.status_code in (401, 403):
@@ -571,8 +582,12 @@ def add_download(link: str, folder: str, filename: Optional[str] = None, sha256:
         for i in _items:
             if i["dest"] == dest and i["status"] in ("queued", "downloading", "checking"):
                 raise ModelError(f"{dest} is already being downloaded")
-    if _abs(dest).exists():
+    if _abs(dest).exists() and not replace:
         raise ModelError(f"{dest} is already installed; delete it first to download it again")
+    if replace and not _abs(dest).exists():
+        replace = False
+    if replace and not (sha256 and re.fullmatch(r"[0-9a-fA-F]{64}", sha256)):
+        raise ModelError(f"no checksum for the new copy of {filename}: it won't replace a working file without one")
     if size:
         free = shutil.disk_usage(MODELS_DIR).free
         if size > free - FREE_MARGIN:
@@ -581,6 +596,7 @@ def add_download(link: str, folder: str, filename: Optional[str] = None, sha256:
             "title": title or filename, "size": size or None, "done": 0,
             "sha256": sha256.lower() if re.fullmatch(r"[0-9a-fA-F]{64}", sha256 or "") else None,
             "status": "queued", "error": None, "created": _now(), "started": None, "finished": None, "speed": None,
+            "source": source, "replace": bool(replace),
             "warning": "This file type can contain code. Prefer .safetensors when the model offers it."
             if filename.lower().endswith(UNSAFE_EXT) else None}
     with _lock:
@@ -746,7 +762,41 @@ def _run(it):
     os.replace(part, dest)
     with _lock:
         it.update(status="done", done=size, size=size, finished=_now(), speed=None)
-    log.info("model downloaded: %s (%.2f GB)", it["dest"], size / 1e9)
+    _record_source(it, size)
+    log.info("model %s: %s (%.2f GB)", "updated" if it.get("replace") else "downloaded", it["dest"], size / 1e9)
+    if it.get("replace"):
+        hook = getattr(sys.modules.get("requirements"), "on_replaced", None)
+        if hook:
+            try:
+                hook(it["dest"])
+            except Exception:  # noqa: BLE001
+                log.exception("after-update step failed for %s", it["dest"])
+
+
+# ================================================================== where installed files came from
+_src_lock = threading.Lock()
+
+
+def _src_file() -> Path:
+    return S.STATE_DIR / "model_sources.json"
+
+
+def source_records() -> dict:
+    """dest -> {repo, path, sha256, size, at} for files this console downloaded (used by the update check)."""
+    try:
+        return json.loads(_src_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_source(it, size: int) -> None:
+    with _src_lock:
+        recs = source_records()
+        recs[it["dest"]] = {"url": it["url"], "source": it.get("source"), "sha256": it.get("sha256"), "size": size,
+                            "at": _now()}
+        tmp = _src_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(recs, indent=1))
+        tmp.replace(_src_file())
 
 
 def _loop():

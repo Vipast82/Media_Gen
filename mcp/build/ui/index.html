@@ -220,6 +220,10 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .card .pv{aspect-ratio:4/3;background:#121417;display:grid;place-items:center;overflow:hidden;cursor:pointer}
 .card .pv img,.card .pv video{width:100%;height:100%;object-fit:contain}
 .card .pv.audio{aspect-ratio:auto;padding:16px 10px;cursor:default}
+.ready{margin:0 0 16px;padding:11px 13px;border:1px solid var(--line);border-radius:9px;font-size:13.5px;background:var(--panel)}
+.ready .rfiles{margin-top:8px;display:grid;gap:7px}
+.ready .rf .mono{font-size:12.5px;word-break:break-all}
+.ready .rf.ok .mono{color:var(--muted)}
 .card .pv.model{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);font-size:13px}
 .card .pv.model:hover{color:var(--text,#e8e8ea)}
 .lightbox.model3d{width:100%}
@@ -1054,31 +1058,6 @@ async function pgCreate(main, [toolArg]) {
     sv.onclick = () => { const a = grab(order); presetModal({kind: name.endsWith("_image") ? "image" : "video", ...argsPreset(a)}, state.popt, async () => { state.popt = await api("/api/private/options?library=" + encodeURIComponent(state.plib)); toast("Preset saved"); }); };
     $(".actions", main).append(sv);
   }
-  if (name === "generate_3d_model") {
-    const rd = document.createElement("div");
-    rd.className = "help"; rd.id = "m3ready"; rd.style.cssText = "margin:0 0 14px";
-    fields.prepend(rd);
-    const check = async () => {
-      const model = (ctl.model && ctl.model.get()) || "trellis2";
-      rd.textContent = "Checking the 3D models…";
-      try {
-        const st = await api("/api/mesh3d/status?model=" + encodeURIComponent(model));
-        if (st.ready) { rd.innerHTML = `<span style="color:var(--ok,#7fbf8f)">Ready: every model and node for ${esc(model === "pixal3d" ? "Pixal3D" : "TRELLIS.2")} + Hi3D is installed.</span>`; return; }
-        rd.innerHTML = `<span style="color:var(--molten)">Still needs:</span> ${st.missing_files.map(m => `<span class="mono">${esc(m.folder)}/${esc(m.file)}</span> (${m.size_gb} GB)`).join(", ")}${st.missing_files.length && st.notes.length ? "; " : ""}${st.notes.map(esc).join("; ")}
-          <div class="row" style="margin-top:8px;gap:8px">${st.missing_files.length ? `<button type="button" class="btn sm" id="m3dl">Download the missing files (${st.download_gb} GB)</button>` : ""}<button type="button" class="btn ghost sm" id="m3re">Check again</button></div>`;
-        $("#m3re").onclick = check;
-        if ($("#m3dl")) $("#m3dl").onclick = async () => {
-          try {
-            const r = await api("/api/models/download", {method: "POST", body: {items: st.missing_files.map(m => ({link: m.url, folder: m.folder}))}});
-            toast(`Downloading ${r.queued.length} file(s): see Models`);
-            if (r.errors.length) rd.insertAdjacentHTML("beforeend", `<div class="err">${esc(r.errors.join("; "))}</div>`);
-          } catch (err) { toast(err.message); }
-        };
-      } catch (err) { rd.textContent = "Could not check the 3D models: " + err.message; }
-    };
-    check();
-    if (ctl.model && "onChange" in ctl.model) ctl.model.onChange = () => check();     // the seg control reports picks
-  }
   if (ctl.project && ctl.library && ctl.library.set) {
     ctl.project.onChange = n => { const p = projInfo(n); if (p) ctl.library.set(p.library); };
     ctl.project.init();
@@ -1093,6 +1072,7 @@ async function pgCreate(main, [toolArg]) {
     fields.append(det);
     if (extra.some(k => pre[k] !== undefined)) det.open = true;
   }
+  readyPanel(fields, name, () => grab(order));
   $("#tf").onsubmit = async e => {
     e.preventDefault();
     const args = {};
@@ -1794,6 +1774,72 @@ function prefillFrom(j) {
   return out;
 }
 
+/* ------------------------------------------------------------------ model files a tool needs */
+// The panel above a tool's form: are its model files installed (for the settings picked), download what is missing
+// with the progress shown right here, and offer newer copies. Re-checks when an option changes.
+function readyPanel(fields, tool, getArgs) {
+  const el = document.createElement("div");
+  el.className = "ready"; el.hidden = true;
+  fields.prepend(el);
+  let last = "", timer = null, poll = null, busy = false;
+  const args = () => { const a = getArgs(); for (const k of ["prompt", "text", "script", "lyrics", "caption", "story", "topic", "scenes", "shots", "name", "seed"]) delete a[k]; return a; };
+  const fileRow = f => {
+    const d = f.download || {};
+    const pct = d.size ? Math.min(100, 100 * (d.done || 0) / d.size) : 0;
+    const state = d.status === "downloading" ? `${pct.toFixed(0)}% · ${fmtBytes(d.done)} of ${fmtBytes(d.size || f.size)}${d.speed ? ` · ${fmtBytes(d.speed)}/s` : ""}`
+      : d.status === "checking" ? "checking the download…" : d.status === "queued" ? "waiting its turn"
+      : d.status === "failed" ? `<span style="color:var(--slag)">failed: ${esc(d.error || "")}</span>` : d.status === "cancelled" ? "stopped"
+      : f.installed ? (f.update ? '<span style="color:var(--molten)">newer copy available</span>' : "installed") : (f.size ? fmtBytes(f.size) : "");
+    const bar = ["downloading", "checking", "queued"].includes(d.status)
+      ? `<div class="bar" style="margin-top:4px"><i style="width:${d.status === "checking" ? 100 : pct.toFixed(1)}%"></i></div>` : "";
+    return `<div class="rf ${f.installed ? "ok" : ""}"><div class="row" style="justify-content:space-between;gap:10px;flex-wrap:nowrap"><span class="mono">${esc(f.folder)}/${esc(f.file)}</span><span class="muted" style="white-space:nowrap">${state}</span></div>${bar}</div>`;
+  };
+  const draw = st => {
+    if (!st.known) { el.hidden = true; return; }
+    el.hidden = false;
+    const missing = st.files.filter(f => !f.installed);
+    const optMissing = (st.optional || []).filter(f => !f.installed);
+    const active = [...st.files, ...(st.optional || [])].filter(f => f.download && ["queued", "downloading", "checking"].includes(f.download.status));
+    const failed = [...st.files, ...(st.optional || [])].filter(f => f.download && ["failed", "cancelled"].includes(f.download.status) && !f.installed);
+    const uses = (st.uses || []).join(" + ");
+    let head;
+    if (st.ready && !active.length) head = `<span style="color:var(--ok,#7fbf8f)">Ready: ${esc(uses)} ${st.files.length === 1 ? "is" : "are"} installed.</span>`;
+    else if (active.length) head = `<b>Downloading ${active.length} file${active.length > 1 ? "s" : ""}</b> for ${esc(uses)}. You can leave this page; downloads continue on the server.`;
+    else head = `<span style="color:var(--molten)">Still needs</span> ${esc(uses)}: ${missing.length} file${missing.length === 1 ? "" : "s"}${st.download_bytes ? `, ${fmtBytes(st.download_bytes)}` : ""}.`;
+    const rows = (active.length || failed.length || !st.ready) ? st.files.filter(f => !f.installed || f.download).map(fileRow).join("") : "";
+    const optRows = (st.optional || []).filter(f => f.download && !f.installed).map(fileRow).join("");
+    const btns = [];
+    if (missing.some(f => f.url && !(f.download && ["queued", "downloading", "checking"].includes(f.download.status))))
+      btns.push(`<button type="button" class="btn sm primary" data-rdl>${failed.length ? "Try the downloads again" : `Download the missing files${st.download_bytes ? ` (${fmtBytes(st.download_bytes)})` : ""}`}</button>`);
+    if (optMissing.length && !optMissing.every(f => f.download))
+      btns.push(`<button type="button" class="btn sm" data-rdo title="${esc(optMissing.map(f => f.file).join(", "))}">Also get ${esc((st.optional_uses || []).join(" + "))}${st.optional_bytes ? ` (${fmtBytes(st.optional_bytes)})` : ""}</button>`);
+    if ((st.updates || []).length) btns.push(`<button type="button" class="btn sm" data-rup title="${esc(st.updates.join(", "))}">Update ${st.updates.length} file${st.updates.length > 1 ? "s" : ""} to the newer copy</button>`);
+    const notes = [...(st.notes || [])];
+    if ((st.updates || []).length) notes.unshift(`A newer copy of ${st.updates.join(", ")} is on Hugging Face. Updating keeps the old file until the new one is complete and checked.`);
+    el.innerHTML = `<div>${head}</div>${rows ? `<div class="rfiles">${rows}${optRows}</div>` : optRows ? `<div class="rfiles">${optRows}</div>` : ""}
+      ${btns.length ? `<div class="row" style="gap:8px;margin-top:8px">${btns.join("")}</div>` : ""}
+      ${notes.length ? `<div class="muted" style="margin-top:6px;font-size:12.5px">${notes.map(esc).join("<br>")}</div>` : ""}`;
+    const go = async (path, body, msg) => { try { const r = await api(path, {method: "POST", body}); if (r.errors && r.errors.length) toast(r.errors.join("; "), true); else if (msg) toast(msg); } catch (err) { toast(err.message, true); } check(true); };
+    $("[data-rdl]", el) && ($("[data-rdl]", el).onclick = e => { e.target.disabled = true; go("/api/requirements/download", {tool, args: args()}); });
+    $("[data-rdo]", el) && ($("[data-rdo]", el).onclick = e => { e.target.disabled = true; go("/api/requirements/download", {tool, args: args(), optional: true}); });
+    $("[data-rup]", el) && ($("[data-rup]", el).onclick = e => { e.target.disabled = true; go("/api/models/updates/install", {files: st.updates}); });
+    clearTimeout(poll);
+    if (active.length && document.body.contains(el)) poll = setTimeout(() => check(true), 1500);
+  };
+  const check = async (force = false) => {
+    if (!document.body.contains(el) || busy) return;
+    const a = args(), key = JSON.stringify(a);
+    if (!force && key === last) return;
+    last = key; busy = true;
+    try { draw(await api("/api/requirements", {method: "POST", body: {tool, args: a}})); }
+    catch (err) { if (!/404|isn't|aren't/.test(err.message)) { el.hidden = false; el.textContent = "Couldn't check the model files: " + err.message; } }
+    finally { busy = false; }
+  };
+  const soon = () => { clearTimeout(timer); timer = setTimeout(() => check(), 500); };
+  fields.addEventListener("click", soon); fields.addEventListener("change", soon);
+  check(true);
+}
+
 /* ------------------------------------------------------------------ files */
 const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac"];
 function groupFiles(files) {
@@ -2437,7 +2483,7 @@ function privateControl(k, s, preVal, tool) {
 
 /* ------------------------------------------------------------------ models */
 const modelsState = {tab: "installed", q: "", data: null, repo: null, tplq: "", tpls: null, tpl: null, look: null};
-const MTABS = [["installed", "Installed"], ["add", "Add models"], ["downloads", "Downloads"], ["tokens", "Tokens"]];
+const MTABS = [["installed", "Installed"], ["add", "Add models"], ["downloads", "Downloads"], ["updates", "Updates"], ["tokens", "Tokens"]];
 async function pgModels(main, rest) {
   if (rest[0] && MTABS.some(t => t[0] === rest[0])) modelsState.tab = rest[0];
   const d = modelsState.data = await api("/api/models");
@@ -2453,6 +2499,7 @@ async function pgModels(main, rest) {
   $$("[data-mt]").forEach(b => b.onclick = () => { modelsState.tab = b.dataset.mt; history.replaceState(null, "", "#/models/" + b.dataset.mt); $$("[data-mt]").forEach(x => x.classList.toggle("on", x === b)); drawModelsTab(); });
   drawModelsTab();
   every(2500, async () => {
+    if (modelsState.tab === "updates") { drawUpdates($("#mt"), true); return; }
     if (!active() && modelsState.tab !== "downloads") return;
     const before = active();
     const x = await api("/api/models/downloads");
@@ -2467,6 +2514,7 @@ function drawModelsTab() {
   const el = $("#mt"), t = modelsState.tab;
   if (!el) return;
   if (t === "installed") drawInstalled(el);
+  else if (t === "updates") drawUpdates(el);
   else if (t === "add") drawAdd(el);
   else if (t === "downloads") drawDownloads(el);
   else drawTokens(el);
@@ -2650,6 +2698,39 @@ function drawDownloads(el) {
   $$("[data-dlr]", el).forEach(b => b.onclick = async () => { try { await api(`/api/models/downloads/${b.dataset.dlr}/retry`, {method: "POST", body: {}}); } catch (err) { toast(err.message, true); } refreshDl(); });
   $$("[data-dlx]", el).forEach(b => b.onclick = async () => { try { const r = await api(`/api/models/downloads/${b.dataset.dlx}`, {method: "DELETE", body: {}}); toast(r.freed ? `Removed, ${fmtBytes(r.freed)} freed` : "Removed"); } catch (err) { toast(err.message, true); } refreshDl(); });
   const c = $("#dlclr"); c && (c.onclick = async () => { const r = await api("/api/models/downloads/clear", {method: "POST", body: {}}); toast(`Cleared ${r.cleared}` + (r.freed ? `, ${fmtBytes(r.freed)} of partial files freed` : "")); refreshDl(); });
+}
+// Updates: every model file the built-in tools use, compared with its copy on Hugging Face (same file, same repo)
+async function drawUpdates(el, quiet = false) {
+  if (!el) return;
+  let u;
+  try { u = await api("/api/models/updates"); } catch (err) { if (!quiet) el.innerHTML = `<div class="err">${esc(err.message)}</div>`; return; }
+  const LABEL = {current: "up to date", update: '<span style="color:var(--molten)">newer copy available</span>', same_size: "same size (probably current)", unknown: "couldn't check"};
+  const v = u.verify || {};
+  const rows = u.files.map(f => {
+    const d = f.download;
+    const pct = d && d.size ? 100 * (d.done || 0) / d.size : 0;
+    const st = d ? (d.status === "downloading" ? `updating ${pct.toFixed(0)}%` : d.status === "checking" ? "checking the new copy" : d.status === "queued" ? "update waiting" : `<span style="color:var(--slag)">update failed: ${esc(d.error || "")}</span>`)
+      : (LABEL[f.state] || f.state) + (f.reason ? `<small>${esc(f.reason)}</small>` : "");
+    return `<tr><td class="nm">${esc(f.file)}<small>${esc(f.folder)} · ${esc(f.repo)}</small>${d && ["downloading", "checking", "queued"].includes(d.status) ? `<div class="bar" style="margin-top:5px"><i style="width:${d.status === "checking" ? 100 : pct.toFixed(1)}%"></i></div>` : ""}</td>
+      <td class="num">${fmtBytes(f.local_size)}${f.state === "update" && f.remote_size && f.remote_size !== f.local_size ? `<small>new: ${fmtBytes(f.remote_size)}</small>` : ""}</td>
+      <td>${st}</td><td style="text-align:right">${f.state === "update" && !d ? `<button class="btn sm" data-upd="${esc(f.file)}">Update</button>` : ""}</td></tr>`;
+  }).join("");
+  el.innerHTML = `<div class="panel" style="margin-bottom:14px">
+      <p style="margin-top:0">The model files the built-in tools use, compared with the same file in the same Hugging Face repo. An update is the maker's newer copy of that exact file, so it fits the existing workflows. A new model line (a new file name) is never swapped in by itself. The old file stays until the new copy is complete and its checksum matches.</p>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <button class="btn sm primary" id="ucheck">Check now</button>
+        ${u.updates ? `<button class="btn sm" id="uall">Update all (${u.updates})</button>` : ""}
+        <button class="btn sm ghost" id="uver" ${v.running ? "disabled" : ""} title="Hashes files whose checksum isn't known yet, to tell 'same size' apart from 'up to date'">${v.running ? `Verifying ${v.done + 1} of ${v.total}: ${esc(v.file || "")}` : "Verify with checksums"}</button>
+        <label class="toggle" style="margin-left:auto"><input type="checkbox" id="uauto" ${u.auto ? "checked" : ""}><span>Install updates automatically when the GPU queue is idle</span></label>
+      </div>
+      <p class="muted" style="margin:8px 0 0;font-size:13px">${u.checked ? "Checked " + ago(u.checked * 1000) + "." : "Not checked yet."} The server checks once a day by itself.</p></div>
+    ${u.files.length ? `<div class="panel" style="padding:0;overflow-x:auto"><table class="mtable"><tbody>${rows}</tbody></table></div>` : `<div class="empty">Press Check now to compare the installed model files with Hugging Face.</div>`}`;
+  const act = async (path, body, msg) => { try { const r = await api(path, {method: "POST", body}); if (r && r.errors && r.errors.length) toast(r.errors.join("; "), true); else if (msg) toast(msg); } catch (err) { toast(err.message, true); } drawUpdates(el); };
+  $("#ucheck").onclick = e => { e.target.disabled = true; e.target.textContent = "Checking…"; act("/api/models/updates/check", {}); };
+  $("#uall") && ($("#uall").onclick = () => act("/api/models/updates/install", {}, "Updates queued"));
+  $("#uver").onclick = () => act("/api/models/updates/verify", {});
+  $("#uauto").onchange = e => act("/api/models/updates/auto", {auto: e.target.checked}, e.target.checked ? "Updates will install by themselves" : "Updates wait for you");
+  $$("[data-upd]", el).forEach(b => b.onclick = () => act("/api/models/updates/install", {files: [b.dataset.upd]}, "Update queued"));
 }
 async function refreshDl() { const x = await api("/api/models/downloads"); modelsState.data.downloads = x.downloads; if (modelsState.tab === "downloads") drawDownloads($("#mt")); }
 function drawTokens(el) {
