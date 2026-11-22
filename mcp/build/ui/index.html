@@ -2483,7 +2483,7 @@ function privateControl(k, s, preVal, tool) {
 
 /* ------------------------------------------------------------------ models */
 const modelsState = {tab: "installed", q: "", data: null, repo: null, tplq: "", tpls: null, tpl: null, look: null};
-const MTABS = [["installed", "Installed"], ["add", "Add models"], ["downloads", "Downloads"], ["updates", "Updates"], ["tokens", "Tokens"]];
+const MTABS = [["installed", "Installed"], ["add", "Add models"], ["downloads", "Downloads"], ["updates", "Updates"], ["cleanup", "Clean up"], ["tokens", "Tokens"]];
 async function pgModels(main, rest) {
   if (rest[0] && MTABS.some(t => t[0] === rest[0])) modelsState.tab = rest[0];
   const d = modelsState.data = await api("/api/models");
@@ -2515,6 +2515,7 @@ function drawModelsTab() {
   if (!el) return;
   if (t === "installed") drawInstalled(el);
   else if (t === "updates") drawUpdates(el);
+  else if (t === "cleanup") drawCleanup(el);
   else if (t === "add") drawAdd(el);
   else if (t === "downloads") drawDownloads(el);
   else drawTokens(el);
@@ -2698,6 +2699,41 @@ function drawDownloads(el) {
   $$("[data-dlr]", el).forEach(b => b.onclick = async () => { try { await api(`/api/models/downloads/${b.dataset.dlr}/retry`, {method: "POST", body: {}}); } catch (err) { toast(err.message, true); } refreshDl(); });
   $$("[data-dlx]", el).forEach(b => b.onclick = async () => { try { const r = await api(`/api/models/downloads/${b.dataset.dlx}`, {method: "DELETE", body: {}}); toast(r.freed ? `Removed, ${fmtBytes(r.freed)} freed` : "Removed"); } catch (err) { toast(err.message, true); } refreshDl(); });
   const c = $("#dlclr"); c && (c.onclick = async () => { const r = await api("/api/models/downloads/clear", {method: "POST", body: {}}); toast(`Cleared ${r.cleared}` + (r.freed ? `, ${fmtBytes(r.freed)} of partial files freed` : "")); refreshDl(); });
+}
+// Clean up: every installed model file with what uses it; files nothing uses (and leftover partial downloads) can go
+async function drawCleanup(el) {
+  el.innerHTML = `<p class="muted">Checking what uses each model file…</p>`;
+  let u;
+  try { u = await api("/api/models/usage"); } catch (err) { el.innerHTML = `<div class="err">${esc(err.message)}</div>`; return; }
+  const by = c => u.files.filter(f => f.category === c).sort((a, b) => b.size - a.size);
+  const unused = [...by("unused"), ...by("partial")], used = by("used"), packs = by("node_pack");
+  const row = (f, ck) => `<tr data-p="${esc(f.path)}">${ck ? `<td style="width:28px"><input type="checkbox" class="cuck" aria-label="Select ${esc(f.name)}"></td>` : ""}
+    <td class="nm">${esc(f.name)}<small>${esc(f.path.slice(0, f.path.length - f.name.length - 1) || f.folder)}${f.category === "partial" ? " · unfinished download" : ""}</small></td>
+    <td class="num">${fmtBytes(f.size)}</td><td>${f.uses.length ? f.uses.map(esc).join("<br>") : '<span class="muted">nothing uses it</span>'}</td></tr>`;
+  el.innerHTML = `<div class="panel" style="margin-bottom:14px">
+      <p style="margin-top:0">Each model file and what uses it: a built-in tool, a private preset or engine, or a job (even an old one). Files nothing uses, and unfinished downloads with nothing to continue, can be deleted here. Files you only use directly in ComfyUI's own page also show as unused, so check the list before deleting.</p>
+      <div class="row" style="gap:18px;flex-wrap:wrap"><span><b>${u.counts.used}</b> in use</span><span><b>${u.counts.unused}</b> unused (${fmtBytes(u.unused_bytes)})</span>${u.counts.partial ? `<span><b>${u.counts.partial}</b> unfinished (${fmtBytes(u.partial_bytes)})</span>` : ""}<span><b>${u.counts.node_pack}</b> node pack files</span>${u.disk && u.disk.free != null ? `<span class="muted">${fmtBytes(u.disk.free)} free</span>` : ""}</div></div>
+    <section class="panel" style="padding:0;margin-bottom:14px"><div class="row" style="justify-content:space-between;padding:12px 14px;gap:10px;flex-wrap:wrap">
+        <h2 style="margin:0;font-size:16px">Not used by anything (${unused.length})</h2>
+        ${unused.length ? `<div class="row" style="gap:8px"><label class="toggle"><input type="checkbox" id="cuall"><span>Select all</span></label><button class="btn sm danger" id="cudel" disabled>Delete selected</button></div>` : ""}</div>
+      ${unused.length ? `<div style="overflow-x:auto"><table class="mtable"><tbody>${unused.map(f => row(f, true)).join("")}</tbody></table></div>` : `<div class="empty" style="margin:0 14px 14px">Every model file is used by something.</div>`}</section>
+    <details class="more"><summary>In use (${used.length}, ${fmtBytes(used.reduce((a, f) => a + f.size, 0))})</summary><div class="panel" style="padding:0;overflow-x:auto"><table class="mtable"><tbody>${used.map(f => row(f, false)).join("")}</tbody></table></div></details>
+    ${packs.length ? `<details class="more"><summary>Node pack files (${packs.length}, ${fmtBytes(packs.reduce((a, f) => a + f.size, 0))}): managed by their node packs, left alone</summary><div class="panel" style="padding:0;overflow-x:auto"><table class="mtable"><tbody>${packs.map(f => row(f, false)).join("")}</tbody></table></div></details>` : ""}`;
+  const boxes = () => $$(".cuck", el);
+  const sel = () => boxes().filter(b => b.checked).map(b => b.closest("tr").dataset.p);
+  const upd = () => { const n = sel(); const bytes = unused.filter(f => n.includes(f.path)).reduce((a, f) => a + f.size, 0); const b = $("#cudel"); if (b) { b.disabled = !n.length; b.textContent = n.length ? `Delete ${n.length} (${fmtBytes(bytes)})` : "Delete selected"; } };
+  boxes().forEach(b => b.addEventListener("change", upd));
+  rangeClicks(boxes());                                  // Shift-click ticks a range, like the other lists
+  $("#cuall") && ($("#cuall").onchange = e => { boxes().forEach(b => b.checked = e.target.checked); upd(); });
+  $("#cudel") && ($("#cudel").onclick = async () => {
+    const n = sel(), bytes = unused.filter(f => n.includes(f.path)).reduce((a, f) => a + f.size, 0);
+    if (!(await confirmBox("Delete model files", `Delete ${n.length} model file${n.length > 1 ? "s" : ""} (${fmtBytes(bytes)}) from ComfyUI's models folder? This can't be undone; you can download them again later.`))) return;
+    try {
+      const r = await api("/api/models/cleanup", {method: "POST", body: {files: n}});
+      toast(`Deleted ${r.deleted.length} file(s), ${fmtBytes(r.freed)} freed` + (r.skipped.length ? `. Skipped: ${r.skipped.join("; ")}` : ""), r.skipped.length > 0);
+    } catch (err) { toast(err.message, true); }
+    drawCleanup(el);
+  });
 }
 // Updates: every model file the built-in tools use, compared with its copy on Hugging Face (same file, same repo)
 async function drawUpdates(el, quiet = false) {

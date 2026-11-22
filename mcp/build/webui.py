@@ -1879,6 +1879,23 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             raise ApiError("; ".join(errors))
         return {"queued": [o["id"] for o in out], "errors": errors}
 
+    @api("/api/models/usage")
+    async def models_usage(request: Request):
+        rq = _req()
+        try:
+            return await _thread(rq.usage_report)
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(str(exc))
+
+    @api("/api/models/cleanup", methods=("POST",))
+    async def models_cleanup(request: Request):
+        body = await _json(request)
+        paths = body.get("files") if isinstance(body.get("files"), list) else []
+        if not paths or len(paths) > 500:
+            raise ApiError("pick 1-500 files")
+        rq = _req()
+        return await _thread(lambda: rq.cleanup([str(x) for x in paths]))
+
     @api("/api/models/updates")
     async def models_updates(request: Request):
         return _req().updates_report()

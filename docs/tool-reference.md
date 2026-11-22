@@ -927,7 +927,7 @@ Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D 
 
 ### Model files and updates (server v5.21)
 
-Every tool form in the console shows which model files the tool needs for the options picked, whether they are installed, and a button to download the missing ones; progress shows in the form. The catalog (`mcp/build/requirements.py`) lists the files each built-in workflow loads and where they come from on Hugging Face. Models > Updates compares installed files with the same file in the same repo once a day (or on Check now) and replaces a file with its newer copy only after the new copy's checksum matches. Automatic installing is a switch on that tab, off by default. FLUX 3 Klein and LTX-2.5 need their licence accepted on Hugging Face and a token under Models > Tokens.
+Every tool form in the console shows which model files the tool needs for the options picked, whether they are installed, and a button to download the missing ones; progress shows in the form. The catalog (`mcp/build/requirements.py`) lists the files each built-in workflow loads and where they come from on Hugging Face. Models > Updates compares installed files with the same file in the same repo once a day (or on Check now) and replaces a file with its newer copy only after the new copy's checksum matches. Automatic installing is a switch on that tab, off by default. Models > Clean up lists every installed model file with what uses it (built-in tool, private preset or engine, a job) and deletes the ones nothing uses. FLUX 3 Klein and LTX-2.5 need their licence accepted on Hugging Face and a token under Models > Tokens.
 
 ### Jobs
 

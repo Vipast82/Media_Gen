@@ -513,3 +513,117 @@ def init(server, models_module) -> None:
     S, M = server, models_module
     _load()
     threading.Thread(target=_loop, name="model-updates", daemon=True).start()
+
+
+# ---------------------------------------------------------------- what uses each installed file (clean-up)
+
+# files the private engines find by name when a preset or call leaves them empty
+PRIVATE_SUPPORT = (("t5xxl", "Chroma text encoder"), ("=ae.safetensors", "Chroma VAE"), ("=ae.sft", "Chroma VAE"),
+                   ("qwen_3_06b", "Anima text encoder"), ("umt5", "Wan text encoder"), ("wan_2.1_vae", "Wan VAE"))
+# "=name" matches the whole file name; the others match part of it
+STANDARD_FOLDERS = {"checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "clip_vision", "vae", "loras",
+                    "latent_upscale_models", "upscale_models", "controlnet", "model_patches", "audio_encoders",
+                    "style_models", "embeddings", "hypernetworks", "photomaker", "gligen", "vae_approx", "diffusers",
+                    "background_removal", "geometry_estimation", "frame_interpolation"}
+
+
+def _strings(obj, out: set) -> None:
+    if isinstance(obj, str):
+        if len(obj) < 400:
+            out.add(Path(obj).name)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _strings(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _strings(v, out)
+
+
+def usage_report() -> dict:
+    """Every installed model file with what uses it: a built-in tool, a private preset, a private engine, a job
+    (newest date), a node pack's own folder, or nothing. Unused files can be cleaned up."""
+    import sys as _sys
+    inst = M.installed()
+    tools_of: dict[str, set] = {}
+    for set_name, files in SETS.items():
+        for f in files:
+            tools_of.setdefault(f, set()).add(SET_LABELS[set_name])
+    m3 = _sys.modules.get("mesh3d")
+    if m3:
+        for role, (folder, accepted, *_r) in m3.FILES.items():
+            for f in accepted:
+                tools_of.setdefault(f, set()).add("3D models")
+    presets_of: dict[str, set] = {}
+    pv = _sys.modules.get("private")
+    if pv:
+        try:
+            for p in pv.presets():
+                names: set = set()
+                _strings({k: v for k, v in p.items() if k not in ("name", "description", "negative", "prefix", "kind")}, names)
+                for n in names:
+                    presets_of.setdefault(n, set()).add(p.get("name"))
+        except Exception:  # noqa: BLE001
+            log.exception("reading presets for the clean-up failed")
+    jobs_of: dict[str, str] = {}
+    with S._lock:
+        jobs = list(S._jobs.values())
+    for j in jobs:
+        names = set()
+        _strings(j.get("params") or {}, names)
+        when = j.get("created") or ""
+        for n in names:
+            if when > jobs_of.get(n, ""):
+                jobs_of[n] = when
+    dls = {d["dest"] for d in M.list_downloads() if d["status"] in ("queued", "downloading", "checking")}
+    out = []
+    for g in inst["folders"]:
+        for f in g["files"]:
+            name, top = f["name"], g["folder"]
+            low = name.lower()
+            uses, cat = [], "unused"
+            if f["partial"]:
+                cat = "downloading" if f["path"][:-5] in dls else "partial"
+            elif top not in STANDARD_FOLDERS:
+                cat = "node_pack"
+                uses.append(f"node pack data ({top})")
+            else:
+                if name in tools_of:
+                    uses.append("built-in: " + ", ".join(sorted(tools_of[name])))
+                if name in presets_of:
+                    uses.append("private preset: " + ", ".join(sorted(presets_of[name])))
+                sup = next((label for key, label in PRIVATE_SUPPORT
+                            if (low == key[1:] if key.startswith("=") else key in low)), None)
+                if sup:
+                    uses.append(f"private engine: {sup}")
+                if name in jobs_of:
+                    uses.append("last used by a job " + jobs_of[name][:10])
+                if uses:
+                    cat = "used"
+            out.append({"path": f["path"], "name": name, "folder": top, "size": f["size"], "modified": f["modified"],
+                        "category": cat, "uses": uses, "last_job": jobs_of.get(name)})
+    total = lambda c: sum(x["size"] for x in out if x["category"] == c)   # noqa: E731
+    return {"files": out, "disk": inst["disk"],
+            "unused_bytes": total("unused"), "partial_bytes": total("partial"),
+            "counts": {c: sum(1 for x in out if x["category"] == c) for c in ("used", "unused", "partial", "node_pack", "downloading")}}
+
+
+def cleanup(paths: list[str]) -> dict:
+    """Delete the given files, but only ones the usage report calls unused or a leftover partial download."""
+    rep = {f["path"]: f for f in usage_report()["files"]}
+    deleted, skipped, freed = [], [], 0
+    for p in paths:
+        f = rep.get(p)
+        if not f:
+            skipped.append(f"{p}: not found")
+            continue
+        if f["category"] not in ("unused", "partial"):
+            skipped.append(f"{p}: in use ({'; '.join(f['uses']) or f['category']})")
+            continue
+        try:
+            r = M.delete_file(p)
+            deleted.append(p)
+            freed += r["bytes"]
+        except M.ModelError as exc:
+            skipped.append(f"{p}: {exc}")
+    log.info("model clean-up: %d files deleted, %.1f GB freed", len(deleted), freed / 1e9)
+    return {"deleted": deleted, "skipped": skipped, "freed": freed}
