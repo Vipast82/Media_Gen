@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.21.1 (2026-11-22)
+- Create forms: a required field left empty is named with a hint (for Library: the libraries to pick from), outlined, opened if it sits under More options, and scrolled to. Was a bare "Library is required" at the bottom.
+- Queue job with model files missing for the chosen settings lists them with "Install now" (downloads with progress at the top of the form) and "Queue it anyway", instead of sending a job that would fail.
+
 ## 5.21.0 (2026-11-22)
 - Every tool form that needs model files shows what it needs for the options picked (engine, model, quality, transparent background, lip-sync...), whether they are installed, and a "Download the missing files" button. Progress shows right there, per file (percent, size, speed, checking), and the panel turns to "Ready" when done. Optional extras (LTX-2.3 for lip-sync, music beds) have their own button. Replaces the 3D form's own check.
 - New `requirements.py`: a catalog of the 46 files the built-in workflows load, each with its Hugging Face repo and path (taken from the model lists in ComfyUI's own templates), and which engine sets each tool and option uses. Voice models are not listed: their node packs fetch them on first use.
