@@ -1106,9 +1106,9 @@ async function pgCreate(main, [toolArg]) {
         + (miss.length ? `Missing: ${miss.map(f => `<span class="mono">${esc(f.folder)}/${esc(f.file)}</span>${f.size ? ` (${fmtBytes(f.size)})` : ""}`).join(", ")}. ` : "")
         + (rs.notes || []).filter(n => /install|update comfyui/i.test(n)).map(esc).join(" ")
         + (going.length === miss.length && miss.length ? "<br>They are downloading now (progress at the top of the form); queue the job when they are done." : "")
-        + `<div class="row" style="gap:8px;margin-top:10px">${miss.some(f => f.url) && going.length < miss.length ? `<button type="button" class="btn sm primary" id="instnow">Install now${rs.download_bytes ? ` (${fmtBytes(rs.download_bytes)})` : ""}</button>` : ""}<button type="button" class="btn sm ghost" id="qanyway">Queue it anyway</button></div></div>`;
+        + `<div class="row" style="gap:8px;margin-top:10px">${miss.some(f => f.url) && going.length < miss.length ? `<button type="button" class="btn sm primary" id="instnow">Install now${rs.download_bytes ? ` (${fmtBytes(rs.download_bytes)})` : ""}</button>` : ""}<button type="button" class="btn sm ghost" id="qcheck">Check again</button></div></div>`;
       $("#instnow") && ($("#instnow").onclick = async () => { await rp.install(); $("#res").innerHTML = `<div class="panel">Downloading. Progress shows at the top of the form; press Queue job when it says Ready.</div>`; fields.closest(".form").scrollIntoView({behavior: "smooth"}); });
-      $("#qanyway").onclick = () => { force = true; $("#tf").requestSubmit(); };
+      $("#qcheck").onclick = () => { force = true; $("#tf").requestSubmit(); };   // the server checks again when queueing
       return;
     }
     force = false;

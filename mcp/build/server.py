@@ -979,6 +979,9 @@ def _enqueue(*, tool: str, workflow: str, kind: str, library: str, name: str, pa
                          "params": params, "model_label": model_label})
     if _active_count() >= MAX_QUEUE:
         raise ValueError(f"The queue is full ({MAX_QUEUE} jobs). Try again after some finish.")
+    rq = sys.modules.get("requirements")
+    if rq is not None and getattr(rq, "S", None) is not None:    # missing model files: a clear refusal, not ComfyUI's error
+        rq.check_job(tool, workflow, params)
     jid = uuid.uuid4().hex[:12]
     job = {
         "id": jid, "tool": tool, "workflow": workflow, "kind": kind, "library": library,

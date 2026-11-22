@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import logging
 import threading
 import time
@@ -632,3 +633,55 @@ def cleanup(paths: list[str]) -> dict:
             skipped.append(f"{p}: {exc}")
     log.info("model clean-up: %d files deleted, %.1f GB freed", len(deleted), freed / 1e9)
     return {"deleted": deleted, "skipped": skipped, "freed": freed}
+
+
+# ---------------------------------------------------------------- refuse a job whose model files are missing
+
+def job_args(tool: str, workflow: str, params: dict) -> dict:
+    """The settings needs() reads, recovered from a job's checked params (what the tool call resolved)."""
+    p = params or {}
+    if tool == "generate_image":
+        return {"model": "krea" if workflow == "krea_t2i" else "klein", "style_reference": workflow == "krea_style" or None,
+                "transparent_background": bool(p.get("cutout"))}
+    if tool == "edit_image":
+        return {"transparent_background": bool(p.get("cutout"))}
+    if tool in ("upscale_image", "generate_bgm", "generate_sfx"):
+        return {"model": p.get("model")}
+    if tool == "generate_music":
+        return {"quality": p.get("quality")}
+    if tool == "generate_video":
+        try:
+            eng = S.video_engine(p)
+        except Exception:  # noqa: BLE001
+            eng = None
+        return {"engine": eng, "audio": (p.get("inputs") or {}).get("audio")}
+    return {}
+
+
+def check_job(tool: str, workflow: str, params: dict) -> None:
+    """Raise ValueError naming the missing model files, so chat gets a clear answer instead of ComfyUI's error.
+    Skipped when ComfyUI can't list its models (it may be starting) or MODEL_CHECK=off."""
+    if os.environ.get("MODEL_CHECK", "on").lower() in ("off", "0", "false", "no") or S is None:
+        return
+    n = needs(tool, job_args(tool, workflow, params))
+    if not n or not n["required"]:
+        return
+    names = list(dict.fromkeys(f for s in n["required"] for f in SETS[s]))
+    inst = _installed({SOURCES[f][0] for f in names})
+    if not any(inst.values()):                # nothing listed at all: ComfyUI unreachable or starting, don't guess
+        return
+    missing = [f for f in names if f not in inst.get(SOURCES[f][0], {})]
+    if not missing:
+        return
+    sizes = []
+    for f in missing:
+        try:
+            sizes.append((remote_files(SOURCES[f][1]).get(SOURCES[f][2]) or {}).get("size") or 0)
+        except RuntimeError:
+            sizes.append(0)
+    uses = " + ".join(SET_LABELS[s] for s in n["required"] if any(f in missing for f in SETS[s]))
+    total = sum(sizes)
+    raise ValueError(
+        f"{uses} is not installed on the media server: missing " + ", ".join(f"{SOURCES[f][0]}/{f}" for f in missing)
+        + (f" ({total / 1e9:.1f} GB)" if total else "") + ". Tell the user to install it in the media-gen console "
+        "(the tool's form has a 'Download the missing files' button, or Models). Nothing was queued.")
