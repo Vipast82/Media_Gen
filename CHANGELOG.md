@@ -1,6 +1,8 @@
 # Changelog
 
-## 5.20.0 (2026-11-22)
+## 5.20.1 (2026-11-22)
+(Numbered 5.20.1 because a different package named 5.20.0 was already on the server; this one is the first release with these changes.)
+
 - New tool `generate_3d_model`: one picture in, GLB files out. BiRefNet cuts the subject out, TRELLIS.2 (or Pixal3D) builds the coarse shape (512, then 1024), two solid remeshes clean it, and Hi3D 1.0 refines it in passes (512, 1024, optionally 1536) into a detailed mesh. The game version is decimated to a triangle budget (default 20000), UV-unwrapped, given colour, metal and roughness from TRELLIS.2's texture stage, and a normal map and ambient occlusion baked from the Hi3D mesh. Files: `<name>.glb` (game version) and `<name>_detail.glb`.
 - Based on PixelArtistry's "Image to Hi3D" workflow and ComfyUI's own TRELLIS.2 / Pixal3D template. Everything but Hi3D is core ComfyUI (0.42 or newer); Hi3D uses AeroX's custom nodes (no extra Python packages).
 - The 3D form in the console says which model files and nodes are missing and downloads the files in one click. Health shows a "3D models" line.
