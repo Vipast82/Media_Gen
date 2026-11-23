@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.6"
+SERVER_VERSION = "5.23.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -692,10 +692,15 @@ def _wants_finish(job: dict) -> bool:
         return False
 
 
+JOB_END_HOOKS: list = []          # functions(job) called once when a top-level job ends (done / failed / cancelled)
+
+
 def _update(jid: str, **fields) -> dict:
     hand_off = False
+    ended = False
     with _lock:
         job = _jobs[jid]
+        before = job.get("status")
         if (fields.get("status") == "done" and finisher is not None and not job.get("parent")
                 and "finish" not in fields and job.get("finish") != "done" and _wants_finish({**job, **fields})):
             # finishing (brand kit, quality checks) runs on the CPU lane; the job is done after that
@@ -705,8 +710,16 @@ def _update(jid: str, **fields) -> dict:
         job.update(fields)
         _save(job)
         out = json.loads(json.dumps(job))
+        ended = (job.get("status") in ("done", "failed", "cancelled") and before != job.get("status")
+                 and not job.get("parent"))
     if hand_off:
         _light_queue.put(jid)
+    if ended:
+        for hook in JOB_END_HOOKS:
+            try:
+                hook(out)
+            except Exception:  # noqa: BLE001        a notice must never break a job
+                log.exception("job end hook failed for %s", jid)
     return out
 
 
@@ -3075,7 +3088,9 @@ mcp = FastMCP(
         "If a tool answers that something is not installed on the media server, tell the user what is missing and "
         "that it installs from the media-gen console; don't switch to another tool or model on your own. "
         "A WARNING line in a result is for the user: pass it on (it usually says how to get a better result). "
-        "For the Roblox game: audio as .ogg or .mp3 (under 7 minutes), pictures as .png, 3D models as the game .glb."
+        "For the Roblox game: audio as .ogg or .mp3 (under 7 minutes), pictures as .png, 3D models as the game .glb. "
+        "search_library finds earlier results to reuse by their job_id; media_status says what is installed and how "
+        "busy the server is before you queue; transcribe_media and media_info read audio and video."
     ),
     host="0.0.0.0",
     port=PORT,
@@ -3170,12 +3185,21 @@ def _norm_key(key: Optional[str], caption: str) -> str:
     return value
 
 
+_MODEL_LIST_CACHE: dict = {}     # folder -> (time, names): media_status and the forms ask for many folders at once
+
+
 def _available_models(folder: str) -> list[str]:
+    hit = _MODEL_LIST_CACHE.get(folder)
+    if hit and time.monotonic() - hit[0] < 5:
+        return list(hit[1])
     try:
         r = httpx.get(f"{COMFY_URL}/models/{folder}", timeout=5)
-        return r.json() if r.status_code == 200 else []
+        names = r.json() if r.status_code == 200 else []
     except Exception:  # noqa: BLE001
         return []
+    if r.status_code == 200:
+        _MODEL_LIST_CACHE[folder] = (time.monotonic(), list(names))
+    return names
 
 
 @mcp.tool(description=DOC_GENERATE_MUSIC)
@@ -4767,6 +4791,15 @@ try:
 except ImportError as exc:
     mesh3d = None
     log.warning("mesh3d.py not loaded (%s); generate_3d_model is off", exc)
+
+# ---------------------------------------------------------------- reading media, library search, status, notices (insight.py)
+try:
+    import insight  # noqa: E402
+    insight.register(sys.modules[__name__])
+except ImportError as exc:
+    insight = None
+    log.warning("insight.py not loaded (%s); transcribe_media, media_info, search_library, list_assets, media_status "
+                "and completion notices are off", exc)
 
 # ---------------------------------------------------------------- what MCP clients see (mcp_compat.py)
 try:

@@ -933,6 +933,57 @@ Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D 
 
 Every tool form in the console shows which model files the tool needs for the options picked, whether they are installed, and a button to download the missing ones; progress shows in the form. The catalog (`mcp/build/requirements.py`) lists the files each built-in workflow loads and where they come from on Hugging Face. Models > Updates compares installed files with the same file in the same repo once a day (or on Check now) and replaces a file with its newer copy only after the new copy's checksum matches. Automatic installing is a switch on that tab, off by default. A job whose model files are missing is refused when it is queued, with the list of files (from chat too); `MODEL_CHECK=off` in the app YAML turns that off. Models > Clean up lists every installed model file with what uses it (built-in tool, private preset or engine, a job) and deletes the ones nothing uses. FLUX 3 Klein and LTX-2.5 need their licence accepted on Hugging Face and a token under Models > Tokens.
 
+### Read and find (server v5.23)
+
+`transcribe_media` and `media_info` are CPU-lane jobs (they run beside GPU work); `search_library`, `list_assets` and `media_status` answer at once and change nothing.
+
+#### transcribe\_media
+
+Word-timed transcript of the speech or singing in any audio or video (faster-whisper on the CPU). media\_check\_job shows the transcript itself (about the first 3000 characters), so a chat can read it without downloading.
+
+| Parameter | Type | Default | Allowed / notes |
+| --- | --- | --- | --- |
+| `media` | string | **required** | Audio or video: upload:, job\_id, /files/ link or URL |
+| `library` | string | **required** | Where the transcript files are saved |
+| `language` | string | `"auto"` | `"auto"` or a code like `"en"` |
+| `name` | string | from the file | |
+
+Files: `txt` (paragraphs with [mm:ss] times), `srt` and `vtt` (subtitle lines), `words_json` (every word with its start and end, plus the lines).
+
+#### media\_info
+
+Describes a video, audio file or picture: length, size, codecs, loudness, silence, black or frozen stretches, the scene cuts with their times, a key frame from each scene and a contact sheet, and optionally the text on screen.
+
+| Parameter | Type | Default | Allowed / notes |
+| --- | --- | --- | --- |
+| `media` | string | **required** | upload:, job\_id, /files/ link or URL |
+| `library` | string | **required** | Where the frames and report are saved |
+| `scenes` | boolean | `true` | Find scene cuts |
+| `scene_threshold` | number | `0.3` | 0.15-0.6; lower finds softer cuts |
+| `key_frames` | integer | `12` | 1-24; one per scene, spread out when there are more scenes |
+| `read_text` | boolean | `false` | OCR the words on screen in each key frame |
+| `name` | string | from the file | |
+
+Files: `report_json`, `contact_sheet`, `frameNN_jpg` (usable as pictures in other tools).
+
+#### search\_library
+
+Finds earlier results by words in their name, prompt, lyrics or text (all words must match), filtered by `tool`, `kind` (image, video, audio, 3d, text), `library`, `project` and `days`; `limit` 1-50 (default 10). Returns job\_ids to pass as inputs to other tools. Pipeline steps, failed jobs, jobs whose files were all deleted and private libraries without chat access are left out.
+
+#### list\_assets
+
+Lists the files in one `library` (optionally one `kind`, or names that contain `contains`), newest first (`limit` 1-100, default 30), with a link every tool accepts as an input and the job\_id that made each file when known. Includes files put into the library by hand.
+
+#### media\_status
+
+What the server can do right now: the ComfyUI version (and the latest release, and the release the built-in workflows were last validated on), how busy the GPU and CPU lanes are and roughly when a new job would start, which tools and options are installed or missing (with the download size), and with `tool` one tool's model files and how long its recent runs took. Chat models should call it before queueing an option that may not be installed.
+
+### Completion notices (server v5.23)
+
+Connect > Notices when a job ends sends an ntfy push and/or a webhook when a top-level job finishes or fails (pipeline steps don't send their own). Settings: ntfy topic URL and optional access token, webhook URL and optional secret, the minimum job length (default 120 s), done and/or failed. `NOTIFY_NTFY_URL` / `NOTIFY_WEBHOOK_URL` in the app YAML set the URLs without the console. Jobs in private libraries are reported without their name or files unless "Name private jobs" is on.
+
+Webhook: `POST` JSON `{"event": "job.done" | "job.failed" | "test", "title", "message", "link" (the job in the console), "job": {"id", "tool", "name", "library", "project", "status", "error", "warning", "created", "started", "finished", "files", "seconds"}, "server": "media-gen", "version"}`. With a secret, the header `X-MediaGen-Signature: sha256=<hex>` is the HMAC-SHA256 of the raw body. Failed deliveries are retried twice.
+
 ### Jobs
 
 These three answer at once; they do not create jobs.

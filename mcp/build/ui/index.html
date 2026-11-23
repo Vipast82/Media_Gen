@@ -577,6 +577,8 @@ const TOOL_LABEL = {
   create_private_image:"Picture (best of several, refined)", create_private_video:"Video (opening picture, then animated)",
   private_image:"Picture, single render", private_video:"Video, single render", private_job:"Private",
   generate_3d_model:"3D model from a picture",
+  transcribe_media:"Transcribe audio or video", media_info:"Scenes, key frames and file details",
+  search_library:"Search the library", list_assets:"List library files", media_status:"Server status",
 };
 const toolName = t => TOOL_LABEL[t] || t;
 const GROUPS = [
@@ -587,6 +589,7 @@ const GROUPS = [
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
   ["3D", ["generate_3d_model"]],
+  ["Read and find", ["transcribe_media","media_info","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
 const PRIVATE_TOOLS = new Set(["create_private_image", "create_private_video", "private_image", "private_video"]);
@@ -1022,7 +1025,7 @@ async function pgCreate(main, [toolArg]) {
   const main1 = PRIVATE_TOOLS.has(name)
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
-    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render"].includes(k));
+    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
   const ctl = {};
@@ -3181,7 +3184,7 @@ const CLIENTS = [
 ];
 function connectGuide(id, d) {
   const u = d.mcp_url;
-  const ro = ["media_check_job", "media_list_jobs", "list_voices"];
+  const ro = ["media_check_job", "media_list_jobs", "list_voices", "search_library", "list_assets", "media_status"];
   const g = {
     router: {
       steps: [
@@ -3235,7 +3238,9 @@ function modelInstructions(d) {
 How they work:
 - Every generate tool queues a job on a GPU server and answers at once with a job_id. Tell the user what you queued and the job_id, then stop. Do not wait or check in a loop.
 - When the user asks about it ("is it done?", "show me"), call media_check_job once (job_id "last" checks the newest job) and give the download links exactly as listed. If it is still running, say so and stop.
-- media_list_jobs finds the job the user means. Use media_cancel_job only when asked.
+- media_list_jobs finds the job the user means; search_library finds older results by words, tool, kind or project and returns job_ids to reuse ("the logo from last week"). Use media_cancel_job only when asked.
+- Before queueing an option that may not be installed, or when asked how long something takes, call media_status (tool="..." for one tool). Offer the installed default instead of a missing option.
+- To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
 - Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}
 - Image, audio and video inputs take a job_id from an earlier job, an "upload:..." reference or a URL. For their own files, users upload at ${d.upload_url} and paste the upload: reference.
@@ -3258,7 +3263,7 @@ function testCard(title, t) {
       : `<div class="err">${esc(t.error || "failed")}</div>`}</section>`;
 }
 async function pgConnect(main, [tab]) {
-  const d = await api("/api/connect");
+  const [d, nf] = await Promise.all([api("/api/connect"), api("/api/notify").catch(() => null)]);
   const cur = CLIENTS.some(c => c[0] === tab) ? tab : "router";
   const gd = connectGuide(cur, d);
   const instr = modelInstructions(d);
@@ -3278,15 +3283,48 @@ async function pgConnect(main, [tab]) {
       <p class="muted" style="margin:0 0 10px;font-size:14px">Local models use the tools far more reliably with these in the system prompt (AnythingLLM workspace prompt, Open WebUI model prompt, or the Foundry persona).</p>
       <pre class="json" id="instr" style="white-space:pre-wrap">${esc(instr)}</pre>
     </section>
+    ${nf ? notifyPanel(nf) : ""}
     <div class="grid2" style="margin-top:18px">
       <section class="panel" style="padding:0"><div style="padding:16px 18px 4px"><h2>Tools clients see</h2></div><div class="tw"><table><thead><tr><th>Tool</th><th>What it does</th></tr></thead><tbody>
         ${(d.local.tools || []).map(t => `<tr><td class="mono">${esc(t.name)}${t.read_only ? ' <span class="pill" style="font-size:11px">read-only</span>' : ""}</td><td class="muted">${esc(t.summary)}</td></tr>`).join("")}</tbody></table></div></section>
       <section class="panel"><h2>Settings in effect</h2><dl class="kv">${Object.entries(d.settings || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd class="${/URL|endpoint|page|links|HOSTS/.test(k) ? "mono" : ""}" style="word-break:break-all">${esc(v)}</dd>`).join("")}</dl>
         <p class="muted" style="font-size:13px;margin-bottom:0">These come from the app's YAML (environment). Change them there and save the app.</p></section>
     </div>`;
+  if (nf) wireNotify(main, cur);
   $("#rf").onclick = () => pgConnect(main, [cur]);
   $$("[data-tab]").forEach(b => b.onclick = () => { location.hash = "#/connect/" + b.dataset.tab; });
   $$("[data-copyblk]").forEach(b => b.onclick = () => { navigator.clipboard?.writeText($("#" + b.dataset.copyblk).textContent); toast("Copied"); });
+}
+
+function notifyPanel(n) {
+  const chk = (id, on, label) => `<label class="toggle"><input type="checkbox" id="${id}" ${on ? "checked" : ""}><span>${label}</span></label>`;
+  return `<section class="panel" style="margin-top:18px">
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:6px"><h2 style="margin:0">Notices when a job ends</h2>${chk("nf_on", n.enabled, "On")}</div>
+    <p class="muted" style="margin:0 0 12px;font-size:14px">A phone notice (ntfy) and/or a webhook (for example Foundry Router's job list) when a long job finishes or fails. Pipeline steps don't send their own notices.</p>
+    <div class="grid2">
+      <label class="f" for="nf_ntfy"><span class="l">ntfy topic URL</span><input id="nf_ntfy" type="text" inputmode="url" spellcheck="false" placeholder="https://ntfy.sh/your-topic" value="${esc(n.ntfy_url || "")}"></label>
+      <label class="f" for="nf_tok"><span class="l">ntfy access token (optional)</span><input id="nf_tok" type="password" autocomplete="off" placeholder="${n.ntfy_token ? "saved; type a new one to replace, - to clear" : "none"}"></label>
+      <label class="f" for="nf_hook"><span class="l">Webhook URL</span><input id="nf_hook" type="text" inputmode="url" spellcheck="false" placeholder="http://router:8000/hooks/media-gen" value="${esc(n.webhook_url || "")}"></label>
+      <label class="f" for="nf_sec"><span class="l">Webhook secret (signs the body, optional)</span><input id="nf_sec" type="password" autocomplete="off" placeholder="${n.webhook_secret ? "saved; type a new one to replace, - to clear" : "none"}"></label>
+      <label class="f" for="nf_min"><span class="l">Only jobs that took at least (seconds)</span><input id="nf_min" type="number" min="0" max="86400" value="${n.min_seconds}"></label>
+      <div class="f" style="align-self:end;display:flex;gap:16px;flex-wrap:wrap">${chk("nf_done", n.on_done, "When done")}${chk("nf_fail", n.on_failed, "When failed")}${chk("nf_priv", n.private_details, "Name private jobs")}</div>
+    </div>
+    <p class="muted" style="font-size:13px;margin:10px 0 12px">Private-library jobs are reported without their name or files unless "Name private jobs" is on. The webhook body is JSON: event, title, message, link and the job (id, tool, name, library, status, files, error, seconds).</p>
+    <div class="row" style="gap:8px"><button class="btn" id="nf_save">Save</button><button class="btn ghost" id="nf_test">Send a test notice</button><span class="muted" id="nf_msg" style="font-size:13px"></span></div>
+  </section>`;
+}
+function wireNotify(main, cur) {
+  const body = () => ({enabled: $("#nf_on").checked, ntfy_url: $("#nf_ntfy").value.trim(), ntfy_token: $("#nf_tok").value,
+    webhook_url: $("#nf_hook").value.trim(), webhook_secret: $("#nf_sec").value, min_seconds: Number($("#nf_min").value || 0),
+    on_done: $("#nf_done").checked, on_failed: $("#nf_fail").checked, private_details: $("#nf_priv").checked});
+  const save = async () => { await api("/api/notify", {method: "POST", body: body()}); $("#nf_tok").value = ""; $("#nf_sec").value = ""; };
+  $("#nf_save").onclick = async () => { try { await save(); toast("Notice settings saved"); $("#nf_msg").textContent = ""; } catch (e) { toast(e.message, true); } };
+  $("#nf_test").onclick = async () => {
+    $("#nf_msg").textContent = "Sending…";
+    try { await save(); const r = await api("/api/notify/test", {method: "POST", body: {}});
+      $("#nf_msg").textContent = r.ok ? "Test notice sent." : "Not delivered: " + r.errors.join("; ");
+    } catch (e) { $("#nf_msg").textContent = e.message; }
+  };
 }
 
 /* ------------------------------------------------------------------ logs */

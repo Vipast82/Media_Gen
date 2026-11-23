@@ -1614,6 +1614,30 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         out["ms"] = round((time.time() - t0) * 1000)
         return out
 
+    # ------------------------------------------------------------ completion notices (insight.py)
+    def _insight():
+        mod = sys.modules.get("insight")
+        if mod is None:
+            raise ApiError("completion notices are not available (insight.py not loaded)", 503)
+        return mod
+
+    @api("/api/notify")
+    async def notify_get(request: Request):
+        return _insight().notify_public()
+
+    @api("/api/notify", methods=("POST",))
+    async def notify_save(request: Request):
+        body = await _json(request)
+        try:
+            return _insight().save_notify(body)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+
+    @api("/api/notify/test", methods=("POST",))
+    async def notify_test(request: Request):
+        errors = await _thread(_insight().send_test)
+        return {"ok": not errors, "errors": errors}
+
     @api("/api/connect")
     async def connect_info(request: Request):
         from urllib.parse import urlparse

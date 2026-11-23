@@ -15,6 +15,7 @@ Any MCP client can drive it (it was built for a local LLM router with AnythingLL
 | Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
 | Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
 | 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out) |
+| Read and find | `transcribe_media` (word-timed transcript of any audio or video), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
 
 Every generation tool queues a job and returns a job id at once; the result is fetched later. One GPU job runs at a time, and editing, captions and graphics run on the CPU beside it.

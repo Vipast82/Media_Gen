@@ -62,7 +62,8 @@ _BLANK = {"", "null", "none", "nil", "undefined", "auto", "automatic", "default"
 _TRUE = {"true", "yes", "on", "1", "y"}
 _FALSE = {"false", "no", "off", "0", "n"}
 _WRAPPERS = ("args", "arguments", "params", "parameters", "input", "kwargs", "tool_input")
-READ_ONLY = {"media_check_job", "media_list_jobs", "list_voices", "check_text"}
+READ_ONLY = {"media_check_job", "media_list_jobs", "list_voices", "check_text", "search_library", "list_assets",
+             "media_status"}
 NO_JOB = READ_ONLY | {"media_cancel_job", "register_voice"}
 DESTRUCTIVE = {"media_cancel_job"}
 

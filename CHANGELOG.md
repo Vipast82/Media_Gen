@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.23.0 (2026-11-23)
+Batch 1 of the feature plan: reading media, finding earlier results, server status and completion notices. All CPU; no new models.
+- **transcribe_media** (new tool): word-timed transcript of any audio or video with faster-whisper; txt with [mm:ss] paragraphs, srt, vtt and every word with its time. media_check_job shows the transcript, so a chat can read it directly.
+- **media_info** (new tool): length, codecs, loudness, silence, black or frozen picture, scene cuts with times, a key frame per scene, a contact sheet, and optionally the text on screen (OCR). Key frames work as pictures in other tools.
+- **search_library** and **list_assets** (new, answer at once): find earlier results by words, tool, kind, library, project or age and get their job_ids to reuse; browse a library's files with links every tool accepts.
+- **media_status** (new, answers at once): installed and missing tools and options with download sizes, GPU and CPU lane load with a rough start time for a new job, a tool's usual run time from its recent runs, and the ComfyUI version (running, latest release, and 0.42.0 as the last validated).
+- **Completion notices**: ntfy and/or a signed webhook when a long job finishes or fails (Connect > Notices when a job ends, or NOTIFY_NTFY_URL / NOTIFY_WEBHOOK_URL). Private-library jobs are reported without details unless allowed.
+- The server instructions and the console's model instructions mention the new tools; the console has a "Read and find" group.
+- The ComfyUI model lists are cached for 5 s, so status checks don't ask ComfyUI dozens of times.
+
 ## 5.22.6 (2026-11-23)
 From a full end-to-end check: every public tool run on a test bench, every captured ComfyUI graph validated by ComfyUI 0.42.0's own validator (34 core graphs pass with no errors; the 11 voice-pack graphs need their node packs), and 99 console pages loaded with no errors.
 - **Model readiness:** create_presenter_video now lists FLUX 3 Klein (its lip-sync step draws the host's keyframe), so a missing Klein is refused up front instead of failing mid-job. create_short_film and create_comic sound effects use the SFX default (Stable Audio Medium) when it is installed, falling back to Small, so they no longer need Stable Audio Small on a default install.
