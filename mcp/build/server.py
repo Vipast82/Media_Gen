@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.5"
+SERVER_VERSION = "5.22.6"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -61,6 +61,18 @@ UPLOAD_DIR = STATE_DIR / "uploads"
 OUTPUT_ROOT = Path(os.environ.get("OUTPUT_ROOT", "/outputs"))
 COMFY_OUTPUT_SUBDIR = os.environ.get("COMFY_OUTPUT_SUBDIR", "comfyui")  # where ComfyUI's /outputs is, under OUTPUT_ROOT
 SFX_DEFAULT_MODEL = os.environ.get("SFX_DEFAULT_MODEL", "medium")
+
+
+def pipeline_sfx_model() -> str:
+    """Stable Audio model for sound effects inside pipelines (short film, comic): the SFX default when it is installed,
+    else the other one, so a server with only Stable Audio Medium (the default install) can run them."""
+    try:
+        have = set(_available_models("checkpoints"))
+    except Exception:  # noqa: BLE001
+        return SFX_DEFAULT_MODEL
+    first = SFX_DEFAULT_MODEL if SFX_DEFAULT_MODEL in SA3_MODELS else "medium"
+    other = "small" if first == "medium" else "medium"
+    return first if SA3_MODELS[first] in have or SA3_MODELS[other] not in have else other
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS", "1800"))   # per ComfyUI run (a music video is many runs)
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "20"))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "500"))
@@ -3629,6 +3641,13 @@ def stitch_videos(
     if not 2 <= len(clips or []) <= 60:
         raise ValueError("clips must hold 2 to 60 video references")
     inputs: dict = {"clips": [_media(c, "video", f"clips[{i}]") for i, c in enumerate(clips)]}
+    if transition == "crossfade":                    # catch a too-short clip now, not after queueing
+        t2 = 2 * float(_check_range("transition_seconds", transition_seconds, 0.1, 3))
+        short = [i + 1 for i, c in enumerate(inputs["clips"]) if 0 < (_probe(c).get("duration") or 0) <= t2]
+        if short:
+            raise ValueError(f"clip(s) {', '.join(map(str, short))} are {t2:g} s or shorter, too short for a "
+                             f"{t2 / 2:g} s crossfade: use transition=\"cut\" or a shorter transition_seconds. "
+                             "Nothing was queued.")
     if audio:
         inputs["audio"] = _media(audio, "audio", "audio")
     params = {"inputs": inputs, "transition": transition,

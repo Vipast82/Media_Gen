@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.22.6 (2026-11-23)
+From a full end-to-end check: every public tool run on a test bench, every captured ComfyUI graph validated by ComfyUI 0.42.0's own validator (34 core graphs pass with no errors; the 11 voice-pack graphs need their node packs), and 99 console pages loaded with no errors.
+- **Model readiness:** create_presenter_video now lists FLUX 3 Klein (its lip-sync step draws the host's keyframe), so a missing Klein is refused up front instead of failing mid-job. create_short_film and create_comic sound effects use the SFX default (Stable Audio Medium) when it is installed, falling back to Small, so they no longer need Stable Audio Small on a default install.
+- **create_comic / create_short_film characters:** a list of {"name", "description", ...} entries, which chat models often send, is accepted alongside the documented forms.
+- **generate_dialogue** gets the audio quality checks (on the whole scene), like generate_speech.
+- **stitch_videos** refuses a crossfade with a clip that's too short when the call arrives, instead of failing after queueing.
+- Docs: generate_3d_model's texture_size default.
+
 ## 5.22.5 (2026-11-23)
 From the Router's re-test of 5.22.4:
 - **Songs that stop singing:** a generate_music take sang about 4 s of 30 and its quality check still said "ok". Songs with lyrics now get a vocals check: speech recognition on the mix (CPU, no voice-activity filter) finds the sung lyric words and when they are sung. It warns when there is little sung time for a lot of lyrics, or when almost none of the words are heard, and says to listen or make another take. Otherwise it reports the share of words heard and the sung span. QUALITY_VOICE_CHECK=off turns it off along with the narration check.

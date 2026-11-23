@@ -701,7 +701,8 @@ def run_checks(job: dict, files: dict) -> dict:
     tool = job["tool"]
     video = _path(files.get("mp4"))
     image = _path(files.get("png")) or _path(files.get("jpg"))
-    audio = _path(files.get("flac")) or _path(files.get("wav")) or _path(files.get("mp3"))
+    audio = (_path(files.get("flac")) or _path(files.get("wav")) or _path(files.get("mp3"))
+             or _path(files.get("scene_flac")))       # generate_dialogue: the whole scene
     if video:
         info = S._probe(video)
         sheet = _contact_sheet(video, info)

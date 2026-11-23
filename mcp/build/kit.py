@@ -485,7 +485,7 @@ def run_comic(client, jid: str) -> None:
                 if panel.get("sound") and str(i) not in sfx:
                     prog(f"sound effect for panel {i + 1}")
                     dest = parts / f"sfx{i + 1:02d}.flac"
-                    params = S._sa3_params(panel["sound"], "SFX", float(panel.get("sound_seconds") or 2.5), "small",
+                    params = S._sa3_params(panel["sound"], "SFX", float(panel.get("sound_seconds") or 2.5), S.pipeline_sfx_model(),
                                            None, None, p["seed"] + 500 + i, "sfx")
                     try:
                         entry = S._comfy_exec(client, jid, f"sfx{i}", lambda params=params, i=i: S.BUILDERS["sa3"](params, f"mcp/{jid}/sfx{i}", {}))
@@ -653,7 +653,8 @@ panels (1-8): {"scene": what it shows (no text), "bubbles": [{"who", "text", "ki
   "at": left|center|right}] or ["Fox: line"], "caption", "sfx": drawn word, "sound": generated sound (motion),
   "characters", "duration"}.
 characters: saved character names, {"Fox": "description"} or {"Fox": {"image": ref (keeps them the same in
-  every panel), "description", "voice", "voice_description"}}. narrator_voice / narrator_description: for captions.
+  every panel), "description", "voice", "voice_description"}}; a list of {"name", "description", ...} works too.
+  narrator_voice / narrator_description: for captions.
 style (drawing style), output: page | motion | both, page_size: square | portrait | landscape | vertical, rows
   (e.g. [1, 2]), motion_size: vertical | landscape | square, voices, narrate_captions, music, transition, title,
   accent. Original characters, or people who agreed to appear."""

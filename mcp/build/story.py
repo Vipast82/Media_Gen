@@ -120,7 +120,11 @@ def resolve_characters(spec, library: str) -> dict:
     if isinstance(spec, str):
         spec = [x.strip() for x in spec.split(",") if x.strip()]
     if isinstance(spec, list):
-        spec = {str(x): "" for x in spec}
+        # names, or [{"name": "Fox", "description": ...}] (a shape chat models often send)
+        spec = {(str(x.get("name") or "").strip() if isinstance(x, dict) else str(x)):
+                ({k: v for k, v in x.items() if k != "name"} if isinstance(x, dict) else "") for x in spec}
+        if "" in spec:
+            raise ValueError('characters: each entry in the list needs a "name"')
     if not isinstance(spec, dict):
         raise ValueError("characters must be a list of saved character names or an object of name -> description")
     for name, val in spec.items():
@@ -534,7 +538,7 @@ def run_film(client, jid: str) -> None:
         for i, s in enumerate(shots):
             if s.get("sound") and str(i) not in sfx:
                 prog(f"sound effect for shot {i + 1}")
-                params = S._sa3_params(s["sound"], "SFX", min(6.0, steps[i]["duration"]), "small", None, None,
+                params = S._sa3_params(s["sound"], "SFX", min(6.0, steps[i]["duration"]), S.pipeline_sfx_model(), None, None,
                                        p["seed"] + 500 + i, "sfx")
                 try:
                     entry = S._comfy_exec(client, jid, f"sfx{i}", lambda params=params, i=i: S.BUILDERS["sa3"](params, f"mcp/{jid}/sfx{i}", {}))
@@ -658,7 +662,7 @@ other lines are action) or shots. Makes a reference portrait for each character 
 draws each shot's keyframe from the character references, lip-syncs dialogue shots (LTX-2.3), animates the rest (LTX-2.5),
 adds sound effects and a score, then edits it together with subtitles.
 characters: saved character names, or {"Name": "description"} / {"Name": {"image", "description", "voice",
-  "voice_description"}}. Original characters, or people who agreed.
+  "voice_description"}}, or a list of {"name", "description", ...}. Original characters, or people who agreed.
 shots: [{"scene", "characters", "speaker", "line", "delivery", "camera", "duration" (2-8 s), "sound"}].
 length: target seconds for an idea (15-180). style: one look for every shot.
 resolution: 720p | 720p_vertical | 480p (half the time) | 480p_vertical | square. music: auto | none | prompt | ref.

@@ -170,10 +170,10 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         opt.append("ltx25")
         notes.append("LTX-2.5 renders the b-roll shots when it is installed (LTX-2.3 otherwise).")
     elif tool == "create_presenter_video":
-        req += ["ltx23"]
+        req += ["klein", "ltx23"]                    # Klein: the lip-sync step's keyframe of the host
         opt.append("sa3_medium")
     elif tool == "create_short_film":
-        req += ["klein", "ltx23", "sa3_small", "sa3_medium"]
+        req += ["klein", "ltx23", "sa3_medium"]      # sound effects use the SFX default (Medium) when installed
         opt.append("ltx25")
     elif tool == "create_explainer_video":
         req.append("klein")
@@ -182,7 +182,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         opt.append("sa3_medium")
     elif tool == "create_comic":
         req.append("klein")
-        opt.append("sa3_small")
+        opt.append("sa3_medium")                     # sound effects and music of the motion comic
     else:
         return None
     if tool.startswith("create_") or tool in ("generate_speech", "generate_dialogue"):

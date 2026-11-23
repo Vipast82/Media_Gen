@@ -903,7 +903,7 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 
 ### 3D models (server v5.20)
 
-**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size=2048, keep_detail=true, change_picture, shaded_render=false, seed, name)
+**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size (1024 in the game library, else 2048), keep_detail=true, change_picture, shaded_render=false, seed, name)
 
 `change_picture` (optional): an instruction that changes the picture first with FLUX 3 Klein (e.g. "exactly one tail, standing straight, arms slightly away from the body"); the model is built from the edited picture, which is kept as `picture_png`. The 3D models take no text, so this is how to correct what they would misread.
 
