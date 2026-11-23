@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.22.4 (2026-11-23)
+Fixes from the Router's full tool test on 5.22.2:
+- **reformat_video smart fit** failed with "module 'cv2' has no attribute 'CascadeClassifier'". rapidocr pulls in opencv-python 5.x, which shadows the headless 4.x build, and OpenCV 5 moved the face detector out of the main build. The image now removes opencv-python and keeps only opencv-python-headless 4.x, and the build stops if the face detector is missing. Without one, smart fit now keeps the centre instead of failing.
+- **create_parody_music_video** refusals told the model to use mode "cover", a setting this tool doesn't have. It now says to pass lyrics, or to use generate_parody_song mode "cover" and then create_music_video.
+- **Music-video stills with misspelled lyrics painted in** ("GO! I'M STTLL RUNNING!"): quoted phrases are taken out of the scene, style and motion text, every still asks for no text, lettering, captions or signs, and the clips ask for no on-screen text. The parody video's automatic concept no longer pastes the shouted lyrics.
+- **Explainer headlines cut mid-sentence** ("act as a blanket in"): text taken from narration now ends at a clause break when one fits, or drops a dangling small word and ends with an ellipsis.
+- **analyze_song** has an optional `lyrics` input, and picks up the lyrics of a generate_music job by itself. The result then says how many of the real words were recognised, and warns under 60% that the line text and syllable counts are unreliable (the Router's test heard 7%: "And I'm still / still like / See").
+- **generate_music** follows the lyrics when `instrumental` is left out: lyrics are sung, no lyrics is instrumental. With instrumental=true and lyrics, the reply says the lyrics were not used.
+
 ## 5.22.3 (2026-11-23)
 From the pipeline audit:
 - 3D for Roblox: `texture_size` defaults to 1024 in the game library (Roblox uses SurfaceAppearance PBR maps at up to 1024x1024; 2048 elsewhere). The tool text gives the Roblox limits (20,000 triangles per MeshPart, import the .glb with the 3D Importer), and media_check_job on a 3D job says the triangle budget, texture size, depth and how to import it.

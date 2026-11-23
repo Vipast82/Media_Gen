@@ -694,10 +694,19 @@ def register(server) -> None:
     ) -> str:
         seed = S._seed(seed)
         nm = S.slug(name or "parody video", "parody_video")
-        song = S.capture_job("generate_parody_song", analysis=analysis, voice=voice, lyrics=lyrics, mode="parody",
-                             section_start_seconds=section_start_seconds, section_end_seconds=section_end_seconds,
-                             pitch_shift=pitch_shift, vocal_volume_db=vocal_volume_db, control=control, tune=tune,
-                             word_check=word_check, seed=seed, name=nm)
+        try:
+            song = S.capture_job("generate_parody_song", analysis=analysis, voice=voice, lyrics=lyrics, mode="parody",
+                                 section_start_seconds=section_start_seconds, section_end_seconds=section_end_seconds,
+                                 pitch_shift=pitch_shift, vocal_volume_db=vocal_volume_db, control=control, tune=tune,
+                                 word_check=word_check, seed=seed, name=nm)
+        except ValueError as e:
+            # generate_parody_song's advice names its own mode setting, which this tool doesn't have
+            if 'mode "cover"' not in str(e):
+                raise
+            raise ValueError("create_parody_music_video sings NEW words, so it needs lyrics: one line per sung line "
+                             "in order, or numbered '12: new words' lines (read the numbered lines with media_check_job "
+                             "on the analysis). To re-sing the ORIGINAL words in the new voice, call generate_parody_song "
+                             "with mode=\"cover\", then create_music_video with that job as the song. Nothing was queued.") from None
         S._media(singer_image, "image", "singer_image")     # checked now, used when the song is done
         an = S._get(song["params"]["analysis"]) or {}
         full = float((an.get("analysis") or {}).get("duration") or 0) or \
@@ -708,8 +717,9 @@ def register(server) -> None:
             S._check_shots(shots, est + 1.5)
         elif not concept:
             words = re.sub(r"^\s*\d+\s*:\s*", "", lyrics or "", flags=re.M)
-            concept = ("Funny parody music video: the singer performs the song to camera; b-roll scenes act out the "
-                       "lyrics: " + " ".join(words.split())[:300])
+            words = re.sub(r"[^\w\s',-]", " ", words).lower()     # no quotes or shouting: Klein would letter them
+            concept = ("Funny parody music video: the singer performs the song to camera; b-roll scenes act out what "
+                       "the song is about (" + " ".join(words.split())[:300] + ")")
         video = {"singer_image": singer_image, "shots": shots, "concept": concept, "style": style,
                  "resolution": resolution, "library": "personal", "seed": seed, "name": nm}
         params = {"parody": song, "video": video, "captions": captions, "caption_position": caption_position,

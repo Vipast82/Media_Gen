@@ -1031,6 +1031,11 @@ def _face_track(video: str, work: Path, src_w: int, src_h: int, dur: float) -> l
     rate = 4.0
     proc = subprocess.Popen([S.FFMPEG, "-hide_banner", "-loglevel", "error", "-i", video, "-vf", f"fps={rate},scale={sw}:{sh}",
                              "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
+    if not hasattr(cv2, "CascadeClassifier"):     # OpenCV 5 moved it out of the main build: keep the centre
+        S.log.warning("reformat_video: this OpenCV (%s) has no CascadeClassifier; smart fit keeps the centre",
+                      cv2.__version__)
+        proc.kill()
+        return [(0.0, 0.5), (dur, 0.5)]
     cascade = cv2.CascadeClassifier(os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""),
                                                  "haarcascade_frontalface_default.xml"))
     if cascade.empty():                             # no face model in this OpenCV build: keep the centre

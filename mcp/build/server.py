@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.3"
+SERVER_VERSION = "5.22.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2163,33 +2163,61 @@ def run_stitch(client: httpx.Client, jid: str) -> None:
 # ---------------------------------------------------------------- music video pipeline
 
 
+def _lyric_words(text: str) -> list[str]:
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text or "")          # [verse], [chorus], (ooh) are not sung words
+    return re.findall(r"[a-z0-9']+", text.lower().replace("\u2019", "'"))
+
+
+def _lyrics_heard(known: Optional[str], lines: list) -> Optional[float]:
+    """Share of the known lyric words (each word as often as it is sung) found in the recognised lines."""
+    want = _lyric_words(known or "")
+    if len(want) < 8:
+        return None
+    from collections import Counter
+    got = Counter(_lyric_words(" ".join(str(ln.get("text") or "") for ln in lines)))
+    need = Counter(want)
+    return round(sum(min(c, got[w]) for w, c in need.items()) / len(want), 3)
+
+
 def _shot_seed(base: int, i: int, attempt: int) -> int:
     return base + i * 101 + attempt * 7919
 
 
+# Music-video stills must not carry words: Klein draws quoted (and shouted, all-caps) phrases as lettering, so lyrics
+# that reach a scene came out painted into the shot, misspelled ("GO! I'M STTLL RUNNING!"), under the real captions.
+MV_NO_TEXT = " No text, no lettering, no captions, no subtitles, no signs or banners with words."
+
+
+def _scene_text(text: str) -> str:
+    """A scene or motion line without quoted phrases, so no model renders or speaks them as written words."""
+    return re.sub(r'["\u201c\u201d\u00ab\u00bb]', "", text or "").strip()
+
+
 def _mv_keyframe_params(p: dict, shot: dict, i: int, attempt: int) -> tuple[str, dict]:
-    style = f" {p['style']}" if p.get("style") else ""
+    style = f" {_scene_text(p['style'])}" if p.get("style") else ""
     aspect = VIDEO_ASPECT[p["resolution"]]
+    scene = _scene_text(shot["scene"])
     if shot["use_singer"]:
         prompt = (f"Cinematic music video still. The person from the reference image, with exactly the same face, "
-                  f"hair and identity, {shot['scene']}.{style}")
+                  f"hair and identity, {scene}.{style}{MV_NO_TEXT}")
         return "klein_edit", {"prompt": prompt, "enhance": True, "aspect": aspect, "megapixels": 1.0,
                               "seed": _shot_seed(p["seed"], i, attempt)}
-    prompt = f"Cinematic music video still, {shot['scene']}.{style}"
+    prompt = f"Cinematic music video still, {scene}.{style}{MV_NO_TEXT}"
     return "klein_t2i", {"prompt": prompt, "enhance": True, "aspect": aspect, "megapixels": 1.0,
                          "seed": _shot_seed(p["seed"], i, attempt)}
 
 
 def _mv_clip_params(p: dict, shot: dict, i: int, attempt: int) -> dict:
-    style = f" {p['style']}" if p.get("style") else ""
+    style = f" {_scene_text(p['style'])}" if p.get("style") else ""
     dur = shot["end"] - shot["start"]
     base = {"resolution": p["resolution"], "fps": p["fps"], "duration": dur, "seed": _shot_seed(p["seed"], i, attempt)}
     if shot["type"] == "performance":
         motion = shot.get("motion") or ("The singer performs this part of the song with expressive emotion, "
                                         "lips perfectly synced to the vocals, natural head and body movement")
-        return dict(base, mode="ia2v", prompt=f"{motion}.{style}", enhance=False, audio_start=shot["start"])
+        return dict(base, mode="ia2v", prompt=f"{_scene_text(motion)}.{style} No on-screen text.", enhance=False,
+                    audio_start=shot["start"])
     motion = shot.get("motion") or "Slow cinematic camera movement through the scene"
-    return dict(base, mode="i2v", prompt=f"{motion}.{style}", enhance=False)
+    return dict(base, mode="i2v", prompt=f"{_scene_text(motion)}.{style} No on-screen text.", enhance=False)
 
 
 def run_music_video(client: httpx.Client, jid: str) -> None:
@@ -2558,6 +2586,15 @@ def run_singer(client: httpx.Client, jid: str) -> None:
     if kind == "analyze":
         files = _singer_stems(job, work, jid, analysis={k: v for k, v in result.items() if k != "lines"})
         warning = (result.get("checks") or {}).get("note")
+        heard = _lyrics_heard(p.get("known_lyrics"), result.get("lines") or [])
+        if heard is not None:
+            result["words_heard"] = heard
+            if heard < 0.6:
+                note = (f"speech recognition heard only {heard:.0%} of the song's real words, so the line text below is "
+                        "unreliable and the syllable counts may be off. The vocal is probably unclear (or the words "
+                        "differ from the lyrics given). For a parody, use a song with clearer singing (generate_music "
+                        "quality \"high\", another seed, or a studio recording) and analyse it again.")
+                warning = f"{warning}; {note}" if warning else note
         _update(jid, status="done", finished=now(), files=files, analysis=result, warning=warning, progress=None)
         return  # the singer work folder stays: parody / cover jobs read the analysis from it
     # sing: mix the new vocal over the original instrumental
@@ -3040,7 +3077,8 @@ lyrics: up to 4096 chars with section tags on their own lines: [Intro], [Verse 1
   [Outro], [Instrumental], [Guitar Solo], [Build], [Drop], [Fade Out]. One optional modifier per tag, e.g.
   "[Chorus - anthemic]". Lines of 6-10 syllables, blank line between sections, (parentheses) = backing vocals.
   Ignored when instrumental is true.
-instrumental: true = no vocals (default).
+instrumental: leave it out to follow the lyrics: with lyrics the song is sung, without them it is instrumental.
+  true = no vocals even when lyrics are given (the lyrics are then ignored, and the reply says so).
 duration_seconds: 10-600. 30-180 s is most stable; very long tracks can repeat.
 bpm: 30-300 (most reliable 60-180). key: e.g. "E minor", "F# major", "Bb major". time_signature: "4/4" (most
   reliable), "3/4", "6/8" or "2/4". These are ALWAYS sent to the model, so pick values that fit the caption; if omitted
@@ -3087,7 +3125,7 @@ def _available_models(folder: str) -> list[str]:
 def generate_music(
     caption: str,
     lyrics: str = "",
-    instrumental: bool = True,
+    instrumental: Optional[bool] = None,
     duration_seconds: float = 60,
     bpm: Optional[int] = None,
     key: Optional[str] = None,
@@ -3102,6 +3140,9 @@ def generate_music(
 ) -> str:
     caption = _check_text("caption", caption, 512)
     lyrics = _check_text("lyrics", lyrics, 4096, required=False)
+    dropped = bool(instrumental) and bool(lyrics) and lyrics.strip().lower() != "[instrumental]"
+    if instrumental is None:
+        instrumental = not lyrics
     if instrumental or not lyrics:
         lyrics, language = ACE_INSTRUMENTAL_LYRICS, "unknown"
     elif language not in ACE_LANGUAGES:
@@ -3125,9 +3166,13 @@ def generate_music(
         "post": {"normalize": True},
     }
     label = "ACE-Step 1.5 XL Turbo" if quality == "fast" else "ACE-Step 1.5 XL SFT"
-    return submit(tool="generate_music", workflow="ace", kind="music", library=_check_library(library),
-                  name=slug(name or caption), params=params, model_label=label, variations=variations,
-                  eta="about 40-90 seconds per job ('high' quality takes several minutes)")
+    reply = submit(tool="generate_music", workflow="ace", kind="music", library=_check_library(library),
+                   name=slug(name or caption), params=params, model_label=label, variations=variations,
+                   eta="about 40-90 seconds per job ('high' quality takes several minutes)")
+    if dropped:
+        reply += ("\nNOTE: instrumental=true, so the lyrics were NOT used and this is an instrumental. For a sung song, "
+                  "call generate_music again without instrumental (or with instrumental=false).")
+    return reply
 
 
 SA3_PROMPT_GUIDE = """Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Write one or two dense,
@@ -4057,7 +4102,7 @@ def separate_stems(song: str, library: str = "personal", name: Optional[str] = N
 
 @mcp.tool()
 def analyze_song(song: str, language: Literal["English", "Mandarin", "Cantonese"] = "English",
-                 name: Optional[str] = None) -> str:
+                 lyrics: Optional[str] = None, name: Optional[str] = None) -> str:
     """Step 1 of a parody or cover: take a song apart so it can be re-sung with new words or a new voice.
 
     Splits off the lead vocal and the instrumental, transcribes the words, finds every note of the melody and
@@ -4066,6 +4111,9 @@ def analyze_song(song: str, language: Literal["English", "Mandarin", "Cantonese"
     Works best with one clear lead singer in English; rap, duets, heavy effects and live recordings are harder.
 
     song: the original song (an upload:, a job_id, a URL); 10 s to 10 minutes.
+    lyrics: optional, the song's real words if known. They don't replace what is heard (the lines come from the
+      notes and the recognised words), but the result then says how many of the real words were recognised, so an
+      unclear vocal is caught before writing new words. A song made with generate_music brings its own lyrics.
     Personal library only. Then use generate_parody_song with this job_id.
     """
     _singer_check()
@@ -4073,7 +4121,14 @@ def analyze_song(song: str, language: Literal["English", "Mandarin", "Cantonese"
     length = _probe(path).get("duration") or 0
     if not 10 <= length <= 600:
         raise ValueError(f"the song must be 10-600 s long (got {length:g} s)")
+    known = (lyrics or "").strip()
+    m = JOB_ID_RE.search((song or "").lower())
+    if not known and m:                              # a generate_music / song job carries the words it was asked to sing
+        src = _get(m.group(1)) or {}
+        known = str((src.get("params") or {}).get("lyrics") or "").strip()
     params = {"singer_kind": "analyze", "inputs": {"song": path}, "language": language, "duration": length}
+    if known and "[instrumental]" not in known.lower():
+        params["known_lyrics"] = known[:6000]
     jid = _enqueue(tool="analyze_song", workflow="singer", kind="song_analysis", library="personal",
                    name=slug(name or Path(path).stem, "song"), params=params, model_label="SoulX-Singer preprocess")
     return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\nAbout {max(2, round(length / 60 * 1.5))} minutes "
@@ -4268,7 +4323,8 @@ def _describe(job: dict) -> str:
         elif job["kind"] == "song_analysis" and job.get("analysis"):
             a = job["analysis"]
             lines.append(f"length {a.get('duration')} s, tempo ~{a.get('bpm', '?')} BPM, key {a.get('key', '?')}, "
-                         f"{len(a.get('lines', []))} sung lines")
+                         f"{len(a.get('lines', []))} sung lines"
+                         + (f", {a['words_heard']:.0%} of the real lyrics recognised" if a.get("words_heard") is not None else ""))
             if (a.get("checks") or {}).get("fast_lines"):
                 lines.append(f"fast lines (hard to re-word): {', '.join(map(str, a['checks']['fast_lines'][:30]))}")
             lines.append("Sung lines (#, time, syllables, original words). New lyrics: same syllable count per line, "

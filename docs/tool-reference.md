@@ -172,7 +172,7 @@ Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed f
 
 - `caption`: describe the music (max 512 chars). Natural language or comma-separated tags both work. Combine genre/style, mood, instruments, timbre/texture words (warm, crisp, airy, punchy), era, production style and, for songs, the vocal type (e.g. "breathy female vocal"). Avoid conflicting styles. Example: "Upbeat orchestral adventure theme for a kids' game, bouncy pizzicato strings, glockenspiel, playful woodwinds, light snare, bright and heroic". Put tempo and key in bpm/key, not in the caption.
 - `lyrics`: up to 4096 chars with section tags on their own lines: \[Intro\], \[Verse 1\], \[Pre-Chorus\], \[Chorus\], \[Bridge\], \[Outro\], \[Instrumental\], \[Guitar Solo\], \[Build\], \[Drop\], \[Fade Out\]. One optional modifier per tag, e.g. "\[Chorus - anthemic\]". Lines of 6-10 syllables, blank line between sections, (parentheses) = backing vocals. Ignored when instrumental is true.
-- `instrumental`: true = no vocals (default).
+- `instrumental`: leave it out to follow the lyrics (with lyrics the song is sung, without them it is instrumental). true = no vocals even with lyrics; the reply then says the lyrics were not used.
 - `duration_seconds`: 10-600. 30-180 s is most stable; very long tracks can repeat.
 - `bpm`: 30-300 (most reliable 60-180). key: e.g. "E minor", "F# major", "Bb major". time\_signature: "4/4" (most reliable), "3/4", "6/8" or "2/4". These are ALWAYS sent to the model, so pick values that fit the caption; if omitted they are read from the caption ("120 BPM", "in D minor") or default to 100 BPM, C major, 4/4.
 - `language`: ISO code of the lyrics (en, es, ja, ...). Ignored for instrumentals.
@@ -186,7 +186,7 @@ Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed f
 | --- | --- | --- | --- |
 | `caption` | string | **required** |  |
 | `lyrics` | string | `""` |  |
-| `instrumental` | boolean | `true` |  |
+| `instrumental` | boolean | (follows the lyrics) |  |
 | `duration_seconds` | number | `60` |  |
 | `bpm` | integer (optional) | none |  |
 | `key` | string (optional) | none |  |

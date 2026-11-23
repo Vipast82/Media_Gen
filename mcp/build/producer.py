@@ -168,6 +168,27 @@ def plan_visuals(chunks: list[str], title: str, tone: str, visuals: str) -> dict
     return _llm_json(system, user)
 
 
+_TAIL_WORDS = {"a", "an", "the", "of", "in", "on", "at", "to", "for", "and", "or", "but", "with", "as", "by", "from",
+               "into", "that", "which", "is", "are", "was", "be", "its", "their", "your", "our", "this", "these"}
+
+
+def short_line(text: str, n: int) -> str:
+    """At most n words of narration for on-screen text: the whole first clause when it fits, otherwise the first n
+    words without a dangling 'in'/'the'/'and', with an ellipsis, so a headline never stops mid-sentence unmarked."""
+    words = (text or "").split()
+    if not words:
+        return ""
+    if len(words) <= n:
+        return " ".join(words).rstrip(",;:")
+    for i in range(min(n, len(words)) - 1, 1, -1):           # end at the last clause break inside the first n words
+        if re.search(r"[.!?;:,\u2014]$", words[i]):
+            return " ".join(words[:i + 1]).rstrip(",;:\u2014")
+    cut = words[:n]
+    while len(cut) > 2 and cut[-1].lower().strip(",;:") in _TAIL_WORDS:
+        cut.pop()
+    return " ".join(cut).rstrip(",;:.") + "\u2026"
+
+
 def clean_scene(sc: dict, i: int, visuals: str = "mixed") -> dict:
     """Normalise one scene (from the LLM or the user) to {say, visual, ...}. Raises ValueError on user errors."""
     if not isinstance(sc, dict):
@@ -204,9 +225,9 @@ def clean_scene(sc: dict, i: int, visuals: str = "mixed") -> dict:
         if tpl in ("list", "steps", "stats", "chart", "timeline", "comparison") and not out.get("items"):
             out["template"] = "text" if out.get("text") else "title"
         if tpl == "kinetic" and not out.get("text"):
-            out["text"] = out.get("title") or " ".join(out["say"].split()[:10])
+            out["text"] = out.get("title") or short_line(out["say"], 10)
         if not any(out.get(k) for k in ("title", "text", "items")):
-            out["title"] = " ".join(out["say"].split()[:8]) or "..."
+            out["title"] = short_line(out["say"], 8) or "..."
     if vis == "image" and not out.get("prompt"):
         out["prompt"] = out["say"] or out.get("title") or "an abstract colourful background"
     if not out["say"] and not out.get("duration"):
@@ -266,12 +287,12 @@ def make_plan(p: dict) -> dict:
 
 def _fallback_visual(chunk: str, i: int, n: int, p: dict, visuals: str) -> dict:
     if i == 0:
-        return {"visual": "graphic", "template": "title", "title": p.get("title") or " ".join(chunk.split()[:7])}
+        return {"visual": "graphic", "template": "title", "title": p.get("title") or short_line(chunk, 7)}
     if i == n - 1 and n > 2:
         return {"visual": "graphic", "template": "end_card", "title": "Thanks for watching"}
     if visuals != "graphics" and i % 2 == 1:
         return {"visual": "image", "prompt": f"{p.get('title') or p.get('topic') or ''}: {chunk}"[:500]}
-    return {"visual": "graphic", "template": "kinetic", "text": " ".join(chunk.split()[:12])}
+    return {"visual": "graphic", "template": "kinetic", "text": short_line(chunk, 12)}
 
 
 # ------------------------------------------------------------------ GPU steps (ComfyUI)
@@ -602,7 +623,7 @@ def assemble_explainer(jid: str) -> None:
                 img = (prod.get("images") or {}).get(f"{i}_{fmt}") if sc["visual"] == "image" else None
                 if sc["visual"] == "image" and not img:
                     sc = dict(sc, visual="graphic", template="kinetic" if not sc.get("title") else "title",
-                              text=" ".join(sc["say"].split()[:12]))
+                              text=short_line(sc["say"], 12))
                     notes.append(f"scene {i + 1}: the picture failed twice, so a text slide is shown instead")
                 prog(f"{fmt}: scene {i + 1} of {len(scenes)} ({sc['visual']})")
                 if sc["visual"] == "graphic":
