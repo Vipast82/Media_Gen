@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.4"
+SERVER_VERSION = "5.22.5"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2163,9 +2163,54 @@ def run_stitch(client: httpx.Client, jid: str) -> None:
 # ---------------------------------------------------------------- music video pipeline
 
 
+_CONTRACTIONS = {
+    "i'm": "i am", "you're": "you are", "we're": "we are", "they're": "they are", "it's": "it is",
+    "that's": "that is", "what's": "what is", "there's": "there is", "here's": "here is", "he's": "he is",
+    "she's": "she is", "let's": "let us", "i've": "i have", "you've": "you have", "we've": "we have",
+    "they've": "they have", "i'll": "i will", "you'll": "you will", "we'll": "we will", "they'll": "they will",
+    "it'll": "it will", "i'd": "i would", "you'd": "you would", "we'd": "we would", "they'd": "they would",
+    "don't": "do not", "doesn't": "does not", "didn't": "did not", "can't": "can not", "cannot": "can not",
+    "won't": "will not", "isn't": "is not", "aren't": "are not", "wasn't": "was not", "weren't": "were not",
+    "haven't": "have not", "hasn't": "has not", "couldn't": "could not", "wouldn't": "would not",
+    "shouldn't": "should not", "ain't": "is not", "gonna": "going to", "wanna": "want to", "gotta": "got to",
+    "'cause": "because", "cause": "because", "y'all": "you all", "o'er": "over",
+}
+_ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+         "seventeen eighteen nineteen").split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def _num_words(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    if n < 100:
+        return _TENS[n // 10] + ("" if n % 10 == 0 else " " + _ONES[n % 10])
+    if n < 1000:
+        return _ONES[n // 100] + " hundred" + ("" if n % 100 == 0 else " " + _num_words(n % 100))
+    if 1100 <= n < 10000 and n % 100 and not 2000 <= n < 2010:                 # years: 1999, 2028
+        return _num_words(n // 100) + " " + (_num_words(n % 100) if n % 100 >= 10 else "oh " + _ONES[n % 10])
+    if n < 1_000_000:
+        return _num_words(n // 1000) + " thousand" + ("" if n % 1000 == 0 else " " + _num_words(n % 1000))
+    return str(n)
+
+
+def _spoken_words(text: str) -> list[str]:
+    """Words as they are said, for comparing a script or lyrics with what speech recognition heard: curly and straight
+    apostrophes alike ("it’s" stays one word), contractions written out ("it's" = "it is"), numbers spelled out,
+    possessive 's and other apostrophes dropped ("nature's" = "natures")."""
+    t = (text or "").lower().replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
+    t = re.sub(r"\d+", lambda m: " " + _num_words(int(m.group())) + " ", t)
+    t = re.sub(r"in'(?=\s|$|[,.!?;:])", "ing", t)                         # singin' -> singing
+    out = []
+    for w in re.findall(r"[a-z0-9']+", t):
+        w = _CONTRACTIONS.get(w, w)
+        out.extend(x.replace("'", "") for x in w.split())
+    return [w for w in out if w]
+
+
 def _lyric_words(text: str) -> list[str]:
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text or "")          # [verse], [chorus], (ooh) are not sung words
-    return re.findall(r"[a-z0-9']+", text.lower().replace("\u2019", "'"))
+    return _spoken_words(text)
 
 
 def _lyrics_heard(known: Optional[str], lines: list) -> Optional[float]:
@@ -3158,7 +3203,10 @@ def generate_music(
     if not 0.5 <= float(temperature) <= 1.2:
         raise ValueError("temperature must be between 0.5 and 1.2")
     if quality == "high" and ACE_QUALITY["high"]["unet"] not in _available_models("diffusion_models"):
-        raise ValueError("quality='high' needs acestep_v1.5_xl_sft_bf16.safetensors on the server, which is not installed. Use quality='fast'.")
+        raise ValueError("ACE-Step 1.5 XL SFT (generate_music quality='high') is not installed on the media server: missing "
+                         "diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors. Tell the user to install it in the "
+                         "media-gen console (the Music form with quality 'high' has a 'Download the missing files' "
+                         "button), or offer quality='fast'. Nothing was queued.")
     params = {
         "caption": caption, "lyrics": lyrics, "duration": _check_duration("music", duration_seconds),
         "bpm": int(bpm), "key": _norm_key(key, caption), "time_signature": ts, "language": language,
@@ -3166,6 +3214,8 @@ def generate_music(
         "post": {"normalize": True},
     }
     label = "ACE-Step 1.5 XL Turbo" if quality == "fast" else "ACE-Step 1.5 XL SFT"
+    if dropped:
+        params["note_lyrics_dropped"] = True
     reply = submit(tool="generate_music", workflow="ace", kind="music", library=_check_library(library),
                    name=slug(name or caption), params=params, model_label=label, variations=variations,
                    eta="about 40-90 seconds per job ('high' quality takes several minutes)")

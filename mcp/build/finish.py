@@ -620,7 +620,7 @@ def _script_words(job: dict, files: dict) -> list[str]:
     elif isinstance(p.get("lines"), list):
         text = " ".join(str(x.get("text") if isinstance(x, dict) else x) for x in p["lines"])
     text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)             # (stage directions) and [tags] aren't spoken
-    return re.findall(r"[a-z0-9']+", text.lower())
+    return S._spoken_words(text)
 
 
 def _voice_check(job: dict, files: dict) -> Optional[dict]:
@@ -634,8 +634,7 @@ def _voice_check(job: dict, files: dict) -> Optional[dict]:
     import tempfile
     import studio
     with tempfile.TemporaryDirectory(prefix="voicecheck_") as tmp:
-        heard = [re.sub(r"[^a-z0-9']", "", w["w"].lower()) for w in studio.transcribe_words(str(nar), Path(tmp))]
-    heard = [w for w in heard if w]
+        heard = S._spoken_words(" ".join(w["w"] for w in studio.transcribe_words(str(nar), Path(tmp))))
     sm = difflib.SequenceMatcher(a=want, b=heard, autojunk=False)
     hit = sum(m.size for m in sm.get_matching_blocks())
     ratio = hit / len(want)
@@ -648,6 +647,52 @@ def _voice_check(job: dict, files: dict) -> Optional[dict]:
     return _item("voice", "warn" if ratio >= 0.75 else "fail",
                  f"only {ratio:.0%} of the script was heard in the narration"
                  + (". Not heard: " + "; ".join(f'"{m}"' for m in missed[:3]) if missed else ""))
+
+
+SUNG_TOOLS = {"generate_music"}
+
+
+def _sung_check(job: dict, audio: Path, dur: float) -> Optional[dict]:
+    """Does a song with lyrics actually sing them? ACE-Step sometimes sings a line or two and then plays on as an
+    instrumental. Speech recognition on the mix (no voice-activity filter: singing isn't speech) finds the sung
+    words and when they are sung."""
+    p = job.get("params") or {}
+    if p.get("note_lyrics_dropped"):
+        return _item("vocals", "warn", "instrumental=true, so the lyrics were not used: this is an instrumental")
+    lyrics = str(p.get("lyrics") or "")
+    if not lyrics or "[instrumental]" in lyrics.lower().replace(" ", ""):
+        return None
+    want = S._lyric_words(lyrics)
+    if len(want) < 6 or dur < 8:
+        return None
+    import tempfile
+    from collections import Counter
+    import studio
+    lang = p.get("language") or "auto"
+    with tempfile.TemporaryDirectory(prefix="sungcheck_") as tmp:
+        words = studio.transcribe_words(str(audio), Path(tmp), "auto" if lang == "unknown" else lang, vad=False)
+    need, got = Counter(want), Counter(S._spoken_words(" ".join(w["w"] for w in words)))
+    share = sum(min(c, got[w]) for w, c in need.items()) / len(want)
+    hits = [w for w in words if S._spoken_words(w["w"]) and any(x in need for x in S._spoken_words(w["w"]))]
+    if not hits:
+        return _item("vocals", "warn", f"no lyric words were heard in {dur:.0f} s: the take may be instrumental or the "
+                     "singing unclear. Listen, or make another take (another seed or variations=2).")
+    first, last = hits[0]["s"], hits[-1]["e"]
+    sung, end = 0.0, None                       # seconds covered by the sung words, gaps under 3 s bridged
+    for w in hits:
+        if end is not None and w["s"] - end < 3:
+            sung += max(0.0, w["e"] - end)
+        else:
+            sung += w["e"] - w["s"]
+        end = w["e"] if end is None else max(end, w["e"])
+    text = f"{share:.0%} of the lyric words heard, sung from {first:.0f} to {last:.0f} s of {dur:.0f} s"
+    # Recognition on a full mix misses many sung words, so a low share alone only warns when it is very low; the
+    # reliable sign of a take that stopped singing is little sung time for a lot of lyrics.
+    short = sung < 0.3 * dur and len(want) / dur >= 0.6
+    if share < 0.1 or short:
+        return _item("vocals", "warn", text + ": the take may have stopped singing early or sung unclearly. Listen, or "
+                     "make another take (another seed or variations=2).")
+    return _item("vocals", "ok", text)
 
 
 def run_checks(job: dict, files: dict) -> dict:
@@ -704,6 +749,13 @@ def run_checks(job: dict, files: dict) -> dict:
             items.append(_item("sound", "fail", "almost all silence"))
         elif dur and sil >= 0.3 * dur and dur > 6:
             items.append(_item("sound", "warn", f"{sil:.0f} of {dur:.0f} s are silent"))
+        if tool in SUNG_TOOLS and VOICE_CHECK:
+            try:
+                v = _sung_check(job, audio, dur)
+                if v:
+                    items.append(v)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: vocal check skipped: %s", job.get("id"), exc)
     if image:
         want = _expected_text(job)
         if want:

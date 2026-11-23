@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.22.5 (2026-11-23)
+From the Router's re-test of 5.22.4:
+- **Songs that stop singing:** a generate_music take sang about 4 s of 30 and its quality check still said "ok". Songs with lyrics now get a vocals check: speech recognition on the mix (CPU, no voice-activity filter) finds the sung lyric words and when they are sung. It warns when there is little sung time for a lot of lyrics, or when almost none of the words are heard, and says to listen or make another take. Otherwise it reports the share of words heard and the sung span. QUALITY_VOICE_CHECK=off turns it off along with the narration check.
+- **Word checks and apostrophes:** the explainer's narration check split curly apostrophes ("it s", "nature s" not heard), which understated it. Scripts, lyrics and what was heard now go through one normaliser: curly and straight apostrophes alike, contractions written out ("it's" = "it is"), numbers spelled out. analyze_song's lyric share uses it too.
+- **instrumental=true with lyrics:** the finished job's quality check now also says the lyrics were not used, not only the queue reply.
+- **quality "high" not installed:** the refusal uses the standard wording ("ACE-Step 1.5 XL SFT ... is not installed on the media server: missing ... Nothing was queued.") and says where to install it.
+
 ## 5.22.4 (2026-11-23)
 Fixes from the Router's full tool test on 5.22.2:
 - **reformat_video smart fit** failed with "module 'cv2' has no attribute 'CascadeClassifier'". rapidocr pulls in opencv-python 5.x, which shadows the headless 4.x build, and OpenCV 5 moved the face detector out of the main build. The image now removes opencv-python and keeps only opencv-python-headless 4.x, and the build stops if the face detector is missing. Without one, smart fit now keeps the centre instead of failing.

@@ -378,7 +378,7 @@ def _syl(word: str) -> int:
     return max(1, n)
 
 
-def transcribe_words(media: str, work: Path, language: str = "auto", progress=None) -> list[dict]:
+def transcribe_words(media: str, work: Path, language: str = "auto", progress=None, vad: bool = True) -> list[dict]:
     """[{w, s, e}] with word timings, from the audio of a video or audio file (faster-whisper on the CPU)."""
     wav = work / "speech16k.wav"
     S._ffmpeg_ok("-i", media, "-vn", "-ac", "1", "-ar", "16000", str(wav), what="audio for captions")
@@ -400,7 +400,7 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
                               "-ar", "16000", "-"], capture_output=True, check=True).stdout
         audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
         segments, info = model.transcribe(audio, language=None if language in ("", "auto") else language,
-                                          word_timestamps=True, vad_filter=True, beam_size=5,
+                                          word_timestamps=True, vad_filter=vad, beam_size=5,
                                           condition_on_previous_text=False)
         words = []
         for seg in segments:
