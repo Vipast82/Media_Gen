@@ -11,6 +11,7 @@ custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D, no extra Python packages)
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Literal, Optional
@@ -232,6 +233,34 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
 ROLE_ORDER = ("game", "detail", "coarse")
 
 
+FLAT_RATIO = 0.12      # thinnest side under 12% of the largest: a relief, not a figure
+
+
+def _flatness(path) -> Optional[float]:
+    """Thinnest / largest side of a GLB's bounding box, from the POSITION accessors' min and max (no extra libraries).
+    None when the file can't be read."""
+    import struct
+    try:
+        data = Path(path).read_bytes()
+        if data[:4] != b"glTF":
+            return None
+        length, ctype = struct.unpack_from("<II", data, 12)
+        if ctype != 0x4E4F534A:                      # "JSON"
+            return None
+        gltf = json.loads(data[20:20 + length])
+        lo, hi = [float("inf")] * 3, [float("-inf")] * 3
+        for mesh in gltf.get("meshes", []):
+            for prim in mesh.get("primitives", []):
+                acc = gltf["accessors"][prim["attributes"]["POSITION"]]
+                for i in range(3):
+                    lo[i] = min(lo[i], acc["min"][i])
+                    hi[i] = max(hi[i], acc["max"][i])
+        size = [h - l for h, l in zip(hi, lo)]
+        return round(min(size) / max(size), 3) if max(size) > 0 else None
+    except (OSError, ValueError, KeyError, IndexError, TypeError, struct.error):
+        return None
+
+
 def finish_mesh3d(jid: str, entry: dict) -> None:
     job = S._get(jid)
     items = S._outputs(entry, "3d")
@@ -255,7 +284,15 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     p = job["params"]
     for key, url in files.items():         # every file gets its record, so the Files page links each one to the job
         S._sidecar(S._url_to_path(url), job, part=key, faces_target=p.get("game_faces"), detail=p.get("detail"), sizes=sizes)
-    S._update(jid, status="done", finished=S.now(), files=ordered, warning=job.get("warning"))
+    warning = job.get("warning")
+    flat = _flatness(S._url_to_path(next(iter(files.values()))))   # the main file comes first
+    if flat is not None and flat < FLAT_RATIO:
+        note = (f"the model came out flat: its depth is about {flat * 100:.0f}% of its size, so it is a relief, not a "
+                "figure. The 3D model reads a flat, unshaded drawing as a flat object. Run it again with "
+                "shaded_render=true (redraws the picture as a shaded 3D-style render first), or use a shaded "
+                "three-quarter picture.")
+        warning = f"{warning}; {note}" if warning else note
+    S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat)
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
         S._comfy_free(c)
     log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
@@ -270,9 +307,20 @@ PREP_SUFFIX = ("Keep the same character or object, its design, colours and art s
                "no shadow, no base, no stand, no platform, no pedestal.")
 
 
-def prep_prompt(text: str) -> str:
+# TRELLIS.2 reads depth from shading: a flat, unshaded cartoon comes out as an even-thickness relief.
+SHADED_SUFFIX = ("Keep the same character or object, its design, proportions and colours. Render it as a solid "
+                 "three-dimensional figure, like a painted vinyl toy or a 3D animation still, with soft studio lighting "
+                 "and shading that shows its volume and depth, seen from a slight three-quarter front angle, the whole "
+                 "subject in view, isolated and floating on a flat plain light grey background: no floor, no ground, "
+                 "no shadow, no base, no stand, no platform, no pedestal.")
+
+
+def prep_prompt(text: str, shaded: bool = False) -> str:
     # no double quotes: edit_image treats words in quotes as lettering to check and re-render
-    return f"{text.replace(chr(34), '').strip().rstrip('.')}. {PREP_SUFFIX}"
+    text = text.replace(chr(34), "").strip().rstrip(".")
+    if shaded:
+        return f"{text}. {SHADED_SUFFIX}" if text else f"Turn this picture into a 3D render. {SHADED_SUFFIX}"
+    return f"{text}. {PREP_SUFFIX}"
 
 
 def run_mesh3d_prep(client, jid: str) -> None:
@@ -291,8 +339,10 @@ def run_mesh3d_prep(client, jid: str) -> None:
             S._update(jid, prod=prod, children=kids + [prod[key]])
         return prod[key]
 
-    S._update(jid, progress="step 1 of 2: changing the picture (FLUX 3 Klein)")
-    pic = child("picture", "edit_image", prompt=prep_prompt(p["prepare"]), images=[p["image_ref"]], library=job["library"],
+    shaded = bool(p.get("shaded_render"))
+    S._update(jid, progress="step 1 of 2: " + ("redrawing the picture as a shaded 3D render" if shaded else "changing the picture")
+              + " (FLUX 3 Klein)")
+    pic = child("picture", "edit_image", prompt=prep_prompt(p.get("prepare") or "", shaded), images=[p["image_ref"]], library=job["library"],
                 aspect_ratio="1:1", megapixels=1.0, seed=p["seed"], name=f"{job['name']}_picture")
     pjob = S.run_child(client, pic, "the picture step")
     if (S._get(jid) or {}).get("status") == "cancelled":
@@ -306,8 +356,12 @@ def run_mesh3d_prep(client, jid: str) -> None:
     picture = (pjob.get("files") or {}).get("png")
     if picture:
         files["picture_png"] = picture
-    notes = [f"picture changed first: \"{p['prepare'][:200]}\" (the picture the model was built from is picture_png)"]
-    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod)
+    what = "redrawn as a shaded 3D render" if shaded else "changed"
+    if p.get("prepare"):
+        what += f": \"{p['prepare'][:200]}\""
+    notes = [f"picture {what} first (the picture the model was built from is picture_png)"]
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
+              warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"))
     log.info("job %s done: picture %s, 3D %s", jid, pic, mesh)
 
 
@@ -325,6 +379,10 @@ texture_size: 1024, 2048 (default) or 4096. keep_detail: also save the detailed 
 change_picture: optional instruction to change the picture first (FLUX 3 Klein edits it, then the model is built from
 the edited picture), e.g. "exactly one tail, standing straight, arms slightly away from the body". The 3D models only
 see the picture, so this is how to fix extra limbs, crossed legs or a busy background. The changed picture is kept.
+shaded_render: true redraws the picture first as a shaded 3D-style render (three-quarter view, soft studio light,
+same design and colours). Use it for flat cartoons, line art, logos and pixel art: from an unshaded picture the
+model comes out as a flat relief. Works alone or with change_picture. A finished model that came out flat says so in
+its warning.
 Takes about 10-25 minutes on a 16 GB card. Files: <name>.glb (game version), <name>_detail.glb.
 """+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
 
@@ -352,6 +410,7 @@ def register(server) -> None:
         texture_size: Literal[1024, 2048, 4096] = 2048,
         keep_detail: bool = True,
         change_picture: Optional[str] = None,
+        shaded_render: bool = False,
         seed: Optional[int] = None,
         name: Optional[str] = None,
     ) -> str:
@@ -368,22 +427,28 @@ def register(server) -> None:
             raise ValueError(_not_ready(st))
         files, _ = pick_files(model, bool(texture) and bool(game_faces))
         prepare = (change_picture or "").strip()
+        shaded = bool(shaded_render)
         if prepare:
             S._check_text("change_picture", prepare, 1500)
+        if prepare or shaded:
             rq = __import__("sys").modules.get("requirements")
             if rq is not None and rq.M is not None:
                 kst = rq.status("edit_image", {})
                 if kst.get("known") and not kst.get("ready"):
-                    raise ValueError("change_picture uses FLUX 3 Klein, which is not installed: "
-                                     + ", ".join(f"{e['folder']}/{e['file']}" for e in kst["files"] if not e["installed"]))
+                    raise ValueError("FLUX 3 Klein (the picture step of change_picture / shaded_render) is not installed "
+                                     "on the media server: missing " + ", ".join(f"{e['folder']}/{e['file']}" for e in kst["files"]
+                                                                                if not e["installed"])
+                                     + ". Tell the user to install it in the media-gen console (the tool's form has a "
+                                     "'Download the missing files' button, or Models). Nothing was queued.")
         local = S._media(image, "image", "image")
         params = {"inputs": {"image": local}, "model": model, "detail": detail, "game_faces": game_faces,
                   "texture": bool(texture) and bool(game_faces), "texture_size": int(texture_size),
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files}
         nm = S.slug(name or Path(local).stem + "_3d", "model3d")
-        if prepare:
-            params.update(prepare=prepare, change_picture=prepare, image_ref=image)   # change_picture: "Edit and run again" refills it
+        if prepare or shaded:
+            # change_picture / shaded_render: "Edit and run again" refills them
+            params.update(prepare=prepare, change_picture=prepare or None, shaded_render=shaded, image_ref=image)
             return S.submit(tool="generate_3d_model", workflow="mesh3d_prep", kind="model3d", library=lib, name=nm,
                             params=params, model_label="FLUX 3 Klein Edit + " + MODEL_LABELS[model],
                             eta="about 1 minute for the picture, then 10-25 minutes for the model")

@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.22.2 (2026-11-23)
+- **Speech copies that didn't play:** a one-word line ("hello", 1.6 s) gave an MP3 and an OGG holding little more than their headers. Speech was the only path using two-pass loudnorm, which can return an almost empty file for a clip this short, and the 5.22.1 check compared each copy with that processed file, so an empty copy of an empty file passed. Now:
+  - speech, and any clip under 3.5 s, is levelled with one measured gain (to the loudness target, never past -1.5 dBTP) instead of two-pass loudnorm; music keeps two-pass;
+  - every processing step (silence trim, levelling) is checked by decoding its output, and a step that lost the sound is skipped;
+  - every OGG/MP3 copy is decoded from start to end and must be at least 90% as long as its source. A processed file much shorter than the master is replaced by the master. A copy that still fails is left out of `files`, so a chat never gets a link that won't play.
+- **3D: flat cut-outs.** From a flat, unshaded cartoon, TRELLIS.2 builds an even-thickness relief (depth 3-7% of the height). New option `shaded_render`: FLUX 3 Klein first redraws the picture as a shaded 3D-style render (three-quarter view, soft studio light, same design and colours). Works alone or with `change_picture`; the form's model check adds Klein when it is on. Every finished model records `depth_ratio`, and a model under 0.12 gets a warning that names the fix.
+- The Klein refusal of the picture step uses the same "is not installed on the media server: missing … Nothing was queued." wording as the other tools.
+
 ## 5.22.1 (2026-11-22)
 Fixes from testing through Foundry Router chat:
 - **Sound effects / Stable Audio:** ComfyUI rejected the graph ("Required input is missing": temperature, top_k, min_p, top_p, repetition_penalty) because the prompt expander node was saved by an older ComfyUI. The workflow now carries them (ComfyUI 0.42's defaults), and every workflow is topped up with any missing TextGenerate sampling inputs when it loads, so a future ComfyUI change of this kind can't break a tool the same way.

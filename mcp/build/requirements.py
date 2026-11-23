@@ -340,11 +340,16 @@ def _status_3d(args: dict) -> dict:
     if any(n not in m3.HI3D_NODES for n in nodes):
         notes.append("Update ComfyUI: some core 3D nodes are missing.")
     labels = [m3.MODEL_LABELS[model]]
-    if str(args.get("change_picture") or "").strip():         # the optional first step edits the picture with Klein
+    if str(args.get("change_picture") or "").strip() or _truthy(args.get("shaded_render")):   # optional Klein picture step
         inst = _installed({SOURCES[f][0] for f in SETS["klein"]})
         req = [_entry(f, inst, dls) for f in SETS["klein"]] + req
         labels.insert(0, SET_LABELS["klein"])
     return _summary(req, [], [], labels, [], nodes=nodes, extra_notes=notes)
+
+
+
+def _truthy(v) -> bool:
+    return v is True or str(v).strip().lower() in ("true", "1", "yes", "on")
 
 
 # ---------------------------------------------------------------- update check

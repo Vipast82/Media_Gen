@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.1"
+SERVER_VERSION = "5.22.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -1151,37 +1151,56 @@ GAME_CODECS_SAFE = {"ogg": ["-c:a", "libvorbis", "-b:a", "160k", "-ar", "44100"]
                     "mp3": ["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100"]}
 
 
+def _decoded_seconds(path: Path) -> Optional[float]:
+    """How long a file really plays: every audio packet is decoded (to 8 kHz mono) and the samples counted.
+    None when it can't be decoded. Unlike the container's stated duration, a header-only or cut-off file shows up."""
+    try:
+        res = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
+                              "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    err = (res.stderr or b"").decode("utf-8", "replace")
+    if res.returncode != 0 or "Invalid data" in err or "End of file" in err:
+        return None
+    return len(res.stdout) / 16000.0
+
+
 def _copy_ok(out: Path, want: Optional[float]) -> bool:
-    """A game copy is good when it exists, isn't a header-only stub and plays for (nearly) as long as its source."""
+    """A game copy is good when it decodes from start to end and plays for (nearly) as long as its source."""
     try:
         if out.stat().st_size < 512:
             return False
     except OSError:
         return False
-    if not want:
-        return True
-    got = _probe(out).get("duration") or 0
-    return got >= max(0.05, want * 0.8)
+    got = _decoded_seconds(out)
+    if got is None:
+        return False
+    return got >= max(0.05, (want or 0) * 0.9)
 
 
 def _game_copy(src: Path, out: Path, ext: str, fallback: Optional[Path] = None) -> bool:
-    """Encode an OGG/MP3 game copy and check it. A copy that comes out silent or truncated (seen with very short
-    speech clips: a 237-byte MP3 holding only the header) is redone at a fixed bitrate and 44.1 kHz, then from the
-    master, and dropped if it is still bad - a missing link is better than a silent one."""
-    want = _probe(src).get("duration")
+    """Encode an OGG/MP3 game copy and check that it decodes and is as long as its source. A bad copy is redone at
+    a fixed bitrate and 44.1 kHz, then from the master, and dropped if it is still bad: a missing link is better
+    than a silent one. The source itself is checked against the master, so an empty processed WAV can't pass."""
+    want = _decoded_seconds(src)
     tries = [(src, GAME_CODECS[ext]), (src, GAME_CODECS_SAFE[ext])]
     if fallback and fallback != src:
+        full = _decoded_seconds(fallback)
+        if full and (not want or want < 0.25 * full):       # the processed WAV lost the sound: use the master
+            log.warning("%s: processed audio is %s s of %.2f s, encoding from the master", out.name, want, full)
+            want, tries = full, []
+        tries.append((fallback, GAME_CODECS[ext]))
         tries.append((fallback, GAME_CODECS_SAFE[ext]))
     for i, (inp, codec) in enumerate(tries):
+        w = want if inp == src or not fallback else (_decoded_seconds(inp) or want)
         res = _ffmpeg("-y", "-loglevel", "error", "-i", str(inp), "-map", "0:a:0", *codec, str(out))
-        if res.returncode == 0 and _copy_ok(out, want):
+        if res.returncode == 0 and _copy_ok(out, w):
             if i:
                 log.warning("%s: first %s encode was bad, redone (try %d)", out.name, ext, i + 1)
             return True
         log.warning("%s encode of %s bad (try %d): %s", ext, out.name, i + 1, (res.stderr or "").strip()[-300:])
     out.unlink(missing_ok=True)
     return False
-
 
 def _levels(path: Path) -> dict:
     res = _ffmpeg("-i", str(path), "-af", "volumedetect", "-f", "null", "-")
@@ -1214,19 +1233,33 @@ SFX_PEAK_DB = float(os.environ.get("SFX_TARGET_PEAK_DB", "-1"))
 
 def _game_ready(master: Path, kind: str, normalize: bool, trim: bool) -> tuple[Path, list[str]]:
     """Make a processed WAV for the OGG/MP3 game copies. The FLAC master is never changed.
-    Music/BGM: two-pass EBU R128 loudness normalisation. SFX: trim leading/trailing silence, then peak-normalise."""
+    Music/BGM: two-pass EBU R128 loudness normalisation. Speech and anything under a few seconds: one measured
+    gain to the loudness target (two-pass loudnorm can return an almost empty file for clips that short).
+    SFX: trim leading/trailing silence, then peak-normalise. Every step is checked: a step whose output lost the
+    sound is skipped."""
     steps: list[str] = []
     work = master.with_suffix(".work.wav")
     src = master
+    full = _decoded_seconds(master) or 0.0
+
+    def kept(path: Path, what: str, ratio: float) -> bool:
+        got = _decoded_seconds(path)
+        if got is not None and got >= max(0.05, full * ratio):
+            return True
+        log.warning("%s: %s left %s s of %.2f s; skipped", master.name, what, got, full)
+        return False
+
     if kind in ("sfx", "speech") and trim:
         keep_end = "0.08" if kind == "sfx" else "0.15"    # speech keeps a little more breath at the end
         trim_af = ("silenceremove=start_periods=1:start_threshold=-55dB:start_silence=0.05,"
                    f"areverse,silenceremove=start_periods=1:start_threshold=-55dB:start_silence={keep_end},areverse")
-        if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", trim_af, str(work)).returncode == 0:
+        if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", trim_af, str(work)).returncode == 0 \
+                and kept(work, "silence trim", 0.25):
             src = work
             steps.append("trimmed silence")
     if normalize:
         out = master.with_suffix(".norm.wav")
+        base = _decoded_seconds(src) or full
         if kind == "sfx":
             peak = _levels(src).get("max_volume")
             if peak is not None and peak > -90:
@@ -1239,15 +1272,28 @@ def _game_ready(master: Path, kind: str, normalize: bool, trim: bool) -> tuple[P
             target = f"I={lufs:g}:TP=-1.5:LRA=11"
             probe = _ffmpeg("-i", str(src), "-af", f"loudnorm={target}:print_format=json", "-f", "null", "-")
             m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr)
-            if m:
-                st = json.loads(m.group(0))
+            st = json.loads(m.group(0)) if m else {}
+            done = False
+            if st and kind != "speech" and base >= 3.5:
                 af = (f"loudnorm={target}:measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
                       f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:offset={st['target_offset']}:linear=true")
-                if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", af, "-ar", "48000", str(out)).returncode == 0:
+                if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", af, "-ar", "48000", str(out)).returncode == 0 \
+                        and kept(out, "loudness normalisation", 0.9 * base / full if full else 0.9):
                     src = out
+                    done = True
                     steps.append(f"loudness-normalised to {lufs:g} LUFS")
+            if not done:
+                try:
+                    measured, peak_tp = float(st.get("input_i")), float(st.get("input_tp"))
+                except (TypeError, ValueError):
+                    measured = peak_tp = None
+                if measured is not None and measured > -70:
+                    gain = round(min(lufs - measured, -1.5 - peak_tp), 2)     # never past -1.5 dBTP
+                    if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", f"volume={gain}dB", "-ar", "48000",
+                               str(out)).returncode == 0 and kept(out, "loudness gain", 0.9 * base / full if full else 0.9):
+                        src = out
+                        steps.append(f"levelled to about {lufs:g} LUFS ({gain:+g} dB)")
     return src, steps
-
 
 def _url(path: Path) -> str:
     return f"{PUBLIC_BASE_URL}/files/{path.relative_to(OUTPUT_ROOT).as_posix()}"
