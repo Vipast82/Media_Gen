@@ -245,9 +245,9 @@ def run_convert_voice(client, jid: str) -> None:
         levels = S._levels(master)
         game_src, steps = S._game_ready(master, "speech", True, False)   # no trimming: the timing is the point
         files = {"flac": S._url(master)}
-        for ext, codec in (("mp3", ["-c:a", "libmp3lame", "-q:a", "2"]), ("ogg", ["-c:a", "libvorbis", "-q:a", "6"])):
+        for ext in ("mp3", "ogg"):
             o = dest / f"{base}.{ext}"
-            if S._ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(o)).returncode == 0:
+            if S._game_copy(game_src, o, ext, master):
                 files[ext] = S._url(o)
         for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
             tmp.unlink(missing_ok=True)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.22.1 (2026-11-22)
+Fixes from testing through Foundry Router chat:
+- **Sound effects / Stable Audio:** ComfyUI rejected the graph ("Required input is missing": temperature, top_k, min_p, top_p, repetition_penalty) because the prompt expander node was saved by an older ComfyUI. The workflow now carries them (ComfyUI 0.42's defaults), and every workflow is topped up with any missing TextGenerate sampling inputs when it loads, so a future ComfyUI change of this kind can't break a tool the same way.
+- **Speech / game copies:** an MP3 of a one-word line came out as a 237-byte header with no sound, while the OGG and FLAC were fine. Every OGG/MP3 game copy (sound, speech lines and scenes, music, songs, kit exports) is now checked after encoding: it must not be a stub and must play for at least 80% of its source. A bad copy is redone at a fixed bitrate and 44.1 kHz, then from the FLAC master, and left out if it is still bad, so a chat never links silence.
+- **3D with `change_picture`:** the changed picture asked for a plain white background, and FLUX 3 Klein tended to draw a floor or shadow under the subject, which survived the cut-out and became a slab under the model. The picture step now asks for the subject floating on a flat light grey background with no floor, ground, shadow, base, stand or platform.
+- **3D refusal wording** matches the other tools: "3D model from a picture is not installed on the media server: missing … (N GB). Tell the user to install it in the media-gen console … Nothing was queued."
+- Startup logs how long modules and the job list took to load.
+
 ## 5.22.0 (2026-11-22)
 - **Fix (clean-up):** LoRAs named in private presets were shown as unused. Presets store them as `file.safetensors:strength` and the check compared the whole string with the file name. Those LoRAs could be deleted from the Clean up tab. Fixed; preset files are always "in use".
 - Clean up no longer deletes: "Move to trash" moves files into the models folder's `.trash` (a rename on the same dataset; ComfyUI and the lists skip it). The Trash section restores files or deletes them for good (that frees the space). Your own checkpoints, diffusion models and LoRAs that no preset or job uses yet are listed apart from truly unused files, and "Select all" never includes them.

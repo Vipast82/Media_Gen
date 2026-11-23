@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.0"
+SERVER_VERSION = "5.22.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -312,7 +312,24 @@ def load_workflow(name: str) -> dict:
         found = graph.get(nid, {}).get("class_type")
         if found != ctype:
             raise RuntimeError(f"{name}: node {nid} should be {ctype} but is {found}. Re-capture this workflow.")
+    _fill_textgen(graph)
     return graph
+
+
+# ComfyUI 0.42+ requires every sampling input of TextGenerate* when sampling_mode is "on";
+# a workflow saved by an older ComfyUI may lack some and is then rejected ("Required input is missing").
+TEXTGEN_SAMPLING = {"temperature": 0.7, "top_k": 64, "top_p": 0.95, "min_p": 0.05,
+                    "repetition_penalty": 1.05, "presence_penalty": 0.0, "seed": 0}
+
+
+def _fill_textgen(graph: dict) -> None:
+    for node in graph.values():
+        if not isinstance(node, dict) or not str(node.get("class_type", "")).startswith("TextGenerate"):
+            continue
+        inp = node.setdefault("inputs", {})
+        if inp.get("sampling_mode") == "on":
+            for k, v in TEXTGEN_SAMPLING.items():
+                inp.setdefault(f"sampling_mode.{k}", v)
 
 
 def _set_save(graph: dict, node: str, prefix: str) -> None:
@@ -1129,6 +1146,43 @@ def _probe(path) -> dict:
     return info
 
 
+GAME_CODECS = {"ogg": ["-c:a", "libvorbis", "-q:a", "6"], "mp3": ["-c:a", "libmp3lame", "-q:a", "2"]}
+GAME_CODECS_SAFE = {"ogg": ["-c:a", "libvorbis", "-b:a", "160k", "-ar", "44100"],
+                    "mp3": ["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100"]}
+
+
+def _copy_ok(out: Path, want: Optional[float]) -> bool:
+    """A game copy is good when it exists, isn't a header-only stub and plays for (nearly) as long as its source."""
+    try:
+        if out.stat().st_size < 512:
+            return False
+    except OSError:
+        return False
+    if not want:
+        return True
+    got = _probe(out).get("duration") or 0
+    return got >= max(0.05, want * 0.8)
+
+
+def _game_copy(src: Path, out: Path, ext: str, fallback: Optional[Path] = None) -> bool:
+    """Encode an OGG/MP3 game copy and check it. A copy that comes out silent or truncated (seen with very short
+    speech clips: a 237-byte MP3 holding only the header) is redone at a fixed bitrate and 44.1 kHz, then from the
+    master, and dropped if it is still bad - a missing link is better than a silent one."""
+    want = _probe(src).get("duration")
+    tries = [(src, GAME_CODECS[ext]), (src, GAME_CODECS_SAFE[ext])]
+    if fallback and fallback != src:
+        tries.append((fallback, GAME_CODECS_SAFE[ext]))
+    for i, (inp, codec) in enumerate(tries):
+        res = _ffmpeg("-y", "-loglevel", "error", "-i", str(inp), "-map", "0:a:0", *codec, str(out))
+        if res.returncode == 0 and _copy_ok(out, want):
+            if i:
+                log.warning("%s: first %s encode was bad, redone (try %d)", out.name, ext, i + 1)
+            return True
+        log.warning("%s encode of %s bad (try %d): %s", ext, out.name, i + 1, (res.stderr or "").strip()[-300:])
+    out.unlink(missing_ok=True)
+    return False
+
+
 def _levels(path: Path) -> dict:
     res = _ffmpeg("-i", str(path), "-af", "volumedetect", "-f", "null", "-")
     out = res.stderr
@@ -1589,13 +1643,12 @@ def finish_audio(jid: str, entry: dict) -> None:
     post = job["params"].get("post", {})
     game_src, steps = _game_ready(master, job["kind"], post.get("normalize", True), post.get("trim_silence", True))
     files = {"flac": _url(master)}
-    for ext, codec in (("ogg", ["-c:a", "libvorbis", "-q:a", "6"]), ("mp3", ["-c:a", "libmp3lame", "-q:a", "2"])):
+    for ext in ("ogg", "mp3"):
         out = dest_dir / f"{base}.{ext}"
-        res = _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(out))
-        if res.returncode == 0:
+        if _game_copy(game_src, out, ext, master):
             files[ext] = _url(out)
         else:
-            log.warning("%s conversion failed for %s: %s", ext, jid, res.stderr[-300:])
+            log.warning("%s conversion failed for %s", ext, jid)
     for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
         tmp.unlink(missing_ok=True)
 
@@ -1885,9 +1938,9 @@ def finish_speech(jid: str, entry: dict) -> None:
         game_src, steps = _game_ready(master, "speech", True, True)
         key = "" if len(lines) == 1 else f"line{i + 1:02d}_"
         files[f"{key}flac"] = _url(master)
-        for ext, codec in (("ogg", ["-c:a", "libvorbis", "-q:a", "6"]), ("mp3", ["-c:a", "libmp3lame", "-q:a", "2"])):
+        for ext in ("ogg", "mp3"):
             target = dest_dir / f"{stem}.{ext}"
-            if _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(target)).returncode == 0:
+            if _game_copy(game_src, target, ext, master):
                 files[f"{key}{ext}"] = _url(target)
         keep = master.with_suffix(".game.wav")
         if game_src != master:
@@ -1906,9 +1959,9 @@ def finish_speech(jid: str, entry: dict) -> None:
         scene = dest_dir / f"{base}_scene.flac"
         _ffmpeg_ok(*inputs, "-filter_complex", fc, "-map", "[out]", str(scene), what="scene assembly")
         files["scene_flac"] = _url(scene)
-        for ext, codec in (("ogg", ["-c:a", "libvorbis", "-q:a", "6"]), ("mp3", ["-c:a", "libmp3lame", "-q:a", "2"])):
+        for ext in ("ogg", "mp3"):
             target = dest_dir / f"{base}_scene.{ext}"
-            if _ffmpeg("-y", "-loglevel", "error", "-i", str(scene), *codec, str(target)).returncode == 0:
+            if _game_copy(scene, target, ext):
                 files[f"scene_{ext}"] = _url(target)
     for src in game_srcs:
         if src.name.endswith(".game.wav"):
@@ -2331,9 +2384,9 @@ def run_levo(client: httpx.Client, jid: str) -> None:
         warning = _quality_warning(levels)
         game_src, steps = _game_ready(master, "music", True, False)
         files = {"flac": _url(master)}
-        for ext, codec in (("mp3", ["-c:a", "libmp3lame", "-q:a", "2"]), ("ogg", ["-c:a", "libvorbis", "-q:a", "6"])):
+        for ext in ("mp3", "ogg"):
             out = dest_dir / f"{base}.{ext}"
-            if _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(out)).returncode == 0:
+            if _game_copy(game_src, out, ext, master):
                 files[ext] = _url(out)
         for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
             tmp.unlink(missing_ok=True)
@@ -2400,7 +2453,7 @@ def _encode_set(src: Path, dest_base: Path, mp3: bool = True) -> dict:
     out["flac"] = _url(flac)
     if mp3:
         m = dest_base.with_suffix(".mp3")
-        if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-c:a", "libmp3lame", "-q:a", "2", str(m)).returncode == 0:
+        if _game_copy(src, m, "mp3"):
             out["mp3"] = _url(m)
     return out
 
@@ -2499,9 +2552,9 @@ def run_singer(client: httpx.Client, jid: str) -> None:
     warning = _quality_warning(levels)
     game_src, steps = _game_ready(master, "music", True, False)
     files = {"flac": _url(master)}
-    for ext, codec in (("mp3", ["-c:a", "libmp3lame", "-q:a", "2"]), ("ogg", ["-c:a", "libvorbis", "-q:a", "6"])):
+    for ext in ("mp3", "ogg"):
         out = dest_dir / f"{base}.{ext}"
-        if _ffmpeg("-y", "-loglevel", "error", "-i", str(game_src), *codec, str(out)).returncode == 0:
+        if _game_copy(game_src, out, ext, master):
             files[ext] = _url(out)
     vflac = dest_dir / f"{base}_vocal_only.flac"
     if _ffmpeg("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"volume={gain:.2f}dB", "-c:a", "flac", str(vflac)).returncode == 0:

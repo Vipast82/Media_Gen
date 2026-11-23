@@ -111,12 +111,16 @@ def status(model: str = "trellis2", texture: bool = True) -> dict:
 
 
 def _not_ready(st: dict) -> str:
+    """Same wording as requirements.check_job, so a chat client can recognise every 'not installed' refusal."""
     parts = []
     if st["missing_files"]:
-        parts.append("missing model files (Models page, or download into the ComfyUI models folder): " +
-                     "; ".join(f"{m['folder']}/{m['file']} ({m['size_gb']} GB) from {m['url']}" for m in st["missing_files"]))
+        total = sum(m["size_gb"] for m in st["missing_files"])
+        parts.append("missing " + ", ".join(f"{m['folder']}/{m['file']}" for m in st["missing_files"])
+                     + (f" ({total:.1f} GB)" if total else ""))
     parts += st["notes"]
-    return "3D models are not set up yet: " + ". ".join(parts)
+    return ("3D model from a picture is not installed on the media server: " + "; ".join(parts) +
+            ". Tell the user to install it in the media-gen console (the tool's form has a 'Download the missing "
+            "files' button, or Models). Nothing was queued.")
 
 
 # ---------------------------------------------------------------- graph
@@ -259,8 +263,11 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
 
 # ---------------------------------------------------------------- optional first step: change the picture
 
+# The picture is cut out (BiRefNet) before 3D. A floor, cast shadow, base or stand drawn under the subject survives
+# the cut-out and becomes a slab under the model, so ask for a subject floating on a flat mid-grey backdrop.
 PREP_SUFFIX = ("Keep the same character or object, its design, colours and art style. The whole subject in view, "
-               "facing the viewer, on a plain white background.")
+               "facing the viewer, isolated and floating on a flat plain light grey background: no floor, no ground, "
+               "no shadow, no base, no stand, no platform, no pedestal.")
 
 
 def prep_prompt(text: str) -> str:
