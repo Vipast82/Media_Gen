@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.22.2"
+SERVER_VERSION = "5.22.3"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2964,7 +2964,7 @@ mcp = FastMCP(
         "videos, music videos, parody/cover songs, and finished narrated videos (create_explainer_video from a topic "
         "or script, create_tutorial_video from screenshots or recordings), parody music videos in one call, voice "
         "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
-        "(create_short_film), plus editing, captions and graphics. "
+        "(create_short_film), 3D models from a picture (generate_3d_model, GLB), plus editing, captions and graphics. "
         "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
@@ -2977,7 +2977,11 @@ mcp = FastMCP(
         "commercial ones only use commercially licensed models. 'game' is for Animal Uprising assets, 'personal' "
         "for anything else; ask if the library isn't clear. When the user names a project, pass project=... (it files the "
         "result there and applies that project's brand kit). Parody: analyze_song, then media_check_job to read its numbered lines, then "
-        "generate_parody_song."
+        "generate_parody_song. "
+        "If a tool answers that something is not installed on the media server, tell the user what is missing and "
+        "that it installs from the media-gen console; don't switch to another tool or model on your own. "
+        "A WARNING line in a result is for the user: pass it on (it usually says how to get a better result). "
+        "For the Roblox game: audio as .ogg or .mp3 (under 7 minutes), pictures as .png, 3D models as the game .glb."
     ),
     host="0.0.0.0",
     port=PORT,
@@ -4226,6 +4230,8 @@ def _describe(job: dict) -> str:
                 lines.append(f"length: {lv.get('duration', '?')} s, seed: {job['params'].get('seed')}")
             lines.append("Use the .ogg or .mp3 in Roblox; the .flac is the lossless master." if job.get("library") == "game"
                          else "The .flac is the lossless master; the .mp3/.ogg are loudness-levelled copies.")
+            if job.get("library") == "game" and (lv.get("duration") or 0) >= 420:
+                lines.append("Roblox only takes audio under 7 minutes (and under 20 MB): cut or split this one before uploading.")
             rushed = [r["n"] for r in job.get("line_report") or []
                       if r.get("new_syllables") is not None and r["new_syllables"] - r.get("old_syllables", 0) >= 3]
             if rushed:
@@ -4273,6 +4279,19 @@ def _describe(job: dict) -> str:
             lines.append(f"Next: generate_parody_song(analysis='{job['id']}', voice=..., lyrics=...).")
         elif job["kind"] == "transcribe" and job.get("transcript"):
             lines.append(f"transcript: {job['transcript'][:400]}")
+        elif job["kind"] == "model3d":
+            p3 = job.get("params") or {}
+            bits = []
+            if p3.get("game_faces"):
+                bits.append(f"game version (.glb): about {p3['game_faces']} triangles"
+                            + (f", {p3.get('texture_size')} px textures" if p3.get("texture") else ", untextured"))
+            if job.get("depth_ratio") is not None:
+                bits.append(f"depth {job['depth_ratio']:.0%} of its largest side")
+            if bits:
+                lines.append("; ".join(bits))
+            if job.get("library") == "game":
+                lines.append("For Roblox: import the .glb with Roblox Studio's 3D Importer (20,000 triangles per MeshPart; "
+                             "PBR maps are used at up to 1024 px). The _detail.glb is for editing in Blender, not for the game.")
         elif job.get("video"):
             v = job["video"]
             lines.append(f"video: {v.get('width')}x{v.get('height')}, {v.get('fps')} fps, {v.get('duration')} s, "
@@ -4311,7 +4330,8 @@ def _job_ref(job_id: Optional[str], allow_latest: bool) -> tuple[Optional[dict],
 
 @mcp.tool()
 def media_check_job(job_id: str = "last") -> str:
-    """Get the status and result of a media job (music, sound, speech, image, video, song, parody, analysis):
+    """Get the status and result of a media job (music, sound, speech, image, graphic, video, song, parody,
+analysis, 3D model):
     queued / running (with progress) / done (with download links) / failed (with the reason).
     Use it when the user asks whether a job is done, to check on it, or to see the result.
     job_id: the 12-character id a generate tool returned; "last" (default) checks the newest job.

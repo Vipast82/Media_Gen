@@ -375,7 +375,9 @@ model: "trellis2" (default, all-rounder) or "pixal3d" (follows the picture's cam
 detail: Hi3D refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow).
 game_faces: triangle budget of the textured game version (default 20000; 0 = no game version, detailed mesh only).
 texture: true (default) bakes colours from the picture; false gives a grey model with normal and AO maps.
-texture_size: 1024, 2048 (default) or 4096. keep_detail: also save the detailed (untextured) mesh (default true).
+texture_size: 1024, 2048 or 4096 (default 1024 in the game library: Roblox uses PBR maps at up to 1024x1024; 2048
+elsewhere). For Roblox, keep game_faces at or under 20000 (the MeshPart limit; 2000-10000 is comfortable for props);
+import the .glb with Roblox Studio's 3D Importer. keep_detail: also save the detailed (untextured) mesh (default true).
 change_picture: optional instruction to change the picture first (FLUX 3 Klein edits it, then the model is built from
 the edited picture), e.g. "exactly one tail, standing straight, arms slightly away from the body". The 3D models only
 see the picture, so this is how to fix extra limbs, crossed legs or a busy background. The changed picture is kept.
@@ -407,7 +409,7 @@ def register(server) -> None:
         detail: Literal["512", "1024", "1536"] = "1024",
         game_faces: int = 20000,
         texture: bool = True,
-        texture_size: Literal[1024, 2048, 4096] = 2048,
+        texture_size: Optional[Literal[1024, 2048, 4096]] = None,
         keep_detail: bool = True,
         change_picture: Optional[str] = None,
         shaded_render: bool = False,
@@ -418,6 +420,8 @@ def register(server) -> None:
         game_faces = int(game_faces or 0)
         if game_faces and not 500 <= game_faces <= 500_000:
             raise ValueError("game_faces must be 0 (no game version) or between 500 and 500000")
+        if texture_size is None:
+            texture_size = 1024 if lib == "game" else 2048
         if int(texture_size) not in (1024, 2048, 4096):
             raise ValueError("texture_size must be 1024, 2048 or 4096")
         if detail not in PASSES:
@@ -451,7 +455,7 @@ def register(server) -> None:
             params.update(prepare=prepare, change_picture=prepare or None, shaded_render=shaded, image_ref=image)
             return S.submit(tool="generate_3d_model", workflow="mesh3d_prep", kind="model3d", library=lib, name=nm,
                             params=params, model_label="FLUX 3 Klein Edit + " + MODEL_LABELS[model],
-                            eta="about 1 minute for the picture, then 10-25 minutes for the model")
+                            eta="about 11-26 minutes in all (1 minute for the picture, then 10-25 for the model)")
         return S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib, name=nm,
                         params=params, model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
 

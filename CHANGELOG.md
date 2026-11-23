@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.22.3 (2026-11-23)
+From the pipeline audit:
+- 3D for Roblox: `texture_size` defaults to 1024 in the game library (Roblox uses SurfaceAppearance PBR maps at up to 1024x1024; 2048 elsewhere). The tool text gives the Roblox limits (20,000 triangles per MeshPart, import the .glb with the 3D Importer), and media_check_job on a 3D job says the triangle budget, texture size, depth and how to import it.
+- Game audio of 7 minutes or longer gets a note that Roblox only takes audio under 7 minutes and 20 MB.
+- Server instructions for chat models: mention generate_3d_model; relay "not installed" answers instead of switching tools; pass WARNING lines on; Roblox file types.
+- media_check_job's description lists graphics, videos and 3D models. The 3D picture step's estimate puts the total first ("about 11-26 minutes in all").
+
 ## 5.22.2 (2026-11-23)
 - **Speech copies that didn't play:** a one-word line ("hello", 1.6 s) gave an MP3 and an OGG holding little more than their headers. Speech was the only path using two-pass loudnorm, which can return an almost empty file for a clip this short, and the 5.22.1 check compared each copy with that processed file, so an empty copy of an empty file passed. Now:
   - speech, and any clip under 3.5 s, is levelled with one measured gain (to the loudness target, never past -1.5 dBTP) instead of two-pass loudnorm; music keeps two-pass;
