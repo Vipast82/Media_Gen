@@ -209,12 +209,26 @@ def needs(tool: str, args: dict) -> Optional[dict]:
                              "reliably; it is used by itself once installed.")
     elif tool == "upscale_video":
         req.append("seedvr2_3b")
+    elif tool == "dub_video":
+        notes.append("The stem split that removes the old voice uses the singer service when it is set up; otherwise "
+                     "the original sound is turned down under the new voice.")
+    elif tool == "paint_image":
+        req.append("klein")
+    elif tool == "image_to_svg":
+        if _b(a, "remove_background"):
+            req.append("birefnet")
+        else:
+            return None
+    elif tool == "create_podcast":
+        if a.get("music", True) is not False and str(a.get("music", "true")).lower() not in ("false", "0", "no", "off"):
+            opt.append("sa3_medium")
+            notes.append("Stable Audio 3 Medium makes the intro and outro music; without it the episode has none.")
     elif tool == "create_comic":
         req.append("klein")
         opt.append("sa3_medium")                     # sound effects and music of the motion comic
     else:
         return None
-    if (tool.startswith("create_") and tool != "create_character_sheet") or tool in ("generate_speech", "generate_dialogue"):
+    if (tool.startswith("create_") and tool != "create_character_sheet") or tool in ("generate_speech", "generate_dialogue", "dub_video"):
         notes.append(VOICE_NOTE)
     return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes}
 

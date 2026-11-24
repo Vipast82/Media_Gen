@@ -55,6 +55,7 @@ EXT_KIND = {
     **{e: "audio" for e in (".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac")},
     **{e: "video" for e in (".mp4", ".webm", ".mov", ".mkv")},
     ".glb": "model", ".fbx": "model", ".obj": "model", ".stl": "model",
+    **{e: "document" for e in (".txt", ".md", ".pdf", ".docx", ".html", ".htm")},
 }
 
 
@@ -929,6 +930,24 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if not SAFE_NAME.match(name) or not p.is_file():
             raise ApiError("not found", 404)
         return FileResponse(p)
+
+    @api("/api/resolve")
+    async def resolve_ref(request: Request):
+        """A media reference (job_id, upload:, link) -> a URL the console can show (the mask painter's picture)."""
+        q = request.query_params
+        kind = q.get("kind") or "image"
+        if kind not in S.MEDIA_EXT:
+            raise ApiError("unknown kind")
+        try:
+            path = Path(await _thread(S._media, q.get("ref") or "", kind, "ref"))
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        if path.parent == S.UPLOAD_DIR:
+            return {"url": "/api/uploads/file/" + path.name, "name": path.name}
+        try:
+            return {"url": "/files/" + path.relative_to(S.OUTPUT_ROOT).as_posix(), "name": path.name}
+        except ValueError:
+            raise ApiError("that file can't be shown here", 404)
 
     @api("/api/uploads/delete", methods=("POST",))
     async def uploads_delete(request: Request):

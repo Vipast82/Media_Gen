@@ -9,9 +9,9 @@ Any MCP client can drive it (it was built for a local LLM router with AnythingLL
 | | Tools |
 |---|---|
 | Finished videos | `create_explainer_video`, `create_tutorial_video`, `create_presenter_video`, `create_short_film`, `create_music_video`, `create_parody_music_video`, `create_comic` |
-| Pictures and graphics | `generate_image`, `edit_image`, `make_graphic` (title cards, thumbnails, infographics, memes with exact text), `remove_background`, `upscale_image`, `check_text` |
-| Video clips and editing | `generate_video`, `edit_video` (timeline), `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video`, `upscale_video` (SeedVR2) |
-| Voice | `generate_speech`, `generate_dialogue`, `register_voice`, `convert_voice`, `list_voices` |
+| Pictures and graphics | `generate_image`, `edit_image`, `make_graphic` (title cards, thumbnails, infographics, memes with exact text), `remove_background`, `upscale_image`, `paint_image` (inpaint / outpaint), `image_to_svg`, `check_text` |
+| Video clips and editing | `generate_video`, `edit_video` (timeline), `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video`, `upscale_video` (SeedVR2), `dub_video` (translate and re-voice) |
+| Voice | `generate_speech`, `generate_dialogue`, `create_podcast` (two-host episodes from a topic or documents), `register_voice`, `convert_voice`, `list_voices` |
 | Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
 | Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
 | Game assets | `generate_texture` (seamless PBR material: colour, normal, roughness, metalness, height, AO), `generate_icon_set` (icon atlas + Luau module), `generate_sprite_sheet` (poses on one sheet, Roblox flipbooks), `create_character_sheet` (turnaround from one picture) |
@@ -23,7 +23,7 @@ Every generation tool queues a job and returns a job id at once; the result is f
 
 Around the tools:
 
-- **Libraries** keep files, voices and characters apart. A *commercial* library only uses models whose licence allows commercial use; a *personal* library can use everything.
+- **Libraries** keep files, voices and characters apart. A *commercial* library only uses models whose licence allows commercial use; a *personal* or *household* library can use everything (household is a separate shelf for the family); a *private* library is console-only.
 - **Private libraries** stay inside the console: MCP clients never see them, the console leaves them out of its lists unless selected, and an optional PIN locks them. They add two tools that run models you install yourself: any SDXL-class checkpoint, Chroma or Anima for pictures (with LoRAs and image-to-image), and an LTX-2.5 fine-tune for video with sound. Presets save a model with its settings under a name, and two pipelines (`create_private_image`, `create_private_video`) turn an idea into a finished result: prompt written in the model's style, several candidates graded, the best refined, and for video an opening picture first and a retake when a clip comes out black, frozen or silent. The tools are console-only unless you switch chat access on, which opens the private libraries to MCP clients.
 - **Projects and brand kits** group a series and put its colours, fonts, caption style, logo, intro and outro on everything made in it.
 - **Saved characters** keep the same face and voice across comics, films and presenter videos.

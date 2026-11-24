@@ -373,7 +373,7 @@ def set_libraries(S) -> None:
     commercial = [l["name"] for l in libs if l["type"] == "commercial"]
     short = "Where to save." + (f" Commercial, licensed models only: {', '.join(commercial)}." if commercial else "")
     long = "Library to save into. " + "; ".join(
-        f'"{l["name"]}": {l.get("description") or l["name"]} ({"commercial, licensed models only" if l["type"] == "commercial" else "private, all models" if l["type"] == "private" else "personal, all models"})'
+        f'"{l["name"]}": {l.get("description") or l["name"]} ({"commercial, licensed models only" if l["type"] == "commercial" else "private, all models" if l["type"] == "private" else "household, all models" if l["type"] == "household" else "personal, all models"})'
         for l in everything) + "."
     for tool in S.mcp._tool_manager.list_tools():
         p = (tool.parameters or {}).get("properties", {}).get("library")

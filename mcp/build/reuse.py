@@ -1,0 +1,923 @@
+"""Batch-4 pipelines (v5.26) built from the server's existing engines.
+
+dub_video     transcribe (faster-whisper) -> translate line by line with the prompt LLM, fitted to each line's time ->
+              speak with VoxCPM2 (the speaker's own voice only with their consent, or a registered or described voice)
+              -> lay the lines back at their times (gently sped up when longer than the original) over the
+              background (the instrumental from the singer service's stem split when it is set up, else the original
+              ducked under the new voice) -> captions (.srt, or burned in with add_captions).
+create_podcast topic / text / documents -> outline and a two-host script with the prompt LLM -> generate_dialogue per
+              segment -> intro and outro music (Stable Audio) -> one episode levelled to -16 LUFS with chapters, plus
+              transcript and show notes.
+image_to_svg  vtracer (MIT) with presets for logos, illustrations, pixel art and line art; optional BiRefNet cut-out
+              first; a PNG preview drawn from the SVG.
+paint_image   FLUX 3 Klein repaints a masked part of a picture (inpaint) or new canvas around it (outpaint); the
+              rest of the picture stays pixel for pixel."""
+from __future__ import annotations
+
+import base64
+import html
+import json
+import logging
+import math
+import re
+import shutil
+from pathlib import Path
+from typing import Literal, Optional
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+S = None
+log = logging.getLogger("media-mcp")
+
+# caption / transcription language codes for common target languages
+LANG_CODES = {"english": "en", "spanish": "es", "french": "fr", "german": "de", "italian": "it", "portuguese": "pt",
+              "dutch": "nl", "polish": "pl", "russian": "ru", "ukrainian": "uk", "turkish": "tr", "arabic": "ar",
+              "hindi": "hi", "japanese": "ja", "korean": "ko", "chinese": "zh", "mandarin": "zh", "cantonese": "yue",
+              "vietnamese": "vi", "thai": "th", "indonesian": "id", "swedish": "sv", "norwegian": "no", "danish": "da",
+              "finnish": "fi", "greek": "el", "czech": "cs", "romanian": "ro", "hungarian": "hu", "hebrew": "he",
+              "tagalog": "tl", "filipino": "tl", "malay": "ms"}
+MAX_DUB_SECONDS = 900
+PODCAST_WPM = 150
+
+
+def _studio():
+    import studio
+    return studio
+
+
+def _insight():
+    import insight
+    return insight
+
+
+def _base(job: dict, jid: str) -> str:
+    return f"{job['name']}_{jid[:8]}"
+
+
+def _progress(jid: str, msg: str) -> None:
+    S._update(jid, progress=msg[:300])
+
+
+def _records(job: dict, files: dict, **extra) -> None:
+    seen = set()
+    for key, url in files.items():
+        path = S._url_to_path(url)
+        if not path or path.suffix.lower() in (".json", ".srt", ".vtt", ".txt", ".md") or path.stem in seen:
+            continue
+        seen.add(path.stem)
+        S._sidecar(path, job, part=key, **extra)
+
+
+def _child(jid: str, key: str, tool: str, **kwargs) -> str:
+    """A child job made once per key (a resumed parent reuses it)."""
+    prod = dict((S._get(jid) or {}).get("prod") or {})
+    if not prod.get(key):
+        prod[key] = S.create_child(jid, S.capture_job(tool, **kwargs))
+        kids = list((S._get(jid) or {}).get("children") or [])
+        S._update(jid, prod=prod, children=kids + [prod[key]])
+    return prod[key]
+
+
+def _run(client, jid: str, cid: str, label: str) -> dict:
+    out = S.run_child(client, cid, label)
+    if (S._get(jid) or {}).get("status") == "cancelled":
+        raise S.JobCancelled()
+    return out
+
+
+def _file(job: dict, key: str) -> Optional[Path]:
+    url = (job.get("files") or {}).get(key)
+    return S._url_to_path(url) if url else None
+
+
+def _as_upload(src: Path, name: str) -> str:
+    """Copy a work file into the upload folder, so a child tool can take it as an upload: reference."""
+    S.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    dest = S.UPLOAD_DIR / name
+    shutil.copyfile(src, dest)
+    return f"upload:{dest.name}"
+
+
+def _dur(path) -> float:
+    return float(S._probe(path).get("duration") or 0)
+
+
+def _srt_time(t: float) -> str:
+    t = max(0.0, t)
+    h, rem = divmod(int(t * 1000), 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _write_srt(path: Path, cues: list[tuple[float, float, str]]) -> Path:
+    path.write_text("".join(f"{i}\n{_srt_time(a)} --> {_srt_time(b)}\n{t}\n\n" for i, (a, b, t) in enumerate(cues, 1)),
+                    encoding="utf-8")
+    return path
+
+
+# ================================================================== dub_video
+DUB_SYSTEM = """You translate the spoken lines of a video for a voice-over dub into {lang}.
+Rules:
+- Translate each numbered line on its own; keep its meaning, tone, names, numbers and who is addressed.
+- The new line must be speakable in about the same time as the original ("seconds"): use natural, spoken {lang},
+  shorten or simplify wording when a literal translation would run long. Never add content.
+- Keep a line that is already in {lang} as it is (fix nothing).
+- Write numbers and units the way a speaker would say them. No stage directions, no brackets, no notes.
+Answer with JSON only: {{"lines": [{{"n": 1, "text": "..."}}, ...]}} with one entry for every input line, same n."""
+
+
+def _utterances(words: list[dict], max_secs: float = 12.0) -> list[dict]:
+    """Words -> spoken lines: sentence-sized segments, merged while the pause between them is short."""
+    segs = _insight()._segments(words, max_words=22, gap=0.7)
+    out = []
+    for s in segs:
+        if out and s["start"] - out[-1]["end"] < 0.3 and s["end"] - out[-1]["start"] <= max_secs \
+                and not re.search(r"[.!?]$", out[-1]["text"]):
+            out[-1]["end"] = s["end"]
+            out[-1]["text"] += " " + s["text"]
+        else:
+            out.append(dict(s))
+    return [u for u in out if u["text"].strip()]
+
+
+def translate_lines(lines: list[dict], lang: str) -> list[str]:
+    out: list[str] = []
+    for i in range(0, len(lines), 30):
+        part = lines[i:i + 30]
+        payload = [{"n": k + 1, "seconds": round(l["end"] - l["start"], 1), "text": l["text"]} for k, l in enumerate(part)]
+        data = None
+        for attempt in range(2):
+            try:
+                data = S._llm_json(DUB_SYSTEM.format(lang=lang), json.dumps({"lines": payload}, ensure_ascii=False),
+                                   max_tokens=400 + 90 * len(part), temperature=0.2)
+                got = {int(x.get("n")): str(x.get("text") or "").strip() for x in data.get("lines") or []}
+                if all(got.get(k + 1) for k in range(len(part))):
+                    out += [got[k + 1] for k in range(len(part))]
+                    break
+            except Exception as exc:  # noqa: BLE001
+                log.warning("dub translation chunk %d attempt %d failed: %s", i, attempt + 1, exc)
+            if attempt == 1:
+                raise RuntimeError(f"the prompt LLM did not translate lines {i + 1}-{i + len(part)}")
+    return out
+
+
+def _voice_reference(src_audio: Path, lines: list[dict], work: Path) -> tuple[Path, str]:
+    """Up to ~15 s of the speaker's clearest (longest) lines, joined: the reference VoxCPM2 clones."""
+    picks, total = [], 0.0
+    for l in sorted(lines, key=lambda x: x["end"] - x["start"], reverse=True):
+        d = l["end"] - l["start"]
+        if d < 1.2:
+            continue
+        picks.append(l)
+        total += d
+        if total >= 15:
+            break
+    if total < 3:
+        raise RuntimeError("the video has too little clear speech (under 3 s) to copy the speaker's voice; pass a "
+                           "registered voice or a voice description instead")
+    picks.sort(key=lambda x: x["start"])
+    parts = []
+    for i, l in enumerate(picks):
+        p = work / f"ref{i}.wav"
+        S._ffmpeg_ok("-ss", f"{max(0, l['start'] - 0.05):.3f}", "-i", str(src_audio), "-t",
+                     f"{l['end'] - l['start'] + 0.1:.3f}", "-ac", "1", "-ar", "48000", str(p), what="voice reference")
+        parts.append(p)
+    lst = work / "ref.txt"
+    lst.write_text("".join(f"file '{p}'\n" for p in parts))
+    ref = work / "voice_ref.wav"
+    S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-ac", "1", "-ar", "48000", str(ref), what="voice reference")
+    return ref, " ".join(l["text"] for l in picks)
+
+
+def place_lines(slots: list[dict], durs: list[float], total: float, max_tempo: float = 1.3) -> list[dict]:
+    """Where each dubbed line goes: at its original start, sped up (up to max_tempo) when it is longer than the room
+    before the next line; a line that still runs over pushes the next one back (never overlapping)."""
+    out, cursor = [], 0.0
+    for i, (s, d) in enumerate(zip(slots, durs)):
+        start = max(s["start"], cursor)
+        room = (slots[i + 1]["start"] if i + 1 < len(slots) else total) - start - 0.08
+        tempo = 1.0
+        if d > room > 0:
+            tempo = min(max_tempo, d / room)
+        length = d / tempo
+        out.append({"start": round(start, 3), "tempo": round(tempo, 3), "length": round(length, 3)})
+        cursor = start + length + 0.08
+    return out
+
+
+def run_dub(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    src = Path(p["inputs"]["video"])
+    work = st._work(jid)
+    info = S._probe(src)
+    total = float(info.get("duration") or 0)
+    audio = work / "audio.wav"
+    S._ffmpeg_ok("-i", str(src), "-vn", "-ac", "2", "-ar", "48000", str(audio), what="the video's sound")
+    # 1. what is said, and when
+    _progress(jid, "step 1 of 5: listening (faster-whisper)")
+    cached = (S._get(jid) or {}).get("dub_lines")
+    if cached:
+        lines = cached
+    else:
+        words = st.transcribe_words(str(src), work, p.get("source_language") or "auto",
+                                    progress=lambda m: _progress(jid, "step 1 of 5: " + m))
+        lines = _utterances(words)
+        if not lines:
+            raise RuntimeError("no speech was found in the video")
+        _progress(jid, f"step 2 of 5: translating {len(lines)} lines into {p['language']} (prompt LLM)")
+        for l, t in zip(lines, translate_lines(lines, p["language"])):
+            l["dub"] = t
+        S._update(jid, dub_lines=lines)
+    # 2. background: the instrumental when the singer service can split the sound, else the original ducked
+    bg_mode = p["background"]
+    bg = None
+    if bg_mode in ("auto", "music") and S.SINGER_URL and total >= 5:
+        _progress(jid, "step 3 of 5: separating the voice from the music and sound (Mel-Band RoFormer)")
+        try:
+            cid = _child(jid, "stems", "separate_stems", song=_as_upload(audio, f"{jid}_dubsrc.wav"),
+                         library=job["library"], name=job["name"] + "_stems")
+            sj = _run(client, jid, cid, "the stem split")
+            bg = _file(sj, "instrumental_flac")
+            vocals = _file(sj, "vocals_dry_flac") or _file(sj, "vocals_flac")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if bg_mode == "music":
+                raise
+            log.warning("job %s: stem split failed, ducking instead: %s", jid, exc)
+            bg, vocals = None, None
+    else:
+        vocals = None
+    # 3. the voice
+    voice = p["voice"]
+    cast = {"style": p.get("style")} if p.get("style") else {}
+    if voice["mode"] == "original":
+        ref, ref_text = _voice_reference(vocals or audio, lines, work)
+        cast.update(voice=_as_upload(ref, f"{jid}_dubvoice.wav"), reference_text=ref_text)
+    elif voice["mode"] == "voice":
+        cast["voice"] = voice["value"]
+    else:
+        cast["description"] = voice["value"]
+    # 4. speak every line (scenes of up to 60 lines)
+    durs, takes = [], []
+    chunks = [lines[i:i + 60] for i in range(0, len(lines), 60)]
+    for ci, chunk in enumerate(chunks):
+        _progress(jid, f"step 4 of 5: speaking {len(lines)} lines in {p['language']} (VoxCPM2)"
+                       + (f", part {ci + 1} of {len(chunks)}" if len(chunks) > 1 else ""))
+        script = "\n".join(f"Voice: {l['dub']}" for l in chunk)
+        cid = _child(jid, f"speech{ci}", "generate_dialogue", script=script, cast={"Voice": cast},
+                     library=job["library"], pause_seconds=0.2, seed=p["seed"], name=f"{job['name']}_lines{ci + 1}")
+        dj = _run(client, jid, cid, "the dubbed lines")
+        for k in range(len(chunk)):
+            f = _file(dj, "flac" if len(chunk) == 1 else f"line{k + 1:02d}_flac")
+            if not f or not f.is_file():
+                raise RuntimeError(f"line {ci * 60 + k + 1} was not spoken")
+            takes.append(f)
+            durs.append(_dur(f))
+    # 5. lay the lines back at their times, over the background
+    _progress(jid, "step 5 of 5: mixing the new voice over the background")
+    places = place_lines(lines, durs, total)
+    voice_track = work / "voice.wav"
+    inputs, chains, labels = [], [], []
+    for i, (f, pl) in enumerate(zip(takes, places)):
+        inputs += ["-i", str(f)]
+        tempo = f",atempo={pl['tempo']:.3f}" if pl["tempo"] > 1.001 else ""
+        chains.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo{tempo},adelay={int(pl['start'] * 1000)}:all=1[v{i}]")
+        labels.append(f"[v{i}]")
+    fc = ";".join(chains) + f";{''.join(labels)}amix=inputs={len(labels)}:normalize=0:dropout_transition=0," \
+                            f"apad,atrim=0:{total:.3f}[out]"
+    S._ffmpeg_ok(*inputs, "-filter_complex", fc, "-map", "[out]", "-ac", "2", "-ar", "48000", str(voice_track),
+                 what="placing the dubbed lines")
+    if bg is not None:
+        bed, how = str(bg), "the original music and sound under the new voice (voice removed with Mel-Band RoFormer)"
+        bed_filter = "volume=1.0"
+    elif bg_mode == "none":
+        bed, how, bed_filter = None, "no background (voice only)", None
+    else:
+        spans = [(pl["start"] - 0.15, pl["start"] + pl["length"] + 0.25) for pl in places]
+        spans += [(l["start"] - 0.1, l["end"] + 0.15) for l in lines]
+        cond = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in spans) or "0"
+        bed, how = str(audio), "the original sound, turned down to 12% wherever anyone speaks"
+        bed_filter = f"volume='if({cond},0.12,1)':eval=frame"
+    mixed = work / "mix.wav"
+    if bed:
+        S._ffmpeg_ok("-i", bed, "-i", str(voice_track), "-filter_complex",
+                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo,{bed_filter}[b];[b][1:a]amix=inputs=2:"
+                     f"normalize=0:duration=longest,alimiter=limit=0.95,atrim=0:{total:.3f}[out]",
+                     "-map", "[out]", str(mixed), what="the dub mix")
+    else:
+        shutil.copyfile(voice_track, mixed)
+    folder = S._dest(job["library"], "video")
+    base = _base(job, jid)
+    dest = folder / f"{base}.mp4"
+    S._ffmpeg_ok("-i", str(src), "-i", str(mixed), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                 "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(dest), what="the dubbed video")
+    srt = _write_srt(folder / f"{base}.srt", [(pl["start"], pl["start"] + pl["length"], l["dub"]) for l, pl in zip(lines, places)])
+    src_srt = _write_srt(folder / f"{base}_original.srt", [(l["start"], l["end"], l["text"]) for l in lines])
+    vo = folder / f"{base}_voice.flac"
+    S._ffmpeg_ok("-i", str(voice_track), str(vo), what="voice track")
+    files = {"mp4": S._url(dest), "srt": S._url(srt), "original_srt": S._url(src_srt), "voice_flac": S._url(vo)}
+    sped = sum(1 for pl in places if pl["tempo"] > 1.01)
+    late = sum(1 for l, pl in zip(lines, places) if pl["start"] > l["start"] + 0.5)
+    notes = [f"{len(lines)} lines dubbed into {p['language']} with VoxCPM2 ("
+             + {"original": "the speaker's own voice, cloned from the video", "voice": f"voice '{voice['value']}'",
+                "description": "a designed voice"}[voice["mode"]] + f"); background: {how}",
+             f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
+             if (sped or late) else "timing: every line fits its original slot",
+             "The lips are not re-synced; the translation is in srt (the original transcript in original_srt)."]
+    if p["captions"] == "burn":
+        _progress(jid, "burning in the captions")
+        try:
+            cid = _child(jid, "captions", "add_captions", video=S._url(dest), library=job["library"], style="clean",
+                         lyrics="\n".join(l["dub"] for l in lines), language=LANG_CODES.get(p["language"].lower(), "auto"),
+                         name=job["name"] + "_captioned")
+            cj = _run(client, jid, cid, "the captions")
+            cap = _file(cj, "mp4")
+            if cap:
+                files["captioned_mp4"] = S._url(cap)
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"burning in the captions failed ({str(exc)[:120]}); the .srt is there")
+    _records(job, files)
+    st._done(jid, job, files, dest, notes=notes, dub=[{"start": l["start"], "text": l["text"], "dub": l["dub"]} for l in lines])
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ================================================================== create_podcast
+OUTLINE_SYSTEM = """You plan an audio podcast episode with two hosts, {a} and {b}.
+Tone: {tone}. Language of the episode: {lang}. Length: about {minutes} minutes ({words} spoken words in all).
+Base it ONLY on the source material when there is any (do not invent facts, figures or quotes beyond it); with only a
+topic, keep to well-known, uncontroversial facts and say so when something is uncertain.
+Answer with JSON only: {{"title": "...", "summary": "two sentences for show notes",
+"segments": [{{"title": "...", "points": ["what this part covers", ...]}}, ...]}} with exactly {n} segments; the first
+opens the show and introduces the topic, the last wraps up."""
+
+SCRIPT_SYSTEM = """You write one segment of a two-host podcast as natural spoken dialogue between {a} and {b}.
+Tone: {tone}. Language: {lang}. About {words} words for this segment.
+- Real conversation: short turns, reactions, questions, the occasional light joke; each host has a point of view. No
+  monologues over about 80 words. Both hosts speak in every segment.
+- Spoken style: no lists, headings, URLs or symbols; write numbers as words a person would say.
+- Only facts from the source material (or common knowledge when there is none). Never invent quotes or statistics.
+- {position}
+- A turn may start with a short delivery note in brackets, e.g. "(laughing) No way." Use it rarely.
+Answer with JSON only: {{"turns": [{{"speaker": "{a}" or "{b}", "text": "..."}}, ...]}}"""
+
+
+def read_document(path: Path, limit: int = 60000) -> str:
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        text = "\n".join((pg.extract_text() or "") for pg in PdfReader(str(path)).pages[:200])
+    elif ext == ".docx":
+        import docx
+        d = docx.Document(str(path))
+        text = "\n".join(p.text for p in d.paragraphs)
+    elif ext in (".html", ".htm"):
+        raw = path.read_text(errors="replace")
+        raw = re.sub(r"(?is)<(script|style).*?</\1>", " ", raw)
+        text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+    else:
+        text = path.read_text(errors="replace")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:limit]
+
+
+def run_podcast(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    a, b = p["hosts"]
+    work = st._work(jid)
+    plan = (S._get(jid) or {}).get("podcast_plan")
+    if not plan:
+        source = p.get("text") or ""
+        for d in (p.get("inputs") or {}).get("documents") or []:
+            source += f"\n\n--- {Path(d).name} ---\n" + read_document(Path(d))
+        source = source.strip()
+        cut = len(source) > 24000
+        source = source[:24000]
+        minutes = float(p["minutes"])
+        words = int(minutes * PODCAST_WPM)
+        n = max(2, min(8, round(minutes / 2.5)))
+        _progress(jid, "step 1 of 4: planning the episode (prompt LLM)")
+        ask = (f"Topic: {p.get('topic') or '(from the source)'}\n" + (f"\nSOURCE MATERIAL:\n{source}" if source else ""))
+        outline = S._llm_json(OUTLINE_SYSTEM.format(a=a, b=b, tone=p["tone"], lang=p["language"], minutes=minutes,
+                                                    words=words, n=n), ask, max_tokens=1500, temperature=0.5)
+        segs = [s for s in outline.get("segments") or [] if s.get("title")][:8]
+        if len(segs) < 2:
+            raise RuntimeError("the prompt LLM did not plan the episode")
+        per = max(80, words // len(segs))
+        scripts = []
+        for i, sgm in enumerate(segs):
+            _progress(jid, f"step 2 of 4: writing segment {i + 1} of {len(segs)}: {sgm['title'][:60]}")
+            pos = ("This is the opening: greet the listener, introduce yourselves by name and the episode's topic."
+                   if i == 0 else "This is the last segment: sum up the key points and say goodbye."
+                   if i == len(segs) - 1 else "This is a middle segment: carry on naturally, no greetings.")
+            ask = (f"Episode: {outline.get('title')}\nThis segment: {sgm['title']}\nCover: {'; '.join(map(str, sgm.get('points') or []))}"
+                   + (f"\n\nSOURCE MATERIAL:\n{source}" if source else ""))
+            data = S._llm_json(SCRIPT_SYSTEM.format(a=a, b=b, tone=p["tone"], lang=p["language"], words=per, position=pos),
+                               ask, max_tokens=min(6000, 300 + per * 3), temperature=0.7)
+            turns = [{"speaker": a if str(t.get("speaker", "")).strip().lower() == a.lower() else b,
+                      "text": re.sub(r"\s+", " ", str(t.get("text") or "")).strip()}
+                     for t in data.get("turns") or [] if str(t.get("text") or "").strip()]
+            if not turns:
+                raise RuntimeError(f"the prompt LLM wrote no lines for segment {i + 1}")
+            scripts.append(turns)
+        plan = {"title": outline.get("title") or p.get("title") or "Episode", "summary": outline.get("summary") or "",
+                "segments": [{"title": s["title"], "turns": t} for s, t in zip(segs, scripts)], "cut": cut}
+        S._update(jid, podcast_plan=plan)
+    # voices
+    cast = {}
+    for host, spec in zip((a, b), p["voices"]):
+        cast[host] = spec
+    # speak each segment (generate_dialogue holds 60 lines)
+    pieces = []
+    for i, sgm in enumerate(plan["segments"]):
+        turns = sgm["turns"]
+        for k in range(0, len(turns), 60):
+            part = turns[k:k + 60]
+            _progress(jid, f"step 3 of 4: voicing segment {i + 1} of {len(plan['segments'])} (VoxCPM2)")
+            script = "\n".join(f"{t['speaker']}: {t['text']}" for t in part)
+            cid = _child(jid, f"seg{i}_{k}", "generate_dialogue", script=script, cast=cast, library=job["library"],
+                         pause_seconds=0.3, seed=p["seed"] + i, name=f"{job['name']}_part{i + 1}")
+            dj = _run(client, jid, cid, f"segment {i + 1}")
+            f = _file(dj, "scene_flac") or _file(dj, "flac")
+            if not f:
+                raise RuntimeError(f"segment {i + 1} was not voiced")
+            pieces.append((i, f, [dict(t, seconds=x.get("seconds")) for t, x in zip(part, dj.get("lines") or [])]))
+    # music
+    music = None
+    if p["music"]:
+        _progress(jid, "step 4 of 4: intro and outro music (Stable Audio)")
+        try:
+            cid = _child(jid, "music", "generate_bgm", prompt=f"short podcast theme music, {p['tone']}, warm and "
+                         "modern, clean mix, no vocals", duration_seconds=20, library=job["library"],
+                         seed=p["seed"], name=job["name"] + "_theme")
+            mj = _run(client, jid, cid, "the theme music")
+            music = _file(mj, "flac") or _file(mj, "mp3")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: podcast music skipped: %s", jid, exc)
+    _progress(jid, "putting the episode together")
+    gap = work / "gap.wav"
+    S._ffmpeg_ok("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.7", str(gap), what="silence")
+    seq, chapters, t = [], [], 0.0
+    intro = outro = None
+    if music:
+        intro, outro = work / "intro.wav", work / "outro.wav"
+        S._ffmpeg_ok("-i", str(music), "-t", "8", "-af", "afade=t=in:d=0.3,afade=t=out:st=5.5:d=2.5,aresample=48000,"
+                     "aformat=channel_layouts=stereo,volume=0.8", str(intro), what="intro music")
+        S._ffmpeg_ok("-sseof", "-10", "-i", str(music), "-af", "afade=t=in:d=2,afade=t=out:st=7:d=3,aresample=48000,"
+                     "aformat=channel_layouts=stereo,volume=0.8", str(outro), what="outro music")
+        seq.append(intro)
+        t += _dur(intro)
+    transcript, last_seg = [], None
+    for i, f, turns in pieces:
+        if i != last_seg:
+            chapters.append((0.0 if not chapters else t, plan["segments"][i]["title"]))      # chapter 1 holds the intro
+            transcript.append(f"\n## {plan['segments'][i]['title']}  [{_insight()._clock(t)}]\n")
+            last_seg = i
+        norm = work / f"p{len(seq)}.wav"
+        S._ffmpeg_ok("-i", str(f), "-ar", "48000", "-ac", "2", str(norm), what="segment audio")
+        seq += [norm, gap]
+        t += _dur(norm) + 0.7
+        transcript += [f"**{x['speaker']}:** {x['text']}" for x in turns]
+    if outro:
+        seq.append(outro)
+    lst = work / "seq.txt"
+    lst.write_text("".join(f"file '{x}'\n" for x in seq))
+    raw = work / "episode.wav"
+    S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-c", "pcm_s16le", str(raw), what="joining the episode")
+    level = work / "episode_lev.wav"
+    S._ffmpeg_ok("-i", str(raw), "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", str(level), what="levelling")
+    total = _dur(level)
+    meta = work / "chapters.txt"
+    title = p.get("title") or plan["title"]
+    lines = [";FFMETADATA1", f"title={title}", "genre=Podcast"]
+    for k, (c0, name) in enumerate(chapters):
+        c1 = chapters[k + 1][0] if k + 1 < len(chapters) else total
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={int(c0 * 1000)}", f"END={int(c1 * 1000)}",
+                  "title=" + name.replace("=", "-").replace(";", ",")]
+    meta.write_text("\n".join(lines) + "\n")
+    folder = S._dest(job["library"], "audio")
+    base = _base(job, jid)
+    mp3 = folder / f"{base}.mp3"
+    S._ffmpeg_ok("-i", str(level), "-i", str(meta), "-map_metadata", "1", "-map_chapters", "1", "-c:a", "libmp3lame",
+                 "-b:a", "160k", "-id3v2_version", "3", str(mp3), what="the mp3")
+    flac = folder / f"{base}.flac"
+    S._ffmpeg_ok("-i", str(level), str(flac), what="the master")
+    tr = folder / f"{base}_transcript.md"
+    tr.write_text(f"# {title}\n\n" + "\n\n".join(transcript) + "\n", encoding="utf-8")
+    notes_md = folder / f"{base}_shownotes.md"
+    notes_md.write_text(f"# {title}\n\n{plan.get('summary', '')}\n\n## Chapters\n"
+                        + "".join(f"- {_insight()._clock(c0)} {name}\n" for c0, name in chapters)
+                        + f"\nHosts: {a} and {b} (AI voices). Made with Media_Gen.\n", encoding="utf-8")
+    files = {"mp3": S._url(mp3), "flac": S._url(flac), "transcript_md": S._url(tr), "shownotes_md": S._url(notes_md)}
+    notes = [f"\"{title}\": {total / 60:.1f} minutes, {len(chapters)} chapters, hosts {a} and {b}; levelled to -16 LUFS "
+             "(podcast apps' standard), chapters in the mp3"]
+    if plan.get("cut"):
+        notes.append("the source material was longer than about 24,000 characters; only the first part was used")
+    if p["music"] and not music:
+        notes.append("no theme music (Stable Audio 3 Medium is not installed or failed)")
+    notes.append("The facts come from the language model and the source given: check them before publishing.")
+    _records(job, files)
+    st._done(jid, job, files, mp3, notes=notes, chapters=[{"start": round(c, 1), "title": n} for c, n in chapters])
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ================================================================== image_to_svg
+SVG_PRESETS = {
+    "logo": dict(colormode="color", hierarchical="stacked", mode="spline", filter_speckle=8, color_precision=5,
+                 layer_difference=32, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=6),
+    "illustration": dict(colormode="color", hierarchical="stacked", mode="spline", filter_speckle=4, color_precision=6,
+                         layer_difference=16, corner_threshold=60, length_threshold=4.0, splice_threshold=45,
+                         path_precision=6),
+    "photo": dict(colormode="color", hierarchical="stacked", mode="spline", filter_speckle=6, color_precision=7,
+                  layer_difference=8, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=5),
+    "pixel_art": dict(colormode="color", hierarchical="cutout", mode="none", filter_speckle=0, color_precision=8,
+                      layer_difference=1, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=2),
+    "line_art": dict(colormode="binary", hierarchical="stacked", mode="spline", filter_speckle=6, color_precision=6,
+                     layer_difference=16, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=6),
+}
+
+
+def _quantize(path: Path, colors: int, dest: Path) -> Path:
+    """Flatten a picture to a few colours (keeps alpha): clean flat areas make clean vector shapes."""
+    im = Image.open(path).convert("RGBA")
+    alpha = im.getchannel("A")
+    rgb = im.convert("RGB").filter(ImageFilter.MedianFilter(3))
+    q = rgb.quantize(colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).convert("RGB")
+    out = q.convert("RGBA")
+    out.putalpha(alpha.point(lambda v: 255 if v >= 128 else 0))
+    out.save(dest)
+    return dest
+
+
+def vectorize(src: Path, dest: Path, preset: str, colors: Optional[int], work: Path, max_side: int = 2048) -> dict:
+    import vtracer
+    im = Image.open(src)
+    if max(im.size) > max_side:
+        k = max_side / max(im.size)
+        im = im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS)
+    pre = work / "svg_in.png"
+    im.save(pre)
+    if preset == "pixel_art":
+        cfg = dict(SVG_PRESETS[preset])
+    else:
+        cfg = dict(SVG_PRESETS[preset])
+        if colors and preset in ("logo", "illustration"):
+            pre = _quantize(pre, int(colors), work / "svg_q.png")
+    vtracer.convert_image_to_svg_py(str(pre), str(dest), **cfg)
+    text = dest.read_text()
+    w, h = Image.open(pre).size
+    if "viewBox" not in text[:400]:
+        text = re.sub(r"<svg ", f'<svg viewBox="0 0 {w} {h}" ', text, count=1)
+        dest.write_text(text)
+    return {"paths": text.count("<path"), "bytes": dest.stat().st_size, "width": w, "height": h}
+
+
+def svg_preview(svg: Path, dest: Path, size: int = 1024) -> Optional[Path]:
+    try:
+        from playwright.sync_api import sync_playwright
+        data = base64.b64encode(svg.read_bytes()).decode()
+        page_html = (f"<html><body style='margin:0;background:#fff;display:grid;place-items:center;height:100vh'>"
+                     f"<img src='data:image/svg+xml;base64,{data}' style='width:96vw;height:96vh;object-fit:contain'></body></html>")
+        with sync_playwright() as pw:
+            b = pw.chromium.launch(args=["--disable-gpu", "--disable-dev-shm-usage"])
+            try:
+                pg = b.new_page(viewport={"width": size, "height": size})
+                pg.set_content(page_html)
+                pg.wait_for_timeout(300)
+                pg.screenshot(path=str(dest))
+            finally:
+                b.close()
+        return dest
+    except Exception as exc:  # noqa: BLE001
+        log.warning("svg preview failed: %s", exc)
+        return None
+
+
+def run_svg(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    src = Path(p["inputs"]["image"])
+    work = st._work(jid)
+    if p.get("cutout"):
+        _progress(jid, "cutting out the subject (BiRefNet)")
+        if src.parent == S.UPLOAD_DIR:
+            ref = f"upload:{src.name}"
+        else:
+            try:
+                ref = S._url(src)
+            except ValueError:
+                ref = _as_upload(src, f"{jid}_svgsrc{src.suffix.lower()}")
+        cid = _child(jid, "cutout", "remove_background", image=ref, library=job["library"], name=job["name"] + "_cutout")
+        cj = _run(client, jid, cid, "the cut-out")
+        src = _file(cj, "png") or src
+    _progress(jid, "tracing the shapes (vtracer)")
+    folder = S._dest(job["library"], "image")
+    base = _base(job, jid)
+    svg = folder / f"{base}.svg"
+    stats = vectorize(src, svg, p["preset"], p.get("colors"), work)
+    files = {"svg": S._url(svg)}
+    pv = svg_preview(svg, folder / f"{base}_preview.png")
+    if pv:
+        files["preview_png"] = S._url(pv)
+    notes = [f"{stats['paths']:,} shapes, {stats['bytes'] / 1024:.0f} KB, {stats['width']}x{stats['height']} canvas, preset "
+             f"\"{p['preset']}\"" + (f", {p['colors']} colours" if p.get("colors") else "")]
+    if stats["bytes"] > 2_000_000:
+        notes.append("WARNING: a large SVG (many small shapes). For a cleaner file use preset \"logo\" with fewer "
+                     "colours, or a simpler picture.")
+    notes.append("Roblox can't use SVG directly: for UI use the PNG (or rasterise the SVG at the size you need).")
+    _records(job, files)
+    st._done(jid, job, files, svg, notes=notes, svg=stats)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ================================================================== paint_image (inpaint / outpaint)
+def _fit16(w: int, h: int, mp: float = 1.4) -> tuple[int, int]:
+    k = min(1.0, math.sqrt(mp * 1e6 / (w * h)))
+    return max(16, int(w * k) // 16 * 16), max(16, int(h * k) // 16 * 16)
+
+
+def run_paint(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    work = st._work(jid)
+    src = Image.open(p["inputs"]["image"]).convert("RGB")
+    W, H = src.size
+    ex = p["expand"]
+    canvas_w, canvas_h = W + ex["left"] + ex["right"], H + ex["top"] + ex["bottom"]
+    # the picture on its (bigger) canvas; new canvas starts as the stretched, blurred edge colours
+    arr = np.asarray(src)
+    padded = np.pad(arr, ((ex["top"], ex["bottom"]), (ex["left"], ex["right"]), (0, 0)), mode="edge")
+    base_img = Image.fromarray(padded)
+    if any(ex.values()):
+        blur = base_img.filter(ImageFilter.GaussianBlur(max(8, max(ex.values()) // 6)))
+        keep = Image.new("L", base_img.size, 0)
+        keep.paste(255, (ex["left"], ex["top"], ex["left"] + W, ex["top"] + H))
+        base_img = Image.composite(base_img, blur, keep)
+    mask = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    if any(ex.values()):
+        mask[:, :] = 1.0
+        f = int(p["feather"])
+        inner = np.zeros_like(mask)
+        inner[ex["top"] + f:ex["top"] + H - f, ex["left"] + f:ex["left"] + W - f] = 1.0
+        mask = 1.0 - inner
+    if p.get("inputs", {}).get("mask"):
+        m = Image.open(p["inputs"]["mask"]).convert("L").resize((W, H), Image.BILINEAR)
+        mm = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+        mm[ex["top"]:ex["top"] + H, ex["left"]:ex["left"] + W] = np.asarray(m, dtype=np.float32) / 255.0
+        mask = np.maximum(mask, mm)
+    if p.get("region"):
+        x, y, w, h = p["region"]
+        mask[int(ex["top"] + y * H):int(ex["top"] + (y + h) * H), int(ex["left"] + x * W):int(ex["left"] + (x + w) * W)] = 1.0
+    if mask.max() <= 0:
+        raise RuntimeError("nothing to paint: the mask is empty")
+    from scipy import ndimage
+    soft = np.clip(ndimage.gaussian_filter(mask, max(1.0, p["feather"] / 2)), 0, 1)
+    soft = np.maximum(soft, (mask > 0.5) * 1.0)
+    gw, gh = _fit16(canvas_w, canvas_h)
+    gin = work / "paint_in.png"
+    base_img.resize((gw, gh), Image.LANCZOS).save(gin)
+    gm = work / "paint_mask.png"
+    Image.fromarray((soft * 255).astype(np.uint8)).resize((gw, gh), Image.BILINEAR).save(gm)
+    ga = __import__("sys").modules.get("gameassets")
+    if ga is None:
+        raise RuntimeError("the masked-repaint graph (gameassets.py) is not loaded")
+    out = []
+    for v in range(int(p["variations"])):
+        takes = int(p["variations"])
+        _progress(jid, "repainting (FLUX 3 Klein)" + (f", take {v + 1} of {takes}" if takes > 1 else ""))
+        got = ga._comfy_step(client, jid, f"paint{v}", ga.build_klein_inpaint,
+                             {"prompt": p["prompt"], "seed": p["seed"] + v, "denoise": float(p["strength"])},
+                             {"image": gin, "mask": gm})
+        gen = Image.open(got).convert("RGB").resize((canvas_w, canvas_h), Image.LANCZOS)
+        # outside the mask the original pixels stay exactly as they were
+        m3 = soft[..., None]
+        final = (np.asarray(gen, dtype=np.float32) * m3 + np.asarray(base_img, dtype=np.float32) * (1 - m3))
+        out.append(Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)))
+    folder = S._dest(job["library"], "image")
+    base = _base(job, jid)
+    files = {}
+    for v, im in enumerate(out):
+        path = folder / (f"{base}.png" if len(out) == 1 else f"{base}_{v + 1}.png")
+        im.save(path, optimize=True)
+        files["png" if len(out) == 1 else f"png{v + 1}"] = S._url(path)
+    what = []
+    if any(ex.values()):
+        what.append(f"canvas extended to {canvas_w}x{canvas_h} (" + ", ".join(f"{k} +{v}px" for k, v in ex.items() if v) + ")")
+    if p.get("inputs", {}).get("mask") or p.get("region"):
+        what.append("the masked area repainted" if p.get("inputs", {}).get("mask") else "the region repainted")
+    notes = ["; ".join(what) + f" with FLUX 3 Klein (strength {p['strength']:g}); everything outside the mask is the "
+             "original, pixel for pixel"]
+    _records(job, files)
+    st._done(jid, job, files, S._url_to_path(next(iter(files.values()))), notes=notes)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ================================================================== tools
+DOC_DUB = """Dub a video into another language: the speech is transcribed, translated line by line by the server's
+language model (fitted to each line's time), spoken again with VoxCPM2, and laid back at the same moments over the
+original music and sound (the old voice is removed with the singer service's stem split when it is set up, otherwise
+the original is turned down under the new voice). Gives the dubbed video, captions (.srt) and the voice track.
+video: a job_id, upload: or link (up to 15 minutes, one main speaker works best; all lines get one voice).
+language: the target language in words, e.g. "Spanish", "Japanese", "German" (VoxCPM2 speaks about 30 languages).
+voice: "original" (the speaker's own voice, cloned from the video: ONLY with that person's consent, so it also needs
+  speaker_consent=true), a registered voice name, or a description of a new voice ("calm deep male narrator").
+style: optional delivery, e.g. "energetic", "calm". source_language: "auto" or a code like "en".
+background: "auto" (default), "music" (insist on removing the old voice), "duck" (turn the original down) or "none".
+captions: "srt" (default, a caption file), "burn" (also a copy with captions in the picture) or "none".
+Lips are not re-synced. Takes a few minutes per minute of video."""
+
+DOC_PODCAST = """Make a two-host podcast episode (or an audio overview of documents): the server's language model plans
+it and writes a natural conversation, VoxCPM2 voices both hosts, Stable Audio makes short intro and outro music, and
+the episode is levelled to -16 LUFS with chapters, plus a transcript and show notes.
+topic: what it is about; and/or text: source text; and/or documents: up to 5 files (txt, md, pdf, docx, html; job_ids
+  or upload: references). With documents the hosts stick to them.
+minutes: 1-30 (default 5). hosts: two names (default ["Alex", "Sam"]).
+voices: two voices, one per host, each a registered voice name or a description (default: a warm female host and a
+  relaxed male co-host). tone: e.g. "friendly and curious" (default), "serious news", "comedic".
+language: e.g. "English" (default). music: intro/outro music (default true).
+About 2-4 minutes of work per minute of episode."""
+
+DOC_SVG = """Turn a picture into a scalable vector graphic (SVG) with vtracer (MIT): logos, icons, stickers, flat
+illustrations, pixel art. Gives the .svg and a PNG preview drawn from it.
+image: a job_id, upload: or link. preset: "logo" (default: few flat colours, smooth curves), "illustration",
+"photo" (many layers, large file), "pixel_art" (exact square pixels), "line_art" (black and white).
+colors: for logo/illustration, flatten to this many colours first (2-32; default 8 for logo).
+remove_background: cut the subject out first (BiRefNet) so the SVG has no background.
+Seconds on the CPU (a few more with remove_background)."""
+
+DOC_PAINT = """Repaint part of a picture (inpaint) or extend it beyond its edges (outpaint) with FLUX 3 Klein; everything
+outside the painted area stays exactly as it was.
+image: the picture (a job_id, upload: or link).
+prompt: what the painted area should show, e.g. "a red wooden door" or, for outpainting, the wider scene
+  "a sunny beach with palm trees continuing to the left".
+mask: a black-and-white picture the same shape as image, white = repaint (the console has a mask painter), and/or
+region: [x, y, width, height] as fractions of the picture (0-1), e.g. [0.6, 0.1, 0.3, 0.4].
+expand_left / expand_right / expand_top / expand_bottom: pixels of new canvas to add on each side (outpainting,
+  0-1024 each).
+strength: 0.3-1 (default 1: paint fresh; lower keeps more of what was there). feather: soft edge in px (default 24).
+variations: 1-4. About 1 minute per take."""
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.LOCAL_RUNNERS.update({"dub": run_dub, "podcast": run_podcast, "svg": run_svg, "svg_cut": run_svg,
+                            "paint": run_paint})
+    S.LIGHT_WORKFLOWS.add("svg")
+    for wf in ("dub", "podcast"):
+        S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, 4 * 3600)
+    S.MODEL_LICENSES.update({"vtracer": "MIT"})
+    mcp = S.mcp
+    lib_note = "\n" + S.LIBRARY_NOTE + "\nseed, name: optional."
+
+    def need_llm(what: str) -> None:
+        if not S._llm_ready():
+            raise ValueError(f"{what} needs the server's prompt language model (PROMPT_LLM_URL), which is not set up "
+                             "or not answering. Nothing was queued.")
+
+    @mcp.tool(description=DOC_DUB + lib_note)
+    def dub_video(video: str, language: str, library: str, voice: str = "original", speaker_consent: bool = False,
+                  style: Optional[str] = None, source_language: str = "auto",
+                  background: Literal["auto", "music", "duck", "none"] = "auto",
+                  captions: Literal["srt", "burn", "none"] = "srt", seed: Optional[int] = None,
+                  name: Optional[str] = None) -> str:
+        lib = S._check_library(library)
+        need_llm("dub_video")
+        local = S._media(video, "video", "video")
+        info = S._probe(local)
+        if not info.get("has_audio"):
+            raise ValueError("video: it has no sound to dub")
+        if (info.get("duration") or 0) > MAX_DUB_SECONDS:
+            raise ValueError(f"video: {info.get('duration'):.0f} s is longer than {MAX_DUB_SECONDS // 60} minutes; cut it "
+                             "with edit_video first. Nothing was queued.")
+        lang = S._check_text("language", language, 40)
+        v = (voice or "original").strip()
+        if v.lower() == "original":
+            if not speaker_consent:
+                raise ValueError("voice \"original\" copies the voice of the person speaking in the video, which needs "
+                                 "their consent: pass speaker_consent=true only if it is the user's own voice or the "
+                                 "speaker agreed. Otherwise use a registered voice or a voice description. Nothing was "
+                                 "queued.")
+            spec = {"mode": "original", "value": None}
+        elif S._load_voice(lib, v):
+            spec = {"mode": "voice", "value": v}
+        elif S._is_media_ref(v):
+            raise ValueError("voice: give \"original\", a registered voice name or a description (to clone another clip, "
+                             "register it first with register_voice). Nothing was queued.")
+        else:
+            spec = {"mode": "description", "value": S._check_text("voice", v, 400)}
+        if background == "music" and not S.SINGER_URL:
+            raise ValueError("background \"music\" needs the singer service (SINGER_URL) for the voice/music split; use "
+                             "\"auto\" or \"duck\". Nothing was queued.")
+        params = {"inputs": {"video": local}, "language": lang, "voice": spec,
+                  "style": S._check_text("style", style or "", 200, required=False) or None,
+                  "source_language": (source_language or "auto").strip().lower(), "background": background,
+                  "captions": captions, "seed": S._seed(seed)}
+        mins = (info.get("duration") or 60) / 60
+        return S.submit(tool="dub_video", workflow="dub", kind="video", library=lib,
+                        name=S.slug(name or f"{Path(local).stem}_{lang}", "dub"), params=params,
+                        model_label="faster-whisper + prompt LLM + VoxCPM2" + (" + Mel-Band RoFormer" if S.SINGER_URL and background in ("auto", "music") else ""),
+                        eta=f"about {max(2, round(mins * 2))}-{max(4, round(mins * 5))} minutes")
+
+    @mcp.tool(description=DOC_PODCAST + lib_note)
+    def create_podcast(library: str, topic: Optional[str] = None, text: Optional[str] = None,
+                       documents: Optional[list[str]] = None, minutes: float = 5, hosts: Optional[list[str]] = None,
+                       voices: Optional[list[str]] = None, tone: str = "friendly and curious", language: str = "English",
+                       music: bool = True, title: Optional[str] = None, seed: Optional[int] = None,
+                       name: Optional[str] = None) -> str:
+        lib = S._check_library(library)
+        need_llm("create_podcast")
+        docs = [S._media(d, "document", f"documents[{i}]") for i, d in enumerate(documents or [])]
+        if len(docs) > 5:
+            raise ValueError("documents: at most 5")
+        topic = S._check_text("topic", topic or "", 500, required=False)
+        text = S._check_text("text", text or "", 60000, required=False)
+        if not (topic or text or docs):
+            raise ValueError("give a topic, some text or documents")
+        hs = [S._check_text("hosts", str(h), 30) for h in (hosts or ["Alex", "Sam"])]
+        if len(hs) != 2 or hs[0].lower() == hs[1].lower():
+            raise ValueError("hosts must be two different names")
+        vs = list(voices or ["warm, friendly woman in her thirties, clear podcast voice, natural pace",
+                             "relaxed, curious man in his thirties, light humour, conversational"])
+        if len(vs) != 2:
+            raise ValueError("voices must hold two entries, one per host")
+        cast = []
+        for h, v in zip(hs, vs):
+            v = S._check_text(f"voice for {h}", str(v), 400)
+            cast.append({"voice": v} if S._load_voice(lib, v) else {"description": v})
+        params = {"topic": topic or None, "text": text or None, "inputs": {"documents": docs} if docs else {},
+                  "minutes": round(S._check_range("minutes", minutes, 1, 30), 1), "hosts": hs, "voices": cast,
+                  "tone": S._check_text("tone", tone, 120), "language": S._check_text("language", language, 40),
+                  "music": bool(music), "title": S._check_text("title", title or "", 120, required=False) or None,
+                  "seed": S._seed(seed)}
+        m = params["minutes"]
+        return S.submit(tool="create_podcast", workflow="podcast", kind="speech", library=lib,
+                        name=S.slug(name or title or topic or "podcast", "podcast"), params=params,
+                        model_label="prompt LLM + VoxCPM2" + (" + Stable Audio" if music else ""),
+                        eta=f"about {max(3, round(m * 2))}-{max(6, round(m * 4))} minutes")
+
+    @mcp.tool(description=DOC_SVG + lib_note)
+    def image_to_svg(image: str, library: str,
+                     preset: Literal["logo", "illustration", "photo", "pixel_art", "line_art"] = "logo",
+                     colors: Optional[int] = None, remove_background: bool = False, name: Optional[str] = None) -> str:
+        local = S._media(image, "image", "image")
+        if colors is not None:
+            colors = int(S._check_range("colors", colors, 2, 32))
+        elif preset == "logo":
+            colors = 8
+        cut = bool(remove_background)
+        return S.submit(tool="image_to_svg", workflow="svg_cut" if cut else "svg", kind="image",
+                        library=S._check_library(library), name=S.slug(name or Path(local).stem + "_svg", "svg"),
+                        params={"inputs": {"image": local}, "preset": preset, "colors": colors, "cutout": cut, "seed": 0},
+                        model_label="vtracer" + (" + BiRefNet" if cut else ""),
+                        eta="about 5-20 seconds" + (" plus the cut-out" if cut else ""))
+
+    @mcp.tool(description=DOC_PAINT + lib_note)
+    def paint_image(image: str, prompt: str, library: str, mask: Optional[str] = None,
+                    region: Optional[list[float]] = None, expand_left: int = 0, expand_right: int = 0,
+                    expand_top: int = 0, expand_bottom: int = 0, strength: float = 1.0, feather: int = 24,
+                    variations: int = 1, seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        local = S._media(image, "image", "image")
+        ex = {k: int(S._check_range(f"expand_{k}", v, 0, 1024)) for k, v in
+              (("left", expand_left), ("right", expand_right), ("top", expand_top), ("bottom", expand_bottom))}
+        params = {"inputs": {"image": local}, "prompt": S._check_text("prompt", prompt, 2000), "expand": ex,
+                  "strength": round(S._check_range("strength", strength, 0.3, 1.0), 2),
+                  "feather": int(S._check_range("feather", feather, 0, 128)),
+                  "variations": int(S._check_range("variations", variations, 1, 4)), "seed": S._seed(seed)}
+        if mask:
+            params["inputs"]["mask"] = S._media(mask, "image", "mask")
+        if region:
+            if len(region) != 4 or any(not 0 <= float(r) <= 1 for r in region) or float(region[2]) <= 0 or float(region[3]) <= 0:
+                raise ValueError("region must be [x, y, width, height] as fractions between 0 and 1")
+            params["region"] = [float(r) for r in region]
+        if not (mask or region or any(ex.values())):
+            raise ValueError("say where to paint: a mask, a region, or expand_* for outpainting")
+        with Image.open(local) as im:
+            w, h = im.size
+        cw, ch = w + ex["left"] + ex["right"], h + ex["top"] + ex["bottom"]
+        if cw * ch > 16e6:
+            raise ValueError(f"the canvas would be {cw}x{ch}; keep it under 16 megapixels")
+        return S.submit(tool="paint_image", workflow="paint", kind="image", library=S._check_library(library),
+                        name=S.slug(name or prompt, "paint"), params=params, model_label="FLUX 3 Klein (masked)",
+                        eta=f"about {params['variations']}-{2 * params['variations']} minute(s)")

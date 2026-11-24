@@ -566,6 +566,8 @@ const TOOL_LABEL = {
   generate_song_personal:"Personal song (LeVo 2)", generate_speech:"Speech line", generate_dialogue:"Dialogue scene",
   register_voice:"Register a voice", list_voices:"List voices", generate_image:"Image", edit_image:"Edit image",
   remove_background:"Remove background", upscale_image:"Upscale image", upscale_video:"Upscale video (SeedVR2)",
+  dub_video:"Dub a video (translate)", create_podcast:"Podcast episode", image_to_svg:"Picture to SVG",
+  paint_image:"Inpaint / outpaint",
   generate_texture:"Seamless texture (PBR maps)", generate_icon_set:"Icon set (atlas)",
   generate_sprite_sheet:"Sprite sheet", create_character_sheet:"Character turnaround sheet", generate_video:"Video clip",
   interpolate_video:"Smooth video (FILM)", add_audio_to_video:"Add audio to video", stitch_videos:"Stitch videos",
@@ -587,9 +589,9 @@ const TOOL_LABEL = {
 const toolName = t => TOOL_LABEL[t] || t;
 const GROUPS = [
   ["Finished videos", ["create_explainer_video","create_tutorial_video","create_presenter_video","create_short_film","create_parody_music_video","create_music_video","create_comic"]],
-  ["Pictures and graphics", ["generate_image","edit_image","make_graphic","remove_background","upscale_image","check_text"]],
-  ["Video clips and editing", ["generate_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video"]],
-  ["Voice", ["generate_speech","generate_dialogue","convert_voice","register_voice"]],
+  ["Pictures and graphics", ["generate_image","edit_image","paint_image","make_graphic","remove_background","upscale_image","image_to_svg","check_text"]],
+  ["Video clips and editing", ["generate_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
+  ["Voice", ["generate_speech","generate_dialogue","create_podcast","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
@@ -695,7 +697,7 @@ function shell() {
       <div class="rail-top"><a class="mark" href="#/dashboard">
         <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><rect x="4" y="15" width="24" height="11" rx="2" fill="#f0a43a"/><path d="M9 15 L13 6 H19 L23 15" fill="none" stroke="#f0a43a" stroke-width="2.6" stroke-linejoin="round"/></svg>
         <span><b>media-gen</b><small>Foundry console</small></span></a>
-      <label class="libpick" title="The library you are working in: lists show it, and new work is saved to it"><span>Library</span><select id="libsel" aria-label="Library"><option value="">All libraries</option>${state.libs.map(l => `<option value="${esc(l.name)}" ${state.lib === l.name ? "selected" : ""}>${esc(l.name)}${l.type === "commercial" ? " (commercial)" : l.type === "private" ? (l.locked ? " (private, locked)" : " (private)") : ""}</option>`).join("")}</select></label>
+      <label class="libpick" title="The library you are working in: lists show it, and new work is saved to it"><span>Library</span><select id="libsel" aria-label="Library"><option value="">All libraries</option>${state.libs.map(l => `<option value="${esc(l.name)}" ${state.lib === l.name ? "selected" : ""}>${esc(l.name)}${l.type === "commercial" ? " (commercial)" : l.type === "household" ? " (household)" : l.type === "private" ? (l.locked ? " (private, locked)" : " (private)") : ""}</option>`).join("")}</select></label>
       <label class="libpick" title="Optional: lists show this project, and new work is filed in it"><span>Project</span><select id="projsel" aria-label="Project"><option value="">No project</option>${(state.projects || []).filter(p => !state.lib || p.library === state.lib).map(p => `<option value="${esc(p.name)}" ${state.project === p.name ? "selected" : ""}>${esc(p.title || p.name)}</option>`).join("")}</select></label></div>
       <div class="nav" id="nav">${navGroups().map(g => { const items = g.items.filter(n => n[0] !== "private" || hasPrivate); return g.title
         ? `<div class="navg ${shut.has(g.key) ? "shut" : ""}" data-g="${g.key}"><button type="button" class="navh" aria-expanded="${!shut.has(g.key)}">${g.title}<span class="cnt">${items.length}</span></button><div class="navl">${items.map(link).join("")}</div></div>`
@@ -963,7 +965,7 @@ async function pgDashboard(main) {
 
 /* ------------------------------------------------------------------ create */
 const TEXTAREA = new Set(["prompt","caption","lyrics","text","script","scene","concept","style","voice_description","description","transcript","negative_prompt","reference_text","story","topic","notes"]);
-const MEDIA = {image:"image", singer_image:"image", style_image:"image", character:"image", style_reference:"image", images:"image", audio:"audio", song:"audio", video:"video", clips:"video", photo:"image"};
+const MEDIA = {image:"image", singer_image:"image", style_image:"image", character:"image", mask:"image", documents:"document", style_reference:"image", images:"image", audio:"audio", song:"audio", video:"video", clips:"video", photo:"image"};
 const SHORT_TEXT = new Set(["style"]);
 const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model"]);
 function parseHelp(desc) {
@@ -1031,7 +1033,7 @@ async function pgCreate(main, [toolArg]) {
   const main1 = PRIVATE_TOOLS.has(name)
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
-    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material"].includes(k));
+    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
   const ctl = {};
@@ -1068,6 +1070,12 @@ async function pgCreate(main, [toolArg]) {
     sv.type = "button"; sv.className = "btn ghost"; sv.textContent = "Save these settings as a preset";
     sv.onclick = () => { const a = grab(order); presetModal({kind: name.endsWith("_image") ? "image" : "video", ...argsPreset(a)}, state.popt, async () => { state.popt = await api("/api/private/options?library=" + encodeURIComponent(state.plib)); toast("Preset saved"); }); };
     $(".actions", main).append(sv);
+  }
+  if (name === "paint_image" && ctl.mask && ctl.image) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "btn sm"; b.textContent = "Paint a mask"; b.style.marginTop = "8px";
+    b.onclick = () => { const ref = ctl.image.get(); if (!ref) { toast("Choose the picture first", true); return; } maskPainter(ref, r => ctl.mask.set(r)); };
+    ctl.mask.el.append(b);
   }
   if (ctl.project && ctl.library && ctl.library.set) {
     ctl.project.onChange = n => { const p = projInfo(n); if (p) ctl.library.set(p.library); };
@@ -1141,7 +1149,7 @@ function makeControl(k, s, preVal, tool) {
   if (k === "library") {
     let val = preVal ?? (state.lib || (hasDefault ? s.default : null));
     const libs = state.libs.length ? state.libs.filter(l => !l.locked) : [{name: "game", type: "commercial"}, {name: "personal", type: "personal"}];
-    const note = n => { const l = libs.find(x => x.name === n); return l ? (l.type === "commercial" ? "Commercial: only commercially licensed models." : l.type === "private" ? "Private: every model, console only." : "Personal: every model.") + (l.description ? " " + l.description : "") : ""; };
+    const note = n => { const l = libs.find(x => x.name === n); return l ? (l.type === "commercial" ? "Commercial: only commercially licensed models." : l.type === "private" ? "Private: every model, console only." : l.type === "household" ? "Household: every model, the family's shelf." : "Personal: every model.") + (l.description ? " " + l.description : "") : ""; };
     const ctrl = {el: box, get: () => val ?? undefined};
     ctrl.set = v => { val = v; $$("button", box).forEach(x => { x.classList.toggle("on", x.dataset.v === v); x.setAttribute("aria-checked", x.dataset.v === v); }); const sel = $("select", box); if (sel) sel.value = v; const nt = $("[data-note]", box); if (nt) nt.textContent = note(v); };
     if (libs.length <= 5) {
@@ -1285,7 +1293,8 @@ function mediaControl(k, kind, multi, preVal) {
     add && (add.onclick = () => pickMedia(kind, ref => { vals.push(ref); render(); }));
   };
   render();
-  return {el: box, get: () => { const v = vals.map(x => (x || "").trim()).filter(Boolean); return multi ? (v.length ? v : undefined) : (v[0] || undefined); }};
+  return {el: box, get: () => { const v = vals.map(x => (x || "").trim()).filter(Boolean); return multi ? (v.length ? v : undefined) : (v[0] || undefined); },
+          set: v => { vals = v ? [v] : []; render(); }};
 }
 async function loadChars() {
   state.chars = (await api("/api/characters")).characters;
@@ -1415,6 +1424,48 @@ function shotEditor(preVal) {
       return o;
     });
   }};
+}
+async function maskPainter(ref, done) {
+  // paint white over what should change; the mask is uploaded as a PNG the size of the picture
+  let info;
+  try { info = await api("/api/resolve?kind=image&ref=" + encodeURIComponent(ref)); } catch (err) { toast(err.message, true); return; }
+  const img = new Image();
+  img.src = info.url;
+  try { await img.decode(); } catch { toast("The picture could not be loaded", true); return; }
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const close = modal({title: "Paint the area to change", body: `
+    <div class="row" style="gap:12px;margin-bottom:10px;flex-wrap:wrap">
+      <label class="f" style="margin:0"><span class="l">Brush</span><input type="range" id="mbr" min="4" max="200" value="${Math.round(Math.max(W, H) / 20)}"></label>
+      <div class="seg"><button type="button" class="on" data-m="paint">Paint</button><button type="button" data-m="erase">Erase</button></div>
+      <button type="button" class="btn ghost sm" id="mclr">Clear</button></div>
+    <div style="position:relative;max-width:100%;overflow:auto"><canvas id="mcv" style="max-width:100%;touch-action:none;cursor:crosshair;display:block"></canvas></div>
+    <div class="help">White shows what will be repainted. Everything you leave clear stays exactly as it is.</div>`,
+    foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="msave">Use this mask</button>`});
+  const el = close.el, cv = $("#mcv", el), ctx = cv.getContext("2d");
+  cv.width = W; cv.height = H;
+  const mask = document.createElement("canvas"); mask.width = W; mask.height = H;
+  const mx = mask.getContext("2d"); mx.fillStyle = "#000"; mx.fillRect(0, 0, W, H);
+  let mode = "paint", down = false, last = null;
+  const draw = () => { ctx.drawImage(img, 0, 0); ctx.globalAlpha = 0.55; ctx.globalCompositeOperation = "screen"; ctx.drawImage(mask, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over"; };
+  const pos = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; };
+  const stroke = (a, b) => { mx.strokeStyle = mx.fillStyle = mode === "paint" ? "#fff" : "#000"; mx.lineWidth = +$("#mbr", el).value; mx.lineCap = "round";
+    mx.beginPath(); mx.moveTo(a[0], a[1]); mx.lineTo(b[0], b[1]); mx.stroke(); draw(); };
+  cv.onpointerdown = e => { down = true; cv.setPointerCapture(e.pointerId); last = pos(e); stroke(last, last); };
+  cv.onpointermove = e => { if (!down) return; const p = pos(e); stroke(last, p); last = p; };
+  cv.onpointerup = cv.onpointercancel = () => { down = false; };
+  $$("[data-m]", el).forEach(b => b.onclick = () => { mode = b.dataset.m; $$("[data-m]", el).forEach(x => x.classList.toggle("on", x === b)); });
+  $("#mclr", el).onclick = () => { mx.fillStyle = "#000"; mx.fillRect(0, 0, W, H); draw(); };
+  draw();
+  $("#msave", el).onclick = async () => {
+    const data = mask.toDataURL("image/png");
+    try {
+      const r = await fetch("/upload", {method: "POST", headers: {"Content-Type": "application/json", Accept: "application/json"},
+        body: JSON.stringify({files: [{name: "mask.png", data, type: "image/png"}]})});
+      const d = await r.json();
+      if (!d.uploads || !d.uploads.length) throw new Error((d.errors || ["upload failed"])[0]);
+      done(d.uploads[0].ref); toast("Mask ready"); close();
+    } catch (err) { toast(err.message, true); }
+  };
 }
 async function pickMedia(kind, cb) {
   const close = modal({title: `Choose ${kind === "model" ? "a 3D model" : kind}`, body: `<div class="tabs"><button class="on" data-t="jobs">Results</button><button data-t="uploads">Uploads</button></div><div id="pk"><p class="muted">Loading…</p></div>
@@ -1859,7 +1910,7 @@ function readyPanel(fields, tool, getArgs) {
     const failed = [...st.files, ...(st.optional || [])].filter(f => f.download && ["failed", "cancelled"].includes(f.download.status) && !f.installed);
     const uses = (st.uses || []).join(" + ");
     let head;
-    if (st.ready && !active.length) head = `<span style="color:var(--ok,#7fbf8f)">Ready: ${esc(uses)} ${st.files.length === 1 ? "is" : "are"} installed.</span>`;
+    if (st.ready && !active.length) head = `<span style="color:var(--ok,#7fbf8f)">${uses ? `Ready: ${esc(uses)} ${st.files.length === 1 ? "is" : "are"} installed.` : "Ready: no model files to download for this."}</span>`;
     else if (active.length) head = `<b>Downloading ${active.length} file${active.length > 1 ? "s" : ""}</b> for ${esc(uses)}. You can leave this page; downloads continue on the server.`;
     else head = `<span style="color:var(--molten)">Still needs</span> ${esc(uses)}: ${missing.length} file${missing.length === 1 ? "" : "s"}${st.download_bytes ? `, ${fmtBytes(st.download_bytes)}` : ""}.`;
     const rows = (active.length || failed.length || !st.ready) ? st.files.filter(f => !f.installed || f.download).map(fileRow).join("") : "";
@@ -2161,9 +2212,10 @@ async function pgLibraries(main) {
 function libModal(l, done) {
   modal({title: l ? `Edit ${l.name}` : "New library", body: `
     ${l ? "" : `<label class="f"><span class="l">Name</span><input type="text" id="ln" placeholder="e.g. youtube" maxlength="24"><div class="help">Lower-case letters, digits, - and _. It is also the folder name and what chat uses.</div></label>`}
-    <div class="f"><span class="l">Type</span>${l && l.type === "private" ? `<div class="help" style="margin:0">Private. A library can't be changed to or from private.</div>` : `<div class="typeopt ${l ? "" : "three"}">
+    <div class="f"><span class="l">Type</span>${l && l.type === "private" ? `<div class="help" style="margin:0">Private. A library can't be changed to or from private.</div>` : `<div class="typeopt ${l ? "three" : ""}">
       <label><input type="radio" name="lt" value="commercial" ${l && l.type === "commercial" ? "checked" : ""} ${l && l.protected ? "disabled" : ""}>Commercial<small>Only models licensed for commercial use. For anything you sell or publish for money.</small></label>
       <label><input type="radio" name="lt" value="personal" ${!l || l.type === "personal" ? "checked" : ""} ${l && l.protected ? "disabled" : ""}>Personal<small>Every model, including research-licence ones (LeVo, Breeze, the parody singer).</small></label>
+      <label><input type="radio" name="lt" value="household" ${l && l.type === "household" ? "checked" : ""} ${l && l.protected ? "disabled" : ""}>Household<small>Every model, like personal, as a separate shelf for the family: its own files, voices and characters.</small></label>
       ${l ? "" : `<label><input type="radio" name="lt" value="private" ${libModal.want === "private" ? "checked" : ""}>Private<small>Every model plus your own. Console only: chat clients never see it. Optional PIN.</small></label>`}</div>`}
       ${l && l.type === "personal" && !l.protected ? '<div class="help">Switching to commercial keeps files already made; check that none used a personal-only model.</div>' : ""}</div>
     <label class="f"><span class="l">Description</span><input type="text" id="ld" value="${esc(l ? l.description || "" : "")}" placeholder="what goes in here" maxlength="200"></label>`,
@@ -3265,6 +3317,7 @@ How they work:
 - When the user asks about it ("is it done?", "show me"), call media_check_job once (job_id "last" checks the newest job) and give the download links exactly as listed. If it is still running, say so and stop.
 - media_list_jobs finds the job the user means; search_library finds older results by words, tool, kind or project and returns job_ids to reuse ("the logo from last week"). Use media_cancel_job only when asked.
 - Before queueing an option that may not be installed, or when asked how long something takes, call media_status (tool="..." for one tool). Offer the installed default instead of a missing option.
+- Reuse: dub_video (translate and re-voice a video; the speaker's own voice only with their consent), create_podcast (two hosts discussing a topic or documents), image_to_svg (vector logos and icons), paint_image (repaint a masked area or extend the picture).
 - Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video with SeedVR2.
 - 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it).
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.

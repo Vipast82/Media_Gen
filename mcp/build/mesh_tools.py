@@ -671,6 +671,10 @@ def register(server) -> None:
         if ("fbx" in fmts or src_ext == "fbx") and not RIG_URL:
             raise ValueError("FBX conversion uses Blender in the rig service, which is not installed on the media server "
                              "(add the rig container and RIG_URL). OBJ, STL and GLB work without it. Nothing was queued.")
+        if ("fbx" in fmts or src_ext == "fbx") and not (rig_health() or {}).get("ok"):
+            _HEALTH["at"] = 0.0
+            raise ValueError("FBX conversion uses Blender in the rig service, which is not answering right now; check that "
+                             "the media-rig container is running. OBJ, STL and GLB work without it. Nothing was queued.")
         return S.submit(tool="convert_3d_model", workflow="model_convert", kind="model3d_files",
                         library=S._check_library(library), name=S.slug(name or _stem(path), "model"),
                         params={"inputs": {"model": path}, "formats": fmts,

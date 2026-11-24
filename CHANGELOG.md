@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.26.0 (2026-11-23)
+Batch 4 of the feature plan: pipelines built from the engines already here, and household libraries.
+- **dub_video** (new): transcribe (faster-whisper), translate line by line with the prompt LLM (fitted to each line's time), speak with VoxCPM2 and lay the lines back at their moments (sped up by at most 1.3x when a line runs long; never overlapping). Voice: the speaker's own voice cloned from the video ONLY with speaker_consent=true, a registered voice, or a description. Background: the singer service's stem split removes the old voice and keeps the music and sound; without it the original is turned down to 12% under the new voice. Captions as .srt, or burned in (add_captions with the translated text). Up to 15 minutes.
+- **create_podcast** (new): a two-host episode from a topic, text and/or up to 5 documents (txt, md, pdf, docx, html): the prompt LLM outlines it and writes a natural conversation per segment, generate_dialogue voices it, Stable Audio adds intro/outro music, levelled to -16 LUFS with mp3 chapters, a transcript and show notes. 1-30 minutes.
+- **image_to_svg** (new): vtracer (MIT) presets for logos (colours flattened first), illustrations, photos, pixel art and line art; optional BiRefNet cut-out; a PNG preview drawn from the SVG.
+- **paint_image** (new): inpaint (a mask picture or a region) and outpaint (expand any side up to 1024 px) with FLUX 3 Klein's masked repaint; the pixels outside the mask stay exactly the original. The console has a mask painter (brush, erase, clear) on the tool's form.
+- **Household libraries**: a new library type beside commercial, personal and private. It works like personal (every model) as a separate shelf for the family, with its own files, voices and characters; private tools stay closed to it.
+- Documents (txt, md, pdf, docx, html) are accepted as uploads and inputs; pypdf, python-docx and vtracer join the image.
+- The console's "ready" note no longer reads "Ready: are installed" for tools that need no model files.
+- convert_3d_model refuses FBX at once when the rig service isn't answering (instead of a failed job).
+
 ## 5.25.0 (2026-11-23)
 Batch 3 of the feature plan: game assets.
 - **generate_texture** (new): a seamless, tileable PBR material from a prompt. FLUX 3 Klein draws it; the offset-and-cut method (minimum-error cuts across the wrap) makes it tile; Klein repaints only the two cut lines (masked, differential diffusion, colour-matched, never touching the edges); then colour (de-lit), normal (OpenGL, green up, as Roblox expects), roughness, metalness, height and AO maps, a 3x3 tiled preview and a lit material ball (.glb + picture). A seam check reports how invisible the wrap is. Material families set roughness/metalness ("auto" reads the prompt).

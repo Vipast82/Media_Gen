@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.25.0"
+SERVER_VERSION = "5.26.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -832,7 +832,7 @@ def libraries() -> list[dict]:
     return libs
 
 
-LIB_TYPES = ("commercial", "personal", "private")
+LIB_TYPES = ("commercial", "personal", "household", "private")   # household: like personal (every model), its own shelf
 # True while a call may see and use private libraries: console requests (unlocked when a PIN is set) and the
 # workers running a private library's job. MCP calls never set it.
 PRIVATE_OK: "contextvars.ContextVar[bool]" = contextvars.ContextVar("mg_private_ok", default=False)
@@ -903,8 +903,8 @@ def create_library(name: str, kind: str, description: str = "") -> dict:
     if name in LIB_RESERVED:
         raise ValueError(f"'{name}' is reserved; pick another name")
     if kind not in LIB_TYPES:
-        raise ValueError('type must be "commercial" (only commercially licensed models), "personal" (all models) '
-                         'or "private" (all models, console only)')
+        raise ValueError('type must be "commercial" (only commercially licensed models), "personal" (all models), '
+                         '"household" (all models, a shelf for the family) or "private" (all models, console only)')
     with _LIBS_LOCK:
         libs = libraries()
         if any(l["name"] == name for l in libs):
@@ -927,7 +927,7 @@ def update_library(name: str, description: Optional[str] = None, kind: Optional[
             raise ValueError(f"no library named '{name}'")
         if kind is not None:
             if kind not in LIB_TYPES:
-                raise ValueError('type must be "commercial", "personal" or "private"')
+                raise ValueError('type must be "commercial", "personal", "household" or "private"')
             if rec["protected"] and kind != rec["type"]:
                 raise ValueError(f"the type of the built-in '{name}' library can't be changed")
             if kind != rec["type"] and "private" in (kind, rec["type"]):
@@ -988,7 +988,7 @@ def _check_library(library: str, personal_only: bool = False) -> str:
         raise ValueError(f"library must be one of: {names}")
     if personal_only and info["type"] == "commercial":
         raise ValueError(f"'{library}' is a commercial library; this model is licensed for non-commercial use only. "
-                         f"Use a personal library ({', '.join(library_names('personal'))}).")
+                         f"Use a personal library ({', '.join(library_names('personal') + library_names('household'))}).")
     return library
 
 
@@ -1369,6 +1369,7 @@ MEDIA_EXT = {
     "video": {".mp4", ".mov", ".webm", ".mkv", ".m4v"},
     "audio": {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac"},
     "model": {".glb", ".fbx", ".obj", ".stl"},
+    "document": {".txt", ".md", ".pdf", ".docx", ".html", ".htm"},
 }
 MEDIA_HELP = ("Pass a job_id from this server (e.g. 'a1b2c3d4e5f6', or 'a1b2c3d4e5f6#2' for its 3rd file), "
               "an 'upload:...' reference from the upload page, a download URL from this server, "
@@ -1384,7 +1385,7 @@ def _ext_for(kind: str, name: str, content_type: str = "") -> str:
         guess = ".jpg"
     if guess in MEDIA_EXT[kind]:
         return guess
-    return {"image": ".png", "video": ".mp4", "audio": ".flac", "model": ".glb"}[kind]
+    return {"image": ".png", "video": ".mp4", "audio": ".flac", "model": ".glb", "document": ".txt"}[kind]
 
 
 def _store_upload(data: bytes, kind: str, name: str, content_type: str = "", prefix: Optional[str] = None) -> Path:
@@ -3074,7 +3075,8 @@ mcp = FastMCP(
         "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
         "(create_short_film), 3D models from a picture (generate_3d_model, GLB) that can be checked, previewed, converted "
         "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model), game assets (generate_texture, "
-        "generate_icon_set, generate_sprite_sheet, create_character_sheet), upscale_video, plus editing, captions and graphics. "
+        "generate_icon_set, generate_sprite_sheet, create_character_sheet), upscale_video, dubbing (dub_video), podcasts "
+        "(create_podcast), vector art (image_to_svg) and inpainting/outpainting (paint_image), plus editing, captions and graphics. "
         "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
@@ -4612,7 +4614,7 @@ async def upload(request: Request):
             continue
         kind = _upload_kind(item.filename or "", item.content_type or "")
         if not kind:
-            errors.append(f"{item.filename}: not an image, video or audio file")
+            errors.append(f"{item.filename}: not an image, video, audio, 3D model or document file")
             continue
         try:
             path = _store_upload(await item.read(), kind, item.filename or kind, item.content_type or "")
@@ -4818,6 +4820,14 @@ except ImportError as exc:
     gameassets = None
     log.warning("gameassets.py not loaded (%s); generate_texture, generate_icon_set, generate_sprite_sheet, "
                 "create_character_sheet and upscale_video are off", exc)
+
+# ---------------------------------------------------------------- dubbing, podcasts, SVG, inpaint/outpaint (reuse.py)
+try:
+    import reuse  # noqa: E402
+    reuse.register(sys.modules[__name__])
+except ImportError as exc:
+    reuse = None
+    log.warning("reuse.py not loaded (%s); dub_video, create_podcast, image_to_svg and paint_image are off", exc)
 
 # ---------------------------------------------------------------- reading media, library search, status, notices (insight.py)
 try:

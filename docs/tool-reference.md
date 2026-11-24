@@ -37,6 +37,10 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | generate\_texture, generate\_icon\_set, generate\_sprite\_sheet | Seamless PBR textures, icon atlases, sprite sheets (v5.25) | FLUX 3 Klein, BiRefNet | required |
 | create\_character\_sheet | Character turnaround sheet (v5.25) | Qwen-Image-Edit 2511 + Multiple-Angles LoRA, or FLUX 3 Klein | required |
 | upscale\_video | Video upscale and restoration (v5.25) | SeedVR2 3B | required |
+| dub\_video | Translate and re-voice a video (v5.26) | faster-whisper, prompt LLM, VoxCPM2, Mel-Band RoFormer | required |
+| create\_podcast | Two-host episode from a topic or documents (v5.26) | prompt LLM, VoxCPM2, Stable Audio | required |
+| image\_to\_svg | Vector art (v5.26) | vtracer | — |
+| paint\_image | Inpaint / outpaint (v5.26) | FLUX 3 Klein | required |
 | transcribe\_media, media\_info, search\_library, list\_assets, media\_status | Read and find (v5.23) | faster-whisper, ffmpeg, RapidOCR | — |
 | media\_check\_job | Status and download links for a job | — | — |
 | media\_list\_jobs | Recent jobs | — | — |
@@ -844,6 +848,8 @@ Result: `png` + `jpg` page, `mp4` motion comic. Panel pictures stay in the `_par
 | --- | --- | --- |
 | commercial | only models whose licence allows commercial use (Breeze, LeVo and the parody singer are refused) | anything sold or monetised |
 | personal | every model | personal projects, comedy, tests |
+| household (v5.26) | every model, like personal | a separate shelf for the family: its own files, voices and characters |
+| private | every model plus your own presets | console only (chat sees it only when switched on), optional PIN |
 
 LeVo songs and the parody tools always save into `personal`. After adding or deleting a library, press **test** on Media_Gen in Foundry Router so chat clients see the new list. Deleting a library keeps its files on disk unless "also delete its files" is ticked.
 
@@ -985,6 +991,30 @@ material sets roughness and metalness: stone, brick, wood, metal, fabric, ground
 **upscale_video**(video, library, scale=2, target, max_seconds, seed, name). SeedVR2 3B int8 (ComfyUI's `utility_seedvr2_3b_int8_upscale_video`) with temporal chunking on ("auto": the largest chunk that fits free VRAM, 2 latent frames crossfaded). media-mcp cuts the video into parts of at most about 240 frames at 1080p equivalent (decoded frames sit in system RAM), upscales each, joins them and lays the original sound back (H.264 CRF 16). scale 2 or 4, or target 1080p/1440p/2160p (the shorter side); at most 3840 px on the long side and 120 s.
 
 Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apache-2.0, Qwen-Image-Edit 2511 and both LoRAs Apache-2.0.
+
+### Dubbing, podcasts, vector art and inpainting (server v5.26)
+
+**dub_video**(video, language, library, voice="original", speaker_consent=false, style, source_language="auto", background="auto", captions="srt", seed, name). GPU lane; a few minutes per minute of video, up to 15 minutes. Needs the prompt LLM.
+1. faster-whisper transcribes the sound with word timings; words become spoken lines (sentence ends and pauses, merged up to 12 s).
+2. The prompt LLM translates 30 lines at a time, each fitted to its original length ("seconds"), names and numbers kept.
+3. Background: with the singer service, Mel-Band RoFormer splits off the old voice and keeps the instrumental (music, effects); otherwise the original sound is turned down to 12% wherever anyone speaks ("duck"); "none" gives the voice alone.
+4. Voice: `original` clones the speaker from up to 15 s of their clearest lines (taken from the separated vocal when there is one), and is refused unless `speaker_consent=true` (the user's own voice, or the speaker agreed). Or a registered voice name, or a description. All lines get one voice.
+5. VoxCPM2 speaks the lines (generate_dialogue, 60 lines per part); each line starts at its original time, sped up by at most 1.3x when it is longer than the gap before the next line; a line that still runs over pushes the next back.
+6. The mix goes onto the untouched picture. Files: `mp4`, `srt` (translation, at the new times), `original_srt`, `voice_flac`, and `captioned_mp4` with `captions="burn"` (add_captions with the translated text, clean style). Lips are not re-synced.
+
+**create_podcast**(library, topic, text, documents, minutes=5, hosts=["Alex","Sam"], voices, tone="friendly and curious", language="English", music=true, title, seed, name). About 2-4 minutes of work per episode minute; needs the prompt LLM.
+1. Source: `text` plus up to 5 documents (txt, md, pdf via pypdf, docx via python-docx, html), up to about 24,000 characters in all (the rest is cut and the notes say so).
+2. Outline (2-8 segments, about one per 2.5 minutes), then one call per segment for the conversation at about 150 words a minute: short turns, both hosts in every segment, only facts from the source (or common knowledge).
+3. generate_dialogue voices each segment (60 lines per part); `voices` are registered voice names or descriptions.
+4. Stable Audio 3 Medium makes a 20 s theme: 8 s as the intro, the last 10 s as the outro (skipped with a note when it isn't installed).
+5. Joined with short gaps, levelled to -16 LUFS / -1.5 dBTP, mp3 160k with ID3 chapters (one per segment) and a FLAC master; `transcript_md` and `shownotes_md` (summary and chapter times).
+
+**image_to_svg**(image, library, preset="logo", colors, remove_background=false, name). CPU lane (GPU lane with remove_background). Presets: `logo` (median filter, flattened to `colors` colours, default 8, smooth splines), `illustration`, `photo` (many thin layers, large files), `pixel_art` (exact squares), `line_art` (black and white). Pictures over 2048 px are scaled down first. Files: `svg`, `preview_png` (drawn from the SVG by Chromium). vtracer is MIT.
+
+**paint_image**(image, prompt, library, mask, region, expand_left/right/top/bottom, strength=1, feather=24, variations=1, seed, name). GPU lane, about a minute per take.
+- Inpaint: `mask` (white = repaint; the console's mask painter makes one) and/or `region` [x, y, w, h] as fractions.
+- Outpaint: `expand_*` adds new canvas (0-1024 px each side), started from the stretched, blurred edge colours, fading 24 px into the picture.
+- FLUX 3 Klein repaints through the soft mask (SetLatentNoiseMask + DifferentialDiffusion) at up to about 1.4 MP, then the result is scaled back and blended only inside the mask, so every pixel outside it is the original. `strength` below 1 keeps more of what was there.
 
 ### Model files and updates (server v5.21)
 
