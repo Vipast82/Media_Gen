@@ -242,8 +242,13 @@ def run_convert_voice(client, jid: str) -> None:
         base = f"{job['name']}_{jid[:8]}"
         master = dest / f"{base}.flac"
         S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-c:a", "flac", str(master), what="joining the parts")
-        levels = S._levels(master)
         game_src, steps = S._game_ready(master, "speech", True, False)   # no trimming: the timing is the point
+        if Path(game_src) != master:
+            # the converted voice comes out quiet (about -34 LUFS): level the master too, not only the game copies
+            levelled = work / "levelled.flac"
+            S._ffmpeg_ok("-i", str(game_src), "-c:a", "flac", str(levelled), what="levelling the voice")
+            shutil.copyfile(levelled, master)
+        levels = S._levels(master)
         files = {"flac": S._url(master)}
         for ext in ("mp3", "ogg"):
             o = dest / f"{base}.{ext}"
@@ -797,7 +802,7 @@ def register(server) -> None:
                     item[k] = float(S._check_range(f"panels[{i}].{k}", pn[k], 0, 60))
             if isinstance(pn.get("characters"), list):
                 item["characters"] = [str(x).strip() for x in pn["characters"]][:6]
-            bl = pn.get("bubbles") or []
+            bl = pn.get("bubbles") or pn.get("dialogue") or pn.get("lines") or []   # models often say "dialogue"
             if isinstance(bl, (str, dict)):
                 bl = [bl]
             if len(bl) > 5:
@@ -807,11 +812,13 @@ def register(server) -> None:
                 if isinstance(b, str):
                     m = re.match(r"^\s*([^:]{1,40}):\s*(.+)$", b)
                     b = {"who": m.group(1).strip(), "text": m.group(2)} if m else {"text": b}
-                text = S._check_text(f"panels[{i}].bubbles[{k}].text", b.get("text") or "", 220)
+                if not isinstance(b, dict):
+                    b = {"text": str(b)}
+                text = S._check_text(f"panels[{i}].bubbles[{k}].text", b.get("text") or b.get("line") or "", 220)
                 kind = str(b.get("kind") or "speech").lower()
                 if kind not in ("speech", "thought", "shout", "whisper"):
                     kind = "speech"
-                bb = {"text": text, "kind": kind, "who": str(b.get("who") or "").strip()[:40] or None}
+                bb = {"text": text, "kind": kind, "who": str(b.get("who") or b.get("speaker") or b.get("character") or "").strip()[:40] or None}
                 at = str(b.get("at") or "").lower()
                 if at in ("left", "center", "right"):
                     bb["at"] = at

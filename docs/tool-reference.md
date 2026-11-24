@@ -188,7 +188,7 @@ Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed f
 - `bpm`: 30-300 (most reliable 60-180). key: e.g. "E minor", "F# major", "Bb major". time\_signature: "4/4" (most reliable), "3/4", "6/8" or "2/4". These are ALWAYS sent to the model, so pick values that fit the caption; if omitted they are read from the caption ("120 BPM", "in D minor") or default to 100 BPM, C major, 4/4.
 - `language`: ISO code of the lyrics (en, es, ja, ...). Ignored for instrumentals.
 - `quality`: "fast" (XL Turbo, 8 steps, \~40 s for 30 s of audio) or "high" (XL SFT, 50 steps, several minutes; needs the SFT model installed on the server).
-- `variations`: 1-4. Results vary a lot between seeds; generating 2-4 and picking the best is the recommended workflow.
+- `variations`: 1-4 (default 1). More only when the user asks for options or takes; each one is a full GPU run.
 - `temperature`: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
 - `library`: "game" (default) or "personal" (e.g. a song for a music video).
 - `seed`: optional, for reproducible results. name: optional short file name.
@@ -219,7 +219,7 @@ Background music, loops and stems with Stable Audio 3.0 Medium (instrumental onl
 - `duration_seconds`: 1-374. Full tracks sound best at about 120-190 s; very short music tends to come out loop-like and very long (5-6 min) drifts from the prompt. Loops: 6-20 s. Stems: 20-180 s.
 - `bpm`: optional tempo, added to the prompt the way the model was trained.
 - `expand_prompt`: let a small language model enrich the prompt first. Default: automatic (on for prompts under 12 words, off for detailed prompts).
-- `variations`: 1-4 versions with different seeds; pick the best.
+- `variations`: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 - `library`: "game" (default) or "personal" (e.g. a soundtrack for a personal video).
 
 Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Write one or two dense, concrete sentences; the server adds the official 'TrackType' prefix and the 'BPM: X. Length: N seconds.' ending.
@@ -246,7 +246,7 @@ Sound effects, ambiences and one-shots with Stable Audio 3.0. Licensed for use i
 - `model`: "medium" (default; better quality and prompt accuracy in Stability's benchmarks) or "small" (Small-SFX, faster).
 - `expand_prompt`: let a small language model rewrite the prompt first. Default: automatic (on under 12 words).
 - `trim_silence`: trim silence at the start/end of the game copies so the sound fires on time (default true).
-- `variations`: 1-4 versions with different seeds; pick the best.
+- `variations`: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 - `library`: "game" (default) or "personal" (e.g. sound for a personal video; then add it with add\_audio\_to\_video).
 
 Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Write one or two dense, concrete sentences; the server adds the official 'TrackType' prefix and the 'BPM: X. Length: N seconds.' ending.
@@ -988,7 +988,7 @@ material sets roughness and metalness: stone, brick, wood, metal, fabric, ground
 - engine klein: FLUX 3 Klein edit with a turn-around instruction per view; less reliable at turning the camera. "auto" uses Qwen once its files are installed.
 - Files: `sheet_png` (labelled, white), one PNG per view (`front_png`, `right_png`...), `views_zip`. `<job_id>#1` is the front view (the sheet is #0), a clean input for generate_3d_model.
 
-**upscale_video**(video, library, scale=2, target, max_seconds, seed, name). SeedVR2 3B int8 (ComfyUI's `utility_seedvr2_3b_int8_upscale_video`) with temporal chunking on ("auto": the largest chunk that fits free VRAM, 2 latent frames crossfaded). media-mcp cuts the video into parts of at most about 240 frames at 1080p equivalent (decoded frames sit in system RAM), upscales each, joins them and lays the original sound back (H.264 CRF 16). scale 2 or 4, or target 1080p/1440p/2160p (the shorter side); at most 3840 px on the long side and 120 s.
+**upscale_video**(video, library, scale=2, target, max_seconds, engine="auto", seed, name). engine "auto" uses RelayVSR when ComfyUI has its nodes and its files are installed, else SeedVR2; "seedvr2" or "relayvsr" force one. *RelayVSR* (Comfy-Org/RelayVSR, Apache-2.0; v5.27): one step, a Wan-based model paints every 15th frame and the Flash decoder carries it to all frames, much quicker than SeedVR2. Its factor is fixed by the checkpoint pair (`relayvsr_x2_lightx2v_int8_convrot` + `relayvsr_flash_vae_x2_fp32`, or the x4 pair, about 5.3 GB each pair); a target between is reached by sizing each part first (e.g. 720p to 1080p: scaled to 540p, then 2x). It needs a ComfyUI that has the `RelayVSRConditioning` and `VSRDecode` core nodes (0.46.3 has them, 0.42 does not); forcing it on an older ComfyUI is refused with that message. *SeedVR2*: SeedVR2 3B int8 (ComfyUI's `utility_seedvr2_3b_int8_upscale_video`) with temporal chunking on ("auto": the largest chunk that fits free VRAM, 2 latent frames crossfaded). media-mcp cuts the video into parts of at most about 240 frames at 1080p equivalent (decoded frames sit in system RAM), upscales each, joins them and lays the original sound back (H.264 CRF 16). scale 2 or 4, or target 1080p/1440p/2160p (the shorter side); at most 3840 px on the long side and 120 s.
 
 Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apache-2.0, Qwen-Image-Edit 2511 and both LoRAs Apache-2.0.
 
@@ -1016,13 +1016,35 @@ Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apa
 - Outpaint: `expand_*` adds new canvas (0-1024 px each side), started from the stretched, blurred edge colours, fading 24 px into the picture.
 - FLUX 3 Klein repaints through the soft mask (SetLatentNoiseMask + DifferentialDiffusion) at up to about 1.4 MP, then the result is scaled back and blended only inside the mask, so every pixel outside it is the original. `strength` below 1 keeps more of what was there.
 
+### 3D animation (server v5.27)
+
+**animate_3d_model**(model, library, prompt, video, view="front", seconds=5, iterations=200, smooth=true, formats=["fbx","glb"], subject, seed, name). Personal and household libraries only (see licences). GPU, roughly 15-40 minutes. Needs the `media-puppet` container (Puppeteer) and the rig service (Blender). Steps, in one job:
+1. The model (any of the 3D inputs; converted to GLB if needed) goes to the puppet service: it becomes a textured OBJ; Puppeteer predicts a skeleton and skin weights on a copy merged by position (so UV seams don't split the surface) and the weights are mapped back to every textured vertex; then it renders the model from 8 fixed cameras (front, back, left, right and the four diagonals) at 512 px.
+2. The guide video: the user's `video` (its first `seconds` are used; it must start from the render of the chosen `view` and keep the camera still), or a child `generate_video` job: LTX image-to-video from the `view` render, "square", with the prompt "<prompt>. Locked-off static camera...". The LTX models must be installed when no video is given (checked when the job is queued).
+3. The puppet service cuts the video to 512 px square frames at 10 per second, estimates optical flow (DPFlow), and runs Puppeteer's optimisation (`iterations` steps; depth from Video Depth Anything and point tracks from CoTracker3) to fit the joint rotations and root motion; `smooth` adds its Gaussian smoothing. It writes `motion.npz`: per frame and joint the 4x4 skinning matrix in the OBJ's own coordinates, computed with Puppeteer's own forward kinematics.
+4. The rig service builds the mesh straight from the OBJ (its vertex order is what the weights refer to), an armature with a bone per joint, at most 4 influences per vertex, keys every bone so the armature's deform matrix equals Puppeteer's exactly (checked against the skinning formula at three frames; a warning if it differs by more than 0.1 % of the model size), and writes `<name>_animated.glb` and `.fbx` (10 keyframes per second, linear).
+
+Files: `animated_glb`, `animated_fbx`, `compare_mp4` (the guide next to Puppeteer's render of the fitted motion), `guide_mp4` (when LTX made it), `first_frame_png` (the render the guide starts from), `rig_txt` (the RigNet-format rig), `preview_png`, `report_json`. Tips: pick the `view` that shows the moving parts, describe one simple motion, and raise `iterations` when a limb drifts. To use your own guide video, run once with a prompt, take `first_frame_png` to your video tool, and pass that video back with the same `view`.
+
+Setup: build `puppet/` as `foundry/puppet:local` (Python 3.10, torch 2.1.1 + CUDA 11.8, xformers 0.0.23, pytorch3d 0.7.5, flash-attn 2.6.3, Puppeteer at a pinned commit with its submodules), add the `puppet` service from `compose/media-gen.example.yaml`, and set `PUPPET_URL=http://puppet:8199` and `PUPPET_DIR=/puppet` on `media-mcp` with the same data folder mounted at /puppet in both (for example `media-gen/puppet-data`). The first jobs download about 9.5 GB of checkpoints into `/puppet/ckpt` (Michelangelo shape encoder, Puppeteer skeleton and skinning, PartField, CoTracker3, Video Depth Anything Large); DPFlow's weights go to `/puppet/torch`. Without the service the tool is refused with a clear message; `media_status` and the Health page's Puppet card say whether it answers and which files are downloaded.
+
+Licences: Puppeteer code and weights Apache-2.0; CoTracker3 and Video Depth Anything Large are CC-BY-NC-4.0 (non-commercial), PartField's checkpoint carries no licence statement, so the tool only saves to personal or household libraries.
+
+### Graph check (server v5.27)
+
+The Health page's **Graph check** builds every built-in ComfyUI graph with sample settings (29 graphs: each tool's variants plus the graphs used inside pipelines: Whisper, the Klein masked repaint, the Qwen turnaround, SeedVR2 and RelayVSR video) and checks each against the running ComfyUI's `/object_info` without running anything: every node class exists, every required input is there (including dynamic-combo sub-inputs and autogrow inputs), combo values are allowed choices, numbers are in range, and every link points at an existing output of a compatible type. A combo value naming a model file that isn't installed counts as "needs model files", not broken. It runs when media-mcp starts and whenever ComfyUI reports a new version, and on the "Check the workflows" button; the result is in `state/wfcheck.json`, `GET /api/wfcheck`, `POST /api/wfcheck/run`, and one line of `media_status`.
+
+Known after 0.42: on ComfyUI 0.46.3 with `--disable-dynamic-vram` (needed on driver 590.44), LTX 720p and square clips run out of video memory before decoding; stay on `v0.42.0` until that is fixed (RelayVSR then waits; upscale_video's auto engine uses SeedVR2).
+
+Updating ComfyUI: set `COMFYUI_REF` on the comfyui service to a release tag (for example `'v0.46.3'`), recreate the comfyui container, then look at Health > Graph check once it is back. Graphs that newly "won't run" mean the update broke them: set `COMFYUI_REF` back to the tag you had and recreate it again. An empty `COMFYUI_REF` stays on whatever is checked out (no update).
+
 ### Model files and updates (server v5.21)
 
 Every tool form in the console shows which model files the tool needs for the options picked, whether they are installed, and a button to download the missing ones; progress shows in the form. The catalog (`mcp/build/requirements.py`) lists the files each built-in workflow loads and where they come from on Hugging Face. Models > Updates compares installed files with the same file in the same repo once a day (or on Check now) and replaces a file with its newer copy only after the new copy's checksum matches. Automatic installing is a switch on that tab, off by default. A job whose model files are missing is refused when it is queued, with the list of files (from chat too); `MODEL_CHECK=off` in the app YAML turns that off. Models > Clean up lists every installed model file with what uses it (built-in tool, private preset or engine, a job) and deletes the ones nothing uses. FLUX 3 Klein and LTX-2.5 need their licence accepted on Hugging Face and a token under Models > Tokens.
 
 ### Read and find (server v5.23)
 
-`transcribe_media` and `media_info` are CPU-lane jobs (they run beside GPU work); `search_library`, `list_assets` and `media_status` answer at once and change nothing.
+`transcribe_media` and `media_info` are CPU-lane jobs (they run beside GPU work); `search_library`, `list_assets` and `media_status` answer at once and change nothing. Since v5.27.1 `transcribe_media` drops stretches Whisper itself rates as probably not speech (knocks, music, noise), so it answers "no speech found" for a file with only such sounds instead of inventing words.
 
 #### transcribe\_media
 

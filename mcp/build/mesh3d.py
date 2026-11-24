@@ -79,6 +79,8 @@ def pick_files(model: str, texture: bool) -> tuple[dict, list[dict]]:
         if found:
             chosen[role] = found
         else:
+            if S is not None and S.install_check_off():      # the workflow check: build with the expected file name
+                chosen[role] = accepted[0]
             missing.append({"role": role, "file": Path(path).name, "folder": folder, "size_gb": size,
                             "url": f"{HF}/{repo}/resolve/main/{path}"})
     return chosen, missing
@@ -427,7 +429,7 @@ def register(server) -> None:
         if detail not in PASSES:
             raise ValueError("detail must be 512, 1024 or 1536")
         st = status(model, bool(texture) and bool(game_faces))
-        if not st["ready"]:
+        if not st["ready"] and not S.install_check_off():
             raise ValueError(_not_ready(st))
         files, _ = pick_files(model, bool(texture) and bool(game_faces))
         prepare = (change_picture or "").strip()

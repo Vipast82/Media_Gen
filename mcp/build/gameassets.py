@@ -18,10 +18,12 @@ import json
 import logging
 import math
 import shutil
+import time
 import zipfile
 from pathlib import Path
 from typing import Literal, Optional
 
+import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -47,6 +49,11 @@ VIEWS = {
 ATLAS = 1024            # Roblox shows uploaded images at up to 1024 x 1024
 SEEDVR2_3B = "seedvr2_3b_int8_convrot.safetensors"
 SEEDVR2_VAE = "seedvr2_ema_vae_fp16.safetensors"
+# RelayVSR (ComfyUI core nodes RelayVSRConditioning + VSRDecode): the factor is fixed by the checkpoint pair
+RELAYVSR = {2: ("relayvsr_x2_lightx2v_int8_convrot.safetensors", "relayvsr_flash_vae_x2_fp32.safetensors"),
+            4: ("relayvsr_x4_int8_convrot.safetensors", "relayvsr_flash_vae_x4_fp32.safetensors")}
+RELAYVSR_NODES = ("RelayVSRConditioning", "VSRDecode")
+_NODE_CACHE: dict = {}
 # pixels x frames one upscale segment may hold in system RAM (decoded frames are float tensors in ComfyUI)
 SEGMENT_PIXEL_FRAMES = 240 * 1920 * 1080
 
@@ -134,6 +141,52 @@ def build_seedvr2_video(p: dict, prefix: str, names: dict) -> dict:
         "15": {"class_type": "SaveVideo", "inputs": {"video": ["14", 0], "filename_prefix": prefix, "format": "auto",
                                                      "format.codec": "auto", "codec": "auto"}},
     }
+
+
+def build_relayvsr_video(p: dict, prefix: str, names: dict) -> dict:
+    """RelayVSR video upscale (ComfyUI's utility_relayvsr_video_x2/x4_upscale): one step; the big model paints every
+    15th frame and the Flash decoder carries it to all frames. The factor (2 or 4) comes from the checkpoint pair."""
+    unet, vae = RELAYVSR[int(p["scale"])]
+    return {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": names["video"]}},
+        "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+        "3": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "4": {"class_type": "RelayVSRConditioning", "inputs": {"model": ["3", 0], "images": ["2", 0]}},
+        "5": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "6": {"class_type": "KSampler", "inputs": {"seed": int(p["seed"]), "steps": 1, "cfg": 1.0, "sampler_name": "euler",
+                                                   "scheduler": "simple", "denoise": 1.0, "model": ["3", 0],
+                                                   "positive": ["4", 0], "negative": ["4", 0], "latent_image": ["4", 1]}},
+        "7": {"class_type": "VSRDecode", "inputs": {"vae": ["5", 0], "samples": ["6", 0], "images": ["2", 0],
+                                                    "detail": float(p.get("detail", 1.0))}},
+        "8": {"class_type": "CreateVideo", "inputs": {"images": ["7", 0], "fps": ["2", 2], "bit_depth": ["2", 3],
+                                                      "color_space": "sRGB", "codec": "none"}},
+        "9": {"class_type": "SaveVideo", "inputs": {"video": ["8", 0], "filename_prefix": prefix, "format": "auto",
+                                                    "format.codec": "auto", "codec": "auto"}},
+    }
+
+
+def relayvsr_missing_nodes() -> list[str]:
+    """RelayVSR's nodes this ComfyUI lacks (it needs a newer ComfyUI than 0.42); cached for a minute."""
+    hit = _NODE_CACHE.get("relayvsr")
+    if hit and time.monotonic() - hit[0] < 60:
+        return list(hit[1])
+    out = []
+    try:
+        with httpx.Client(base_url=S.COMFY_URL, timeout=8) as c:
+            for cls in RELAYVSR_NODES:
+                r = c.get(f"/object_info/{cls}")
+                if r.status_code != 200 or cls not in (r.json() or {}):
+                    out.append(cls)
+    except Exception:  # noqa: BLE001
+        return list(RELAYVSR_NODES)           # ComfyUI not answering: don't pick RelayVSR blind (not cached)
+    _NODE_CACHE["relayvsr"] = (time.monotonic(), out)
+    return out
+
+
+def relayvsr_ready(scale: int) -> bool:
+    unet, vae = RELAYVSR[scale]
+    return (not relayvsr_missing_nodes() and unet in S._available_models("diffusion_models")
+            and vae in S._available_models("vae"))
 
 
 # ================================================================== step runner
@@ -675,7 +728,14 @@ def run_upscale_video(client, jid: str) -> None:
     fps = float(info.get("fps") or 24)
     dur = float(p.get("seconds") or info.get("duration") or 0)
     m = float(p["multiplier"])
+    engine = p.get("engine") or "seedvr2"
+    ckpt = int(p.get("ckpt") or 2)
+    label = f"RelayVSR {ckpt}x" if engine == "relayvsr" else "SeedVR2 3B"
     out_w, out_h = int(info["width"] * m) // 2 * 2, int(info["height"] * m) // 2 * 2
+    pre = ""
+    if engine == "relayvsr" and abs(m - ckpt) > 0.01:
+        # the checkpoint's factor is fixed: size each part so factor x part = the asked size
+        pre = f"scale={max(2, round(out_w / ckpt / 2) * 2)}:{max(2, round(out_h / ckpt / 2) * 2)}:flags=lanczos,"
     segs = plan_segments(dur, fps, out_w, out_h)
     work = _studio()._work(jid)
     outs = []
@@ -684,11 +744,16 @@ def run_upscale_video(client, jid: str) -> None:
         piece = work / f"in{i}.mp4"
         if not (_steps(jid).get(key) and Path(_steps(jid)[key]).is_file()):
             # exact frames, near-lossless, no sound (the original sound is laid back over the joined result)
-            S._ffmpeg_ok("-ss", f"{start:.3f}", "-i", str(src), "-t", f"{length:.3f}", "-an", "-c:v", "libx264",
-                         "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(piece), what="cutting a segment")
-        _progress(jid, f"upscaling part {i + 1} of {len(segs)} ({start:.0f}-{start + length:.0f} s) with SeedVR2 3B")
-        outs.append(_comfy_step(client, jid, key, build_seedvr2_video, {"multiplier": m, "seed": p["seed"]},
-                                {"video": piece}, suffix=".mp4"))
+            S._ffmpeg_ok("-ss", f"{start:.3f}", "-i", str(src), "-t", f"{length:.3f}", "-an", "-vf", pre + "setsar=1",
+                         "-c:v", "libx264", "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(piece),
+                         what="cutting a segment")
+        _progress(jid, f"upscaling part {i + 1} of {len(segs)} ({start:.0f}-{start + length:.0f} s) with {label}")
+        if engine == "relayvsr":
+            outs.append(_comfy_step(client, jid, key, build_relayvsr_video, {"scale": ckpt, "seed": p["seed"]},
+                                    {"video": piece}, suffix=".mp4"))
+        else:
+            outs.append(_comfy_step(client, jid, key, build_seedvr2_video, {"multiplier": m, "seed": p["seed"]},
+                                    {"video": piece}, suffix=".mp4"))
     _progress(jid, "joining the parts and putting the sound back")
     lst = work / "parts.txt"
     lst.write_text("".join(f"file '{o}'\n" for o in outs))
@@ -701,7 +766,7 @@ def run_upscale_video(client, jid: str) -> None:
     args += ["-t", f"{dur:.3f}", "-vf", f"scale={out_w}:{out_h}:flags=lanczos,setsar=1", "-c:v", "libx264", "-crf", "16",
              "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)]
     S._ffmpeg_ok(*args, what="joining the upscaled video")
-    notes = [f"{info['width']}x{info['height']} -> {out_w}x{out_h} ({m:g}x) with SeedVR2 3B, {dur:.1f} s at {fps:g} fps"
+    notes = [f"{info['width']}x{info['height']} -> {out_w}x{out_h} ({m:g}x) with {label}, {dur:.1f} s at {fps:g} fps"
              + (f", in {len(segs)} parts" if len(segs) > 1 else "") + ("; original sound kept" if info.get("has_audio") else "")]
     files = {"mp4": S._url(dest)}
     _records(job, files)
@@ -753,20 +818,22 @@ framing: "full" (whole body, default) or "close" (head and shoulders).
 title: optional heading on the sheet. The front view makes a clean picture for generate_3d_model.
 Takes about 1-2 minutes per view."""
 
-DOC_UPSCALE_VIDEO = """Upscale and restore a video with SeedVR2 3B (one-step video restoration: sharper detail, less
-noise and compression blockiness, steady from frame to frame). Long videos are done in parts that fit the card; the
-original sound is kept.
+DOC_UPSCALE_VIDEO = """Upscale and restore a video (sharper detail, less noise and compression blockiness, steady from
+frame to frame). Long videos are done in parts that fit the card; the original sound is kept.
 video: a job_id, upload: or link. scale: 2 (default) or 4, or target: "1080p", "1440p" or "2160p" (the shorter side
 becomes 1080/1440/2160 px). The result may be at most 3840 px on its longest side.
+engine: "auto" (default: RelayVSR when its nodes and files are installed, else SeedVR2 3B), "seedvr2" or "relayvsr".
+  RelayVSR is one step and much quicker; its factor is 2x or 4x by checkpoint, and a target in between is reached by
+  sizing the video first. It needs a newer ComfyUI than 0.42.
 max_seconds: only the first N seconds (default: all, up to 120).
-Slow: roughly 1-3 minutes per second of 1080p output on a 16 GB card."""
+SeedVR2 takes roughly 1-3 minutes per second of 1080p output on a 16 GB card; RelayVSR a fraction of that."""
 
 
 def register(server) -> None:
     global S
     S = server
     S.BUILDERS.update({"klein_inpaint": build_klein_inpaint, "qwen_angle": build_qwen_angle,
-                       "seedvr2_video": build_seedvr2_video})
+                       "seedvr2_video": build_seedvr2_video, "relayvsr_video": build_relayvsr_video})
     S.LOCAL_RUNNERS.update({"texture": run_texture, "icon_set": run_icon_set, "sprite_sheet": run_sprite_sheet,
                             "char_sheet": run_char_sheet, "upscale_video": run_upscale_video})
     for wf in ("texture", "icon_set", "sprite_sheet", "char_sheet"):
@@ -872,6 +939,7 @@ def register(server) -> None:
     @mcp.tool(description=DOC_UPSCALE_VIDEO + lib_note)
     def upscale_video(video: str, library: str, scale: Literal[2, 4] = 2,
                       target: Optional[Literal["1080p", "1440p", "2160p"]] = None, max_seconds: Optional[float] = None,
+                      engine: Literal["auto", "seedvr2", "relayvsr"] = "auto",
                       seed: Optional[int] = None, name: Optional[str] = None) -> str:
         local = S._media(video, "video", "video")
         info = S._probe(local)
@@ -891,8 +959,23 @@ def register(server) -> None:
         if long_out > 3840:
             raise ValueError(f"video: {info['width']}x{info['height']} x{m:.2f} would be {long_out:.0f} px wide; the "
                              "limit is 3840. Use a smaller scale or target. Nothing was queued.")
-        params = {"inputs": {"video": local}, "multiplier": round(m, 4), "seconds": round(dur, 3), "seed": S._seed(seed)}
-        mins = dur * (long_out * long_out * 9 / 16) / (1920 * 1080) * 1.5
+        ckpt = 2 if m <= 2.0 + 1e-6 else 4
+        if engine not in ("auto", "seedvr2", "relayvsr"):
+            raise ValueError('engine must be "auto", "seedvr2" or "relayvsr"')
+        if engine == "relayvsr" and not S.install_check_off():
+            miss = relayvsr_missing_nodes()
+            if miss:
+                raise ValueError("engine='relayvsr': this ComfyUI has no RelayVSR nodes (" + ", ".join(miss) + "); it "
+                                 "needs a newer ComfyUI (see Health > Graph check before updating). Use engine='seedvr2' "
+                                 "or 'auto'. Nothing was queued.")
+        if engine == "auto":
+            engine = "relayvsr" if relayvsr_ready(ckpt) else "seedvr2"
+        params = {"inputs": {"video": local}, "multiplier": round(m, 4), "seconds": round(dur, 3), "seed": S._seed(seed),
+                  "engine": engine}
+        if engine == "relayvsr":
+            params["ckpt"] = ckpt
+        mins = dur * (long_out * long_out * 9 / 16) / (1920 * 1080) * 1.5 * (0.15 if engine == "relayvsr" else 1)
         return S.submit(tool="upscale_video", workflow="upscale_video", kind="video", library=S._check_library(library),
                         name=S.slug(name or Path(local).stem + "_upscaled", "upscaled"), params=params,
-                        model_label="SeedVR2 3B", eta=f"roughly {max(2, round(mins * 0.6))}-{max(4, round(mins * 1.6))} minutes")
+                        model_label=f"RelayVSR {ckpt}x" if engine == "relayvsr" else "SeedVR2 3B",
+                        eta=f"roughly {max(1, round(mins * 0.6))}-{max(2, round(mins * 1.6))} minutes")

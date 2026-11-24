@@ -382,32 +382,45 @@ window.afterLayout = () => {
     const n = ws.length;
     const top0 = h * (SPEC.single && H > W * 1.3 ? 0.08 : 0.035);   // vertical videos: clear of the app's top buttons
     if (cap && SPEC.single && H > W * 1.3) cap.style.top = (h * 0.06) + "px";
-    let leftY = top0 + (cap ? cap.offsetHeight + h * 0.02 : 0), rightY = top0, prevTop = -1, prevH = 0;
+    // lay the bubbles out; if they cannot all fit without covering each other's words, letter them smaller and retry
+    const layout = scale => {
+    let leftY = top0 + (cap ? cap.offsetHeight + h * 0.02 : 0), rightY = top0, prevTop = -1, prevH = 0, crowded = false;
     const placed = [];
     ws.forEach((wr, k) => {
       const bub = wr.querySelector(".cbub"), kind = wr.dataset.kind;
       let side = wr.dataset.at || (n === 1 ? "center" : (k % 2 === 0 ? "left" : "right"));
       const maxW = w * (kind === "shout" ? 0.46 : n === 1 ? 0.6 : 0.48);
-      let size = fs * (kind === "shout" ? 1.12 : kind === "whisper" ? 0.86 : 1);
+      let size = fs * scale * (kind === "shout" ? 1.12 : kind === "whisper" ? 0.86 : 1);
       bub.style.maxWidth = maxW + "px";
       bub.style.fontSize = size + "px";
-      for (let g = 0; g < 40 && (bub.offsetHeight > h * 0.36 || bub.offsetWidth > maxW + 1) && size > 9; g++) {
+      const txt = bub.querySelector(".ctxt");
+      txt.style.overflowWrap = "";
+      // a shout's jagged burst reaches past its oval: keep the whole burst (not just the words) inside the panel
+      const padX = () => kind === "shout" ? bub.offsetWidth * 0.15 : 0, padY = () => kind === "shout" ? bub.offsetHeight * 0.2 : 0;
+      const tooBig = () => bub.offsetHeight + 2 * padY() > h * 0.4 || bub.offsetWidth > maxW + 1
+        || bub.offsetWidth + 2 * padX() > w * 0.92 || txt.scrollWidth > txt.clientWidth + 1;
+      for (let g = 0; g < 40 && tooBig() && size > 9; g++) {
         size *= 0.93; bub.style.fontSize = size + "px";
       }
+      if (txt.scrollWidth > txt.clientWidth + 1) txt.style.overflowWrap = "anywhere";   // one word longer than any line
       const bw = bub.offsetWidth, bh = bub.offsetHeight;
-      let x = side === "left" ? w * 0.04 : side === "right" ? w - bw - w * 0.04 : (w - bw) / 2;
+      const px = padX() + Math.max(2, m * 0.0045), py = padY() + Math.max(2, m * 0.0045);
+      let x = side === "left" ? w * 0.04 + px : side === "right" ? w - bw - w * 0.04 - px : (w - bw) / 2;
+      x = Math.max(px + w * 0.012, Math.min(x, w - bw - px - w * 0.012));
       let y = side === "left" ? leftY : side === "right" ? rightY : Math.max(leftY, rightY);
       if (prevTop >= 0) y = Math.max(y, prevTop + prevH * 0.4);          // keep the reading order top to bottom
       if (cap && side !== "right" && y < cap.offsetTop + cap.offsetHeight + h * 0.015) y = cap.offsetTop + cap.offsetHeight + h * 0.015;
       // never cover another bubble's words: slide down past any bubble this one would overlap
       for (let g = 0; g < 8; g++) {
-        const hit = placed.find(r => x < r.x + r.w * 0.94 && x + bw > r.x + r.w * 0.06 && y < r.y + r.h * 0.88 && y + bh > r.y + r.h * 0.12);
+        const X = x - px, Y = y - py, BW = bw + 2 * px, BH = bh + 2 * py;
+        const hit = placed.find(r => X < r.x + r.w * 0.94 && X + BW > r.x + r.w * 0.06 && Y < r.y + r.h * 0.88 && Y + BH > r.y + r.h * 0.12);
         if (!hit) break;
-        y = hit.y + hit.h * 0.88;
+        y = hit.y + hit.h * 0.88 + py;
       }
-      y = Math.max(h * 0.02, Math.min(y, h * 0.66 - bh));
+      y = Math.max(h * 0.02 + py, Math.min(y, h * 0.66 - bh, h * 0.98 - bh - py));
       bub.style.left = x + "px"; bub.style.top = y + "px";
-      placed.push({x, y, w: bw, h: bh});
+      if (placed.some(r => x - px < r.x + r.w * 0.94 && x + bw + px > r.x + r.w * 0.06 && y - py < r.y + r.h * 0.88 && y + bh + py > r.y + r.h * 0.12)) crowded = true;
+      placed.push({x: x - px, y: y - py, w: bw + 2 * px, h: bh + 2 * py});
       prevTop = y; prevH = bh;
       if (side === "left") leftY = y + bh + h * 0.025; else if (side === "right") rightY = y + bh + h * 0.025;
       else { leftY = rightY = y + bh + h * 0.025; }
@@ -449,6 +462,9 @@ window.afterLayout = () => {
         bub.style.background = "transparent"; bub.style.borderColor = "transparent";
       }
     });
+    return crowded;
+    };
+    for (let sc = 1, g = 0; layout(sc) && g < 6; g++) sc *= 0.88;
     const sfx = panel.querySelector(".csfx");
     if (sfx) {
       let size = m * 0.17;

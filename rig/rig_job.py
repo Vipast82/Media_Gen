@@ -7,6 +7,8 @@ spec.json kinds:
            merge onto the original textured model; then rig_blender.py "finish" (<= 4 influences per vertex,
            frozen transforms, root at the origin) writes <base>_rigged.glb / .fbx and a report.
   convert  {"input", "base", "formats": ["fbx", "glb", "obj", "stl"]}   Blender only (no GPU).
+  animate  {"input": a .zip from the puppet service (mesh.obj + material + texture, rig.txt, motion.npz), "base",
+            "formats": ["glb", "fbx"]}   Blender only: an armature keyed with Puppeteer's motion, <base>_animated.*
 status.json: {"state": queued|running|done|failed|cancelled, "progress", "error", "result": {"files": {...}, ...}}"""
 from __future__ import annotations
 
@@ -72,7 +74,8 @@ def step(label: str, args: list[str], cwd: Path = UNIRIG, timeout: int = 3600) -
 
 
 def blender(mode: str, src: Path, out: Path, base: str, opts: dict) -> dict:
-    step({"finish": "Blender: game clean-up and export", "convert": "Blender: converting"}[mode],
+    step({"finish": "Blender: game clean-up and export", "convert": "Blender: converting",
+          "animate": "Blender: building the animated model"}[mode],
          [sys.executable, str(APP / "rig_blender.py"), mode, str(src), str(out), base, json.dumps(opts)], cwd=WORK,
          timeout=1800)
     rep = out / f"{base}_blender.json"
@@ -149,12 +152,29 @@ def do_convert(spec: dict) -> dict:
     return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after")}
 
 
+def do_animate(spec: dict) -> dict:
+    import zipfile
+    folder = WORK / "anim"
+    with zipfile.ZipFile(WORK / spec["input"]) as z:
+        for m in z.namelist():                     # flat bundle: no folders, no absolute paths
+            if "/" in m or "\\" in m or m.startswith(".."):
+                raise RuntimeError(f"unexpected file in the animation bundle: {m}")
+        z.extractall(folder)
+    for need in ("mesh.obj", "rig.txt", "motion.npz"):
+        if not (folder / need).is_file():
+            raise RuntimeError(f"the animation bundle has no {need}")
+    out = WORK / "out"
+    rep = blender("animate", folder, out, spec.get("base") or "model", {"formats": spec.get("formats") or ["glb", "fbx"]})
+    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after"),
+            "notes": rep.get("notes") or [], "motion_error": rep.get("motion_error"), "frames": rep.get("frames")}
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, on_term)
     spec = json.loads((WORK / "spec.json").read_text())
     status(state="running", progress="starting", started=time.time())
     try:
-        result = {"rig": do_rig, "convert": do_convert}[spec["kind"]](spec)
+        result = {"rig": do_rig, "convert": do_convert, "animate": do_animate}[spec["kind"]](spec)
     except Exception as exc:  # noqa: BLE001
         log("failed:", exc)
         status(state="failed", error=str(exc)[:1000], progress=None)

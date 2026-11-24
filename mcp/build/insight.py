@@ -87,11 +87,13 @@ def run_transcribe(client, jid: str) -> None:
         raise RuntimeError("the file has no sound to transcribe")
     work = st._work(jid)
     try:
-        words = st.transcribe_words(src, work, p.get("language") or "auto", lambda m: S._update(jid, progress=m))
+        words = st.transcribe_words(src, work, p.get("language") or "auto", lambda m: S._update(jid, progress=m),
+                                    speech_only=True)
         if st._cancelled(jid):
             raise S.JobCancelled()
         if not words:
-            raise RuntimeError("no speech or singing was heard in the file")
+            raise RuntimeError("no speech found: the file has sound, but nothing in it was clear speech or singing "
+                               "(sound effects, music or noise only)")
         S._update(jid, progress="writing the transcript")
         segs = _segments(words)
         paras = _paragraphs(segs)
@@ -382,7 +384,17 @@ VARIANTS = [  # (tool, args, what the option is called in chat)
     ("generate_3d_model", {"model": "pixal3d"}, 'model="pixal3d"'),
     ("create_explainer_video", {}, None), ("create_tutorial_video", {}, None), ("create_presenter_video", {}, None),
     ("create_short_film", {}, None), ("create_comic", {}, None), ("create_parody_music_video", {}, None),
+    ("generate_speech", {}, None), ("generate_dialogue", {}, None), ("convert_voice", {}, None),
+    ("generate_song_personal", {}, None), ("paint_image", {}, None), ("image_to_svg", {}, None),
+    ("upscale_video", {}, None), ("upscale_video", {"engine": "relayvsr"}, 'engine="relayvsr"'),
+    ("dub_video", {}, None), ("create_podcast", {}, None), ("generate_texture", {}, None),
+    ("generate_icon_set", {}, None), ("generate_sprite_sheet", {}, None), ("create_character_sheet", {}, None),
+    ("create_character_sheet", {"engine": "qwen"}, 'engine="qwen"'), ("animate_3d_model", {}, None),
 ]
+# answer at once or only read: never listed as "ready"
+NO_STATUS = {"media_check_job", "media_list_jobs", "media_cancel_job", "media_status", "list_voices", "search_library",
+             "list_assets"}
+SERVICE_TOOLS = {"check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "animate_3d_model"}
 
 
 def _typical(tool: str) -> Optional[dict]:
@@ -438,6 +450,11 @@ def comfy_versions() -> dict:
     return out
 
 
+def _ver(v: str) -> tuple:
+    import re
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:3])
+
+
 def _queue_lines() -> list[str]:
     with S._lock:
         jobs = [json.loads(json.dumps(j)) for j in S._jobs.values() if j.get("status") in ("queued", "running")]
@@ -473,7 +490,7 @@ def status_text(tool: Optional[str] = None) -> str:
     v = comfy_versions()
     if v.get("reachable"):
         note = f"ComfyUI {v.get('running') or '(version not reported)'}"
-        if v.get("latest") and v.get("running") and v["latest"] != v["running"]:
+        if v.get("latest") and v.get("running") and _ver(v["latest"]) > _ver(v["running"]):
             note += f" (latest release {v['latest']})"
         note += f"; built-in workflows last validated on {v['tested']}"
         lines.append(note)
@@ -499,6 +516,8 @@ def status_text(tool: Optional[str] = None) -> str:
                 lines.append(n)
         elif tool in ("check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model") and S.mesh_tools:
             lines.append(S.mesh_tools.status_line())
+        elif tool == "animate_3d_model" and getattr(S, "animate3d", None):
+            lines.append(S.animate3d.status_line())
         else:
             lines.append(f"{tool}: no model files to check (CPU tool or a separate service).")
         if t:
@@ -507,9 +526,12 @@ def status_text(tool: Optional[str] = None) -> str:
         return "\n".join(lines)
     if rq:
         ready, missing, options = [], [], []
+        listed = {t.name for t in S.mcp._tool_manager.list_tools()}
+        checked = set()
         for name, args, opt in VARIANTS:
-            if name not in {t.name for t in S.mcp._tool_manager.list_tools()}:
+            if name not in listed:
                 continue
+            checked.add(name)
             try:
                 st = rq.status(name, args)
             except Exception:  # noqa: BLE001
@@ -526,12 +548,20 @@ def status_text(tool: Optional[str] = None) -> str:
             else:
                 ready.append(name)
         lines.append("Ready: " + (", ".join(dict.fromkeys(ready)) or "none"))
+        plain = sorted(n for n in listed - checked - NO_STATUS - SERVICE_TOOLS
+                       if not (n.startswith("private_") or n.startswith("create_private_")))
+        if plain:
+            lines.append("Also ready (no model files to install): " + ", ".join(plain))
         if missing:
             lines.append("Not installed (calls will be refused until installed in the console): " + "; ".join(missing))
         if options:
             lines.append("Options not installed (use the default instead, or install them): " + "; ".join(options))
     if getattr(S, "mesh_tools", None):
         lines.append(S.mesh_tools.status_line())
+    if getattr(S, "animate3d", None):
+        lines.append(S.animate3d.status_line())
+    if getattr(S, "wfcheck", None):
+        lines.append(S.wfcheck.summary())
     lines.append("CPU tools (graphics, captions, editing, reformat, transcribe_media, media_info) and the job tools are "
                  "always available. media_status(tool=...) gives one tool's details and its usual run time.")
     return "\n".join(lines)

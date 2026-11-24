@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.27.1 (2026-11-24)
+Fixes from the first chat test of 5.27.
+- **preview_3d_model / check_3d_model thumbnails**: the turntable viewer now gets the model through the page's own request handler instead of a file:// fetch, which headless Chromium refuses (the job sat until its timeout). A model the viewer cannot read now fails at once with the viewer's reason.
+- **transcribe_media**: segments Whisper itself rates as probably not speech (high no-speech probability with a weak decode, or mostly unsure words) are dropped, so knocks, music and noise no longer come back as invented words; a file with only such sounds answers "no speech found" and says why.
+- **convert_voice**: the converted line is levelled like generated speech (it came out near -34 LUFS).
+- **create_comic**: a shout's jagged burst is kept inside its panel (it was placed by its oval and could be cut by the panel edge); bubbles also avoid covering the words of a shout's burst; one word longer than a line shrinks the lettering (or breaks as a last resort); a crowded panel letters all its bubbles smaller instead of stacking them on top of each other. A panel's talk given as "dialogue" (or "lines", with "speaker"/"line") is read as its bubbles instead of being dropped.
+- **media_status**: the Ready line covers every tool with a model check (speech, dialogue, voice conversion, personal songs, paint, SVG, video upscale, dub, podcast, game assets, animate_3d_model), and a new "Also ready" line lists the tools that need no model files. Private tools are never listed there.
+- Tool and server instructions: one version unless the user asks for options (`variations` default 1, each extra one a full GPU run); never report a job_id that no tool returned; register_voice only saves a new voice.
+
+## 5.27.0 (2026-11-24)
+- **animate_3d_model** (new): rig a 3D model and animate it from a motion prompt or a guide video with Puppeteer (Seed3D, NeurIPS 2025) in a new `media-puppet` container (Python 3.10, torch 2.1.1 + CUDA 11.8, pinned commit). Without a video, LTX image-to-video makes the guide from the model's render with a still camera. The rig service's Blender writes an animated .glb and .fbx whose bones reproduce Puppeteer's skinning exactly (checked each job), at most 4 influences per vertex. Personal libraries only (CoTracker3 and Video Depth Anything are CC-BY-NC). Health page: a Puppet card.
+- **upscale_video**: engine "auto" / "seedvr2" / "relayvsr". RelayVSR (one step, much quicker) is used by itself once ComfyUI has its nodes (a newer ComfyUI than 0.42) and its 2x or 4x files are installed; targets between are reached by sizing each part first. Model catalog: the RelayVSR 2x and 4x pairs.
+- **Graph check** (Health page, "Check the workflows"): every built-in graph is built with sample settings and checked against the running ComfyUI's node definitions without running anything (missing nodes, missing inputs, bad choices, ranges, link types; missing model files listed separately). Runs at start and whenever ComfyUI's version changes, so an update that breaks a graph shows before a job fails. Also in media_status, `GET /api/wfcheck`, `POST /api/wfcheck/run`.
+- The rig service gains an "animate" job kind (Blender only).
+
 ## 5.26.0 (2026-11-23)
 Batch 4 of the feature plan: pipelines built from the engines already here, and household libraries.
 - **dub_video** (new): transcribe (faster-whisper), translate line by line with the prompt LLM (fitted to each line's time), speak with VoxCPM2 and lay the lines back at their moments (sped up by at most 1.3x when a line runs long; never overlapping). Voice: the speaker's own voice cloned from the video ONLY with speaker_consent=true, a registered voice, or a description. Background: the singer service's stem split removes the old voice and keeps the music and sound; without it the original is turned down to 12% under the new voice. Captions as .srt, or burned in (add_captions with the translated text). Up to 15 minutes.

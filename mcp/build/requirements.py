@@ -58,6 +58,10 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "seedvr2_7b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
     "seedvr2_3b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SeedVR2", "diffusion_models/seedvr2_3b_int8_convrot.safetensors"),
     "seedvr2_ema_vae_fp16.safetensors": ("vae", "Comfy-Org/SeedVR2", "vae/seedvr2_ema_vae_fp16.safetensors"),
+    "relayvsr_x2_lightx2v_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/RelayVSR", "diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors"),
+    "relayvsr_flash_vae_x2_fp32.safetensors": ("vae", "Comfy-Org/RelayVSR", "vae/relayvsr_flash_vae_x2_fp32.safetensors"),
+    "relayvsr_x4_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/RelayVSR", "diffusion_models/relayvsr_x4_int8_convrot.safetensors"),
+    "relayvsr_flash_vae_x4_fp32.safetensors": ("vae", "Comfy-Org/RelayVSR", "vae/relayvsr_flash_vae_x4_fp32.safetensors"),
     "film_net_fp16.safetensors": ("frame_interpolation", "Comfy-Org/frame_interpolation", "frame_interpolation/film_net_fp16.safetensors"),
     # LTX-2.5 (video), LTX-2.3 (video, lip-sync)
     "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors": ("diffusion_models", "Lightricks/LTX-2.5", "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"),
@@ -108,6 +112,8 @@ SETS = {
     "birefnet": ["birefnet.safetensors"],
     "seedvr2_7b": ["seedvr2_7b_int8_convrot.safetensors", "seedvr2_ema_vae_fp16.safetensors"],
     "seedvr2_3b": ["seedvr2_3b_int8_convrot.safetensors", "seedvr2_ema_vae_fp16.safetensors"],
+    "relayvsr_x2": ["relayvsr_x2_lightx2v_int8_convrot.safetensors", "relayvsr_flash_vae_x2_fp32.safetensors"],
+    "relayvsr_x4": ["relayvsr_x4_int8_convrot.safetensors", "relayvsr_flash_vae_x4_fp32.safetensors"],
     "film": ["film_net_fp16.safetensors"],
     "ace_fast": ["acestep_v1.5_xl_turbo_bf16.safetensors", "qwen_0.6b_ace15.safetensors", "qwen_4b_ace15.safetensors",
                  "ace_1.5_vae.safetensors"],
@@ -126,7 +132,7 @@ SETS = {
               "ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors"],
 }
 SET_LABELS = {"klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Krea 2 style reference", "birefnet": "BiRefNet",
-              "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
+              "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "relayvsr_x2": "RelayVSR 2x", "relayvsr_x4": "RelayVSR 4x", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
               "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium",
               "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)",
               "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA"}
@@ -147,6 +153,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
     req: list[str] = []
     opt: list[str] = []
     notes: list[str] = []
+    nodes: list[str] = []
     if tool == "generate_image":
         req.append("krea_style" if a.get("style_reference") else "krea" if a.get("model") == "krea" else "klein")
         if _b(a, "transparent_background"):
@@ -208,7 +215,26 @@ def needs(tool: str, args: dict) -> Optional[dict]:
                 notes.append("Qwen-Image-Edit 2511 with the Multiple-Angles LoRA (about 31 GB) turns characters more "
                              "reliably; it is used by itself once installed.")
     elif tool == "upscale_video":
-        req.append("seedvr2_3b")
+        eng = a.get("engine") or "auto"
+        try:
+            ckpt = int(a.get("ckpt") or 0) or (4 if (a.get("target") == "2160p" or str(a.get("scale")) == "4") else 2)
+        except (TypeError, ValueError):
+            ckpt = 2
+        rv = f"relayvsr_x{4 if ckpt == 4 else 2}"
+        if eng == "relayvsr":
+            req.append(rv)
+            nodes += _relayvsr_nodes()
+        elif eng == "seedvr2":
+            req.append("seedvr2_3b")
+        else:
+            req.append("seedvr2_3b")
+            opt.append(rv)
+            notes.append("RelayVSR (one step, much quicker; needs a ComfyUI newer than 0.42) is used by itself once its "
+                         "files are installed and ComfyUI has its nodes.")
+    elif tool == "animate_3d_model":
+        if not a.get("video"):
+            req.append("ltx25")
+        notes.append("Puppeteer's own models (about 9.5 GB) live in the puppet service and download on its first job.")
     elif tool == "dub_video":
         notes.append("The stem split that removes the old voice uses the singer service when it is set up; otherwise "
                      "the original sound is turned down under the new voice.")
@@ -230,7 +256,15 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         return None
     if (tool.startswith("create_") and tool != "create_character_sheet") or tool in ("generate_speech", "generate_dialogue", "dub_video"):
         notes.append(VOICE_NOTE)
-    return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes}
+    return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes, "nodes": nodes}
+
+
+def _relayvsr_nodes() -> list[str]:
+    ga = __import__("sys").modules.get("gameassets")
+    try:
+        return ga.relayvsr_missing_nodes() if ga else []
+    except Exception:  # noqa: BLE001
+        return []
 
 
 # ---------------------------------------------------------------- what is installed, downloading, newer
@@ -342,7 +376,11 @@ def status(tool: str, args: dict) -> dict:
     dls = _downloads()
     req = [_entry(f, inst, dls) for f in names_req]
     opt = [_entry(f, inst, dls) for f in names_opt]
-    return _summary(req, opt, n["notes"], [SET_LABELS[s] for s in n["required"]], [SET_LABELS[s] for s in n["optional"]])
+    nodes = n.get("nodes") or []
+    extra = ["Update ComfyUI: this version has no " + ", ".join(nodes) + " nodes (check Health > Graph check after "
+             "updating)."] if nodes else []
+    return _summary(req, opt, n["notes"], [SET_LABELS[s] for s in n["required"]], [SET_LABELS[s] for s in n["optional"]],
+                    nodes=nodes, extra_notes=extra)
 
 
 def _summary(req, opt, notes, labels, opt_labels, nodes=None, extra_notes=None) -> dict:
@@ -910,6 +948,8 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
         return {"engine": p.get("engine")}
     if tool == "generate_icon_set":
         return {"transparent": p.get("transparent")}
+    if tool == "upscale_video":
+        return {"engine": p.get("engine") or "seedvr2", "ckpt": p.get("ckpt")}
     if tool == "generate_video":
         try:
             eng = S.video_engine(p)

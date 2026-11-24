@@ -378,8 +378,11 @@ def _syl(word: str) -> int:
     return max(1, n)
 
 
-def transcribe_words(media: str, work: Path, language: str = "auto", progress=None, vad: bool = True) -> list[dict]:
-    """[{w, s, e}] with word timings, from the audio of a video or audio file (faster-whisper on the CPU)."""
+def transcribe_words(media: str, work: Path, language: str = "auto", progress=None, vad: bool = True,
+                     speech_only: bool = False) -> list[dict]:
+    """[{w, s, e}] with word timings, from the audio of a video or audio file (faster-whisper on the CPU).
+    speech_only drops segments Whisper itself rates as probably not speech (it invents words over knocks, music and
+    noise): a high no-speech probability with a weak decode, or words it is mostly unsure of."""
     wav = work / "speech16k.wav"
     S._ffmpeg_ok("-i", media, "-vn", "-ac", "1", "-ar", "16000", str(wav), what="audio for captions")
     from faster_whisper import WhisperModel
@@ -404,6 +407,12 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
                                           condition_on_previous_text=False)
         words = []
         for seg in segments:
+            if speech_only:
+                probs = [float(getattr(w, "probability", 1.0)) for w in seg.words or []]
+                mean_p = sum(probs) / len(probs) if probs else 0.0
+                if (seg.no_speech_prob > 0.6 or (seg.no_speech_prob > 0.3 and seg.avg_logprob < -0.8)
+                        or mean_p < 0.35):
+                    continue
             for w in seg.words or []:
                 text = w.word.strip()
                 if text:

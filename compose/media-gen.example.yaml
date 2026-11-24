@@ -56,6 +56,8 @@ services:
       SINGER_DIR: /singer
       RIG_URL: http://rig:8198
       RIG_DIR: /rig
+      PUPPET_URL: http://puppet:8199
+      PUPPET_DIR: /puppet
       CAPTION_MODEL: small
       CAPTION_THREADS: '8'
       COMFY_IDLE_FREE_SECONDS: '600'
@@ -73,6 +75,7 @@ services:
       - /mnt/POOL/media-gen/comfyui/ComfyUI/models:/comfy-models
       - /mnt/POOL/media-gen/singer:/singer
       - /mnt/POOL/media-gen/rig-data:/rig
+      - /mnt/POOL/media-gen/puppet-data:/puppet
 
   levo:
     container_name: media-levo
@@ -148,3 +151,31 @@ services:
       PORT: '8198'
     volumes:
       - /mnt/POOL/media-gen/rig-data:/rig
+
+  # animate_3d_model (Puppeteer: skeleton, skin weights and video-guided animation). Optional: without it (no
+  # PUPPET_URL) the other 3D tools work. Needs the rig service too (Blender writes the animated .glb/.fbx). The first
+  # jobs download about 9.5 GB of models into /puppet/ckpt. Its animation step uses CC-BY-NC models, so media-gen only
+  # saves its results to personal libraries.
+  puppet:
+    container_name: media-puppet
+    image: foundry/puppet:local
+    pull_policy: never
+    restart: unless-stopped
+    shm_size: 4gb
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities:
+                - gpu
+              count: all
+              driver: nvidia
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: '0'
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+      NVIDIA_VISIBLE_DEVICES: all
+      PUPPET_DIR: /puppet
+      PORT: '8199'
+    volumes:
+      - /mnt/POOL/media-gen/puppet-data:/puppet

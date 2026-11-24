@@ -565,7 +565,7 @@ const TOOL_LABEL = {
   generate_music:"Song or track (ACE-Step)", generate_bgm:"Background music", generate_sfx:"Sound effect",
   generate_song_personal:"Personal song (LeVo 2)", generate_speech:"Speech line", generate_dialogue:"Dialogue scene",
   register_voice:"Register a voice", list_voices:"List voices", generate_image:"Image", edit_image:"Edit image",
-  remove_background:"Remove background", upscale_image:"Upscale image", upscale_video:"Upscale video (SeedVR2)",
+  remove_background:"Remove background", upscale_image:"Upscale image", upscale_video:"Upscale video (SeedVR2 / RelayVSR)",
   dub_video:"Dub a video (translate)", create_podcast:"Podcast episode", image_to_svg:"Picture to SVG",
   paint_image:"Inpaint / outpaint",
   generate_texture:"Seamless texture (PBR maps)", generate_icon_set:"Icon set (atlas)",
@@ -582,7 +582,7 @@ const TOOL_LABEL = {
   private_image:"Picture, single render", private_video:"Video, single render", private_job:"Private",
   generate_3d_model:"3D model from a picture", check_3d_model:"Check a 3D model (Roblox, printing)",
   preview_3d_model:"Turntable preview", convert_3d_model:"Convert a 3D model (FBX, OBJ, STL)",
-  rig_3d_model:"Rig a 3D model (add a skeleton)",
+  rig_3d_model:"Rig a 3D model (add a skeleton)", animate_3d_model:"Animate a 3D model (Puppeteer)",
   transcribe_media:"Transcribe audio or video", media_info:"Scenes, key frames and file details",
   search_library:"Search the library", list_assets:"List library files", media_status:"Server status",
 };
@@ -595,7 +595,7 @@ const GROUPS = [
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
-  ["3D", ["generate_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model"]],
+  ["3D", ["generate_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model","animate_3d_model"]],
   ["Read and find", ["transcribe_media","media_info","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
@@ -967,7 +967,7 @@ async function pgDashboard(main) {
 const TEXTAREA = new Set(["prompt","caption","lyrics","text","script","scene","concept","style","voice_description","description","transcript","negative_prompt","reference_text","story","topic","notes"]);
 const MEDIA = {image:"image", singer_image:"image", style_image:"image", character:"image", mask:"image", documents:"document", style_reference:"image", images:"image", audio:"audio", song:"audio", video:"video", clips:"video", photo:"image"};
 const SHORT_TEXT = new Set(["style"]);
-const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model"]);
+const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "animate_3d_model"]);
 function parseHelp(desc) {
   const help = {}; const intro = [];
   let cur = null;
@@ -3172,7 +3172,7 @@ function drawToolTimes(el, rows) {
 /* ------------------------------------------------------------------ health */
 async function pgHealth(main) {
   const d = await api("/api/health");
-  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, p = d.prompt_llm || {}, srv = d.server || {};
+  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, pp = d.puppet || {}, p = d.prompt_llm || {}, srv = d.server || {};
   const okc = v => v ? "ok-c" : "bad-c";
   const wf = Object.entries(s.workflows || {});
   const wfBad = wf.filter(([, v]) => v !== "ok");
@@ -3201,11 +3201,16 @@ async function pgHealth(main) {
           ${Object.entries(rg.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on the first rig job</span>'}</dd>`).join("")}
           <dt>Blender</dt><dd>${esc(rg.blender || "?")}</dd>
           <dt>UniRig commit</dt><dd class="mono">${esc(String(rg.unirig || "?").slice(0, 10))}</dd></dl>`}</section>
+      <section class="panel"><h2><span class="dot ${pp.configured ? okc(pp.ok) : "off-c"}"></span>Puppet (Puppeteer)</h2>
+        ${!pp.configured ? `<p class="muted">Not configured (PUPPET_URL is empty). animate_3d_model is off.</p>` : pp.error ? `<div class="err">${esc(pp.error)}</div><p class="muted" style="font-size:13px">Is the media-puppet container running? animate_3d_model is refused until it answers.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${pp.latency_ms} ms</dd><dt>Busy</dt><dd>${pp.busy ? `job <span class="mono">${esc(pp.busy)}</span>` : "no"}</dd>
+          ${Object.entries(pp.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on the first job</span>'}</dd>`).join("")}
+          <dt>Puppeteer commit</dt><dd class="mono">${esc(String(pp.puppeteer || "?").slice(0, 10))}</dd></dl>`}</section>
       <section class="panel"><h2><span class="dot ${p.configured ? okc(!p.error) : "off-c"}"></span>Prompt LLM (Strata)</h2>
         ${!p.configured ? `<p class="muted">Not configured. Video prompts fall back to LTX's own enhancer.</p>` : `<dl class="kv"><dt>Address</dt><dd>${esc(p.url)}</dd><dt>Model</dt><dd>${esc(p.model)}</dd>
           ${p.error ? `<dt>Status</dt><dd style="color:var(--slag)">${esc(p.error)}</dd>` : `<dt>Answer time</dt><dd>${p.latency_ms} ms</dd><dt>Model listed</dt><dd>${p.model_listed ? "yes" : '<span style="color:var(--molten)">no: check PROMPT_LLM_MODEL</span>'}</dd>`}</dl>`}</section>
       <section class="panel"><h2><span class="dot ${okc(!wfBad.length)}"></span>Workflows</h2>
         <p style="margin-top:0">${wf.length - wfBad.length} of ${wf.length} load correctly.</p>${wfBad.map(([k, v]) => `<div class="err" style="margin-bottom:6px"><b>${esc(k)}</b>: ${esc(v)}</div>`).join("")}</section>
+      <section class="panel" id="wfc"><h2><span class="dot off-c"></span>Graph check</h2><p class="muted">Loading…</p></section>
       <section class="panel"><h2>Storage</h2>${(d.disks || []).map(k => { const pct = k.used / k.total; return `<div style="margin-bottom:12px"><div class="row" style="justify-content:space-between;font-size:13px"><span class="mono">${esc(k.path)}</span><span class="muted">${fmtBytes(k.free)} free of ${fmtBytes(k.total)}</span></div><div class="bar ${pct > .92 ? "full" : pct > .8 ? "hot" : ""}"><i style="width:${(pct * 100).toFixed(1)}%"></i></div></div>`; }).join("")}
         <dl class="kv">${Object.entries(d.library_bytes || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${fmtBytes(v)}</dd>`).join("")}</dl></section>
       ${d.memory && d.memory.total ? (() => { const m = d.memory, used = m.total - m.available, pct = used / m.total, z = m.zfs_cache; return `<section class="panel"><h2>Memory</h2>
@@ -3224,6 +3229,7 @@ async function pgHealth(main) {
       ${d.containers.map(k => `<tr><td><b>${esc(k.name)}</b></td><td><span class="dot ${k.state === "running" ? "ok-c" : "bad-c"}"></span>${esc(k.state)}</td><td class="muted">${esc(k.status)}</td><td class="muted mono">${esc(k.image || "")}</td>
         <td class="num"><a class="btn ghost sm" href="#/logs/${esc(k.name)}">Logs</a>${k.can_restart ? `<button class="btn ghost sm" data-rs="${esc(k.name)}">Restart</button>` : ""}</td></tr>`).join("")}</tbody></table></div></section>` : ""}`;
   $("#rf").onclick = () => pgHealth(main);
+  wfCheckPanel($("#wfc"));
   $("#pz").onclick = async () => { await api("/api/queue/pause", {method: "POST", body: {paused: !srv.paused}}); toast(srv.paused ? "Queue resumed" : "Queue paused"); pgHealth(main); };
   $("#free").onclick = async () => { try { await api("/api/comfy/free", {method: "POST", body: {}}); toast("ComfyUI unloaded its models"); pgHealth(main); } catch (err) { toast(err.message, true); } };
   $$("[data-rs]").forEach(b => b.onclick = async () => {
@@ -3236,6 +3242,33 @@ async function pgHealth(main) {
     }
     pgHealth(main);
   });
+}
+
+/* ------------------------------------------------------------------ workflow check (health page) */
+async function wfCheckPanel(el, fresh) {
+  let d;
+  try { d = fresh || await api("/api/wfcheck"); } catch (err) { el.innerHTML = `<h2><span class="dot off-c"></span>Graph check</h2><div class="err">${esc(err.message)}</div>`; return; }
+  const c = d.count || {}, res = d.results || [];
+  const bad = res.filter(r => r.status === "error"), warn = res.filter(r => r.status === "warn"), skip = res.filter(r => r.status === "skipped");
+  const dot = !res.length ? "off-c" : bad.length ? "bad-c" : warn.length ? "mid-c" : "ok-c";
+  const when = d.checked ? new Date(d.checked).toLocaleString() : "";
+  const why = r => (r.missing_nodes && r.missing_nodes.length ? [`nodes missing: ${r.missing_nodes.join(", ")}`] : []).concat(r.problems || []);
+  el.innerHTML = `<h2><span class="dot ${dot}"></span>Graph check</h2>
+    ${!res.length ? `<p class="muted" style="margin-top:0">Not run yet. It builds every built-in ComfyUI graph and checks it against the nodes this ComfyUI has, without running anything. It runs by itself when ComfyUI's version changes.</p>`
+      : `<p style="margin-top:0">${c.ok || 0} of ${res.length} graphs fit ComfyUI ${esc(d.comfyui_version || "?")}${c.warn ? `, ${c.warn} need model files` : ""}${c.error ? `, <span style="color:var(--slag)">${c.error} won't run</span>` : ""}.</p>
+      <p class="faint" style="font-size:12.5px;margin:-6px 0 10px">${esc(when)} · ${esc(d.reason || "")}</p>
+      ${bad.length ? `<div class="err" style="margin-bottom:8px">${bad.slice(0, 4).map(r => `<div style="margin:2px 0"><b>${esc(r.label)}</b>: ${esc(why(r)[0] || "")}</div>`).join("")}</div>
+        ${bad.length > 4 ? `<details><summary class="muted" style="font-size:13px;cursor:pointer">${bad.length - 4} more that won't run</summary>${bad.slice(4).map(r => `<div style="font-size:13px;margin:6px 0"><b>${esc(r.label)}</b>: <span class="muted">${esc(why(r)[0] || "")}</span></div>`).join("")}</details>` : ""}
+        <details><summary class="muted" style="font-size:13px;cursor:pointer">Details of what won't run</summary>${bad.map(r => `<div style="font-size:13px;margin:6px 0"><b>${esc(r.label)}</b>${r.tool ? ` <span class="mono">${esc(r.tool)}</span>` : ""}<br><span class="muted">${why(r).slice(0, 6).map(esc).join("<br>")}</span></div>`).join("")}</details>` : ""}
+      ${warn.length ? `<details style="margin-top:6px"><summary class="muted" style="font-size:13px;cursor:pointer">${warn.length} fit but need model files</summary>${warn.map(r => `<div style="font-size:13px;margin:6px 0"><b>${esc(r.label)}</b>: <span class="muted">${(r.missing_models || []).map(esc).join(", ")}</span></div>`).join("")}<p class="faint" style="font-size:12.5px">Install them from Models, or the tool's form.</p></details>` : ""}
+      ${skip.length ? `<details><summary class="muted" style="font-size:13px;cursor:pointer">${skip.length} not checked</summary>${skip.map(r => `<div style="font-size:13px;margin:6px 0"><b>${esc(r.label)}</b>: <span class="muted">${esc(r.why || "")}</span></div>`).join("")}</details>` : ""}`}
+    ${bad.some(r => (r.missing_nodes || []).length) ? `<p class="faint" style="font-size:12.5px;margin:8px 0 0">Missing nodes mean a custom node pack isn't installed, or this ComfyUI renamed or removed them. After a ComfyUI update, new ones here mean that update broke the graph: roll COMFYUI_REF back.</p>` : ""}
+    <div class="row" style="margin-top:10px"><button class="btn sm" id="wfrun"${d.running ? " disabled" : ""}>${d.running ? "Checking…" : "Check the workflows"}</button></div>`;
+  $("#wfrun", el).onclick = async () => {
+    const b = $("#wfrun", el); b.disabled = true; b.textContent = "Checking…";
+    try { const r = await api("/api/wfcheck/run", {method: "POST", body: {}}); toast(r.count && r.count.error ? `${r.count.error} graph(s) won't run on this ComfyUI` : "Every graph fits this ComfyUI"); wfCheckPanel(el, r); }
+    catch (err) { toast(err.message, true); wfCheckPanel(el); }
+  };
 }
 
 /* ------------------------------------------------------------------ parody word check (job page) */
@@ -3318,8 +3351,8 @@ How they work:
 - media_list_jobs finds the job the user means; search_library finds older results by words, tool, kind or project and returns job_ids to reuse ("the logo from last week"). Use media_cancel_job only when asked.
 - Before queueing an option that may not be installed, or when asked how long something takes, call media_status (tool="..." for one tool). Offer the installed default instead of a missing option.
 - Reuse: dub_video (translate and re-voice a video; the speaker's own voice only with their consent), create_podcast (two hosts discussing a topic or documents), image_to_svg (vector logos and icons), paint_image (repaint a masked area or extend the picture).
-- Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video with SeedVR2.
-- 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it).
+- Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video (SeedVR2, or RelayVSR when installed).
+- 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it). animate_3d_model rigs a model and animates it from a motion prompt or a guide video (personal libraries only; slow).
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
 - Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}

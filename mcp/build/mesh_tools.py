@@ -173,7 +173,12 @@ def verdicts(a: dict, print_size_mm: Optional[float]) -> tuple[list[str], list[s
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><script type="module" src="model-viewer.min.js"></script>
 <style>html,body{margin:0;background:%(bg)s}model-viewer{width:%(w)dpx;height:%(h)dpx;background:%(bg)s;--poster-color:transparent}</style>
 </head><body><model-viewer id="mv" src="%(src)s" camera-orbit="0deg 72deg auto" interaction-prompt="none" shadow-intensity="1"
-exposure="1" environment-image="neutral" disable-zoom></model-viewer></body></html>"""
+exposure="1" environment-image="neutral" disable-zoom></model-viewer>
+<script>document.getElementById("mv").addEventListener("error", e => { window.__mvError = ((e.detail && e.detail.type) || "error")
+  + ": " + String((e.detail && e.detail.sourceError) || ""); });</script></body></html>"""
+PREVIEW_BASE = "http://preview.media-gen/"      # pages are served from memory: Chromium won't fetch() file:// URLs
+MIME = {".html": "text/html", ".js": "text/javascript", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
+        ".bin": "application/octet-stream", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
 
 def _z_to_y_up(scene, back: bool = False):
@@ -226,13 +231,28 @@ def render(model: Path, work: Path, frames: int, size: int, bg: str, elevation: 
     out: list[Path] = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-                                           "--ignore-gpu-blocklist", "--allow-file-access-from-files",
-                                           "--disable-dev-shm-usage"])
+                                           "--ignore-gpu-blocklist", "--disable-dev-shm-usage"])
         try:
             page = browser.new_page(viewport={"width": size, "height": size})
-            page.goto((work / "view.html").as_uri())
-            page.wait_for_function("() => { const m = document.getElementById('mv'); return m && m.loaded; }",
-                                   timeout=120000)
+            errors: list[str] = []
+            page.on("pageerror", lambda e: errors.append(str(e)[:200]))
+
+            def serve(route):
+                name = route.request.url[len(PREVIEW_BASE):].split("?")[0].split("#")[0]
+                f = (work / name).resolve()
+                if work.resolve() in f.parents and f.is_file():
+                    route.fulfill(status=200, body=f.read_bytes(),
+                                  content_type=MIME.get(f.suffix.lower(), "application/octet-stream"))
+                else:
+                    route.fulfill(status=404, body=b"")
+            page.route(PREVIEW_BASE + "**", serve)
+            page.goto(PREVIEW_BASE + "view.html")
+            page.wait_for_function("() => { const m = document.getElementById('mv'); "
+                                   "return (m && m.loaded) || window.__mvError; }", timeout=120000)
+            failed = page.evaluate("() => window.__mvError || null")
+            if failed:
+                raise RuntimeError(f"the 3D viewer could not load the model ({failed[:200]})"
+                                   + (f"; page error: {errors[0]}" if errors else ""))
             start = 30.0 if frames == 1 else 0.0
             for i in range(frames):
                 deg = start + 360.0 * i / frames

@@ -1563,6 +1563,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             r, ms, err = await _probe_get(f"{rig_url}/health")
             rig.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
             rig["latency_ms"] = ms
+        pup_url = getattr(S.animate3d, "PUPPET_URL", "") if getattr(S, "animate3d", None) else ""
+        puppet: dict = {"configured": bool(pup_url)}
+        if pup_url:
+            r, ms, err = await _probe_get(f"{pup_url}/health")
+            puppet.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
+            puppet["latency_ms"] = ms
         llm: dict = {"configured": bool(S.PROMPT_LLM_URL), "url": S.PROMPT_LLM_URL, "model": S.PROMPT_LLM_MODEL}
         if S.PROMPT_LLM_URL:
             auth = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else None   # same key the rewrites use
@@ -1595,7 +1601,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         except md.PackageNotFoundError:
             mcp_version = "?"
         return {
-            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "prompt_llm": llm, "disks": uniq,
+            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "puppet": puppet, "prompt_llm": llm, "disks": uniq,
             "memory": _host_memory(),
             "library_bytes": await _thread(_library_sizes), "containers": containers,
             "server": {"version": S.SERVER_VERSION, "python": platform.python_version(), "mcp": mcp_version,
@@ -1647,6 +1653,28 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             out.update(ok=False, error=msg[:300])
         out["ms"] = round((time.time() - t0) * 1000)
         return out
+
+    # ------------------------------------------------------------ workflow check (wfcheck.py)
+    def _wfcheck():
+        mod = sys.modules.get("wfcheck")
+        if mod is None:
+            raise ApiError("the workflow check is not available (wfcheck.py not loaded)", 503)
+        return mod
+
+    @api("/api/wfcheck")
+    async def wfcheck_get(request: Request):
+        w = _wfcheck()
+        return {**w.last(), "running": bool(w._STATE.get("running"))}
+
+    @api("/api/wfcheck/run", methods=("POST",))
+    async def wfcheck_run(request: Request):
+        w = _wfcheck()
+        if w._STATE.get("running"):
+            raise ApiError("a workflow check is already running", 409)
+        res = await _thread(w.run, "checked from the console")
+        if "error" in res:
+            raise ApiError(f"the check could not reach ComfyUI: {res['error']}", 502)
+        return {**res, "running": False}
 
     # ------------------------------------------------------------ completion notices (insight.py)
     def _insight():
@@ -1705,6 +1733,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             "ComfyUI": S.COMFY_URL, "LeVo 2": S.LEVO_URL or "(not set)", "Singer": S.SINGER_URL or "(not set)",
             "Rig (UniRig + Blender)": (getattr(S.mesh_tools, "RIG_URL", "") if getattr(S, "mesh_tools", None) else "")
                                       or "(not set)",
+            "Puppet (Puppeteer)": (getattr(S.animate3d, "PUPPET_URL", "") if getattr(S, "animate3d", None) else "")
+                                  or "(not set)",
             "Release ComfyUI RAM when idle": (f"after {S.COMFY_IDLE_FREE_SECONDS // 60} min" if S.COMFY_IDLE_FREE_SECONDS
                                               else "off (COMFY_IDLE_FREE_SECONDS=0)"),
         }

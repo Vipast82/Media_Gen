@@ -776,7 +776,7 @@ region: [x, y, width, height] as fractions of the picture (0-1), e.g. [0.6, 0.1,
 expand_left / expand_right / expand_top / expand_bottom: pixels of new canvas to add on each side (outpainting,
   0-1024 each).
 strength: 0.3-1 (default 1: paint fresh; lower keeps more of what was there). feather: soft edge in px (default 24).
-variations: 1-4. About 1 minute per take."""
+variations: 1-4 (default 1; more only when asked). About 1 minute per take."""
 
 
 def register(server) -> None:

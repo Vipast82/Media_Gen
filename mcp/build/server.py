@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.26.0"
+SERVER_VERSION = "5.27.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -1046,6 +1046,12 @@ class _Captured(Exception):
     def __init__(self, job: dict):
         super().__init__("captured")
         self.job = job
+
+
+def install_check_off() -> bool:
+    """True while the workflow check builds sample graphs: a tool's own 'not installed' refusal is skipped there,
+    so a graph is checked against ComfyUI even before its models are downloaded."""
+    return bool(getattr(_CAPTURE, "wfcheck", False))
 
 
 def capture_job(tool_name: str, **kwargs) -> dict:
@@ -3074,12 +3080,17 @@ mcp = FastMCP(
         "or script, create_tutorial_video from screenshots or recordings), parody music videos in one call, voice "
         "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
         "(create_short_film), 3D models from a picture (generate_3d_model, GLB) that can be checked, previewed, converted "
-        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model), game assets (generate_texture, "
+        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model) or animated from a motion prompt or "
+        "video (animate_3d_model, personal libraries), game assets (generate_texture, "
         "generate_icon_set, generate_sprite_sheet, create_character_sheet), upscale_video, dubbing (dub_video), podcasts "
         "(create_podcast), vector art (image_to_svg) and inpainting/outpainting (paint_image), plus editing, captions and graphics. "
         "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
+        "A job exists only when a tool returned its job_id: never tell the user about a job or job_id you did not get "
+        "from a tool in this conversation. Make one version (variations=1) unless the user asks for options; each "
+        "extra one is a full GPU run. To say a line in a registered voice use convert_voice or generate_speech; "
+        "register_voice only saves a new voice and must not be used to overwrite one unless the user asks. "
         "Some chat programs wait for the job themselves and show its files under your reply: when a tool reply "
         "already carries a 'STATUS: done' report, present that result at once, and when it says the files are "
         "shown to the user, describe what was made instead of repeating the links. "
@@ -3094,7 +3105,7 @@ mcp = FastMCP(
         "that it installs from the media-gen console; don't switch to another tool or model on your own. "
         "A WARNING line in a result is for the user: pass it on (it usually says how to get a better result). "
         "For the Roblox game: audio as .ogg or .mp3 (under 7 minutes), pictures as .png, 3D models as the game .glb, a "
-        "rigged model (rig_3d_model) as its .fbx. "
+        "rigged or animated model (rig_3d_model, animate_3d_model) as its .fbx. "
         "search_library finds earlier results to reuse by their job_id; media_status says what is installed and how "
         "busy the server is before you queue; transcribe_media and media_info read audio and video."
     ),
@@ -3164,7 +3175,7 @@ bpm: 30-300 (most reliable 60-180). key: e.g. "E minor", "F# major", "Bb major".
 language: ISO code of the lyrics (en, es, ja, ...). Ignored for instrumentals.
 quality: "fast" (XL Turbo, 8 steps, ~40 s for 30 s of audio) or "high" (XL SFT, 50 steps, several minutes; needs the
   SFT model installed on the server).
-variations: 1-4. Results vary a lot between seeds; generating 2-4 and picking the best is the recommended workflow.
+variations: 1-4 (default 1). Use more than 1 only when the user asks for options or takes; each one costs a full GPU run.
 temperature: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
 library: "game" (default) or "personal" (e.g. a song for a music video).
 seed: optional, for reproducible results. name: optional short file name.
@@ -3244,7 +3255,7 @@ def generate_music(
         raise ValueError('time_signature must be "4/4", "3/4", "6/8" or "2/4"')
     if not 0.5 <= float(temperature) <= 1.2:
         raise ValueError("temperature must be between 0.5 and 1.2")
-    if quality == "high" and ACE_QUALITY["high"]["unet"] not in _available_models("diffusion_models"):
+    if quality == "high" and not install_check_off() and ACE_QUALITY["high"]["unet"] not in _available_models("diffusion_models"):
         raise ValueError("ACE-Step 1.5 XL SFT (generate_music quality='high') is not installed on the media server: missing "
                          "diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors. Tell the user to install it in the "
                          "media-gen console (the Music form with quality 'high' has a 'Download the missing files' "
@@ -3282,7 +3293,7 @@ duration_seconds: 1-374. Full tracks sound best at about 120-190 s; very short m
 bpm: optional tempo, added to the prompt the way the model was trained.
 expand_prompt: let a small language model enrich the prompt first. Default: automatic (on for prompts under 12 words,
   off for detailed prompts).
-variations: 1-4 versions with different seeds; pick the best.
+variations: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 library: "game" (default) or "personal" (e.g. a soundtrack for a personal video).
 seed, name: optional.
 
@@ -3339,7 +3350,7 @@ duration_seconds: impacts/clicks 1-3 s, actions/footsteps 3-6 s, ambiences 6-15 
 model: "medium" (default; better quality and prompt accuracy in Stability's benchmarks) or "small" (Small-SFX, faster).
 expand_prompt: let a small language model rewrite the prompt first. Default: automatic (on under 12 words).
 trim_silence: trim silence at the start/end of the game copies so the sound fires on time (default true).
-variations: 1-4 versions with different seeds; pick the best.
+variations: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 library: "game" (default) or "personal" (e.g. sound for a personal video; then add it with add_audio_to_video).
 seed, name: optional.
 
@@ -3385,7 +3396,7 @@ style_reference: an image whose STYLE (palette, rendering, brushwork) should be 
   cards or concept art consistent. Uses Krea 2 Style Reference. style_strength 0.3-1.5 (default 1.0).
 sketch_style: Krea only - muted minimalist sketch look (darkbrush LoRA).
 transparent_background: cut the subject out (BiRefNet) and save a PNG with alpha - ideal for icons, sprites and UI.
-variations: 1-4 versions with different seeds.
+variations: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
 
@@ -3442,7 +3453,7 @@ aspect_ratio: leave empty to keep the first image's shape, or "1:1", "16:9", "9:
 megapixels: 0.25-2.0 (default 1.0).
 enhance_prompt: a vision-language model rewrites the instruction while looking at the images (default true).
 transparent_background: cut out the result (PNG with alpha).
-variations: 1-4.
+variations: 1-4 (default 1; more only when the user asks for options).
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
 
@@ -3539,7 +3550,7 @@ enhance_prompt: rewrite the prompt with the official LTX prompt guide before ren
   which adds about 10 minutes on this card, so it is off by default. Either way, a detailed prompt helps.
 negative_prompt: optional, things to avoid.
 engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 for lip-sync), ltx2.5 or ltx2.3.
-variations: 1-4. About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
+variations: 1-4 (default 1; more only when asked). About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
 
@@ -3879,7 +3890,7 @@ engine: "voxcpm" (default) or "breeze" (personal only; very natural English, nee
 reference_text: transcript of a one-off reference clip (improves cloning).
 quality: "standard" (10 steps) or "high" (25 steps, VoxCPM only). cfg: 1-5 (default 2; higher = follows the
   description more, less natural).
-variations: 1-4 takes with different seeds.
+variations: 1-4 takes with different seeds (default 1; more only when the user asks for takes).
 Game copies are trimmed and loudness-normalised to -18 LUFS (OGG + MP3); the FLAC is the untouched master.
 """+LIBRARY_NOTE+"\n"+VOICE_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
@@ -4450,7 +4461,9 @@ def _describe(job: dict) -> str:
             if mesh_tools is not None:
                 lines.append(f"Next (pass job_id '{job['id']}'): check_3d_model (Roblox and 3D-print checks), "
                              "preview_3d_model (turntable video), convert_3d_model (FBX, OBJ, STL)"
-                             + (", rig_3d_model (adds a skeleton for animation)" if mesh_tools.RIG_URL else "") + ".")
+                             + (", rig_3d_model (adds a skeleton for animation)" if mesh_tools.RIG_URL else "")
+                             + (", animate_3d_model (rigs and animates it from a motion prompt or a video; personal "
+                                "libraries)" if animate3d is not None and animate3d.PUPPET_URL else "") + ".")
         elif job.get("video"):
             v = job["video"]
             lines.append(f"video: {v.get('width')}x{v.get('height')}, {v.get('fps')} fps, {v.get('duration')} s, "
@@ -4812,6 +4825,16 @@ except ImportError as exc:
     log.warning("mesh_tools.py not loaded (%s); check_3d_model, preview_3d_model, convert_3d_model and rig_3d_model "
                 "are off", exc)
 
+# ---------------------------------------------------------------- 3D animation from a video (animate3d.py, Puppeteer)
+try:
+    import animate3d  # noqa: E402
+    if mesh_tools is None:
+        raise ImportError("needs mesh_tools.py")
+    animate3d.register(sys.modules[__name__])
+except ImportError as exc:
+    animate3d = None
+    log.warning("animate3d.py not loaded (%s); animate_3d_model is off", exc)
+
 # ---------------------------------------------------------------- game assets: textures, icons, sprites, sheets, video upscale
 try:
     import gameassets  # noqa: E402
@@ -4828,6 +4851,14 @@ try:
 except ImportError as exc:
     reuse = None
     log.warning("reuse.py not loaded (%s); dub_video, create_podcast, image_to_svg and paint_image are off", exc)
+
+# ---------------------------------------------------------------- checking the built-in graphs against ComfyUI (wfcheck.py)
+try:
+    import wfcheck  # noqa: E402
+    wfcheck.register(sys.modules[__name__])
+except ImportError as exc:
+    wfcheck = None
+    log.warning("wfcheck.py not loaded (%s); the workflow check is off", exc)
 
 # ---------------------------------------------------------------- reading media, library search, status, notices (insight.py)
 try:
