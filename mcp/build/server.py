@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.24.1"
+SERVER_VERSION = "5.25.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3073,7 +3073,8 @@ mcp = FastMCP(
         "or script, create_tutorial_video from screenshots or recordings), parody music videos in one call, voice "
         "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
         "(create_short_film), 3D models from a picture (generate_3d_model, GLB) that can be checked, previewed, converted "
-        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model), plus editing, captions and graphics. "
+        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model), game assets (generate_texture, "
+        "generate_icon_set, generate_sprite_sheet, create_character_sheet), upscale_video, plus editing, captions and graphics. "
         "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
@@ -4556,7 +4557,7 @@ for _ext, _type in {".ogg": "audio/ogg", ".flac": "audio/flac", ".mp3": "audio/m
                     ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".srt": "application/x-subrip",
                     ".vtt": "text/vtt", ".json": "application/json", ".txt": "text/plain",
                     ".glb": "model/gltf-binary", ".fbx": "application/octet-stream", ".obj": "model/obj",
-                    ".stl": "model/stl", ".zip": "application/zip"}.items():
+                    ".stl": "model/stl", ".zip": "application/zip", ".lua": "text/plain"}.items():
     mimetypes.add_type(_type, _ext)
 
 
@@ -4808,6 +4809,15 @@ except ImportError as exc:
     mesh_tools = None
     log.warning("mesh_tools.py not loaded (%s); check_3d_model, preview_3d_model, convert_3d_model and rig_3d_model "
                 "are off", exc)
+
+# ---------------------------------------------------------------- game assets: textures, icons, sprites, sheets, video upscale
+try:
+    import gameassets  # noqa: E402
+    gameassets.register(sys.modules[__name__])
+except ImportError as exc:
+    gameassets = None
+    log.warning("gameassets.py not loaded (%s); generate_texture, generate_icon_set, generate_sprite_sheet, "
+                "create_character_sheet and upscale_video are off", exc)
 
 # ---------------------------------------------------------------- reading media, library search, status, notices (insight.py)
 try:

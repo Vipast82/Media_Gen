@@ -565,7 +565,9 @@ const TOOL_LABEL = {
   generate_music:"Song or track (ACE-Step)", generate_bgm:"Background music", generate_sfx:"Sound effect",
   generate_song_personal:"Personal song (LeVo 2)", generate_speech:"Speech line", generate_dialogue:"Dialogue scene",
   register_voice:"Register a voice", list_voices:"List voices", generate_image:"Image", edit_image:"Edit image",
-  remove_background:"Remove background", upscale_image:"Upscale image", generate_video:"Video clip",
+  remove_background:"Remove background", upscale_image:"Upscale image", upscale_video:"Upscale video (SeedVR2)",
+  generate_texture:"Seamless texture (PBR maps)", generate_icon_set:"Icon set (atlas)",
+  generate_sprite_sheet:"Sprite sheet", create_character_sheet:"Character turnaround sheet", generate_video:"Video clip",
   interpolate_video:"Smooth video (FILM)", add_audio_to_video:"Add audio to video", stitch_videos:"Stitch videos",
   create_music_video:"Music video", media_check_job:"Check job", media_list_jobs:"List jobs", media_cancel_job:"Cancel job",
   separate_stems:"Separate vocals / instrumental", analyze_song:"Analyse a song", generate_parody_song:"Parody or cover",
@@ -586,10 +588,11 @@ const toolName = t => TOOL_LABEL[t] || t;
 const GROUPS = [
   ["Finished videos", ["create_explainer_video","create_tutorial_video","create_presenter_video","create_short_film","create_parody_music_video","create_music_video","create_comic"]],
   ["Pictures and graphics", ["generate_image","edit_image","make_graphic","remove_background","upscale_image","check_text"]],
-  ["Video clips and editing", ["generate_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video"]],
+  ["Video clips and editing", ["generate_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video"]],
   ["Voice", ["generate_speech","generate_dialogue","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
+  ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
   ["3D", ["generate_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model"]],
   ["Read and find", ["transcribe_media","media_info","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
@@ -960,7 +963,7 @@ async function pgDashboard(main) {
 
 /* ------------------------------------------------------------------ create */
 const TEXTAREA = new Set(["prompt","caption","lyrics","text","script","scene","concept","style","voice_description","description","transcript","negative_prompt","reference_text","story","topic","notes"]);
-const MEDIA = {image:"image", singer_image:"image", style_reference:"image", images:"image", audio:"audio", song:"audio", video:"video", clips:"video", photo:"image"};
+const MEDIA = {image:"image", singer_image:"image", style_image:"image", character:"image", style_reference:"image", images:"image", audio:"audio", song:"audio", video:"video", clips:"video", photo:"image"};
 const SHORT_TEXT = new Set(["style"]);
 const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model"]);
 function parseHelp(desc) {
@@ -1028,7 +1031,7 @@ async function pgCreate(main, [toolArg]) {
   const main1 = PRIVATE_TOOLS.has(name)
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
-    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm"].includes(k));
+    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
   const ctl = {};
@@ -3262,6 +3265,7 @@ How they work:
 - When the user asks about it ("is it done?", "show me"), call media_check_job once (job_id "last" checks the newest job) and give the download links exactly as listed. If it is still running, say so and stop.
 - media_list_jobs finds the job the user means; search_library finds older results by words, tool, kind or project and returns job_ids to reuse ("the logo from last week"). Use media_cancel_job only when asked.
 - Before queueing an option that may not be installed, or when asked how long something takes, call media_status (tool="..." for one tool). Offer the installed default instead of a missing option.
+- Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video with SeedVR2.
 - 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it).
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `

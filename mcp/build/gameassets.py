@@ -1,0 +1,898 @@
+"""Game-asset tools (v5.25): seamless PBR textures, icon sets, sprite sheets, character turnaround sheets and video
+upscaling. Each is one job on the GPU lane that runs several ComfyUI prompts in a row (each step is remembered, so a
+restart of media-mcp resumes where it was) plus CPU work in between.
+
+generate_texture       FLUX 3 Klein draws the texture; the offset-and-cut method (texture_ops) makes it tile; Klein
+                       repaints just the two cut lines (masked, differential diffusion); PBR maps follow on the CPU.
+generate_icon_set      one Klein picture per item with one shared style (and seed), BiRefNet cut-outs, packed into
+                       1024 px atlases with a JSON map and a Luau module for ImageRectOffset.
+generate_sprite_sheet  a character (given, or drawn first) redrawn in each pose with Klein edit, cut out, scaled
+                       alike and standing on one baseline, laid out as a grid, a strip or a Roblox flipbook.
+create_character_sheet the same character from several angles: Qwen-Image-Edit 2511 with the Multiple-Angles LoRA
+                       (Apache-2.0) when installed, else Klein edit; a labelled sheet plus each view.
+upscale_video          SeedVR2 3B (Apache-2.0) in segments, each split into temporal chunks that fit the card; the
+                       original sound is put back."""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import shutil
+import zipfile
+from pathlib import Path
+from typing import Literal, Optional
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import texture_ops as T
+
+S = None
+log = logging.getLogger("media-mcp")
+
+QWEN_ANGLE_FILES = {
+    "unet": "qwen_image_edit_2511_int8_convrot.safetensors",
+    "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+    "vae": "qwen_image_vae.safetensors",
+    "lightning": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+    "angles": "qwen-image-edit-2511-multiple-angles-lora.safetensors",
+}
+# the LoRA's own camera vocabulary: <sks> [azimuth] [elevation] [distance]
+VIEWS = {
+    "front": (0, "front view", "Front"), "front-right": (45, "front-right quarter view", "Front right"),
+    "right": (90, "right side view", "Right"), "back-right": (135, "back-right quarter view", "Back right"),
+    "back": (180, "back view", "Back"), "back-left": (225, "back-left quarter view", "Back left"),
+    "left": (270, "left side view", "Left"), "front-left": (315, "front-left quarter view", "Front left"),
+}
+ATLAS = 1024            # Roblox shows uploaded images at up to 1024 x 1024
+SEEDVR2_3B = "seedvr2_3b_int8_convrot.safetensors"
+SEEDVR2_VAE = "seedvr2_ema_vae_fp16.safetensors"
+# pixels x frames one upscale segment may hold in system RAM (decoded frames are float tensors in ComfyUI)
+SEGMENT_PIXEL_FRAMES = 240 * 1920 * 1080
+
+
+def _studio():
+    import studio
+    return studio
+
+
+# ================================================================== graphs
+def build_klein_inpaint(p: dict, prefix: str, names: dict) -> dict:
+    """FLUX 3 Klein repaints only the white part of a mask (differential diffusion: grey = partly). Built on the
+    captured Klein text-to-image graph, with its empty latent swapped for the encoded picture."""
+    g = S.load_workflow("klein_t2i.json")
+    g["18:17"]["inputs"]["value"] = p["prompt"]
+    g["18:16"]["inputs"]["switch"] = False                         # the prompt as written
+    g["18:7"]["inputs"]["seed"] = int(p["seed"])
+    g["18:7"]["inputs"]["denoise"] = float(p["denoise"])
+    g["700"] = {"class_type": "LoadImage", "inputs": {"image": names["image"]}}
+    g["701"] = {"class_type": "LoadImage", "inputs": {"image": names["mask"]}}
+    g["702"] = {"class_type": "ImageToMask", "inputs": {"image": ["701", 0], "channel": "red"}}
+    g["703"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["700", 0], "vae": ["18:3", 0]}}
+    g["704"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["703", 0], "mask": ["702", 0]}}
+    g["705"] = {"class_type": "DifferentialDiffusion", "inputs": {"model": ["18:1", 0], "strength": 1.0}}
+    g["18:7"]["inputs"]["latent_image"] = ["704", 0]
+    g["18:7"]["inputs"]["model"] = ["705", 0]
+    for nid in ("18:6", "19"):                                    # the empty latent and its size picker
+        g.pop(nid, None)
+    g["9"]["inputs"]["images"] = ["18:8", 0]
+    g["9"]["inputs"]["filename_prefix"] = prefix
+    return g
+
+
+def build_qwen_angle(p: dict, prefix: str, names: dict) -> dict:
+    """Qwen-Image-Edit 2511 + Multiple-Angles LoRA + Lightning 4-step LoRA (ComfyUI's template_qwen_multiangle)."""
+    f = QWEN_ANGLE_FILES
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": names["image"]}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": f["unet"], "weight_dtype": "default"}},
+        "3": {"class_type": "LoraLoaderModelOnly", "inputs": {"lora_name": f["angles"], "strength_model": 1.0, "model": ["2", 0]}},
+        "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"shift": 3.1, "sampling": "flow", "model": ["3", 0]}},
+        "5": {"class_type": "CFGNorm", "inputs": {"strength": 1.0, "pre_cfg": False, "model": ["4", 0]}},
+        "6": {"class_type": "LoraLoaderModelOnly", "inputs": {"lora_name": f["lightning"], "strength_model": 1.0, "model": ["5", 0]}},
+        "7": {"class_type": "CLIPLoader", "inputs": {"clip_name": f["clip"], "type": "qwen_image", "device": "default"}},
+        "8": {"class_type": "VAELoader", "inputs": {"vae_name": f["vae"]}},
+        "9": {"class_type": "FluxKontextImageScale", "inputs": {"image": ["1", 0]}},
+        "10": {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"prompt": "", "clip": ["7", 0], "vae": ["8", 0], "image1": ["9", 0]}},
+        "11": {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"prompt": p["prompt"], "clip": ["7", 0], "vae": ["8", 0], "image1": ["9", 0]}},
+        "12": {"class_type": "FluxKontextMultiReferenceLatentMethod", "inputs": {"reference_latents_method": "index_timestep_zero", "conditioning": ["10", 0]}},
+        "13": {"class_type": "FluxKontextMultiReferenceLatentMethod", "inputs": {"reference_latents_method": "index_timestep_zero", "conditioning": ["11", 0]}},
+        "14": {"class_type": "VAEEncode", "inputs": {"pixels": ["9", 0], "vae": ["8", 0]}},
+        "15": {"class_type": "KSampler", "inputs": {"seed": int(p["seed"]), "steps": 4, "cfg": 1.0, "sampler_name": "euler",
+                                                    "scheduler": "simple", "denoise": 1.0, "model": ["6", 0], "positive": ["13", 0],
+                                                    "negative": ["12", 0], "latent_image": ["14", 0]}},
+        "16": {"class_type": "VAEDecode", "inputs": {"samples": ["15", 0], "vae": ["8", 0]}},
+        "17": {"class_type": "SaveImage", "inputs": {"images": ["16", 0], "filename_prefix": prefix}},
+    }
+
+
+def build_seedvr2_video(p: dict, prefix: str, names: dict) -> dict:
+    """SeedVR2 3B video upscale (ComfyUI's utility_seedvr2_3b_int8_upscale_video) with temporal chunking on, so a
+    segment of any length fits the card; no sound (media-mcp puts the original sound back)."""
+    tile = {"tile_size": 512, "overlap": 128, "temporal_size": 64, "temporal_overlap": 8}
+    return {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": names["video"]}},
+        "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+        "3": {"class_type": "ResizeImageMaskNode", "inputs": {"resize_type": "scale by multiplier",
+                                                              "resize_type.multiplier": float(p["multiplier"]),
+                                                              "scale_method": "lanczos", "input": ["2", 0]}},
+        "4": {"class_type": "SeedVR2Preprocess", "inputs": {"resized_images": ["3", 0]}},
+        "5": {"class_type": "VAELoader", "inputs": {"vae_name": SEEDVR2_VAE}},
+        "6": {"class_type": "UNETLoader", "inputs": {"unet_name": SEEDVR2_3B, "weight_dtype": "default"}},
+        "7": {"class_type": "VAEEncodeTiled", "inputs": dict(tile, pixels=["4", 0], vae=["5", 0])},
+        "8": {"class_type": "SeedVR2TemporalChunk", "inputs": {"latent": ["7", 0], "temporal_overlap": 2, "chunking_mode": "auto"}},
+        "9": {"class_type": "SeedVR2Conditioning", "inputs": {"model": ["6", 0], "vae_conditioning": ["8", 0]}},
+        "10": {"class_type": "KSampler", "inputs": {"seed": int(p["seed"]), "steps": 1, "cfg": 1.0, "sampler_name": "euler",
+                                                    "scheduler": "simple", "denoise": 1.0, "model": ["6", 0], "positive": ["9", 0],
+                                                    "negative": ["9", 1], "latent_image": ["8", 0]}},
+        "11": {"class_type": "SeedVR2TemporalMerge", "inputs": {"latents": ["10", 0], "temporal_overlap": ["8", 1]}},
+        "12": {"class_type": "VAEDecodeTiled", "inputs": dict(tile, samples=["11", 0], vae=["5", 0])},
+        "13": {"class_type": "SeedVR2PostProcessing", "inputs": {"images": ["12", 0], "original_resized_images": ["3", 0],
+                                                                 "color_correction_method": "none"}},
+        "14": {"class_type": "CreateVideo", "inputs": {"images": ["13", 0], "fps": ["2", 2], "bit_depth": ["2", 3],
+                                                       "color_space": "sRGB", "codec": "none"}},
+        "15": {"class_type": "SaveVideo", "inputs": {"video": ["14", 0], "filename_prefix": prefix, "format": "auto",
+                                                     "format.codec": "auto", "codec": "auto"}},
+    }
+
+
+# ================================================================== step runner
+def _steps(jid: str) -> dict:
+    return dict((S._get(jid) or {}).get("steps") or {})
+
+
+def _remember(jid: str, key: str, path: Path) -> None:
+    st = _steps(jid)
+    st[key] = str(path)
+    S._update(jid, steps=st)
+
+
+def _comfy_step(client, jid: str, key: str, builder, params: dict, inputs: dict, kind: str = "images",
+                suffix: str = ".png") -> Path:
+    """One ComfyUI prompt of a pipeline job. Its output is moved into the job's work folder and remembered, so a
+    resumed job skips it."""
+    done = _steps(jid).get(key)
+    if done and Path(done).is_file():
+        return Path(done)
+    if _studio()._cancelled(jid):
+        raise S.JobCancelled()
+    work = _studio()._work(jid)
+
+    def make():
+        names = {k: S._comfy_upload(client, v, f"mcp_{jid}_{key}_{k}{Path(v).suffix.lower()}") for k, v in inputs.items()}
+        return builder(params, f"mcp/{jid}/{key}", names)
+    entry = S._comfy_exec(client, jid, key, make)
+    items = S._outputs(entry, kind)
+    if not items:
+        raise RuntimeError(f"step {key}: ComfyUI saved no output")
+    dest = work / f"{key}{suffix}"
+    S._take(items[0], dest)
+    _remember(jid, key, dest)
+    return dest
+
+
+def _klein_t2i(client, jid: str, key: str, prompt: str, seed: int, cutout: bool = False, aspect: str = "1:1",
+               enhance: bool = False) -> Path:
+    p = {"prompt": prompt, "enhance": enhance, "aspect": aspect, "megapixels": 1.0, "seed": seed, "cutout": cutout}
+    return _comfy_step(client, jid, key, S.build_klein_t2i, p, {})
+
+
+def _klein_edit(client, jid: str, key: str, prompt: str, refs: list, seed: int, cutout: bool = False,
+                aspect: Optional[str] = None, enhance: bool = False) -> Path:
+    p = {"prompt": prompt, "enhance": enhance, "aspect": aspect, "megapixels": 1.0, "seed": seed, "cutout": cutout}
+    return _comfy_step(client, jid, key, S.build_klein_edit, p, {f"image{i}": r for i, r in enumerate(refs)})
+
+
+def _base(job: dict, jid: str) -> str:
+    return f"{job['name']}_{jid[:8]}"
+
+
+def _records(job: dict, files: dict, **extra) -> None:
+    seen = set()
+    for key, url in files.items():
+        path = S._url_to_path(url)
+        if not path or path.suffix.lower() in (".json", ".lua") or path.stem in seen:   # maps and code: no record
+            continue
+        seen.add(path.stem)
+        S._sidecar(path, job, part=key, **extra)
+
+
+def _zip(dest: Path, paths: list[Path]) -> Path:
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in paths:
+            z.write(p, p.name)
+    return dest
+
+
+def _progress(jid: str, msg: str) -> None:
+    S._update(jid, progress=msg[:300])
+
+
+def _font(size: int):
+    try:
+        return ImageFont.truetype(str(_studio().FONT_DIR / "Inter[opsz,wght].ttf"), size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _alpha_box(im: Image.Image) -> Optional[tuple]:
+    if im.mode != "RGBA":
+        return None
+    a = np.asarray(im.getchannel("A"))
+    ys, xs = np.nonzero(a > 24)
+    if not len(xs):
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+# ================================================================== generate_texture
+TEXTURE_PROMPT = ("Seamless tileable texture: {p}. Flat top-down orthographic view straight onto the surface, the "
+                  "pattern fills the whole square evenly to every edge, even soft diffuse lighting with no cast shadows, "
+                  "no light falloff or vignette, no perspective, no horizon, no objects, no text, no border.")
+
+
+def run_texture(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    prompt = TEXTURE_PROMPT.format(p=p["prompt"])
+    work = _studio()._work(jid)
+    _progress(jid, "step 1 of 4: drawing the texture (FLUX 3 Klein)")
+    src = _klein_t2i(client, jid, "base", prompt, p["seed"], enhance=False)
+    _progress(jid, "step 2 of 4: making it tile (offset and cut)")
+    img = T.load_rgb(src)
+    before = T.wrap_seam_score(img)
+    tile, seam = T.make_seamless(img)
+    tile0 = work / "tile0.png"
+    T.to_png(tile, tile0)
+    notes = []
+    if p.get("repair", True):
+        mask = T.repaint_mask(seam)
+        mpath = work / "mask.png"
+        T.to_png(mask, mpath)
+        _progress(jid, "step 3 of 4: repainting the cut lines (FLUX 3 Klein, masked)")
+        rep = _comfy_step(client, jid, "repair", build_klein_inpaint,
+                          {"prompt": prompt, "seed": p["seed"] + 1, "denoise": float(p.get("repair_strength", 0.55))},
+                          {"image": tile0, "mask": mpath})
+        r = T.load_rgb(rep)
+        if r.shape != tile.shape:
+            r = np.asarray(Image.open(rep).convert("RGB").resize((tile.shape[1], tile.shape[0]), Image.LANCZOS),
+                           dtype=np.float64) / 255.0
+        # match the repaint's colour to the picture around it, then blend it in only where the mask is: outside the
+        # mask (and at the edges, where the mask fades out) the tile is untouched, so it still wraps exactly
+        w = mask[..., None]
+        sw = w.sum() + 1e-6
+        for c in range(3):
+            mo = (tile[..., c] * mask).sum() / sw
+            mr = (r[..., c] * mask).sum() / sw
+            so = math.sqrt(((tile[..., c] - mo) ** 2 * mask).sum() / sw) + 1e-6
+            sr = math.sqrt(((r[..., c] - mr) ** 2 * mask).sum() / sw) + 1e-6
+            r[..., c] = (r[..., c] - mr) * (so / sr) + mo
+        tile = np.clip(tile * (1 - w) + np.clip(r, 0, 1) * w, 0, 1)
+    after = T.wrap_seam_score(tile)
+    notes.append(f"seam check: the edges now join at {after:.2f}x the texture's own pixel-to-pixel change (1.0 is "
+                 f"invisible; the drawn picture was {before:.1f}x)")
+    _progress(jid, "step 4 of 4: PBR maps and previews")
+    maps = T.pbr_maps(tile, p["material"], float(p.get("normal_strength", 1.0)))
+    folder = S._dest(job["library"], "image")
+    base = _base(job, jid)
+    size = int(p["size"])
+    out = {}
+    for key, fname in (("color", "color"), ("normal", "normal"), ("roughness", "roughness"), ("metalness", "metalness"),
+                       ("height", "height"), ("ao", "ao")):
+        path = folder / f"{base}_{fname}.png"
+        T.to_png(maps[key], path, size)
+        out[key] = path
+    tiled = folder / f"{base}_tiled.png"
+    T.tiled_preview(maps["color"], tiled, 3, 1024)
+    files = {"color_png": S._url(out["color"]), "normal_png": S._url(out["normal"]),
+             "roughness_png": S._url(out["roughness"]), "metalness_png": S._url(out["metalness"]),
+             "height_png": S._url(out["height"]), "ao_png": S._url(out["ao"]), "tiled_png": S._url(tiled)}
+    try:
+        glb = folder / f"{base}_material.glb"
+        material_ball(out, glb)
+        files["material_glb"] = S._url(glb)
+        mt = getattr(S, "mesh_tools", None)
+        if mt is not None:
+            th = mt.thumbnail(glb, work / "ball", folder / f"{base}_preview.png", size=768, bg="#20242b")
+            if th:
+                files["preview_png"] = S._url(th)
+    except Exception as exc:  # noqa: BLE001        the maps are the result; a preview must never fail the job
+        log.warning("job %s: material preview failed: %s", jid, exc)
+    files["maps_zip"] = S._url(_zip(folder / f"{base}_maps.zip", list(out.values())))
+    notes.append(f"{size}x{size} maps, material \"{p['material']}\"; the normal map is OpenGL style (green up), as "
+                 "Roblox, Blender, Unity and glTF expect")
+    notes.append("For Roblox: in the Material Manager make a MaterialVariant (ColorMap, NormalMap, RoughnessMap, "
+                 "MetalnessMap; StudsPerTile sets the size), or put the four maps on a SurfaceAppearance. Height and AO "
+                 "are for Blender or other engines.")
+    _records(job, files)
+    _studio()._done(jid, job, files, out["color"], notes=notes, seam_score=round(after, 3))
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def material_ball(maps: dict, dest: Path, repeat: float = 2.0) -> Path:
+    """A UV sphere with the texture tiled twice round it (glTF PBR: colour, normal, roughness/metal, AO)."""
+    import trimesh
+    lat, lon = 64, 128
+    th = np.linspace(0, math.pi, lat + 1)
+    ph = np.linspace(0, 2 * math.pi, lon + 1)
+    tt, pp = np.meshgrid(th, ph, indexing="ij")
+    verts = np.stack((np.sin(tt) * np.cos(pp), np.cos(tt), -np.sin(tt) * np.sin(pp)), axis=-1).reshape(-1, 3) * 0.5
+    uv = np.stack((pp / (2 * math.pi) * repeat * 2, 1 - tt / math.pi * repeat), axis=-1).reshape(-1, 2)
+    faces = []
+    for i in range(lat):
+        for j in range(lon):
+            a, b, c, d = i * (lon + 1) + j, i * (lon + 1) + j + 1, (i + 1) * (lon + 1) + j, (i + 1) * (lon + 1) + j + 1
+            faces += [[a, c, b], [b, c, d]]
+    rough = Image.open(maps["roughness"]).convert("L")
+    metal = Image.open(maps["metalness"]).convert("L").resize(rough.size)
+    mr = Image.merge("RGB", (Image.new("L", rough.size, 255), rough, metal))
+    mat = trimesh.visual.material.PBRMaterial(
+        baseColorTexture=Image.open(maps["color"]).convert("RGB"), normalTexture=Image.open(maps["normal"]).convert("RGB"),
+        metallicRoughnessTexture=mr, occlusionTexture=Image.open(maps["ao"]).convert("RGB"),
+        metallicFactor=1.0, roughnessFactor=1.0)
+    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces), process=False,
+                           visual=trimesh.visual.TextureVisuals(uv=uv, material=mat))
+    mesh.export(str(dest))
+    return dest
+
+
+# ================================================================== icon sets
+ICON_PROMPT = ("{style}. A single game icon of {item}: one object, centred and large in the frame, seen from a clear "
+               "three-quarter angle, crisp silhouette, plain flat light grey background, no text, no letters, no frame, "
+               "no border, no shadow on the background.")
+ICON_PROMPT_REF = ("Create a single game icon of {item} in exactly the art style, colour palette, line work and "
+                   "rendering of the first image (copy the style only, not its subject). One object, centred and large in "
+                   "the frame, crisp silhouette, plain flat light grey background, no text, no frame, no border.")
+
+
+def _fit_cell(im: Image.Image, cell: int, margin: float = 0.06) -> Image.Image:
+    """Crop to the subject (alpha), then fit it centred into a transparent cell x cell square."""
+    box = _alpha_box(im)
+    if box:
+        im = im.crop(box)
+    im = im.convert("RGBA")
+    inner = max(1, int(cell * (1 - 2 * margin)))
+    k = inner / max(im.width, im.height)
+    im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    out = Image.new("RGBA", (cell, cell), (0, 0, 0, 0))
+    out.paste(im, ((cell - im.width) // 2, (cell - im.height) // 2), im)
+    return out
+
+
+def pack_atlas(cells: list[tuple[str, Image.Image]], cell: int, sheet: int = ATLAS) -> tuple[list[Image.Image], list[dict]]:
+    """Square cells into as few sheet x sheet atlases as needed (row by row). Returns (sheets, map entries)."""
+    per_row = max(1, sheet // cell)
+    per_sheet = per_row * per_row
+    sheets, entries = [], []
+    for i, (name, im) in enumerate(cells):
+        s, k = divmod(i, per_sheet)
+        if s == len(sheets):
+            n_here = min(per_sheet, len(cells) - s * per_sheet)
+            rows = math.ceil(n_here / per_row)
+            cols = per_row if n_here > per_row else n_here
+            sheets.append(Image.new("RGBA", (cols * cell, rows * cell), (0, 0, 0, 0)))
+        r, c = divmod(k, per_row)
+        sheets[s].paste(im, (c * cell, r * cell), im)
+        entries.append({"name": name, "sheet": s + 1, "x": c * cell, "y": r * cell, "w": cell, "h": cell})
+    return sheets, entries
+
+
+def luau_module(entries: list[dict], n_sheets: int, title: str) -> str:
+    lines = [f"-- {title}: icon atlas map (made by Media_Gen). Upload each atlas PNG to Roblox (Asset Manager or the",
+             "-- Creator Dashboard) and paste its asset id into sheets below, in order.",
+             "local Atlas = {}", "Atlas.sheets = {"]
+    lines += [f"\t\"rbxassetid://0\", -- {title}_atlas{i + 1}.png" for i in range(n_sheets)]
+    lines += ["}", "Atlas.icons = {"]
+    for e in entries:
+        key = e["name"].replace("\\", "").replace('"', "'")
+        lines.append(f"\t[\"{key}\"] = {{ sheet = {e['sheet']}, offset = Vector2.new({e['x']}, {e['y']}), "
+                     f"size = Vector2.new({e['w']}, {e['h']}) }},")
+    lines += ["}", "", "-- Show one icon on an ImageLabel or ImageButton.",
+              "function Atlas.apply(gui: ImageLabel | ImageButton, name: string)",
+              "\tlocal icon = Atlas.icons[name]", "\tassert(icon, \"no icon named \" .. name)",
+              "\tgui.Image = Atlas.sheets[icon.sheet]", "\tgui.ImageRectOffset = icon.offset",
+              "\tgui.ImageRectSize = icon.size", "end", "", "return Atlas", ""]
+    return "\n".join(lines)
+
+
+def run_icon_set(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    items = p["items"]
+    style_ref = (p.get("inputs") or {}).get("style_image")
+    shots = []
+    for i, item in enumerate(items):
+        _progress(jid, f"icon {i + 1} of {len(items)}: {item[:60]}")
+        if style_ref:
+            path = _klein_edit(client, jid, f"icon{i}", ICON_PROMPT_REF.format(item=item), [style_ref], p["seed"],
+                               cutout=p["transparent"], aspect="1:1")
+        else:
+            path = _klein_t2i(client, jid, f"icon{i}", ICON_PROMPT.format(style=p["style"], item=item), p["seed"],
+                              cutout=p["transparent"])
+        shots.append(path)
+    _progress(jid, "packing the atlas")
+    folder = S._dest(job["library"], "image")
+    base = _base(job, jid)
+    cell = int(p["size"])
+    cells, singles, used = [], [], set()
+    for item, path in zip(items, shots):
+        with Image.open(path) as im:
+            c = _fit_cell(im.convert("RGBA"), cell) if p["transparent"] else im.convert("RGBA").resize((cell, cell), Image.LANCZOS)
+        nm = S.slug(item, "icon")
+        while nm in used:
+            nm += "_2"
+        used.add(nm)
+        one = folder / f"{base}_{nm}.png"
+        c.save(one, optimize=True)
+        singles.append(one)
+        cells.append((nm, c))
+    sheets, entries = pack_atlas(cells, cell)
+    files = {}
+    sheet_paths = []
+    for i, sh in enumerate(sheets):
+        sp = folder / f"{base}_atlas{i + 1}.png"
+        sh.save(sp, optimize=True)
+        sheet_paths.append(sp)
+        files[f"atlas{i + 1}_png" if len(sheets) > 1 else "atlas_png"] = S._url(sp)
+    for e, item in zip(entries, items):
+        e["label"] = item
+    mp = folder / f"{base}_atlas_map.json"
+    mp.write_text(json.dumps({"cell": cell, "sheets": [s.name for s in sheet_paths], "icons": entries}, indent=1))
+    lua = folder / f"{base}_atlas_map.lua"
+    lua.write_text(luau_module(entries, len(sheets), base))
+    files.update(atlas_json=S._url(mp), atlas_lua=S._url(lua),
+                 icons_zip=S._url(_zip(folder / f"{base}_icons.zip", singles)))
+    notes = [f"{len(items)} icons at {cell}x{cell} px in {len(sheets)} atlas sheet(s) of at most {ATLAS} px "
+             f"({ATLAS // cell} per row)" + ("; transparent backgrounds (BiRefNet)" if p["transparent"] else ""),
+             "For Roblox: upload the atlas PNG(s), paste the asset ids into the .lua module (a ModuleScript), then "
+             "Atlas.apply(imageLabel, \"name\") sets Image, ImageRectOffset and ImageRectSize. One atlas means one "
+             "download for the whole set.",
+             "Same style and seed for every icon keep the set consistent; give style_image (an existing icon) to match "
+             "a set you already have."]
+    _records(job, files)
+    _studio()._done(jid, job, files, sheet_paths[0], notes=notes, atlas=entries)
+    shutil.rmtree(_studio()._work(jid), ignore_errors=True)
+
+
+# ================================================================== sprite sheets
+SPRITE_BASE = ("{p}. One full-body character for a 2D game sprite, the whole character in frame from head to feet, "
+               "seen from the side, standing, clear silhouette, plain flat light grey background, no text, no shadow.")
+SPRITE_POSE = ("The same character as in the first image, with exactly the same design, colours, proportions, outfit "
+               "and art style: {pose}. Full body, the whole character in frame from head to feet, the same camera "
+               "angle and the same size as in the first image, plain flat light grey background, nothing else in the "
+               "picture, no text.")
+FLIPBOOK = {4: 2, 16: 4, 64: 8}
+
+
+def lay_out_frames(frames: list[Image.Image], cell: int, layout: str, margin: float = 0.05
+                   ) -> tuple[Image.Image, list[dict], int, int]:
+    """Cut-out frames -> one sheet. Every frame gets the same scale (the tallest/widest pose fills the cell) and
+    stands on the same baseline, centred, so the animation doesn't jump. Returns (sheet, frame rects, cols, rows)."""
+    boxes = [(_alpha_box(f) or (0, 0, f.width, f.height)) for f in frames]
+    crops = [f.crop(b) for f, b in zip(frames, boxes)]
+    inner = cell * (1 - 2 * margin)
+    k = inner / max(max(c.width for c in crops), max(c.height for c in crops))
+    n = len(crops)
+    if layout == "flipbook":
+        side = next(s for count, s in sorted(FLIPBOOK.items()) if n <= count)
+        cols = rows = side
+    elif layout == "strip":
+        cols, rows = n, 1
+    else:
+        cols = math.ceil(math.sqrt(n))
+        rows = math.ceil(n / cols)
+    sheet = Image.new("RGBA", (cols * cell, rows * cell), (0, 0, 0, 0))
+    rects = []
+    total = cols * rows if layout == "flipbook" else n
+    for i in range(total):                 # a flipbook plays every cell: the frames loop to fill it
+        c = crops[i % n]
+        im = c.resize((max(1, round(c.width * k)), max(1, round(c.height * k))), Image.LANCZOS)
+        r, col = divmod(i, cols)
+        x = col * cell + (cell - im.width) // 2
+        y = r * cell + cell - round(cell * margin) - im.height          # feet on the baseline
+        sheet.paste(im, (x, y), im)
+        rects.append({"frame": i + 1, "pose": i % n + 1, "x": col * cell, "y": r * cell, "w": cell, "h": cell})
+    return sheet, rects, cols, rows
+
+
+def run_sprite_sheet(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    poses = p["poses"]
+    ref = (p.get("inputs") or {}).get("character")
+    steps = len(poses) + (0 if ref else 1)
+    k = 0
+    if not ref:
+        k += 1
+        _progress(jid, f"step {k} of {steps}: drawing the character (FLUX 3 Klein)")
+        ref = str(_klein_t2i(client, jid, "base", SPRITE_BASE.format(p=p["prompt"]), p["seed"]))
+    shots = []
+    for i, pose in enumerate(poses):
+        k += 1
+        _progress(jid, f"step {k} of {steps}: pose {i + 1} of {len(poses)}: {pose[:60]}")
+        shots.append(_klein_edit(client, jid, f"pose{i}", SPRITE_POSE.format(pose=pose), [ref], p["seed"] + i,
+                                 cutout=True, aspect="1:1"))
+    _progress(jid, "laying out the sheet")
+    frames = [Image.open(s).convert("RGBA") for s in shots]
+    cell = int(p["cell"])
+    sheet, rects, cols, rows = lay_out_frames(frames, cell, p["layout"])
+    folder = S._dest(job["library"], "image")
+    base = _base(job, jid)
+    sp = folder / f"{base}_sheet.png"
+    if max(sheet.size) > 4096:
+        raise RuntimeError("the sheet would be wider than 4096 px; use a smaller cell or the grid layout")
+    sheet.save(sp, optimize=True)
+    for r, pose in zip(rects, poses * (len(rects) // len(poses) + 1)):
+        r["label"] = pose
+    mp = folder / f"{base}_sheet_map.json"
+    mp.write_text(json.dumps({"cell": cell, "columns": cols, "rows": rows, "layout": p["layout"], "fps": p["fps"],
+                              "frames": rects}, indent=1))
+    # a preview of the animation (frames in order, on a dark background)
+    work = _studio()._work(jid)
+    for i in range(len(poses)):
+        fr = Image.new("RGBA", (cell, cell), (32, 36, 43, 255))
+        tile = sheet.crop((rects[i]["x"], rects[i]["y"], rects[i]["x"] + cell, rects[i]["y"] + cell))
+        fr.alpha_composite(tile)
+        fr.convert("RGB").save(work / f"f{i:03d}.png")
+    gif = folder / f"{base}_preview.gif"
+    loops = max(1, round(3 * p["fps"] / len(poses)))
+    S._ffmpeg_ok("-framerate", str(p["fps"]), "-stream_loop", str(loops - 1), "-i", str(work / "f%03d.png"),
+                 "-vf", "split[a][b];[a]palettegen=reserve_transparent=0[p];[b][p]paletteuse", "-loop", "0", str(gif),
+                 what="sprite preview")
+    files = {"sheet_png": S._url(sp), "sheet_json": S._url(mp), "preview_gif": S._url(gif),
+             "frames_zip": S._url(_zip(folder / f"{base}_frames.zip", list(shots)))}
+    if not (p.get("inputs") or {}).get("character"):
+        cp = folder / f"{base}_character.png"
+        shutil.copyfile(ref, cp)
+        files["character_png"] = S._url(cp)
+    notes = [f"{len(poses)} poses, {cell}x{cell} px cells, {cols} x {rows} {p['layout']} ({sheet.width}x{sheet.height} px); "
+             "every frame has the same scale and stands on one baseline"]
+    if p["layout"] == "flipbook":
+        lay = {2: "Grid2x2", 4: "Grid4x4", 8: "Grid8x8"}[cols]
+        notes.append(f"For a Roblox ParticleEmitter: Texture = this sheet, FlipbookLayout = {lay}, FlipbookFramerate = "
+                     f"{min(30, p['fps'])} (max 30)" + (" ; the poses loop to fill every cell" if cols * rows > len(poses) else ""))
+    else:
+        notes.append("For a Roblox ImageLabel: Image = this sheet, ImageRectSize = (cell, cell), and step "
+                     "ImageRectOffset through the frames in sheet_map.json (a small script at the frame rate).")
+    if sheet.width > ATLAS or sheet.height > ATLAS:
+        notes.append(f"WARNING: the sheet is larger than {ATLAS} px, so Roblox scales it down on upload; use a smaller "
+                     "cell size or fewer frames per sheet.")
+    notes.append("Each pose is drawn separately, so details can vary a little between frames; it suits pose sets "
+                 "(idle, jump, attack) better than smooth walk cycles.")
+    _records(job, files)
+    _studio()._done(jid, job, files, sp, notes=notes, frames=rects)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ================================================================== character sheets
+KLEIN_VIEW = ("Show the same character as in the first image, seen from the {desc} (camera turned around the "
+              "character, eye level), with exactly the same design, face, colours, outfit, proportions and art style. "
+              "Full body from head to feet, neutral standing pose with the arms slightly away from the body, plain "
+              "white background, even studio light, nothing else in the picture.")
+KLEIN_DESC = {"front": "front, facing the camera", "front-right": "front right, a three-quarter view",
+              "right": "right side, a profile view", "back-right": "back right, a three-quarter back view",
+              "back": "back", "back-left": "back left, a three-quarter back view",
+              "left": "left side, a profile view", "front-left": "front left, a three-quarter view"}
+
+
+def qwen_angles_installed() -> bool:
+    rq = __import__("sys").modules.get("requirements")
+    if rq is None or rq.M is None:
+        return False
+    try:
+        st = rq.status("create_character_sheet", {"engine": "qwen"})
+        return bool(st.get("ready"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def compose_sheet(views: list[tuple[str, Image.Image]], height: int = 768, title: Optional[str] = None) -> Image.Image:
+    pad, label_h = 24, 76
+    ims = [im.convert("RGB").resize((max(1, round(im.width * height / im.height)), height), Image.LANCZOS) for _, im in views]
+    W = sum(i.width for i in ims) + pad * (len(ims) + 1)
+    top = 84 if title else 0
+    sheet = Image.new("RGB", (W, height + label_h + pad * 2 + top), "white")
+    d = ImageDraw.Draw(sheet)
+    if title:
+        d.text((pad, 16), title, fill=(30, 30, 30), font=_font(44))
+    x = pad
+    f = _font(40)
+    for (label, _), im in zip(views, ims):
+        sheet.paste(im, (x, top + pad))
+        tw = d.textlength(label, font=f)
+        d.text((x + (im.width - tw) / 2, top + pad + height + 12), label, fill=(60, 60, 60), font=f)
+        x += im.width + pad
+    return sheet
+
+
+def run_char_sheet(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    src = p["inputs"]["image"]
+    views = p["views"]
+    eng = p["engine"]
+    shots = []
+    for i, v in enumerate(views):
+        deg, term, label = VIEWS[v]
+        _progress(jid, f"view {i + 1} of {len(views)}: {label.lower()} "
+                       f"({'Qwen-Image-Edit 2511 + Multiple Angles' if eng == 'qwen' else 'FLUX 3 Klein'})")
+        if eng == "qwen":
+            path = _comfy_step(client, jid, f"view_{v}", build_qwen_angle,
+                               {"prompt": f"<sks> {term} eye-level shot {p['distance']}", "seed": p["seed"]},
+                               {"image": src})
+        else:
+            path = _klein_edit(client, jid, f"view_{v}", KLEIN_VIEW.format(desc=KLEIN_DESC[v]), [src], p["seed"])
+        shots.append((v, label, path))
+    folder = S._dest(job["library"], "image")
+    base = _base(job, jid)
+    files, singles = {}, []
+    for v, label, path in shots:
+        out = folder / f"{base}_{v}.png"
+        shutil.copyfile(path, out)
+        singles.append(out)
+        files[f"{v.replace('-', '_')}_png"] = S._url(out)
+    sheet = compose_sheet([(label, Image.open(path)) for _, label, path in shots], title=p.get("title"))
+    sp = folder / f"{base}_sheet.png"
+    sheet.save(sp, optimize=True)
+    files = {"sheet_png": S._url(sp), **files, "views_zip": S._url(_zip(folder / f"{base}_views.zip", singles))}
+    notes = [f"{len(views)} views ({', '.join(VIEWS[v][2].lower() for v in views)}) with "
+             + ("Qwen-Image-Edit 2511 and the Multiple-Angles LoRA" if eng == "qwen" else "FLUX 3 Klein edit")]
+    if eng == "klein":
+        notes.append("FLUX 3 Klein turns characters less reliably than the Multiple-Angles model: if a view comes out "
+                     "wrong, run again with another seed, or install Qwen-Image-Edit 2511 (about 31 GB) and use "
+                     "engine \"qwen\".")
+    if "front" in views:
+        notes.append(f"The front view is a clean input for generate_3d_model (pass job_id '{jid}#"
+                     f"{list(files).index('front_png')}' or the front_png link).")
+    _records(job, files)
+    _studio()._done(jid, job, files, sp, notes=notes)
+    shutil.rmtree(_studio()._work(jid), ignore_errors=True)
+
+
+# ================================================================== upscale_video
+def plan_segments(duration: float, fps: float, out_w: int, out_h: int) -> list[tuple[float, float]]:
+    per = max(1.0, SEGMENT_PIXEL_FRAMES / max(1, out_w * out_h) / max(fps, 1.0))
+    n = max(1, math.ceil(duration / per - 1e-6))
+    step = duration / n
+    return [(i * step, step if i < n - 1 else duration - i * step) for i in range(n)]
+
+
+def run_upscale_video(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    src = Path(p["inputs"]["video"])
+    info = S._probe(src)
+    fps = float(info.get("fps") or 24)
+    dur = float(p.get("seconds") or info.get("duration") or 0)
+    m = float(p["multiplier"])
+    out_w, out_h = int(info["width"] * m) // 2 * 2, int(info["height"] * m) // 2 * 2
+    segs = plan_segments(dur, fps, out_w, out_h)
+    work = _studio()._work(jid)
+    outs = []
+    for i, (start, length) in enumerate(segs):
+        key = f"seg{i}"
+        piece = work / f"in{i}.mp4"
+        if not (_steps(jid).get(key) and Path(_steps(jid)[key]).is_file()):
+            # exact frames, near-lossless, no sound (the original sound is laid back over the joined result)
+            S._ffmpeg_ok("-ss", f"{start:.3f}", "-i", str(src), "-t", f"{length:.3f}", "-an", "-c:v", "libx264",
+                         "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(piece), what="cutting a segment")
+        _progress(jid, f"upscaling part {i + 1} of {len(segs)} ({start:.0f}-{start + length:.0f} s) with SeedVR2 3B")
+        outs.append(_comfy_step(client, jid, key, build_seedvr2_video, {"multiplier": m, "seed": p["seed"]},
+                                {"video": piece}, suffix=".mp4"))
+    _progress(jid, "joining the parts and putting the sound back")
+    lst = work / "parts.txt"
+    lst.write_text("".join(f"file '{o}'\n" for o in outs))
+    folder = S._dest(job["library"], "video")
+    base = _base(job, jid)
+    dest = folder / f"{base}.mp4"
+    args = ["-f", "concat", "-safe", "0", "-i", str(lst)]
+    if info.get("has_audio"):
+        args += ["-i", str(src), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
+    args += ["-t", f"{dur:.3f}", "-vf", f"scale={out_w}:{out_h}:flags=lanczos,setsar=1", "-c:v", "libx264", "-crf", "16",
+             "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)]
+    S._ffmpeg_ok(*args, what="joining the upscaled video")
+    notes = [f"{info['width']}x{info['height']} -> {out_w}x{out_h} ({m:g}x) with SeedVR2 3B, {dur:.1f} s at {fps:g} fps"
+             + (f", in {len(segs)} parts" if len(segs) > 1 else "") + ("; original sound kept" if info.get("has_audio") else "")]
+    files = {"mp4": S._url(dest)}
+    _records(job, files)
+    _studio()._done(jid, job, files, dest, notes=notes)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ================================================================== tools
+DOC_TEXTURE = """Make a seamless, tileable PBR texture (material) for games and 3D: FLUX 3 Klein draws it, it is made to
+tile (offset and cut, then the cut lines are repainted), and colour, normal (OpenGL), roughness, metalness, height and
+ambient-occlusion maps are made from it. Also a 3x3 tiled preview and a lit material ball (.glb and a picture).
+prompt: the surface, e.g. "mossy cobblestone path", "weathered oak planks", "rusty corrugated metal", "lava rock".
+material: sets roughness and metalness: "auto" (from the prompt, default), "stone", "brick", "wood", "metal",
+  "fabric", "ground", "grass", "organic", "plastic", "tiles", "ice", "other".
+size: 512 or 1024 px (default 1024; Roblox uses maps at up to 1024).
+normal_strength: 0.2-3 (default 1): how deep the bumps look.
+repair: repaint the cut lines with the image model (default true); false keeps the plain cut (faster).
+For Roblox: a MaterialVariant (Material Manager) or a SurfaceAppearance takes the colour, normal, roughness and
+metalness maps. Takes about 2-3 minutes."""
+
+DOC_ICONS = """Make a matching set of game icons (inventory items, abilities, UI) and pack them into atlas sheets for
+Roblox: one picture per item in one shared style, cut out on transparent backgrounds, fitted into equal square cells,
+plus a JSON map and a Luau ModuleScript that sets ImageRectOffset / ImageRectSize.
+items: 1-24 short names, e.g. ["iron sword", "health potion", "wooden shield"].
+style: the shared look, e.g. "hand-painted fantasy game icon, bold outlines, warm lighting" (default: a clean
+  stylised game-icon look). style_image: optional existing icon to copy the style from (then style is ignored).
+size: cell size 64, 128, 256 or 512 px (default 256; 16 per 1024 px atlas).
+transparent: cut out each icon (default true). Takes about 1 minute per icon."""
+
+DOC_SPRITES = """Make a 2D sprite sheet of one character in several poses: each pose is redrawn from the character
+picture with FLUX 3 Klein, cut out, scaled alike and stood on one baseline, then laid out as a sheet with a JSON
+frame map and an animated GIF preview.
+poses: 2-16 poses or frames, e.g. ["standing idle", "mid-jump, knees tucked", "swinging a sword overhead",
+  "hurt, leaning back"]. Separate drawings suit pose sets better than smooth walk cycles.
+character: picture of the character (a job_id, upload: or link); without it, prompt describes one to draw first.
+prompt: what the character is, when no picture is given, e.g. "a cartoon fox knight in blue armour".
+layout: "grid" (default), "strip" (one row) or "flipbook" (2x2, 4x4 or 8x8, the poses loop to fill it: a Roblox
+  ParticleEmitter flipbook). cell: 64-512 px per frame (default 256). fps: preview speed 1-30 (default 8).
+Takes about 1 minute per pose."""
+
+DOC_CHARSHEET = """Make a character turnaround sheet: the same character from several angles, labelled, on white, plus
+each view as its own picture. Uses Qwen-Image-Edit 2511 with the Multiple-Angles LoRA (best at keeping the character
+while turning the camera; Apache-2.0) when installed, otherwise FLUX 3 Klein edit.
+image: the character (a job_id, upload: or link); a clear full-body front or three-quarter view works best.
+views: any of "front", "front-right", "right", "back-right", "back", "back-left", "left", "front-left"
+  (default ["front", "right", "back", "left"]).
+engine: "auto" (default: Qwen when installed), "qwen" or "klein".
+framing: "full" (whole body, default) or "close" (head and shoulders).
+title: optional heading on the sheet. The front view makes a clean picture for generate_3d_model.
+Takes about 1-2 minutes per view."""
+
+DOC_UPSCALE_VIDEO = """Upscale and restore a video with SeedVR2 3B (one-step video restoration: sharper detail, less
+noise and compression blockiness, steady from frame to frame). Long videos are done in parts that fit the card; the
+original sound is kept.
+video: a job_id, upload: or link. scale: 2 (default) or 4, or target: "1080p", "1440p" or "2160p" (the shorter side
+becomes 1080/1440/2160 px). The result may be at most 3840 px on its longest side.
+max_seconds: only the first N seconds (default: all, up to 120).
+Slow: roughly 1-3 minutes per second of 1080p output on a 16 GB card."""
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.BUILDERS.update({"klein_inpaint": build_klein_inpaint, "qwen_angle": build_qwen_angle,
+                       "seedvr2_video": build_seedvr2_video})
+    S.LOCAL_RUNNERS.update({"texture": run_texture, "icon_set": run_icon_set, "sprite_sheet": run_sprite_sheet,
+                            "char_sheet": run_char_sheet, "upscale_video": run_upscale_video})
+    for wf in ("texture", "icon_set", "sprite_sheet", "char_sheet"):
+        S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, 3600)
+    S.RUN_TIMEOUTS["upscale_video"] = max(S.JOB_TIMEOUT, 4 * 3600)
+    S.RUN_TIMEOUTS["seedvr2_video"] = max(S.JOB_TIMEOUT, 4 * 3600)
+    S.MODEL_LICENSES.update({"Qwen-Image-Edit 2511": "Apache-2.0 (with the Multiple-Angles and Lightning LoRAs, also "
+                                                     "Apache-2.0)"})
+    mcp = S.mcp
+    lib_note = "\n" + S.LIBRARY_NOTE + "\nseed, name: optional."
+
+    @mcp.tool(description=DOC_TEXTURE + lib_note)
+    def generate_texture(prompt: str, library: str,
+                         material: Literal["auto", "stone", "brick", "wood", "metal", "fabric", "ground", "grass",
+                                           "organic", "plastic", "tiles", "ice", "other"] = "auto",
+                         size: Literal[512, 1024] = 1024, normal_strength: float = 1.0, repair: bool = True,
+                         seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        prompt = S._check_text("prompt", prompt, 600)
+        mat = T.guess_material(prompt) if material == "auto" else material
+        if mat not in T.MATERIALS:
+            raise ValueError("material must be one of: auto, " + ", ".join(T.MATERIALS))
+        if int(size) not in (512, 1024):
+            raise ValueError("size must be 512 or 1024")
+        params = {"prompt": prompt, "material": mat, "size": int(size), "repair": bool(repair),
+                  "normal_strength": round(S._check_range("normal_strength", normal_strength, 0.2, 3.0), 2),
+                  "seed": S._seed(seed)}
+        return S.submit(tool="generate_texture", workflow="texture", kind="image", library=S._check_library(library),
+                        name=S.slug(name or prompt, "texture"), params=params,
+                        model_label="FLUX 3 Klein (+ masked repaint)" if repair else "FLUX 3 Klein",
+                        eta="about 2-3 minutes" if repair else "about 1-2 minutes")
+
+    @mcp.tool(description=DOC_ICONS + lib_note)
+    def generate_icon_set(items: list[str], library: str, style: Optional[str] = None,
+                          style_image: Optional[str] = None, size: Literal[64, 128, 256, 512] = 256,
+                          transparent: bool = True, seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        if isinstance(items, str):
+            items = [x.strip() for x in items.replace("\n", ",").split(",")]
+        items = [S._check_text("items", str(x), 120) for x in (items or []) if str(x).strip()]
+        if not 1 <= len(items) <= 24:
+            raise ValueError("items must hold 1 to 24 names")
+        if int(size) not in (64, 128, 256, 512):
+            raise ValueError("size must be 64, 128, 256 or 512")
+        style = S._check_text("style", style or "Clean stylised game icon, soft shading, bold readable shapes, "
+                                                  "saturated colours", 400)
+        params = {"items": items, "style": style, "size": int(size), "transparent": bool(transparent),
+                  "seed": S._seed(seed)}
+        if style_image:
+            params["inputs"] = {"style_image": S._media(style_image, "image", "style_image")}
+        label = ("FLUX 3 Klein Edit" if style_image else "FLUX 3 Klein") + (" + BiRefNet" if transparent else "")
+        return S.submit(tool="generate_icon_set", workflow="icon_set", kind="image", library=S._check_library(library),
+                        name=S.slug(name or "_".join(items[:3]), "icons"), params=params, model_label=label,
+                        eta=f"about {max(1, round(len(items) * 0.8))}-{len(items) * 1.5:g} minutes")
+
+    @mcp.tool(description=DOC_SPRITES + lib_note)
+    def generate_sprite_sheet(poses: list[str], library: str, character: Optional[str] = None,
+                              prompt: Optional[str] = None, layout: Literal["grid", "strip", "flipbook"] = "grid",
+                              cell: int = 256, fps: int = 8, seed: Optional[int] = None,
+                              name: Optional[str] = None) -> str:
+        if isinstance(poses, str):
+            poses = [x.strip() for x in poses.replace("\n", ",").split(",")]
+        poses = [S._check_text("poses", str(x), 200) for x in (poses or []) if str(x).strip()]
+        if not 2 <= len(poses) <= 16:
+            raise ValueError("poses must hold 2 to 16 poses")
+        if layout == "flipbook" and len(poses) > 16:
+            raise ValueError("a flipbook holds at most 16 poses here (4x4)")
+        cell = int(S._check_range("cell", cell, 64, 512))
+        params = {"poses": poses, "layout": layout, "cell": cell, "fps": int(S._check_range("fps", fps, 1, 30)),
+                  "seed": S._seed(seed)}
+        if character:
+            params["inputs"] = {"character": S._media(character, "image", "character")}
+        else:
+            params["prompt"] = S._check_text("prompt (or a character picture)", prompt or "", 1000)
+        return S.submit(tool="generate_sprite_sheet", workflow="sprite_sheet", kind="image",
+                        library=S._check_library(library), name=S.slug(name or prompt or "sprites", "sprites"),
+                        params=params, model_label="FLUX 3 Klein Edit + BiRefNet",
+                        eta=f"about {len(poses) + (0 if character else 1)}-{2 * len(poses) + 1} minutes")
+
+    @mcp.tool(description=DOC_CHARSHEET + lib_note)
+    def create_character_sheet(image: str, library: str,
+                               views: Optional[list[Literal["front", "front-right", "right", "back-right", "back",
+                                                            "back-left", "left", "front-left"]]] = None,
+                               engine: Literal["auto", "qwen", "klein"] = "auto",
+                               framing: Literal["full", "close"] = "full", title: Optional[str] = None,
+                               seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        vs = [str(v).strip().lower().replace(" ", "-").replace("_", "-") for v in (views or ["front", "right", "back", "left"])]
+        vs = list(dict.fromkeys(vs))
+        bad = [v for v in vs if v not in VIEWS]
+        if bad or not 1 <= len(vs) <= 8:
+            raise ValueError("views must list 1-8 of: " + ", ".join(VIEWS))
+        eng = engine
+        if eng == "auto":
+            eng = "qwen" if qwen_angles_installed() else "klein"
+        params = {"inputs": {"image": S._media(image, "image", "image")}, "views": vs, "engine": eng,
+                  "distance": "medium shot" if framing == "full" else "close-up", "seed": S._seed(seed),
+                  "title": S._check_text("title", title or "", 80, required=False) or None}
+        label = "Qwen-Image-Edit 2511 + Multiple-Angles LoRA" if eng == "qwen" else "FLUX 3 Klein Edit"
+        return S.submit(tool="create_character_sheet", workflow="char_sheet", kind="image",
+                        library=S._check_library(library), name=S.slug(name or title or "character_sheet", "sheet"),
+                        params=params, model_label=label,
+                        eta=f"about {len(vs)}-{2 * len(vs)} minutes" + (" (the first view also loads the 20 GB model)"
+                                                                         if eng == "qwen" else ""))
+
+    @mcp.tool(description=DOC_UPSCALE_VIDEO + lib_note)
+    def upscale_video(video: str, library: str, scale: Literal[2, 4] = 2,
+                      target: Optional[Literal["1080p", "1440p", "2160p"]] = None, max_seconds: Optional[float] = None,
+                      seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        local = S._media(video, "video", "video")
+        info = S._probe(local)
+        if not info.get("has_video") or not info.get("width"):
+            raise ValueError("video: that file has no video stream")
+        dur = float(info.get("duration") or 0)
+        if max_seconds is not None:
+            dur = min(dur, float(S._check_range("max_seconds", max_seconds, 1, 120)))
+        if dur > 120:
+            raise ValueError(f"video: {dur:.0f} s is longer than 120 s; pass max_seconds, or cut it with edit_video "
+                             "first. Nothing was queued.")
+        short = min(info["width"], info["height"])
+        m = (int(target[:-1]) / short) if target else float(scale)
+        if m < 1.05:
+            raise ValueError(f"video: it is already {info['width']}x{info['height']}; {target} would not make it bigger")
+        long_out = max(info["width"], info["height"]) * m
+        if long_out > 3840:
+            raise ValueError(f"video: {info['width']}x{info['height']} x{m:.2f} would be {long_out:.0f} px wide; the "
+                             "limit is 3840. Use a smaller scale or target. Nothing was queued.")
+        params = {"inputs": {"video": local}, "multiplier": round(m, 4), "seconds": round(dur, 3), "seed": S._seed(seed)}
+        mins = dur * (long_out * long_out * 9 / 16) / (1920 * 1080) * 1.5
+        return S.submit(tool="upscale_video", workflow="upscale_video", kind="video", library=S._check_library(library),
+                        name=S.slug(name or Path(local).stem + "_upscaled", "upscaled"), params=params,
+                        model_label="SeedVR2 3B", eta=f"roughly {max(2, round(mins * 0.6))}-{max(4, round(mins * 1.6))} minutes")

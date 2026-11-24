@@ -34,6 +34,9 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | generate\_3d\_model | 3D model from one picture: detailed mesh + textured game GLB | TRELLIS.2 / Pixal3D + Hi3D | required |
 | check\_3d\_model, preview\_3d\_model, convert\_3d\_model | Roblox and 3D-print checks, turntable video, FBX / OBJ / STL (v5.24) | trimesh, model-viewer, Blender | required |
 | rig\_3d\_model | Skeleton and skin weights, Roblox-ready FBX (v5.24) | UniRig + Blender (`media-rig`) | required |
+| generate\_texture, generate\_icon\_set, generate\_sprite\_sheet | Seamless PBR textures, icon atlases, sprite sheets (v5.25) | FLUX 3 Klein, BiRefNet | required |
+| create\_character\_sheet | Character turnaround sheet (v5.25) | Qwen-Image-Edit 2511 + Multiple-Angles LoRA, or FLUX 3 Klein | required |
+| upscale\_video | Video upscale and restoration (v5.25) | SeedVR2 3B | required |
 | transcribe\_media, media\_info, search\_library, list\_assets, media\_status | Read and find (v5.23) | faster-whisper, ffmpeg, RapidOCR | — |
 | media\_check\_job | Status and download links for a job | — | — |
 | media\_list\_jobs | Recent jobs | — | — |
@@ -956,6 +959,32 @@ Files: `rigged_glb`, `rigged_fbx`, `rig_json` (bones, meshes, triangles, influen
 Setup: build `rig/` as `foundry/rig:local` (Python 3.11, torch 2.5.1 + CUDA 12.4, flash-attn, spconv, bpy 4.2; a large image, mostly PyTorch), add the `rig` service from `compose/media-gen.example.yaml`, and set `RIG_URL=http://rig:8198` and `RIG_DIR=/rig` on `media-mcp` with the same data folder mounted at /rig in both (keep it apart from the `rig/` source folder, for example `media-gen/rig-data`). Without it, rig_3d_model and FBX are refused with a clear message and the other three tools still work. `media_status` reports whether the rig service answers and whether its models are downloaded.
 
 Licences: UniRig code and weights MIT; Blender (bpy) GPL, used as a separate program, so its output files are yours; model-viewer Apache-2.0; trimesh MIT.
+
+### Game assets (server v5.25)
+
+All five are GPU-lane jobs that run several ComfyUI prompts in a row; each finished step is remembered, so a restart of media-mcp resumes the job where it was.
+
+**generate_texture**(prompt, library, material="auto", size=1024, normal_strength=1, repair=true, seed, name). About 2-3 minutes.
+1. FLUX 3 Klein draws the surface with a texture prompt (flat, top-down, even light, filling every edge).
+2. Offset and cut (CPU): the picture is shifted by half its width so its edges meet in the middle; inside a band there, two minimum-error paths (dynamic programming over the colour difference, Efros & Freeman) decide which copy to keep, so the cut runs where the copies agree. Then the same top to bottom, with the horizontal cut starting and ending on one row so it wraps too. The result tiles both ways; only the cut lines are new.
+3. Repair (repair=true): Klein repaints only the cut lines, through a soft mask (SetLatentNoiseMask + DifferentialDiffusion, denoise 0.55). The repaint is colour-matched to its surroundings and blended in only inside the mask, which fades out near the edges, so the wrap stays exact.
+4. Maps (CPU, all wrap-aware so they tile too): colour (slow light gradients removed), height (band-pass luminance), normal (OpenGL / Y+, what Roblox SurfaceAppearance and MaterialVariant accept), roughness (material base plus detail and cavities), metalness (metal family only), AO. Plus a 3x3 tiled preview, a lit material ball (`material_glb` and `preview_png`) and a zip of the maps.
+5. The seam check in the notes compares the jump across the edges with the texture's own pixel-to-pixel change (1.0 = invisible).
+
+material sets roughness and metalness: stone, brick, wood, metal, fabric, ground, grass, organic, plastic, tiles, ice, other; "auto" reads it from the prompt. For Roblox: Material Manager → MaterialVariant (ColorMap, NormalMap, RoughnessMap, MetalnessMap, StudsPerTile), or a SurfaceAppearance.
+
+**generate_icon_set**(items, library, style, style_image, size=256, transparent=true, seed, name). About 1 minute per icon. One Klein picture per item with one shared style text and seed (or Klein edit copying the style of `style_image`), BiRefNet cut-outs, each cropped to the subject and fitted centred in a square cell, then packed row by row into atlases of at most 1024 px (Roblox's upload size). Files: `atlas_png` (or `atlas1_png`, `atlas2_png`...), `atlas_json` (name, sheet, x, y, w, h per icon), `atlas_lua` (a ModuleScript: paste the uploaded asset ids into `sheets`, then `Atlas.apply(imageLabel, "iron_sword")`), `icons_zip` (each icon alone).
+
+**generate_sprite_sheet**(poses, library, character, prompt, layout="grid", cell=256, fps=8, seed, name). About 1 minute per pose. Without `character`, Klein first draws one from `prompt` (side view, full body). Each pose is a Klein edit of the character picture ("same design, colours, proportions, camera and size"), cut out. All frames get one scale (the largest pose fills its cell) and stand on one baseline, centred. Layouts: grid, strip, flipbook (2x2 or 4x4 for ParticleEmitter.FlipbookLayout; the poses loop to fill every cell). Files: `sheet_png`, `sheet_json` (frame rectangles), `preview_gif`, `frames_zip`, and `character_png` when it was drawn. Separate drawings vary a little from frame to frame: good for pose sets (idle, jump, attack, hurt), not for smooth walk cycles.
+
+**create_character_sheet**(image, library, views=["front","right","back","left"], engine="auto", framing="full", title, seed, name). About 1-2 minutes per view.
+- engine qwen: Qwen-Image-Edit 2511 int8 with the Multiple-Angles LoRA (fal, Apache-2.0; prompt `<sks> <azimuth> eye-level shot <medium shot|close-up>`, 8 azimuths) and the Lightning 4-step LoRA (lightx2v, Apache-2.0): ComfyUI's `template_qwen_multiangle`. Files about 31 GB (the 20 GB model streams over the card's PCIe link, so expect a minute or two per view).
+- engine klein: FLUX 3 Klein edit with a turn-around instruction per view; less reliable at turning the camera. "auto" uses Qwen once its files are installed.
+- Files: `sheet_png` (labelled, white), one PNG per view (`front_png`, `right_png`...), `views_zip`. `<job_id>#1` is the front view (the sheet is #0), a clean input for generate_3d_model.
+
+**upscale_video**(video, library, scale=2, target, max_seconds, seed, name). SeedVR2 3B int8 (ComfyUI's `utility_seedvr2_3b_int8_upscale_video`) with temporal chunking on ("auto": the largest chunk that fits free VRAM, 2 latent frames crossfaded). media-mcp cuts the video into parts of at most about 240 frames at 1080p equivalent (decoded frames sit in system RAM), upscales each, joins them and lays the original sound back (H.264 CRF 16). scale 2 or 4, or target 1080p/1440p/2160p (the shorter side); at most 3840 px on the long side and 120 s.
+
+Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apache-2.0, Qwen-Image-Edit 2511 and both LoRAs Apache-2.0.
 
 ### Model files and updates (server v5.21)
 

@@ -10,10 +10,11 @@ Any MCP client can drive it (it was built for a local LLM router with AnythingLL
 |---|---|
 | Finished videos | `create_explainer_video`, `create_tutorial_video`, `create_presenter_video`, `create_short_film`, `create_music_video`, `create_parody_music_video`, `create_comic` |
 | Pictures and graphics | `generate_image`, `edit_image`, `make_graphic` (title cards, thumbnails, infographics, memes with exact text), `remove_background`, `upscale_image`, `check_text` |
-| Video clips and editing | `generate_video`, `edit_video` (timeline), `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video` |
+| Video clips and editing | `generate_video`, `edit_video` (timeline), `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video`, `upscale_video` (SeedVR2) |
 | Voice | `generate_speech`, `generate_dialogue`, `register_voice`, `convert_voice`, `list_voices` |
 | Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
 | Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
+| Game assets | `generate_texture` (seamless PBR material: colour, normal, roughness, metalness, height, AO), `generate_icon_set` (icon atlas + Luau module), `generate_sprite_sheet` (poses on one sheet, Roblox flipbooks), `create_character_sheet` (turnaround from one picture) |
 | 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out), `check_3d_model` (Roblox and 3D-print checks), `preview_3d_model` (turntable video), `convert_3d_model` (FBX, OBJ, STL), `rig_3d_model` (UniRig skeleton and skin weights, Roblox-ready FBX) |
 | Read and find | `transcribe_media` (word-timed transcript of any audio or video), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
@@ -56,7 +57,7 @@ MCP clients / console
 
 ## Models
 
-No model weights are in this repo. ComfyUI downloads or you fetch them (the console's Models page can do it): ACE-Step 1.5 XL, Stable Audio 3.0, FLUX 3 Klein, Krea 2, BiRefNet, SeedVR2, LTX-2.3 and LTX-2.5, VoxCPM2, Breeze TTS 2, Chatterbox VC, LeVo 2, SoulX-Singer, TRELLIS.2, Hi3D, UniRig.
+No model weights are in this repo. ComfyUI downloads or you fetch them (the console's Models page can do it): ACE-Step 1.5 XL, Stable Audio 3.0, FLUX 3 Klein, Krea 2, BiRefNet, SeedVR2, LTX-2.3 and LTX-2.5, VoxCPM2, Breeze TTS 2, Chatterbox VC, LeVo 2, SoulX-Singer, TRELLIS.2, Hi3D, UniRig, Qwen-Image-Edit 2511.
 
 Each model has its own licence, and several are non-commercial (Breeze TTS 2, LeVo 2, SoulX-Singer). The server refuses those in commercial libraries. Check the licences yourself before publishing or selling anything.
 

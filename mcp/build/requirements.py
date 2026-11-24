@@ -89,6 +89,11 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "ae.safetensors": ("vae", "Comfy-Org/Lumina-Image-2", "split_files/vae/ae.safetensors"),
     "qwen_3_06b_base.safetensors": ("text_encoders", "circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors"),
     "umt5_xxl_fp8_e4m3fn_scaled.safetensors": ("text_encoders", "Comfy-Org/Wan-2.2", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+    # Qwen-Image-Edit 2511 + Multiple-Angles LoRA (create_character_sheet; all Apache-2.0)
+    "qwen_image_edit_2511_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Qwen-Image-Edit", "split_files/diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors"),
+    "qwen_2.5_vl_7b_fp8_scaled.safetensors": ("text_encoders", "Comfy-Org/Hunyuan-Video-1.5", "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors"),
+    "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors": ("loras", "lightx2v/Qwen-Image-Edit-2511-Lightning", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"),
+    "qwen-image-edit-2511-multiple-angles-lora.safetensors": ("loras", "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA", "qwen-image-edit-2511-multiple-angles-lora.safetensors"),
     "wan_2.1_vae.safetensors": ("vae", "Comfy-Org/Wan-2.2", "split_files/vae/wan_2.1_vae.safetensors"),
 }
 
@@ -113,6 +118,9 @@ SETS = {
     "ltx25": ["ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
               "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors", "ltx-2.5-video-vae-bf16.safetensors",
               "ltx-2.5-audio-vae-bf16.safetensors", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"],
+    "qwen_angles": ["qwen_image_edit_2511_int8_convrot.safetensors", "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+                    "qwen_image_vae.safetensors", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+                    "qwen-image-edit-2511-multiple-angles-lora.safetensors"],
     "ltx23": ["ltx-2.3-22b-dev-fp8.safetensors", "gemma_3_12B_it_fp4_mixed.safetensors",
               "ltx-2.3-spatial-upscaler-x2-1.1.safetensors", "gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors",
               "ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors"],
@@ -120,7 +128,8 @@ SETS = {
 SET_LABELS = {"klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Krea 2 style reference", "birefnet": "BiRefNet",
               "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
               "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium",
-              "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)"}
+              "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)",
+              "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA"}
 VOICE_NOTE = "Voice models (VoxCPM2, Breeze, Whisper) download by themselves the first time they are used."
 NO_FILES = {"make_graphic", "edit_video", "add_captions", "reformat_video", "check_text", "stitch_videos",
             "add_audio_to_video", "media_check_job", "media_list_jobs", "media_cancel_job", "list_voices"}
@@ -180,12 +189,32 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         opt.append("sa3_medium")
     elif tool == "create_tutorial_video":
         opt.append("sa3_medium")
+    elif tool == "generate_texture":
+        req.append("klein")
+    elif tool == "generate_icon_set":
+        req.append("klein")
+        if a.get("transparent", True) is not False and str(a.get("transparent", "true")).lower() not in ("false", "0", "no", "off"):
+            req.append("birefnet")
+    elif tool == "generate_sprite_sheet":
+        req += ["klein", "birefnet"]
+    elif tool == "create_character_sheet":
+        eng = a.get("engine") or "auto"
+        if eng == "qwen":
+            req.append("qwen_angles")
+        else:
+            req.append("klein")
+            if eng == "auto":
+                opt.append("qwen_angles")
+                notes.append("Qwen-Image-Edit 2511 with the Multiple-Angles LoRA (about 31 GB) turns characters more "
+                             "reliably; it is used by itself once installed.")
+    elif tool == "upscale_video":
+        req.append("seedvr2_3b")
     elif tool == "create_comic":
         req.append("klein")
         opt.append("sa3_medium")                     # sound effects and music of the motion comic
     else:
         return None
-    if tool.startswith("create_") or tool in ("generate_speech", "generate_dialogue"):
+    if (tool.startswith("create_") and tool != "create_character_sheet") or tool in ("generate_speech", "generate_dialogue"):
         notes.append(VOICE_NOTE)
     return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes}
 
@@ -863,6 +892,10 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
         return {"model": p.get("model")}
     if tool == "generate_music":
         return {"quality": p.get("quality")}
+    if tool == "create_character_sheet":
+        return {"engine": p.get("engine")}
+    if tool == "generate_icon_set":
+        return {"transparent": p.get("transparent")}
     if tool == "generate_video":
         try:
             eng = S.video_engine(p)

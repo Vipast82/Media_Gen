@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.25.0 (2026-11-23)
+Batch 3 of the feature plan: game assets.
+- **generate_texture** (new): a seamless, tileable PBR material from a prompt. FLUX 3 Klein draws it; the offset-and-cut method (minimum-error cuts across the wrap) makes it tile; Klein repaints only the two cut lines (masked, differential diffusion, colour-matched, never touching the edges); then colour (de-lit), normal (OpenGL, green up, as Roblox expects), roughness, metalness, height and AO maps, a 3x3 tiled preview and a lit material ball (.glb + picture). A seam check reports how invisible the wrap is. Material families set roughness/metalness ("auto" reads the prompt).
+- **generate_icon_set** (new): up to 24 matching icons in one style and seed (or copied from a style_image), cut out, fitted into equal cells and packed into 1024 px atlases, with a JSON map and a Luau ModuleScript that sets ImageRectOffset / ImageRectSize.
+- **generate_sprite_sheet** (new): one character (given or drawn first) redrawn in 2-16 poses with Klein edit, cut out, scaled alike and stood on one baseline; grid, strip or Roblox ParticleEmitter flipbook (2x2/4x4); frame map and an animated GIF preview.
+- **create_character_sheet** (new): the same character from up to 8 angles on a labelled sheet plus each view. Qwen-Image-Edit 2511 with the Multiple-Angles LoRA and the Lightning 4-step LoRA (all Apache-2.0, about 31 GB, one click in the console) when installed; FLUX 3 Klein edit otherwise. Its front view feeds generate_3d_model.
+- **upscale_video** (new): SeedVR2 3B video restoration, 2x/4x or to 1080p/1440p/2160p, in parts that fit system RAM, each split into temporal chunks that fit the card; the original sound is laid back. Up to 120 s, 3840 px.
+- New built-in graphs (FLUX 3 Klein masked repaint, Qwen multi-angle, SeedVR2 video) are built in code from ComfyUI 0.42's own templates and validated against its node definitions.
+- Model catalog: Qwen-Image-Edit 2511 int8, Qwen 2.5 VL 7B fp8, Lightning and Multiple-Angles LoRAs (downloadable from the tool form or Models).
+- Console: a "Game assets" group, upscale_video under video, image pickers for style_image and character, view chips.
+
 ## 5.24.1 (2026-11-23)
 - Health page: a **Rig (UniRig + Blender)** card beside LeVo and the singer: answer time, busy job, whether the UniRig models are downloaded, the Blender version and the UniRig commit; "not configured" when RIG_URL is empty, and the error when the media-rig container doesn't answer. The Connect page's settings list RIG_URL too.
 
