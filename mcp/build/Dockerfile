@@ -1,5 +1,6 @@
 # foundry/media-mcp:local  -  MCP front end + web console + studio (editing, captions, graphics) for the media-gen stack.
-# CPU only: ffmpeg edits, headless Chromium draws text graphics, faster-whisper times captions, OpenCV follows faces.
+# CPU only: ffmpeg edits, headless Chromium draws text graphics and 3D turntables, faster-whisper times captions,
+# OpenCV follows faces, trimesh checks and converts 3D models.
 FROM python:3.12-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates fontconfig \
     && rm -rf /var/lib/apt/lists/*
@@ -7,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 # follow in reformat_video's smart fit): remove it and keep only opencv-python-headless 4.x
 RUN pip install --no-cache-dir "mcp>=1.29,<2" "httpx>=0.27" "python-multipart>=0.0.9" \
         "playwright==1.56.0" "faster-whisper>=1.2,<2" "rapidocr-onnxruntime>=1.3,<2" "opencv-python-headless>=4.10,<5" \
-        "numpy>=1.26,<3" \
+        "numpy>=1.26,<3" "trimesh>=4.5,<5" "scipy>=1.13,<2" "pillow>=10" \
     && pip uninstall -y opencv-python opencv-contrib-python \
     && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10,<5" \
     && python -c "import cv2; assert hasattr(cv2, 'CascadeClassifier'), cv2.__version__" \
@@ -18,7 +19,9 @@ COPY fonts/ /usr/local/share/fonts/media-gen/
 RUN fc-cache -f >/dev/null
 ENV PYTHONUNBUFFERED=1 FONT_DIR=/usr/local/share/fonts/media-gen HF_HOME=/state/models/hf
 WORKDIR /app
-COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py mesh3d.py requirements.py insight.py graphics.html /app/
+COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py mesh3d.py mesh_tools.py requirements.py insight.py graphics.html /app/
+# model-viewer 4.0.0 (Apache-2.0, Google): draws 3D models for preview_3d_model
+COPY vendor/ /app/vendor/
 COPY ui/ /app/ui/
 EXPOSE 8190
 CMD ["python", "/app/server.py"]

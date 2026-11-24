@@ -1,0 +1,702 @@
+"""3D model tools (v5.24): check, preview, convert and rig GLB/FBX/OBJ/STL models.
+
+check_3d_model    CPU lane: triangles, parts, open and non-manifold edges, size, textures, skin and bone counts, a Roblox
+                  verdict (20,000 triangles per mesh, 1024 px maps, 4 bone influences) and a 3D-print verdict, plus a
+                  thumbnail.
+preview_3d_model  CPU lane: a turntable MP4 and a thumbnail, drawn by headless Chromium with <model-viewer> (Apache-2.0,
+                  vendored) on software WebGL, so the GPU stays free.
+convert_3d_model  CPU lane: OBJ (zipped with its material and textures) and STL with trimesh; FBX, and GLB from FBX,
+                  with Blender in the rig service.
+rig_3d_model      GPU lane: the rig service (UniRig + Blender) adds a skeleton and skin weights and writes a rigged GLB and
+                  a Roblox-ready FBX."""
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import struct
+import time
+import zipfile
+from pathlib import Path
+from typing import Literal, Optional
+
+import httpx
+
+S = None
+log = logging.getLogger("media-mcp")
+RIG_URL = os.environ.get("RIG_URL", "").rstrip("/")                 # e.g. http://rig:8198 (UniRig + Blender)
+RIG_DIR = Path(os.environ.get("RIG_DIR", "/rig"))                     # folder shared with the rig container
+VIEWER_JS = Path(__file__).with_name("vendor") / "model-viewer.min.js"
+ROBLOX_TRIS = 20000
+ROBLOX_MAP = 1024
+ROBLOX_INFLUENCES = 4
+STUDS_PER_METRE = 1 / 0.28           # Roblox: 1 stud is 0.28 m
+
+
+def _studio():
+    import studio
+    return studio
+
+
+# ================================================================== reading a model
+def _glb_json(path: Path) -> tuple[dict, bytes]:
+    data = path.read_bytes()
+    if data[:4] != b"glTF":
+        return {}, b""
+    length, ctype = struct.unpack_from("<II", data, 12)
+    gltf = json.loads(data[20:20 + length]) if ctype == 0x4E4F534A else {}
+    rest = data[20 + length:]
+    binary = b""
+    if len(rest) >= 8:
+        blen, btype = struct.unpack_from("<II", rest, 0)
+        if btype == 0x004E4942:
+            binary = rest[8:8 + blen]
+    return gltf, binary
+
+
+def _glb_extras(path: Path) -> dict:
+    """What trimesh doesn't read from a GLB: skins, joints, bone influences, animations, texture sizes."""
+    gltf, binary = _glb_json(path)
+    if not gltf:
+        return {}
+    prims = [p for m in gltf.get("meshes", []) for p in m.get("primitives", [])]
+    influences = 0
+    for p in prims:
+        a = p.get("attributes", {})
+        sets = sum(1 for k in a if k.startswith("JOINTS_"))
+        influences = max(influences, 4 * sets)
+    textures = []
+    try:
+        from PIL import Image
+        for i, img in enumerate(gltf.get("images", [])):
+            bv = gltf["bufferViews"][img["bufferView"]] if "bufferView" in img else None
+            if bv is None:
+                continue
+            raw = binary[bv.get("byteOffset", 0): bv.get("byteOffset", 0) + bv["byteLength"]]
+            with Image.open(io.BytesIO(raw)) as im:
+                textures.append({"n": i, "width": im.width, "height": im.height, "mime": img.get("mimeType")})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("texture sizes of %s not read: %s", path.name, exc)
+    return {"skins": len(gltf.get("skins", [])),
+            "joints": max((len(s.get("joints", [])) for s in gltf.get("skins", [])), default=0),
+            "max_influences": influences, "animations": len(gltf.get("animations", [])),
+            "primitives": len(prims), "textures": textures, "materials": len(gltf.get("materials", []))}
+
+
+def analyse(path: str) -> dict:
+    import numpy as np
+    import trimesh
+    from trimesh import graph
+    p = Path(path)
+    try:
+        scene = trimesh.load(str(p), force="scene")
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"{p.name} could not be read as a 3D model ({str(exc)[:160]}); is the file complete?") from exc
+    meshes = [m for m in scene.dump() if isinstance(m, trimesh.Trimesh) and len(m.faces)]
+    if not meshes:
+        raise ValueError("model: no triangles found in that file")
+    per_mesh = [{"name": str(m.metadata.get("name") or f"mesh{i + 1}"), "triangles": int(len(m.faces))}
+                for i, m in enumerate(meshes)]
+    full = trimesh.util.concatenate(meshes)
+    topo = full.copy()
+    topo.merge_vertices(merge_tex=True, merge_norm=True)       # UV seams and hard edges split vertices; not holes
+    counts = np.unique(topo.edges_sorted, axis=0, return_counts=True)[1]
+    parts = graph.connected_components(topo.face_adjacency, nodes=np.arange(len(topo.faces)), engine="scipy")
+    ext = [float(x) for x in full.extents]
+    out = {"file": p.name, "format": p.suffix.lower().lstrip("."), "bytes": p.stat().st_size,
+           "meshes": per_mesh, "triangles": int(len(full.faces)), "vertices": int(len(topo.vertices)),
+           "size": [round(x, 4) for x in ext], "parts": len(parts),
+           "open_edges": int((counts == 1).sum()), "non_manifold_edges": int((counts > 2).sum()),
+           "watertight": bool(topo.is_watertight), "consistent_winding": bool(topo.is_winding_consistent)}
+    if out["watertight"]:
+        try:
+            out["volume"] = round(float(abs(topo.volume)), 6)
+        except Exception:  # noqa: BLE001
+            pass
+    if p.suffix.lower() == ".glb":
+        out.update(_glb_extras(p))
+    return out
+
+
+def verdicts(a: dict, print_size_mm: Optional[float]) -> tuple[list[str], list[str]]:
+    game, prn = [], []
+    big = [m for m in a["meshes"] if m["triangles"] > ROBLOX_TRIS]
+    game.append(("too many triangles for Roblox: " + ", ".join(f"{m['name']} {m['triangles']:,}" for m in big[:4]) +
+                 f" (limit {ROBLOX_TRIS:,} per mesh; lower game_faces or decimate)") if big else
+                f"triangles OK for Roblox ({a['triangles']:,} in {len(a['meshes'])} mesh(es); limit {ROBLOX_TRIS:,} per mesh)")
+    tex = a.get("textures") or []
+    if tex:
+        over = [t for t in tex if max(t["width"], t["height"]) > ROBLOX_MAP]
+        game.append(f"{len(tex)} texture(s), largest {max(max(t['width'], t['height']) for t in tex)} px"
+                    + (f"; Roblox uses maps at up to {ROBLOX_MAP} px, so larger ones are scaled down" if over else ""))
+    elif a.get("format") == "glb":
+        game.append("no textures (plain colours only)")
+    if a.get("skins"):
+        game.append(f"rigged: {a['joints']} bones" + (f"; up to {a['max_influences']} bone influences per vertex, more "
+                                                       f"than Roblox's {ROBLOX_INFLUENCES} (rig_3d_model limits it)"
+                                                       if a["max_influences"] > ROBLOX_INFLUENCES else "")
+                    + (f"; {a['animations']} animation(s) included" if a.get("animations") else ""))
+    else:
+        game.append("not rigged (no skeleton): rig_3d_model adds one")
+    h = max(a["size"]) if a["size"] else 0
+    if h:
+        game.append(f"size {a['size'][0]:.2f} x {a['size'][1]:.2f} x {a['size'][2]:.2f} units; at 1 unit = 1 m that is "
+                    f"about {h * STUDS_PER_METRE:.1f} studs tall in Roblox"
+                    + (f" (if the units are centimetres, about {h / 100 * STUDS_PER_METRE:.1f} studs)" if h > 20 else "")
+                    + "; scale it in the 3D Importer")
+    if a["watertight"] and a["consistent_winding"] and a["non_manifold_edges"] == 0:
+        prn.append("printable shell: closed (watertight), consistent normals, no non-manifold edges")
+    else:
+        bits = []
+        if a["open_edges"]:
+            bits.append(f"{a['open_edges']:,} open edges (holes)")
+        if a["non_manifold_edges"]:
+            bits.append(f"{a['non_manifold_edges']:,} non-manifold edges")
+        if not a["consistent_winding"]:
+            bits.append("mixed face directions")
+        prn.append("NOT ready to print: " + ", ".join(bits or ["not closed"]) +
+                   ". Repair it in a slicer or Blender (3D-Print toolbox) first")
+    if a["parts"] > 1:
+        prn.append(f"{a['parts']} separate parts (each prints as its own piece unless they overlap)")
+    if print_size_mm and h:
+        k = print_size_mm / h
+        prn.append(f"scaled to {print_size_mm:g} mm tall: {a['size'][0] * k:.1f} x {a['size'][1] * k:.1f} x "
+                   f"{a['size'][2] * k:.1f} mm" + (f", volume about {a['volume'] * k ** 3 / 1000:.1f} cm³"
+                                                   if a.get("volume") else ""))
+    return game, prn
+
+
+# ================================================================== preview (headless Chromium + model-viewer)
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><script type="module" src="model-viewer.min.js"></script>
+<style>html,body{margin:0;background:%(bg)s}model-viewer{width:%(w)dpx;height:%(h)dpx;background:%(bg)s;--poster-color:transparent}</style>
+</head><body><model-viewer id="mv" src="%(src)s" camera-orbit="0deg 72deg auto" interaction-prompt="none" shadow-intensity="1"
+exposure="1" environment-image="neutral" disable-zoom></model-viewer></body></html>"""
+
+
+def _z_to_y_up(scene, back: bool = False):
+    """STL is Z-up (3D printing); glTF and OBJ are Y-up. Turn a model a quarter turn about X between the two."""
+    import math
+    import trimesh
+    scene.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2 * (1 if back else -1), [1, 0, 0]))
+    return scene
+
+
+def _as_glb(path: Path, work: Path) -> Path:
+    """model-viewer draws glTF only: OBJ and STL are converted with trimesh, FBX needs the rig service."""
+    ext = path.suffix.lower()
+    if ext == ".glb":
+        return path
+    if ext in (".obj", ".stl"):
+        import trimesh
+        out = work / "preview_src.glb"
+        work.mkdir(parents=True, exist_ok=True)
+        scene = trimesh.load(str(path), force="scene")
+        (_z_to_y_up(scene) if ext == ".stl" else scene).export(str(out))
+        return out
+    if ext == ".fbx":
+        if not RIG_URL:
+            raise RuntimeError("an FBX needs the rig service (Blender) to be read; RIG_URL is not set")
+        cj = f"conv{int(time.time() * 1000) % 10 ** 9}"
+        try:
+            res = rig_run(None, cj, {"kind": "convert", "base": "converted", "formats": ["glb"]}, path)
+            out = work / "preview_src.glb"
+            work.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(res["local"]["glb"], out)
+        finally:
+            rig_cleanup(cj)
+        return out
+    raise RuntimeError(f"can't preview a {ext} file")
+
+
+def render(model: Path, work: Path, frames: int, size: int, bg: str, elevation: float = 72.0,
+           progress=None) -> list[Path]:
+    """PNG frames of one turntable turn (frames=1: a single three-quarter view)."""
+    from playwright.sync_api import sync_playwright
+    if not VIEWER_JS.is_file():
+        raise RuntimeError(f"model-viewer is missing ({VIEWER_JS})")
+    work.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(VIEWER_JS, work / "model-viewer.min.js")
+    src = work / ("model" + model.suffix.lower())
+    if model.resolve() != src.resolve():
+        shutil.copyfile(model, src)
+    (work / "view.html").write_text(PAGE % {"bg": bg, "w": size, "h": size, "src": src.name})
+    out: list[Path] = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                                           "--ignore-gpu-blocklist", "--allow-file-access-from-files",
+                                           "--disable-dev-shm-usage"])
+        try:
+            page = browser.new_page(viewport={"width": size, "height": size})
+            page.goto((work / "view.html").as_uri())
+            page.wait_for_function("() => { const m = document.getElementById('mv'); return m && m.loaded; }",
+                                   timeout=120000)
+            start = 30.0 if frames == 1 else 0.0
+            for i in range(frames):
+                deg = start + 360.0 * i / frames
+                page.evaluate("""async ([d, e]) => { const m = document.getElementById('mv');
+                    m.cameraOrbit = `${d}deg ${e}deg auto`; m.jumpCameraToGoal();
+                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }""", [deg, elevation])
+                f = work / f"frame{i:04d}.png"
+                page.screenshot(path=str(f))
+                out.append(f)
+                if progress and frames > 1 and i % 12 == 0:
+                    progress(f"drawing the turntable: frame {i + 1} of {frames}")
+        finally:
+            browser.close()
+    return out
+
+
+def thumbnail(model: Path, work: Path, dest: Path, size: int = 768, bg: str = "#2b3038") -> Optional[Path]:
+    try:
+        f = render(_as_glb(model, work), work / "thumb", 1, size, bg)[0]
+        shutil.copyfile(f, dest)
+        return dest
+    except Exception as exc:  # noqa: BLE001        a thumbnail must never fail the job
+        log.warning("3D thumbnail of %s failed: %s", model.name, exc)
+        return None
+
+
+# ================================================================== rig service client
+def rig_run(client, jid: str, spec: dict, src: Path) -> dict:
+    """Run one rig-service job (same protocol as the singer). Copies the input in, returns the result with absolute
+    local paths in result["local"]."""
+    if not RIG_URL:
+        raise RuntimeError("the rig service is not installed on the media server (RIG_URL is not set)")
+    work = RIG_DIR / "work" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    name = "input" + src.suffix.lower()
+    shutil.copyfile(src, work / name)
+    spec = dict(spec, input=name)
+    rc = httpx.Client(base_url=RIG_URL, timeout=60)
+    try:
+        return _rig_loop(rc, client, jid, spec, work)
+    except httpx.TransportError as exc:
+        raise RuntimeError(f"the rig service stopped answering ({type(exc).__name__}); is the media-rig container "
+                           "running?") from exc
+    finally:
+        rc.close()
+
+
+def _rig_loop(rc, client, jid: str, spec: dict, work: Path) -> dict:
+    st = rc.get(f"/status/{jid}")
+    known = st.status_code == 200 and st.json().get("state") not in ("failed", "cancelled")
+    if not known:
+        while True:
+            if client is not None and spec["kind"] == "rig":
+                S._comfy_free(client)               # UniRig needs most of the card
+            r = rc.post("/jobs", json={"id": jid, **spec})
+            if r.status_code != 409:
+                break
+            if S._get(jid) and S._get(jid).get("status") == "cancelled":
+                raise S.JobCancelled()
+            if S._get(jid):
+                S._update(jid, progress="waiting for the rig service to finish another job")
+            time.sleep(8)
+        if r.status_code not in (200, 202):
+            raise RuntimeError(f"rig service refused the job: HTTP {r.status_code} {r.text[:300]}")
+    deadline = time.time() + 3 * 3600
+    while True:
+        job = S._get(jid)
+        if job and job.get("status") == "cancelled":
+            rc.post(f"/cancel/{jid}")
+            time.sleep(2)
+            rig_cleanup(jid)
+            raise S.JobCancelled()
+        st = rc.get(f"/status/{jid}")
+        if st.status_code != 200:
+            raise RuntimeError("the rig service lost this job (was it restarted?)")
+        s = st.json()
+        if s.get("state") == "done":
+            res = s.get("result") or {}
+            res["local"] = {k: str(work / v) for k, v in (res.get("files") or {}).items()}
+            return res
+        if s.get("state") in ("failed", "cancelled"):
+            why = s.get("error") or s.get("state")
+            tail = _log_tail(work / "job.log")
+            rig_cleanup(jid)
+            raise RuntimeError("rig service: " + why + (f". Last log lines: {tail}" if tail else ""))
+        if job and s.get("progress"):
+            S._update(jid, progress=str(s["progress"])[:300])
+        if time.time() > deadline:
+            rc.post(f"/cancel/{jid}")
+            raise RuntimeError("the rig job took longer than 3 hours")
+        time.sleep(3)
+
+
+def _log_tail(path: Path, n: int = 4) -> str:
+    """The last few meaningful lines of a rig job's log (errors), for the job's error message."""
+    try:
+        lines = [ln.strip() for ln in path.read_text(errors="replace").splitlines()[-200:]]
+    except OSError:
+        return ""
+    lines = [ln for ln in lines if ln and not ln.startswith(("File ", "^", "~")) and "%|" not in ln]
+    return " | ".join(ln[:200] for ln in lines[-n:])
+
+
+_HEALTH: dict = {"at": 0.0, "v": None}
+
+
+def rig_health() -> Optional[dict]:
+    """The rig service's /health (cached 30 s); None when it isn't installed or doesn't answer."""
+    if not RIG_URL:
+        return None
+    if time.time() - _HEALTH["at"] < 30:
+        return _HEALTH["v"]
+    try:
+        v = httpx.get(f"{RIG_URL}/health", timeout=5).json()
+    except Exception:  # noqa: BLE001
+        v = {"ok": False}
+    _HEALTH.update(at=time.time(), v=v)
+    return v
+
+
+def status_line() -> str:
+    """For media_status: what the 3D tools can do on this server right now."""
+    h = rig_health()
+    if h is None:
+        return ("3D tools: check_3d_model, preview_3d_model and convert_3d_model (OBJ, STL, GLB) are ready; rigging and "
+                "FBX are not installed (no rig service), so rig_3d_model is refused")
+    if not h.get("ok"):
+        return ("3D tools: check, preview and OBJ/STL conversion are ready; the rig service (rig_3d_model, FBX) is not "
+                "answering right now")
+    models = h.get("models") or {}
+    got = all(models.values()) if models else False
+    return (f"3D tools: all ready, including rig_3d_model (UniRig {str(h.get('unirig', '?'))[:7]}, Blender "
+            f"{h.get('blender', '?')}) and FBX" + ("" if got else "; the rigging models download on the first rig job "
+                                                  "(about 2 GB, a few extra minutes)")
+            + (f"; busy with job {h['busy']}" if h.get("busy") else ""))
+
+
+def rig_cleanup(jid: str) -> None:
+    try:
+        httpx.delete(f"{RIG_URL}/job/{jid}", timeout=20)
+    except Exception:  # noqa: BLE001
+        pass
+    shutil.rmtree(RIG_DIR / "work" / jid, ignore_errors=True)
+
+
+# ================================================================== job runners
+def _base(job: dict, jid: str) -> str:
+    return f"{job['name']}_{jid[:8]}"
+
+
+def _records(job: dict, files: dict, **extra) -> None:
+    """A job record (<stem>.json) beside every output, so the Files page links each one to its job. A .json output
+    (a report) is its own record's neighbour, never overwritten."""
+    seen = set()
+    for key, url in files.items():
+        path = S._url_to_path(url)
+        if not path or path.suffix.lower() == ".json" or path.stem in seen:
+            continue
+        seen.add(path.stem)
+        S._sidecar(path, job, part=key, **extra)
+
+
+def run_check(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    S._update(jid, status="running", started=S.now(), progress="reading the model")
+    src = Path(p["inputs"]["model"])
+    work = st._work(jid)
+    try:
+        if src.suffix.lower() == ".fbx":
+            S._update(jid, progress="reading the FBX with Blender (rig service)")
+            a = analyse(str(_as_glb(src, work)))
+            a.update(file=src.name, format="fbx", bytes=src.stat().st_size)
+        else:
+            a = analyse(str(src))
+        game, prn = verdicts(a, p.get("print_size_mm"))
+        folder = S._dest(job["library"], "3d")
+        base = _base(job, jid)
+        files = {}
+        S._update(jid, progress="drawing a thumbnail")
+        png = folder / f"{base}.png"
+        th = thumbnail(src, work, png)
+        if th:
+            files["preview_png"] = S._url(th)
+        rep = folder / f"{base}_report.json"
+        rep.write_text(json.dumps({"analysis": a, "game": game, "print": prn}, indent=1))
+        files["report_json"] = S._url(rep)
+        notes = ([f"{a['file']}: {a['triangles']:,} triangles, {a['vertices']:,} vertices, {a['parts']} part(s)"] +
+                 ["Game / Roblox: " + "; ".join(game)] + ["3D printing: " + "; ".join(prn)])
+        _records(job, files)
+        st._done(jid, job, files, png, notes=notes, model_check=a)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_preview(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    S._update(jid, status="running", started=S.now(), progress="loading the model")
+    src = Path(p["inputs"]["model"])
+    work = st._work(jid)
+    try:
+        model = _as_glb(src, work)
+        fps = 24
+        frames = max(24, int(round(float(p["seconds"]) * fps)))
+        shots = render(model, work / "frames", frames, int(p["size"]), p["background"], float(p["elevation"]),
+                       lambda m: S._update(jid, progress=m))
+        if st._cancelled(jid):
+            raise S.JobCancelled()
+        folder = S._dest(job["library"], "3d")
+        base = _base(job, jid)
+        mp4 = folder / f"{base}_turntable.mp4"
+        S._update(jid, progress="encoding the video")
+        S._ffmpeg_ok("-y", "-framerate", str(fps), "-i", str(work / "frames" / "frame%04d.png"), "-c:v", "libx264",
+                     "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "veryfast", "-movflags", "+faststart", str(mp4),
+                     what="turntable video")
+        png = folder / f"{base}_preview.png"
+        shutil.copyfile(shots[len(shots) // 12], png)          # a three-quarter view (30 degrees round)
+        files = {"mp4": S._url(mp4), "preview_png": S._url(png)}
+        _records(job, files)
+        st._done(jid, job, files, mp4, notes=[f"one turn in {p['seconds']:g} s at {p['size']}x{p['size']}, {fps} fps"])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_convert(client, jid: str) -> None:
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    S._update(jid, status="running", started=S.now(), progress="converting")
+    src = Path(p["inputs"]["model"])
+    folder = S._dest(job["library"], "3d")
+    base = _base(job, jid)
+    files, notes = {}, []
+    work = st._work(jid)
+    try:
+        fmts = list(p["formats"])
+        src_ext = src.suffix.lower()
+        if src_ext == ".fbx" or "fbx" in fmts:
+            # Blender (rig service): FBX out, and an FBX in becomes a GLB that trimesh then reads for OBJ/STL
+            want = [f for f in fmts if f == "fbx"] + (["glb"] if src_ext == ".fbx" else [])
+            S._update(jid, progress="converting with Blender (rig service)")
+            try:
+                res = rig_run(None, jid, {"kind": "convert", "base": base, "formats": want}, src)
+                for fmt, path in res["local"].items():
+                    if fmt == "glb" and "glb" not in fmts:
+                        work.mkdir(parents=True, exist_ok=True)
+                        src = work / "from_fbx.glb"
+                        shutil.copyfile(path, src)
+                        continue
+                    out = folder / Path(path).name
+                    shutil.copyfile(path, out)
+                    files[fmt] = S._url(out)
+                    if fmt == "glb":
+                        src = out
+            finally:
+                rig_cleanup(jid)
+        local = [f for f in fmts if f not in files and f != "fbx"]
+        if local:
+            import trimesh
+            from_stl = src.suffix.lower() == ".stl"
+
+            def load():
+                sc = trimesh.load(str(src), force="scene")
+                return _z_to_y_up(sc) if from_stl else sc
+            for fmt in local:
+                S._update(jid, progress=f"writing the {fmt.upper()}")
+                if fmt == "stl":
+                    mesh = trimesh.util.concatenate([m for m in trimesh.load(str(src), force="scene").dump()
+                                                     if isinstance(m, trimesh.Trimesh)])
+                    if not from_stl:
+                        mesh.apply_transform(trimesh.transformations.rotation_matrix(1.5707963267948966, [1, 0, 0]))
+                        notes.append("the STL stands Z-up, as slicers expect (glTF and OBJ are Y-up)")
+                    scale = float(p.get("stl_scale") or 1.0)
+                    if scale != 1.0:
+                        mesh.apply_scale(scale)
+                        notes.append(f"STL scaled by {scale:g}")
+                    out = folder / f"{base}.stl"
+                    mesh.export(str(out))
+                    files["stl"] = S._url(out)
+                elif fmt == "obj":
+                    out = folder / f"{base}_obj.zip"
+                    obj_text, extra = trimesh.exchange.obj.export_obj(load(), include_texture=True, return_texture=True,
+                                                                      mtl_name=f"{base}.mtl")
+                    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                        z.writestr(f"{base}.obj", obj_text)
+                        for fname, data in (extra or {}).items():
+                            z.writestr(fname, data)
+                    files["obj_zip"] = S._url(out)
+                    notes.append("the OBJ is zipped with its material (.mtl) and textures")
+                elif fmt == "glb":
+                    out = folder / f"{base}.glb"
+                    load().export(str(out))
+                    files["glb"] = S._url(out)
+        if "fbx" in files:
+            notes.append("FBX for Roblox Studio's 3D Importer, Blender or Unity; textures are embedded")
+        _records(job, files)
+        main = next(Path(S._url_to_path(u)) for u in files.values())
+        st._done(jid, job, files, main, notes=notes)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_rig(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now(), progress="sending the model to the rig service")
+    src = Path(p["inputs"]["model"])
+    base = _base(job, jid)
+    res = rig_run(client, jid, {"kind": "rig", "base": base, "seed": p["seed"], "formats": p["formats"],
+                                "faces_target": 50000}, src)
+    folder = S._dest(job["library"], "3d")
+    files = {}
+    for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "rigged_glb"):   # the .glb first: tools
+        out = folder / Path(path).name                                                     # passed this job_id read it
+        shutil.copyfile(path, out)
+        files[key] = S._url(out)
+    rep = res.get("report") or {}
+    report = folder / f"{base}_rig.json"
+    report.write_text(json.dumps(res, indent=1, default=str))
+    files["rig_json"] = S._url(report)
+    st = _studio()
+    work = st._work(jid)
+    try:
+        glb = res["local"].get("rigged_glb")
+        if glb:
+            S._update(jid, progress="drawing a thumbnail")
+            th = thumbnail(Path(glb), work, folder / f"{base}_rigged.png")
+            if th:
+                files["preview_png"] = S._url(th)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    rig_cleanup(jid)
+    bones = rep.get("bones", 0)
+    infl = max((m.get("max_influences", 0) for m in rep.get("meshes", [])), default=0)
+    notes = [f"skeleton: {bones} bones (UniRig, seed {res.get('seed')}); at most {infl} bone influence"
+             f"{'' if infl == 1 else 's'} per vertex; {rep.get('triangles', 0):,} triangles"] + list(res.get("notes") or [])
+    notes.append("For Roblox: import the rigged .fbx with the 3D Importer (it arrives as a single-mesh custom rig with "
+                 "Bone instances; animate it in the Animation Editor). If a limb or the tail has no bone, run again "
+                 "with another seed. The .glb is the same rig for Blender, Unity or the web; preview_3d_model or check_3d_model "
+                 f"with job_id '{jid}' reads it.")
+    _records(job, files, rig=rep)
+    S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes, rig=rep)
+
+
+# ================================================================== tools
+DOC_CHECK = """Check a 3D model before using it in the game or printing it: triangle count per mesh, parts, holes (open
+edges) and non-manifold edges, size, textures, skeleton and bone influences, with a verdict for Roblox (20,000 triangles
+per mesh, maps up to 1024 px, at most 4 bone influences) and for 3D printing (closed, consistent and manifold), plus a
+thumbnail. Runs on the CPU.
+model: a .glb (best), .fbx, .obj or .stl: a generate_3d_model job_id, an upload:, a /files/ link or a URL.
+print_size_mm: optional height to print at; the report gives the printed size and volume."""
+
+DOC_PREVIEW = """Turntable video and thumbnail of a 3D model, drawn on the CPU (the GPU stays free). Use it to show a model
+in chat, in a video (edit_video) or on a page.
+model: a .glb, .obj, .stl or .fbx (FBX needs the rig service): a job_id, an upload:, a /files/ link or a URL.
+seconds: length of one full turn, 2-20 (default 6). size: 256-1080 px square (default 720).
+elevation: camera angle from straight above, 30-100 degrees (default 72). background: hex colour (default "#2b3038")."""
+
+DOC_CONVERT = """Convert a 3D model to other formats: "fbx" (Roblox Studio, Unity, Blender; needs the rig service),
+"obj" (zipped with its material and textures), "stl" (3D printing; colours and textures are dropped) and "glb".
+model: a .glb, .fbx, .obj or .stl: a job_id, an upload:, a /files/ link or a URL.
+formats: one or more of "fbx", "obj", "stl", "glb". stl_scale: multiply the STL's size (for example 1000 turns metres
+into millimetres for a slicer)."""
+
+DOC_RIG = """Add a skeleton and skin weights to a 3D model so it can be animated (UniRig, MIT licence, on the GPU), then
+make it game-ready with Blender: at most 4 bone influences per vertex, frozen transforms and the root at the origin
+(Roblox's rules). Gives a rigged .fbx for Roblox Studio's 3D Importer and a rigged .glb, plus a thumbnail and a report.
+Works on characters, animals and objects with parts (best on a single character in a neutral pose). Takes a few minutes.
+model: the model to rig: a generate_3d_model job_id (uses its game .glb), an upload:, a /files/ link or a URL
+  (.glb, .fbx, .obj or .stl).
+seed: a different seed gives a different skeleton; try another when a limb or tail has no bone.
+formats: "fbx" and/or "glb" (default both)."""
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.LIGHT_WORKFLOWS.update({"model_check", "model_preview", "model_convert"})
+    S.LOCAL_RUNNERS.update({"model_check": run_check, "model_preview": run_preview, "model_convert": run_convert,
+                            "rig3d": run_rig})
+    S.MODEL_LICENSES.update({"UniRig": "MIT (code and weights)", "Blender": "GPL (used as a tool; outputs are yours)",
+                             "model-viewer": "Apache-2.0", "trimesh": "MIT"})
+    S.RUN_TIMEOUTS["rig3d"] = 3 * 3600
+    mcp = S.mcp
+
+    def model_ref(model: str) -> str:
+        return S._media(model, "model", "model")
+
+    def _stem(path: str) -> str:            # "fox_3d_1a2b3c4d_detail" -> "fox_3d": the job-id tail isn't repeated
+        return re.sub(r"_[0-9a-f]{8}(?:_[a-z]+)*$", "", Path(path).stem) or "model"
+
+    @mcp.tool(description=DOC_CHECK + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
+    def check_3d_model(model: str, library: str, print_size_mm: Optional[float] = None, name: Optional[str] = None) -> str:
+        path = model_ref(model)
+        if Path(path).suffix.lower() == ".fbx" and not RIG_URL:
+            raise ValueError("model: reading an FBX needs the rig service (Blender), which is not installed on the media "
+                             "server. Use the .glb, .obj or .stl. Nothing was queued.")
+        if print_size_mm is not None:
+            print_size_mm = float(S._check_range("print_size_mm", print_size_mm, 5, 2000))
+        return S.submit(tool="check_3d_model", workflow="model_check", kind="model3d_check",
+                        library=S._check_library(library), name=S.slug(name or _stem(path) + "_check", "check"),
+                        params={"inputs": {"model": path}, "print_size_mm": print_size_mm, "seed": 0},
+                        model_label="trimesh + model-viewer", eta="about 10-40 seconds on the CPU")
+
+    @mcp.tool(description=DOC_PREVIEW + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
+    def preview_3d_model(model: str, library: str, seconds: float = 6, size: int = 720, elevation: float = 72,
+                         background: str = "#2b3038", name: Optional[str] = None) -> str:
+        path = model_ref(model)
+        if Path(path).suffix.lower() == ".fbx" and not RIG_URL:
+            raise ValueError("model: an FBX needs the rig service, which is not installed on the media server. "
+                             "Use the .glb, .obj or .stl. Nothing was queued.")
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", background or ""):
+            raise ValueError('background must be a hex colour like "#2b3038"')
+        params = {"inputs": {"model": path}, "seconds": float(S._check_range("seconds", seconds, 2, 20)),
+                  "size": int(S._check_range("size", size, 256, 1080)) // 2 * 2,
+                  "elevation": float(S._check_range("elevation", elevation, 30, 100)), "background": background,
+                  "seed": 0}
+        secs = int(params["seconds"] * 24 * (params["size"] / 720) ** 2 * 0.5) + 15
+        return S.submit(tool="preview_3d_model", workflow="model_preview", kind="video",
+                        library=S._check_library(library), name=S.slug(name or _stem(path), "model"), params=params,
+                        model_label="model-viewer (Chromium, software WebGL)", eta=f"about {secs} seconds on the CPU")
+
+    @mcp.tool(description=DOC_CONVERT + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
+    def convert_3d_model(model: str, library: str, formats: list[Literal["fbx", "obj", "stl", "glb"]],
+                         stl_scale: float = 1.0, name: Optional[str] = None) -> str:
+        path = model_ref(model)
+        fmts = list(dict.fromkeys(str(f).lower().lstrip(".") for f in (formats or [])))
+        if not fmts or any(f not in ("fbx", "obj", "stl", "glb") for f in fmts):
+            raise ValueError('formats must list one or more of "fbx", "obj", "stl", "glb"')
+        src_ext = Path(path).suffix.lower().lstrip(".")
+        fmts = [f for f in fmts if f != src_ext] or fmts
+        if ("fbx" in fmts or src_ext == "fbx") and not RIG_URL:
+            raise ValueError("FBX conversion uses Blender in the rig service, which is not installed on the media server "
+                             "(add the rig container and RIG_URL). OBJ, STL and GLB work without it. Nothing was queued.")
+        return S.submit(tool="convert_3d_model", workflow="model_convert", kind="model3d_files",
+                        library=S._check_library(library), name=S.slug(name or _stem(path), "model"),
+                        params={"inputs": {"model": path}, "formats": fmts,
+                                "stl_scale": float(S._check_range("stl_scale", stl_scale, 0.001, 10000)), "seed": 0},
+                        model_label="trimesh" + (" + Blender" if "fbx" in fmts or src_ext == "fbx" else ""),
+                        eta="about 10-60 seconds")
+
+    @mcp.tool(description=DOC_RIG + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
+    def rig_3d_model(model: str, library: str, seed: Optional[int] = None,
+                     formats: Optional[list[Literal["fbx", "glb"]]] = None, name: Optional[str] = None) -> str:
+        if not RIG_URL:
+            raise ValueError("Rigging is not installed on the media server: the rig service (UniRig + Blender) is not set "
+                             "up (no RIG_URL). Tell the user to add the media-rig container from the media-gen install "
+                             "notes. Nothing was queued.")
+        h = rig_health()
+        if not (h or {}).get("ok"):
+            _HEALTH["at"] = 0.0                     # ask again next time
+            raise ValueError("The rig service (UniRig + Blender) is not answering right now; check that the media-rig "
+                             "container is running. Nothing was queued.")
+        path = model_ref(model)
+        fmts = list(dict.fromkeys(str(f).lower() for f in (formats or ["fbx", "glb"])))
+        if any(f not in ("fbx", "glb") for f in fmts):
+            raise ValueError('formats must be "fbx" and/or "glb"')
+        params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts}
+        return S.submit(tool="rig_3d_model", workflow="rig3d", kind="model3d_rig", library=S._check_library(library),
+                        name=S.slug(name or _stem(path) + "_rig", "rig"), params=params,
+                        model_label="UniRig + Blender",
+                        eta="about 2-6 minutes" + ("" if all(((h or {}).get("models") or {"x": False}).values())
+                                                   else " (this first job also downloads the rigging models, about 2 GB)"))

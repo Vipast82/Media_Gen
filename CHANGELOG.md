@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.24.1 (2026-11-23)
+- Health page: a **Rig (UniRig + Blender)** card beside LeVo and the singer: answer time, busy job, whether the UniRig models are downloaded, the Blender version and the UniRig commit; "not configured" when RIG_URL is empty, and the error when the media-rig container doesn't answer. The Connect page's settings list RIG_URL too.
+
+## 5.24.0 (2026-11-23)
+Batch 2 of the feature plan: 3D models you can check, show, convert and animate.
+- **check_3d_model** (new, CPU): triangles per mesh, parts, holes and non-manifold edges, size, textures, skeleton, bone influences and animations, with a Roblox verdict (20,000 triangles per mesh, 1024 px maps, 4 influences, height in studs), a 3D-print verdict (closed, consistent, manifold; printed size and volume with print_size_mm) and a thumbnail.
+- **preview_3d_model** (new, CPU): a turntable MP4 and a three-quarter picture, drawn by headless Chromium with model-viewer on software WebGL, so the GPU stays free.
+- **convert_3d_model** (new): STL (stood Z-up for slicers, with a scale), OBJ (zipped with material and textures), GLB, and FBX through Blender.
+- **rig_3d_model** (new, GPU): UniRig predicts a skeleton and skin weights for any character, animal or object; Blender then limits each vertex to 4 bone influences, freezes transforms, puts the rig at the origin and writes a rigged FBX for Roblox Studio and a rigged GLB. Existing skeletons are replaced; a skeleton-fit check warns when the predicted skeleton doesn't sit inside the model.
+- **New optional container `media-rig`** (`rig/`, foundry/rig:local): UniRig pinned to a commit, Blender's bpy 4.2, torch 2.5.1 + CUDA 12.4; one process per job, cancel stops it. RIG_URL / RIG_DIR on media-mcp turn it on; without them the rig and FBX options are refused and the other tools still work.
+- 3D models are now valid inputs everywhere a model is expected (job_ids, uploads of .glb, .fbx, .obj and .stl, links). generate_3d_model's reply lists the next steps.
+- media_status reports the 3D tools and the rig service (answering, UniRig and Blender versions, models downloaded).
+- Console: the 3D group has the four tools, a 3D-model picker, format chips, thumbnails for 3D jobs, and the 3D viewer is served from the image (model-viewer 4.0.0, Apache-2.0) instead of a CDN, so it works offline. Non-GLB model files show as files instead of a viewer that can't open them.
+
 ## 5.23.0 (2026-11-23)
 Batch 1 of the feature plan: reading media, finding earlier results, server status and completion notices. All CPU; no new models.
 - **transcribe_media** (new tool): word-timed transcript of any audio or video with faster-whisper; txt with [mm:ss] paragraphs, srt, vtt and every word with its time. media_check_job shows the transcript, so a chat can read it directly.

@@ -497,6 +497,8 @@ def status_text(tool: Optional[str] = None) -> str:
                 lines.append(f"optional, not installed: {', '.join(opt)}")
             for n in st.get("notes") or []:
                 lines.append(n)
+        elif tool in ("check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model") and S.mesh_tools:
+            lines.append(S.mesh_tools.status_line())
         else:
             lines.append(f"{tool}: no model files to check (CPU tool or a separate service).")
         if t:
@@ -528,6 +530,8 @@ def status_text(tool: Optional[str] = None) -> str:
             lines.append("Not installed (calls will be refused until installed in the console): " + "; ".join(missing))
         if options:
             lines.append("Options not installed (use the default instead, or install them): " + "; ".join(options))
+    if getattr(S, "mesh_tools", None):
+        lines.append(S.mesh_tools.status_line())
     lines.append("CPU tools (graphics, captions, editing, reformat, transcribe_media, media_info) and the job tools are "
                  "always available. media_status(tool=...) gives one tool's details and its usual run time.")
     return "\n".join(lines)

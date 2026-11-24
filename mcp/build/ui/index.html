@@ -576,7 +576,9 @@ const TOOL_LABEL = {
   reformat_video:"Reformat (vertical, square)", check_text:"Check text in an image",
   create_private_image:"Picture (best of several, refined)", create_private_video:"Video (opening picture, then animated)",
   private_image:"Picture, single render", private_video:"Video, single render", private_job:"Private",
-  generate_3d_model:"3D model from a picture",
+  generate_3d_model:"3D model from a picture", check_3d_model:"Check a 3D model (Roblox, printing)",
+  preview_3d_model:"Turntable preview", convert_3d_model:"Convert a 3D model (FBX, OBJ, STL)",
+  rig_3d_model:"Rig a 3D model (add a skeleton)",
   transcribe_media:"Transcribe audio or video", media_info:"Scenes, key frames and file details",
   search_library:"Search the library", list_assets:"List library files", media_status:"Server status",
 };
@@ -588,7 +590,7 @@ const GROUPS = [
   ["Voice", ["generate_speech","generate_dialogue","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
-  ["3D", ["generate_3d_model"]],
+  ["3D", ["generate_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model"]],
   ["Read and find", ["transcribe_media","media_info","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
@@ -607,7 +609,7 @@ const thumbUrl = u => "/api/thumb?u=" + encodeURIComponent(u.startsWith("/api/up
 function preview(th, cls = "thumb") {
   if (!th) return `<div class="${cls} icon">${ICON.file}</div>`;
   if (th.kind === "image" || th.kind === "video") return `<span class="tw-wrap ${th.kind === "video" ? "is-video" : ""}"><img class="${cls}" loading="lazy" src="${esc(thumbUrl(th.url))}" alt=""></span>`;
-  return `<div class="${cls} icon">${ICON.audio}</div>`;
+  return `<div class="${cls} icon">${th.kind === "model" ? ICON.cube : th.kind === "audio" ? ICON.audio : ICON.file}</div>`;
 }
 function stopTimer() { if (state.timer) { clearInterval(state.timer); state.timer = null; } }
 function every(ms, fn) { stopTimer(); state.timer = setInterval(() => { if (!document.hidden) fn(); }, ms); }
@@ -647,14 +649,14 @@ let mvLoad = null;
 const loadModelViewer = () => mvLoad || (mvLoad = new Promise((ok, bad) => {
   if (customElements.get("model-viewer")) return ok();
   const s = document.createElement("script");
-  s.type = "module"; s.src = "https://cdn.jsdelivr.net/npm/@google/model-viewer@4.0.0/dist/model-viewer.min.js";
-  s.onload = () => customElements.whenDefined("model-viewer").then(ok); s.onerror = () => { mvLoad = null; bad(new Error("the 3D viewer could not be loaded (no internet?)")); };
+  s.type = "module"; s.src = "/ui/model-viewer.min.js";
+  s.onload = () => customElements.whenDefined("model-viewer").then(ok); s.onerror = () => { mvLoad = null; bad(new Error("the 3D viewer could not be loaded")); };
   document.head.append(s);
 }));
 function lightbox(item) {
   if (item.kind === "model") {
     modal({title: item.name || "3D model", body: `<div class="lightbox model3d"><p class="muted" id="mvst">Loading the 3D viewer…</p></div>`,
-      foot: `<a class="btn" href="${esc(item.url)}" download>Download GLB</a>`});
+      foot: `<a class="btn" href="${esc(item.url)}" download>Download</a>`});
     loadModelViewer().then(() => {
       const box = $(".lightbox.model3d");
       if (!box) return;
@@ -960,6 +962,7 @@ async function pgDashboard(main) {
 const TEXTAREA = new Set(["prompt","caption","lyrics","text","script","scene","concept","style","voice_description","description","transcript","negative_prompt","reference_text","story","topic","notes"]);
 const MEDIA = {image:"image", singer_image:"image", style_reference:"image", images:"image", audio:"audio", song:"audio", video:"video", clips:"video", photo:"image"};
 const SHORT_TEXT = new Set(["style"]);
+const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model"]);
 function parseHelp(desc) {
   const help = {}; const intro = [];
   let cur = null;
@@ -1025,7 +1028,7 @@ async function pgCreate(main, [toolArg]) {
   const main1 = PRIVATE_TOOLS.has(name)
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
-    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool"].includes(k));
+    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
   const ctl = {};
@@ -1167,6 +1170,7 @@ function makeControl(k, s, preVal, tool) {
   if (k === "shots") return tool === "create_short_film" ? filmShotEditor(preVal) : shotEditor(preVal);
   if (k === "cast") return castEditor(preVal);
   if (MEDIA[k]) return mediaControl(k, MEDIA[k], s.type === "array", preVal);
+  if (k === "model" && MESH_TOOLS.has(tool)) return mediaControl(k, "model", false, preVal);   // a 3D file, not a model choice
   if (k === "voice" && (tool === "generate_speech" || tool === "generate_parody_song")) return voiceControl(preVal);
   if (s.enum) {
     const opts = s.enum;
@@ -1184,6 +1188,18 @@ function makeControl(k, s, preVal, tool) {
     let touched = preVal !== undefined;
     sel.onchange = () => { touched = true; };
     return {el: box, get: () => (!touched || sel.value === "") ? undefined : opts.find(o => String(o) === sel.value) ?? sel.value};
+  }
+  if (s.type === "array" && (s.items || {}).enum) {
+    // a set of fixed choices (formats): toggle any of them; nothing picked = the tool's default
+    const opts = s.items.enum;
+    let vals = Array.isArray(preVal) ? preVal.slice() : [];
+    box.innerHTML = `<div class="seg multi">${opts.map(o => `<button type="button" aria-pressed="${vals.includes(o)}" data-v="${esc(o)}" class="${vals.includes(o) ? "on" : ""}">${esc(o)}</button>`).join("")}</div>`;
+    $$("button", box).forEach(b => b.onclick = () => {
+      const o = opts.find(x => String(x) === b.dataset.v);
+      vals = vals.includes(o) ? vals.filter(x => x !== o) : opts.filter(x => x === o || vals.includes(x));
+      b.classList.toggle("on", vals.includes(o)); b.setAttribute("aria-pressed", vals.includes(o));
+    });
+    return {el: box, get: () => vals.length ? vals : undefined};
   }
   if (s.type === "boolean") {
     box.innerHTML = `<label class="toggle"><input type="checkbox"><span class="muted"></span></label>`;
@@ -1398,7 +1414,7 @@ function shotEditor(preVal) {
   }};
 }
 async function pickMedia(kind, cb) {
-  const close = modal({title: `Choose ${kind}`, body: `<div class="tabs"><button class="on" data-t="jobs">Results</button><button data-t="uploads">Uploads</button></div><div id="pk"><p class="muted">Loading…</p></div>
+  const close = modal({title: `Choose ${kind === "model" ? "a 3D model" : kind}`, body: `<div class="tabs"><button class="on" data-t="jobs">Results</button><button data-t="uploads">Uploads</button></div><div id="pk"><p class="muted">Loading…</p></div>
     <div class="drop" id="pdrop" style="margin-top:16px">Drop a file here or click to upload</div><input type="file" id="pfile" hidden>`});
   const el = close.el;
   let data;
@@ -1407,7 +1423,7 @@ async function pickMedia(kind, cb) {
     const items = tab === "jobs" ? data.jobs.map(j => ({ref: j.ref, label: j.label, sub: `${toolName(j.tool)} · ${ago(j.when)}`, th: j.thumb}))
       : data.uploads.map(u => ({ref: u.ref, label: u.name.replace(/^[0-9a-f]{8}_/, ""), sub: `upload · ${fmtBytes(u.size)}`, th: {kind: u.kind, url: u.url}}));
     $("#pk", el).innerHTML = items.length ? `<div class="pick">${items.map(it => `<button data-ref="${esc(it.ref)}"><div class="pv">${preview(it.th, "")}</div><div class="cap"><b>${esc(it.label)}</b><span class="muted">${esc(it.sub)}</span></div></button>`).join("")}</div>`
-      : `<div class="empty">No ${kind} ${tab === "jobs" ? "results" : "uploads"} yet.</div>`;
+      : `<div class="empty">No ${kind === "model" ? "3D model" : kind} ${tab === "jobs" ? "results" : "uploads"} yet.</div>`;
     $$("[data-ref]", el).forEach(b => b.onclick = () => { cb(b.dataset.ref); close(); });
   };
   try { data = await api("/api/refs?kind=" + kind); show("jobs"); } catch (err) { $("#pk", el).innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -1887,7 +1903,7 @@ function readyPanel(fields, tool, getArgs) {
 }
 
 /* ------------------------------------------------------------------ files */
-const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac"];
+const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac", ".glb", ".fbx", ".obj", ".stl"];
 function groupFiles(files) {
   // one card per result: name.flac / name.mp3 / name.ogg are the same sound in three formats
   const groups = new Map();
@@ -1909,7 +1925,8 @@ function fileCard(f, selectable = true) {
   const pv = f.kind === "image" ? `<div class="pv" data-lb><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "video" ? `<div class="pv is-video" data-lb><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "audio" ? `<div class="pv audio"><audio controls preload="none" src="${esc(f.url)}"></audio></div>`
-    : f.kind === "model" ? `<div class="pv model" data-lb title="View the 3D model">${ICON.cube}<span>View in 3D</span></div>`
+    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb title="View the 3D model">${ICON.cube}<span>View in 3D</span></div>`
+    : f.kind === "model" ? `<div class="pv model" title="Open it in Blender, Roblox Studio or a slicer">${ICON.cube}<span>${esc((f.url.match(/\.(\w+)$/) || ["", "3D"])[1].toUpperCase())} file</span></div>`
     : `<div class="pv audio">${ICON.file}</div>`;
   const ck = selectable ? `<input type="checkbox" class="ck" aria-label="Select ${esc(f.name)}">` : "";
   const visual = f.kind === "image" || f.kind === "video";
@@ -3100,7 +3117,7 @@ function drawToolTimes(el, rows) {
 /* ------------------------------------------------------------------ health */
 async function pgHealth(main) {
   const d = await api("/api/health");
-  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, p = d.prompt_llm || {}, srv = d.server || {};
+  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, p = d.prompt_llm || {}, srv = d.server || {};
   const okc = v => v ? "ok-c" : "bad-c";
   const wf = Object.entries(s.workflows || {});
   const wfBad = wf.filter(([, v]) => v !== "ok");
@@ -3124,6 +3141,11 @@ async function pgHealth(main) {
         ${!sg.configured ? `<p class="muted">Not configured (SINGER_URL is empty). Stems and parody songs are off.</p>` : sg.error ? `<div class="err">${esc(sg.error)}</div>` : `<dl class="kv"><dt>Answer time</dt><dd>${sg.latency_ms} ms</dd><dt>Busy</dt><dd>${sg.busy ? `job <span class="mono">${esc(sg.busy)}</span>` : "no"}</dd>
           ${Object.entries(sg.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on first use</span>'}</dd>`).join("")}
           <dt>SoulX commit</dt><dd class="mono">${esc(String(sg.soulx || "?").slice(0, 10))}</dd></dl>`}</section>
+      <section class="panel"><h2><span class="dot ${rg.configured ? okc(rg.ok) : "off-c"}"></span>Rig (UniRig + Blender)</h2>
+        ${!rg.configured ? `<p class="muted">Not configured (RIG_URL is empty). rig_3d_model and FBX conversion are off; the other 3D tools work.</p>` : rg.error ? `<div class="err">${esc(rg.error)}</div><p class="muted" style="font-size:13px">Is the media-rig container running? rig_3d_model and FBX are refused until it answers.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${rg.latency_ms} ms</dd><dt>Busy</dt><dd>${rg.busy ? `job <span class="mono">${esc(rg.busy)}</span>` : "no"}</dd>
+          ${Object.entries(rg.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on the first rig job</span>'}</dd>`).join("")}
+          <dt>Blender</dt><dd>${esc(rg.blender || "?")}</dd>
+          <dt>UniRig commit</dt><dd class="mono">${esc(String(rg.unirig || "?").slice(0, 10))}</dd></dl>`}</section>
       <section class="panel"><h2><span class="dot ${p.configured ? okc(!p.error) : "off-c"}"></span>Prompt LLM (Strata)</h2>
         ${!p.configured ? `<p class="muted">Not configured. Video prompts fall back to LTX's own enhancer.</p>` : `<dl class="kv"><dt>Address</dt><dd>${esc(p.url)}</dd><dt>Model</dt><dd>${esc(p.model)}</dd>
           ${p.error ? `<dt>Status</dt><dd style="color:var(--slag)">${esc(p.error)}</dd>` : `<dt>Answer time</dt><dd>${p.latency_ms} ms</dd><dt>Model listed</dt><dd>${p.model_listed ? "yes" : '<span style="color:var(--molten)">no: check PROMPT_LLM_MODEL</span>'}</dd>`}</dl>`}</section>
@@ -3240,6 +3262,7 @@ How they work:
 - When the user asks about it ("is it done?", "show me"), call media_check_job once (job_id "last" checks the newest job) and give the download links exactly as listed. If it is still running, say so and stop.
 - media_list_jobs finds the job the user means; search_library finds older results by words, tool, kind or project and returns job_ids to reuse ("the logo from last week"). Use media_cancel_job only when asked.
 - Before queueing an option that may not be installed, or when asked how long something takes, call media_status (tool="..." for one tool). Offer the installed default instead of a missing option.
+- 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it).
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
 - Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}

@@ -31,6 +31,10 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | convert\_voice | Your recording re-spoken in a registered voice, same timing | Chatterbox VC (ComfyUI pack) | required |
 | create\_comic | Comic page and/or voiced motion comic with real-text bubbles | Klein + VoxCPM2 + Stable Audio + studio | required |
 | make\_graphic, edit\_video, add\_captions, reformat\_video, check\_text | Studio tools (v5.5), see Tool reference, Studio | Chromium templates, ffmpeg, faster-whisper, OpenCV, RapidOCR | required |
+| generate\_3d\_model | 3D model from one picture: detailed mesh + textured game GLB | TRELLIS.2 / Pixal3D + Hi3D | required |
+| check\_3d\_model, preview\_3d\_model, convert\_3d\_model | Roblox and 3D-print checks, turntable video, FBX / OBJ / STL (v5.24) | trimesh, model-viewer, Blender | required |
+| rig\_3d\_model | Skeleton and skin weights, Roblox-ready FBX (v5.24) | UniRig + Blender (`media-rig`) | required |
+| transcribe\_media, media\_info, search\_library, list\_assets, media\_status | Read and find (v5.23) | faster-whisper, ffmpeg, RapidOCR | — |
 | media\_check\_job | Status and download links for a job | — | — |
 | media\_list\_jobs | Recent jobs | — | — |
 | media\_cancel\_job | Cancels a queued or running job | — | — |
@@ -928,6 +932,30 @@ Setup: the Hi3D custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D) in ComfyU
 | diffusion_models, geometry_estimation | pixal3d_int8_convrot.safetensors, moge_2_vitl_normal_fp16.safetensors | 5.6 + 0.7 GB | Pixal3D only |
 
 Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D Open License v1.0: generated meshes can be used, edited and sold freely; the weights themselves carry its Acceptable Use Policy.
+
+### 3D: check, preview, convert and rig (server v5.24)
+
+Four tools for any 3D model: a `generate_3d_model` job_id (its game `.glb`), an `upload:` (.glb, .fbx, .obj or .stl), a `/files/` link or a URL. A `rig_3d_model` job_id gives its rigged `.glb`; `<job_id>#1` picks the job's second model file (the `.fbx`).
+
+**check_3d_model**(model, library, print_size_mm, name): CPU, seconds. Triangles per mesh, vertices, separate parts, holes (open edges, counted after merging the vertices that UV seams split) and non-manifold edges, size, texture sizes, skeleton, bone influences and animations, plus a thumbnail and a `report_json`. Two verdicts:
+- *Game / Roblox*: 20,000 triangles per mesh, maps used at up to 1024 px, at most 4 bone influences per vertex, and the height in studs (1 stud = 0.28 m; if the units look like centimetres it says so).
+- *3D printing*: closed (watertight), consistent face directions, no non-manifold edges; with `print_size_mm`, the printed size and volume.
+
+**preview_3d_model**(model, library, seconds=6, size=720, elevation=72, background="#2b3038", name): CPU. One full turn as an MP4 (24 fps) and a three-quarter `preview_png`, drawn by headless Chromium with model-viewer on software WebGL, so the GPU stays free. About 1 s per frame at 720 px. STL files are stood up (Z-up to Y-up) first.
+
+**convert_3d_model**(model, library, formats, stl_scale=1, name): `"stl"` (3D printing, colours dropped, stood Z-up for slicers), `"obj"` (zipped with its .mtl and textures), `"glb"`, and `"fbx"` (Roblox Studio's 3D Importer, Unity, Blender; textures embedded). FBX in or out uses Blender in the rig service. `stl_scale=1000` turns metres into millimetres.
+
+**rig_3d_model**(model, library, seed, formats=["fbx","glb"], name): GPU, a few minutes. In the `media-rig` container:
+1. A model that already has a skeleton, an STL or an FBX goes through Blender first (old bones and animations removed, GLB out).
+2. UniRig (MIT, VAST-AI-Research) reads the mesh, predicts a skeleton (its articulation model, any creature or object), then the skin weights, and merges both onto the original textured model.
+3. Blender makes it game-ready: at most 4 bone influences per vertex (re-normalised), animations dropped, the rig lifted out of any empty parent node, rotation and scale applied (bones at scale 1, rotation 0) and the rig at the origin; then the rigged `.glb` and `.fbx` (no leaf bones, textures embedded).
+4. A skeleton-fit check: the share of joints inside the model's bounds. Under 85 % the job warns and suggests another seed.
+
+Files: `rigged_glb`, `rigged_fbx`, `rig_json` (bones, meshes, triangles, influences, fit) and a thumbnail. In Roblox Studio, import the `.fbx` with the 3D Importer: it arrives as a skinned MeshPart with Bone instances (a custom rig, not R15) to animate in the Animation Editor. Another `seed` gives another skeleton when a limb or the tail is missing. The first rig job downloads UniRig's models (about 2 GB, from Hugging Face `VAST-AI/UniRig`) into `/rig/hf-cache`.
+
+Setup: build `rig/` as `foundry/rig:local` (Python 3.11, torch 2.5.1 + CUDA 12.4, flash-attn, spconv, bpy 4.2; a large image, mostly PyTorch), add the `rig` service from `compose/media-gen.example.yaml`, and set `RIG_URL=http://rig:8198` and `RIG_DIR=/rig` on `media-mcp` with the same data folder mounted at /rig in both (keep it apart from the `rig/` source folder, for example `media-gen/rig-data`). Without it, rig_3d_model and FBX are refused with a clear message and the other three tools still work. `media_status` reports whether the rig service answers and whether its models are downloaded.
+
+Licences: UniRig code and weights MIT; Blender (bpy) GPL, used as a separate program, so its output files are yours; model-viewer Apache-2.0; trimesh MIT.
 
 ### Model files and updates (server v5.21)
 

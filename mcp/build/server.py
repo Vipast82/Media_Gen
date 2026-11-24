@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.23.0"
+SERVER_VERSION = "5.24.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -1368,6 +1368,7 @@ MEDIA_EXT = {
     "image": {".png", ".jpg", ".jpeg", ".webp", ".bmp"},
     "video": {".mp4", ".mov", ".webm", ".mkv", ".m4v"},
     "audio": {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac"},
+    "model": {".glb", ".fbx", ".obj", ".stl"},
 }
 MEDIA_HELP = ("Pass a job_id from this server (e.g. 'a1b2c3d4e5f6', or 'a1b2c3d4e5f6#2' for its 3rd file), "
               "an 'upload:...' reference from the upload page, a download URL from this server, "
@@ -1383,7 +1384,7 @@ def _ext_for(kind: str, name: str, content_type: str = "") -> str:
         guess = ".jpg"
     if guess in MEDIA_EXT[kind]:
         return guess
-    return {"image": ".png", "video": ".mp4", "audio": ".flac"}[kind]
+    return {"image": ".png", "video": ".mp4", "audio": ".flac", "model": ".glb"}[kind]
 
 
 def _store_upload(data: bytes, kind: str, name: str, content_type: str = "", prefix: Optional[str] = None) -> Path:
@@ -3071,14 +3072,15 @@ mcp = FastMCP(
         "videos, music videos, parody/cover songs, and finished narrated videos (create_explainer_video from a topic "
         "or script, create_tutorial_video from screenshots or recordings), parody music videos in one call, voice "
         "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
-        "(create_short_film), 3D models from a picture (generate_3d_model, GLB), plus editing, captions and graphics. "
+        "(create_short_film), 3D models from a picture (generate_3d_model, GLB) that can be checked, previewed, converted "
+        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model), plus editing, captions and graphics. "
         "Every generate tool queues a job and returns a job_id at once. Tell the user the job_id and stop; when they "
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
         "Some chat programs wait for the job themselves and show its files under your reply: when a tool reply "
         "already carries a 'STATUS: done' report, present that result at once, and when it says the files are "
         "shown to the user, describe what was made instead of repeating the links. "
-        "A finished job_id can be passed straight into another tool as its image/video/audio input. "
+        "A finished job_id can be passed straight into another tool as its image/video/audio/3D model input. "
         f"Files the user wants to use (a face, a song, a voice clip) are uploaded at {PUBLIC_BASE_URL}/upload, "
         "which gives an 'upload:...' reference. Each library keeps its own files, voices and saved characters; "
         "commercial ones only use commercially licensed models. 'game' is for Animal Uprising assets, 'personal' "
@@ -3088,7 +3090,8 @@ mcp = FastMCP(
         "If a tool answers that something is not installed on the media server, tell the user what is missing and "
         "that it installs from the media-gen console; don't switch to another tool or model on your own. "
         "A WARNING line in a result is for the user: pass it on (it usually says how to get a better result). "
-        "For the Roblox game: audio as .ogg or .mp3 (under 7 minutes), pictures as .png, 3D models as the game .glb. "
+        "For the Roblox game: audio as .ogg or .mp3 (under 7 minutes), pictures as .png, 3D models as the game .glb, a "
+        "rigged model (rig_3d_model) as its .fbx. "
         "search_library finds earlier results to reuse by their job_id; media_status says what is installed and how "
         "busy the server is before you queue; transcribe_media and media_info read audio and video."
     ),
@@ -4441,6 +4444,10 @@ def _describe(job: dict) -> str:
             if job.get("library") == "game":
                 lines.append("For Roblox: import the .glb with Roblox Studio's 3D Importer (20,000 triangles per MeshPart; "
                              "PBR maps are used at up to 1024 px). The _detail.glb is for editing in Blender, not for the game.")
+            if mesh_tools is not None:
+                lines.append(f"Next (pass job_id '{job['id']}'): check_3d_model (Roblox and 3D-print checks), "
+                             "preview_3d_model (turntable video), convert_3d_model (FBX, OBJ, STL)"
+                             + (", rig_3d_model (adds a skeleton for animation)" if mesh_tools.RIG_URL else "") + ".")
         elif job.get("video"):
             v = job["video"]
             lines.append(f"video: {v.get('width')}x{v.get('height')}, {v.get('fps')} fps, {v.get('duration')} s, "
@@ -4449,8 +4456,8 @@ def _describe(job: dict) -> str:
             lines.append(f"enhanced prompt: {job['enhanced_prompt'][:400]}")
         if job.get("warning"):
             lines.append(f"WARNING: {job['warning']}")
-        if job.get("kind") != "model3d" and (not files or any(not _file_gone(u) for u in files.values())):
-            lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")   # no tool takes a 3D model
+        if job.get("kind") not in ("model3d", "model3d_check") and (not files or any(not _file_gone(u) for u in files.values())):
+            lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")   # model3d: its own Next line
     if job["status"] == "failed":
         lines.append(f"error: {job.get('error')}")
     return "\n".join(lines)
@@ -4548,7 +4555,8 @@ for _ext, _type in {".ogg": "audio/ogg", ".flac": "audio/flac", ".mp3": "audio/m
                     ".mov": "video/quicktime", ".webm": "video/webm", ".png": "image/png", ".jpg": "image/jpeg",
                     ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".srt": "application/x-subrip",
                     ".vtt": "text/vtt", ".json": "application/json", ".txt": "text/plain",
-                    ".glb": "model/gltf-binary"}.items():
+                    ".glb": "model/gltf-binary", ".fbx": "application/octet-stream", ".obj": "model/obj",
+                    ".stl": "model/stl", ".zip": "application/zip"}.items():
     mimetypes.add_type(_type, _ext)
 
 
@@ -4791,6 +4799,15 @@ try:
 except ImportError as exc:
     mesh3d = None
     log.warning("mesh3d.py not loaded (%s); generate_3d_model is off", exc)
+
+# ---------------------------------------------------------------- 3D check, preview, convert and rig (mesh_tools.py)
+try:
+    import mesh_tools  # noqa: E402
+    mesh_tools.register(sys.modules[__name__])
+except ImportError as exc:
+    mesh_tools = None
+    log.warning("mesh_tools.py not loaded (%s); check_3d_model, preview_3d_model, convert_3d_model and rig_3d_model "
+                "are off", exc)
 
 # ---------------------------------------------------------------- reading media, library search, status, notices (insight.py)
 try:

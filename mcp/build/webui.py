@@ -54,7 +54,7 @@ EXT_KIND = {
     **{e: "image" for e in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")},
     **{e: "audio" for e in (".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac")},
     **{e: "video" for e in (".mp4", ".webm", ".mov", ".mkv")},
-    ".glb": "model",
+    ".glb": "model", ".fbx": "model", ".obj": "model", ".stl": "model",
 }
 
 
@@ -288,6 +288,15 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     mcp.custom_route("/ui", methods=["GET"])(ui_index)
     mcp.custom_route("/ui/", methods=["GET"])(ui_index)
 
+    async def ui_viewer(request: Request):
+        """The 3D viewer script (model-viewer 4.0.0, Apache-2.0), served from the image so it works offline."""
+        f = Path(S.__file__).with_name("vendor") / "model-viewer.min.js"
+        if not f.is_file():
+            return PlainTextResponse("model-viewer is missing", status_code=404)
+        return FileResponse(f, media_type="text/javascript", headers={"Cache-Control": "public, max-age=604800"})
+
+    mcp.custom_route("/ui/model-viewer.min.js", methods=["GET"])(ui_viewer)
+
     @api("/api/session", auth=False)
     async def session(request: Request):
         ok = _authed(request)
@@ -357,9 +366,9 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     def _thumb_pick(j: dict) -> Optional[dict]:
         files = j.get("files") or {}
-        for key in ("png", "mp4"):
+        for key in ("png", "preview_png", "picture_png", "mp4"):      # 3D jobs: their drawn preview or source picture
             if isinstance(files.get(key), str):
-                return {"kind": "image" if key == "png" else "video", "url": _rel(files[key])}
+                return {"kind": "video" if key == "mp4" else "image", "url": _rel(files[key])}
         for key in ("mp3", "ogg", "flac", "scene_mp3", "scene_ogg"):
             if isinstance(files.get(key), str):
                 return {"kind": "audio", "url": _rel(files[key])}
@@ -1529,6 +1538,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             r, ms, err = await _probe_get(f"{S.SINGER_URL}/health")
             singer.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
             singer["latency_ms"] = ms
+        rig_url = getattr(S.mesh_tools, "RIG_URL", "") if getattr(S, "mesh_tools", None) else ""
+        rig: dict = {"configured": bool(rig_url)}
+        if rig_url:
+            r, ms, err = await _probe_get(f"{rig_url}/health")
+            rig.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
+            rig["latency_ms"] = ms
         llm: dict = {"configured": bool(S.PROMPT_LLM_URL), "url": S.PROMPT_LLM_URL, "model": S.PROMPT_LLM_MODEL}
         if S.PROMPT_LLM_URL:
             auth = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else None   # same key the rewrites use
@@ -1561,7 +1576,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         except md.PackageNotFoundError:
             mcp_version = "?"
         return {
-            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "prompt_llm": llm, "disks": uniq,
+            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "prompt_llm": llm, "disks": uniq,
             "memory": _host_memory(),
             "library_bytes": await _thread(_library_sizes), "containers": containers,
             "server": {"version": S.SERVER_VERSION, "python": platform.python_version(), "mcp": mcp_version,
@@ -1669,6 +1684,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                              f"{S.LONG_MAX_SECONDS:g} s, as joined clips of at most {S.LONG_SEGMENT_SECONDS:g} s"),
             "Prompt LLM": f"{S.PROMPT_LLM_MODEL or '(none)'} at {S.PROMPT_LLM_URL or '(not set)'}, key {'set' if S.PROMPT_LLM_KEY else 'not set'}",
             "ComfyUI": S.COMFY_URL, "LeVo 2": S.LEVO_URL or "(not set)", "Singer": S.SINGER_URL or "(not set)",
+            "Rig (UniRig + Blender)": (getattr(S.mesh_tools, "RIG_URL", "") if getattr(S, "mesh_tools", None) else "")
+                                      or "(not set)",
             "Release ComfyUI RAM when idle": (f"after {S.COMFY_IDLE_FREE_SECONDS // 60} min" if S.COMFY_IDLE_FREE_SECONDS
                                               else "off (COMFY_IDLE_FREE_SECONDS=0)"),
         }

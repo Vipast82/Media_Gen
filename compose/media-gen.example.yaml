@@ -54,6 +54,8 @@ services:
       UI_HOSTS: mediagen.example.lan
       SINGER_URL: http://singer:8197
       SINGER_DIR: /singer
+      RIG_URL: http://rig:8198
+      RIG_DIR: /rig
       CAPTION_MODEL: small
       CAPTION_THREADS: '8'
       COMFY_IDLE_FREE_SECONDS: '600'
@@ -70,6 +72,7 @@ services:
       - /mnt/POOL/media-gen/comfyui/ComfyUI/input:/comfy-input
       - /mnt/POOL/media-gen/comfyui/ComfyUI/models:/comfy-models
       - /mnt/POOL/media-gen/singer:/singer
+      - /mnt/POOL/media-gen/rig-data:/rig
 
   levo:
     container_name: media-levo
@@ -118,3 +121,30 @@ services:
       PORT: '8197'
     volumes:
       - /mnt/POOL/media-gen/singer:/singer
+
+  # rig_3d_model (UniRig skeleton + skin weights) and FBX conversion (Blender). Optional: without it (no RIG_URL),
+  # check_3d_model, preview_3d_model and OBJ/STL conversion still work. The first rig job downloads about 2 GB of models
+  # into /rig/hf-cache.
+  rig:
+    container_name: media-rig
+    image: foundry/rig:local
+    pull_policy: never
+    restart: unless-stopped
+    shm_size: 2gb
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities:
+                - gpu
+              count: all
+              driver: nvidia
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: '0'
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_VISIBLE_DEVICES: all
+      RIG_DIR: /rig
+      PORT: '8198'
+    volumes:
+      - /mnt/POOL/media-gen/rig-data:/rig

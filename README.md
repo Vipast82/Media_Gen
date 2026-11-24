@@ -14,7 +14,7 @@ Any MCP client can drive it (it was built for a local LLM router with AnythingLL
 | Voice | `generate_speech`, `generate_dialogue`, `register_voice`, `convert_voice`, `list_voices` |
 | Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
 | Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
-| 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out) |
+| 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out), `check_3d_model` (Roblox and 3D-print checks), `preview_3d_model` (turntable video), `convert_3d_model` (FBX, OBJ, STL), `rig_3d_model` (UniRig skeleton and skin weights, Roblox-ready FBX) |
 | Read and find | `transcribe_media` (word-timed transcript of any audio or video), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
 
@@ -41,6 +41,7 @@ MCP clients / console
         +-- ComfyUI     models for audio, images, video, voices
         +-- levo        LeVo 2 songs (LeVo2.cpp)
         +-- singer      SoulX-Singer for parody / cover vocals
+        +-- rig         UniRig + Blender: skeletons for 3D models, FBX export (optional)
         +-- an OpenAI-compatible LLM (optional): writes scripts, shot plans and video prompts
 ```
 
@@ -49,13 +50,13 @@ MCP clients / console
 | `mcp/build/` | The MCP server and console (`server.py`, `webui.py`, `studio.py`, `producer.py`, `kit.py`, `story.py`, `finish.py`, `private.py`, `models.py`, `mcp_compat.py`, `ui/`, fonts) and its Dockerfile |
 | `mcp/workflows/` | ComfyUI graphs in API format, one per model |
 | `comfyui/` | A thin ComfyUI image: the code, venv, models and node packs live on a data volume |
-| `levo/`, `singer/` | The two helper services |
+| `levo/`, `singer/`, `rig/` | The helper services (songs, parody vocals, 3D rigging and FBX) |
 | `compose/media-gen.example.yaml` | An example compose file (written for a TrueNAS SCALE custom app) |
 | `docs/` | Tool reference, roadmap, and the prompt used to add chat-attachment support to a router |
 
 ## Models
 
-No model weights are in this repo. ComfyUI downloads or you fetch them (the console's Models page can do it): ACE-Step 1.5 XL, Stable Audio 3.0, FLUX 3 Klein, Krea 2, BiRefNet, SeedVR2, LTX-2.3 and LTX-2.5, VoxCPM2, Breeze TTS 2, Chatterbox VC, LeVo 2, SoulX-Singer.
+No model weights are in this repo. ComfyUI downloads or you fetch them (the console's Models page can do it): ACE-Step 1.5 XL, Stable Audio 3.0, FLUX 3 Klein, Krea 2, BiRefNet, SeedVR2, LTX-2.3 and LTX-2.5, VoxCPM2, Breeze TTS 2, Chatterbox VC, LeVo 2, SoulX-Singer, TRELLIS.2, Hi3D, UniRig.
 
 Each model has its own licence, and several are non-commercial (Breeze TTS 2, LeVo 2, SoulX-Singer). The server refuses those in commercial libraries. Check the licences yourself before publishing or selling anything.
 
@@ -70,6 +71,7 @@ Requirements: Docker with the NVIDIA runtime, one NVIDIA GPU with 16 GB of VRAM,
    docker build -t foundry/media-mcp:local mcp/build
    docker build -t foundry/levo:local levo
    docker build -t foundry/singer:local singer
+   docker build -t foundry/rig:local rig        # optional: rig_3d_model and FBX
    ```
 
 2. Copy `compose/media-gen.example.yaml`, replace `SERVER_IP`, the `/mnt/POOL/...` paths and the LLM settings, and start it. The compose file mounts `mcp/workflows` read-only at `/workflows` and a state folder at `/state`.
@@ -84,7 +86,7 @@ To update: pull, rebuild `foundry/media-mcp:local`, and recreate the `media-mcp`
 |---|---|---|
 | `PUBLIC_BASE_URL` | `http://localhost:8190` | The address clients use; download links are built from it |
 | `COMFY_URL` | `http://comfyui:8188` | ComfyUI |
-| `LEVO_URL`, `SINGER_URL` | empty | The helper services (their tools are off when empty) |
+| `LEVO_URL`, `SINGER_URL`, `RIG_URL` | empty | The helper services (their tools are off when empty); `SINGER_DIR` and `RIG_DIR` are the folders shared with them |
 | `PROMPT_LLM_URL`, `PROMPT_LLM_MODEL`, `PROMPT_LLM_KEY` | empty | OpenAI-compatible LLM for scripts, plans and prompt rewriting |
 | `GUI_PASSWORD` | empty | Console password. Empty means anyone who can reach the port can use the console |
 | `UI_HOSTS` | empty | Extra host names the console answers on (for a reverse proxy) |
@@ -118,4 +120,4 @@ Voice cloning, face-driven video, parody and the private tools are powerful. Onl
 
 Version 5.14. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
 
-No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`).
+No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`); the bundled 3D viewer, model-viewer 4.0.0 (`mcp/build/vendor/`), is Apache-2.0.
