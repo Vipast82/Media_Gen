@@ -356,7 +356,11 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
             raise
         except Exception as exc:  # noqa: BLE001
             S.log.warning("job %s panel %d attempt %d failed: %s", jid, i + 1, attempt + 1, exc)
+            _PANEL_ERR[jid] = str(exc)[:300]
     return None
+
+
+_PANEL_ERR: dict = {}
 
 
 def comic_lines(p: dict) -> list[dict]:
@@ -481,6 +485,20 @@ def run_comic(client, jid: str) -> None:
             imgs[str(i)] = gen_panel(client, jid, i, panel, p["characters"], p["style"], p["aspects"][i], p["seed"],
                                      parts / f"panel{i + 1:02d}.png") or ""
             _save_prod(jid, prod)
+        if not any(imgs.get(str(i)) for i in range(len(p["panels"]))):
+            # not one picture: most often the card was still busy (another service had just stopped); wait for
+            # it once and try again, and if that fails too, fail the job rather than deliver blank panels
+            S._wait_vram(client)
+            for i, panel in enumerate(p["panels"]):
+                prog(f"drawing panel {i + 1} of {len(p['panels'])} (second round)")
+                imgs[str(i)] = gen_panel(client, jid, i, panel, p["characters"], p["style"], p["aspects"][i],
+                                         p["seed"] + 7, parts / f"panel{i + 1:02d}.png") or ""
+                _save_prod(jid, prod)
+            if not any(imgs.get(str(i)) for i in range(len(p["panels"]))):
+                why = _PANEL_ERR.pop(jid, "")
+                raise RuntimeError(f"none of the {len(p['panels'])} panel pictures could be drawn"
+                                   + (f" (last error: {why})" if why else "") + "; nothing was assembled")
+        _PANEL_ERR.pop(jid, None)
         if p["motion"]:
             lines = comic_lines(p)
             if lines and p.get("voices", True):
@@ -542,6 +560,8 @@ def assemble_comic(jid: str) -> None:
     imgs = prod.get("images") or {}
     notes, files = [], {}
     missing = [i + 1 for i in range(len(p["panels"])) if not imgs.get(str(i))]
+    if len(missing) == len(p["panels"]):
+        raise RuntimeError("none of the panel pictures could be drawn; nothing was assembled. Run it again")
     if missing:
         notes.append(f"panel(s) {', '.join(map(str, missing))}: the picture failed twice, so the panel is blank")
     local = {}
@@ -563,6 +583,7 @@ def assemble_comic(jid: str) -> None:
                     "panels": [_panel_spec(p, i, local.get(i)) for i in range(len(p["panels"]))]}
             png = dest / f"{base}.png"
             renderer.still(spec, work, png)
+            notes += [n for n in getattr(renderer, "last_notes", []) if n not in notes]
             files["png"] = S._url(png)
             jpg = png.with_suffix(".jpg")
             if S._ffmpeg("-y", "-loglevel", "error", "-i", str(png), "-q:v", "2", str(jpg)).returncode == 0:

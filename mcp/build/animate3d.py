@@ -65,10 +65,89 @@ def status_line() -> str:
     rig_ok = bool((_mt().rig_health() or {}).get("ok")) if _mt() else False
     models = h.get("models") or {}
     missing = [k for k, v in models.items() if not v]
-    return ("animate_3d_model: ready (Puppeteer " + str(h.get("puppeteer", "?"))[:7] + ")"
+    return ("animate_3d_model: ready (Puppeteer " + str(h.get("puppeteer", "?"))[:7] + "; " + speed_line() + ")"
             + ("" if rig_ok else "; but the rig service (Blender, for the animated .glb/.fbx) is not answering")
             + (f"; {len(missing)} of its model files download on the first job (about 9.5 GB in all)" if missing else "")
             + (f"; busy with job {h['busy']}" if h.get("busy") else ""))
+
+
+# ================================================================== timing (measured, so the estimate is honest)
+SPEED_PATCH = 2            # the puppet image's patch level that made fitting fast; older timings are not used
+FIT_LIMIT_S = 5 * 3600     # the longest a fit may run
+# before anything is measured on this image: a guess from the patch's expected speed-up, said to be a guess
+DEFAULTS = {"prep_s": 300.0, "iter_frame_s": 0.12, "guide_s": 600.0, "rig_s": 240.0, "build_s": 120.0}
+
+
+def _timing_file() -> Path:
+    return S.STATE_DIR / "animate_timing.json"
+
+
+def _timings() -> list[dict]:
+    try:
+        rows = json.loads(_timing_file().read_text())
+        return [r for r in rows if isinstance(r, dict) and int(r.get("speed_patch") or 0) >= SPEED_PATCH]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _record_timing(row: dict) -> None:
+    try:
+        rows = json.loads(_timing_file().read_text()) if _timing_file().is_file() else []
+    except Exception:  # noqa: BLE001
+        rows = []
+    rows = [r for r in rows if isinstance(r, dict)][-29:] + [row]
+    try:
+        _timing_file().write_text(json.dumps(rows, indent=0))
+    except OSError:
+        pass
+
+
+def _median(xs: list[float]) -> Optional[float]:
+    xs = sorted(x for x in xs if x and x > 0)
+    return xs[len(xs) // 2] if xs else None
+
+
+def rates() -> tuple[dict, bool]:
+    """Seconds for each part, from the last measured jobs (medians), else the defaults; and whether measured."""
+    rows = _timings()
+    out = dict(DEFAULTS)
+    measured = False
+    for key, f in (("prep_s", lambda r: r.get("prep_s")),
+                   ("iter_frame_s", lambda r: (r.get("iter_s") or 0) / max(1, r.get("frames") or 0)),
+                   ("guide_s", lambda r: r.get("guide_s")), ("rig_s", lambda r: r.get("rig_s")),
+                   ("build_s", lambda r: r.get("build_s"))):
+        m = _median([f(r) for r in rows])
+        if m:
+            out[key] = m
+            measured = measured or key == "iter_frame_s"
+    return out, measured
+
+
+def estimate(seconds: float, iters: int, own_video: bool) -> dict:
+    """{fit_s, total_s, measured}: the fitting step and the whole job, for this clip length and iteration count."""
+    r, measured = rates()
+    frames = max(4, int(round(float(seconds) * 10)))
+    fit = r["prep_s"] + r["iter_frame_s"] * frames * int(iters)
+    total = fit + r["rig_s"] + r["build_s"] + (0 if own_video else r["guide_s"])
+    return {"fit_s": fit, "total_s": total, "measured": measured, "frames": frames}
+
+
+def eta_text(est: dict) -> str:
+    m = est["total_s"] / 60
+    if est["measured"]:
+        lo = max(5, int(m * 0.8 // 5 * 5))
+        hi = max(lo + 5, int(-(-m * 1.25 // 5) * 5))
+        return f"roughly {lo}-{hi} minutes (from the measured speed of earlier jobs)"
+    lo = max(10, int(m * 0.7 // 5 * 5))
+    hi = max(lo + 10, int(-(-m * 1.8 // 5) * 5))
+    return f"roughly {lo}-{hi} minutes (a first estimate; it is measured from this job on)"
+
+
+def speed_line() -> str:
+    r, measured = rates()
+    est = estimate(5, 200, False)
+    return (f"a 5 s clip at 200 iterations takes about {max(1, round(est['total_s'] / 60))} minute{'' if round(est['total_s'] / 60) <= 1 else 's'}"
+            + (" (measured)" if measured else " (estimate; measured after the first job)"))
 
 
 def cleanup(sid: str) -> None:
@@ -105,12 +184,24 @@ def puppet_run(client, jid: str, sid: str, spec: dict, inputs: dict) -> dict:
                 time.sleep(8)
             if r.status_code not in (200, 202):
                 raise RuntimeError(f"the puppet service refused the job: HTTP {r.status_code} {r.text[:300]}")
-        deadline = time.time() + 5 * 3600
+        limit = int(spec.get("fit_timeout") or 4 * 3600) + 3600
+        deadline = time.time() + limit
         while True:
             job = S._get(jid)
             if job and job.get("status") == "cancelled":
                 pc.post(f"/cancel/{sid}")
-                time.sleep(2)
+                # the next job must not start while Puppeteer's processes still hold the card
+                end = time.time() + 90
+                while time.time() < end:
+                    try:
+                        if pc.get(f"/status/{sid}").json().get("state") in ("cancelled", "failed", "done") and \
+                                not (pc.get("/health").json() or {}).get("busy"):
+                            break
+                    except Exception:  # noqa: BLE001
+                        break
+                    time.sleep(2)
+                if client is not None:
+                    S._wait_vram(client)
                 raise S.JobCancelled()
             st = pc.get(f"/status/{sid}")
             if st.status_code != 200:
@@ -128,7 +219,7 @@ def puppet_run(client, jid: str, sid: str, spec: dict, inputs: dict) -> dict:
                 S._update(jid, progress=str(s["progress"])[:300])
             if time.time() > deadline:
                 pc.post(f"/cancel/{sid}")
-                raise RuntimeError("the puppet job took longer than 5 hours")
+                raise RuntimeError(f"the puppet job took longer than {limit // 3600} hours")
             time.sleep(4)
     except httpx.TransportError as exc:
         raise RuntimeError(f"the puppet service stopped answering ({type(exc).__name__}); is the media-puppet "
@@ -163,16 +254,20 @@ def run_animate(client, jid: str) -> None:
     rig_sid, anim_sid = f"{jid}r", f"{jid}a"
     steps = _steps(jid)
 
+    timing = dict(steps.get("timing") or {})
     # 1. Puppeteer rig + first-frame renders
     if not steps.get("rig"):
+        t0 = time.time()
         src = Path(p["inputs"]["model"])
         glb = _mt()._as_glb(src, work) if src.suffix.lower() != ".glb" else src
         res = puppet_run(client, jid, rig_sid, {"kind": "rig", "input": "model.glb", "size": p["size"]},
                          {"model.glb": glb})
         first = work / f"first_{view}.png"
         shutil.copyfile(res["local"][f"first_{view}"], first)
-        _remember(jid, rig={"joints": res.get("joints"), "bones": res.get("bones"), "mesh": res.get("mesh")},
-                  first=str(first))
+        timing["rig_s"] = round(time.time() - t0, 1)
+        _remember(jid, rig={"joints": res.get("joints"), "bones": res.get("bones"), "mesh": res.get("mesh"),
+                            "skin_cleanup": res.get("skin_cleanup")},
+                  first=str(first), timing=timing)
         steps = _steps(jid)
     if st._cancelled(jid):
         raise S.JobCancelled()
@@ -184,6 +279,7 @@ def run_animate(client, jid: str) -> None:
             guide = Path(p["inputs"]["video"])
         else:
             S._update(jid, progress="making the guide video (LTX, from the model's render)")
+            t0 = time.time()
             prod = dict((S._get(jid) or {}).get("prod") or {})
             if not prod.get("guide"):
                 ref = f"upload:{_upload_copy(Path(steps['first']), f'puppet_{jid}_{view}.png')}"
@@ -198,27 +294,35 @@ def run_animate(client, jid: str) -> None:
             if not path or not path.is_file():
                 raise RuntimeError("the guide video job saved no video")
             guide = path
-        _remember(jid, guide=str(guide))
+            timing["guide_s"] = round(time.time() - t0, 1)
+        _remember(jid, guide=str(guide), timing=timing)
     if st._cancelled(jid):
         raise S.JobCancelled()
 
     # 3. Puppeteer animation
     if not steps.get("motion"):
         S._update(jid, progress="fitting the skeleton to the video")
+        est = estimate(p["seconds"], p["iterations"], bool(p["inputs"].get("video")))
+        fit_timeout = int(min(FIT_LIMIT_S, max(3600, 3 * est["fit_s"])))
         res = puppet_run(client, jid, anim_sid, {"kind": "animate", "rig_job": rig_sid, "video": "guide.mp4",
                                                  "view": view, "iters": p["iterations"], "size": p["size"],
-                                                 "smooth": p["smooth"], "seconds": p["seconds"]}, {"guide.mp4": guide})
+                                                 "smooth": p["smooth"], "seconds": p["seconds"],
+                                                 "fit_timeout": fit_timeout}, {"guide.mp4": guide})
+        if isinstance(res.get("fit"), dict):
+            timing.update({k: v for k, v in res["fit"].items() if k in ("frames", "iters", "faces", "prep_s", "iter_s",
+                                                                        "total_s", "speed_patch")})
         keep = {}
         for k in ("motion", "compare", "render"):
             if res["local"].get(k):
                 dst = work / Path(res["local"][k]).name.replace("concat_output", "compare")
                 shutil.copyfile(res["local"][k], dst)
                 keep[k] = str(dst)
-        _remember(jid, motion=keep, anim={"frames": res.get("frames"), "joints": res.get("joints")})
+        _remember(jid, motion=keep, anim={"frames": res.get("frames"), "joints": res.get("joints")}, timing=timing)
         steps = _steps(jid)
 
     # 4. Blender: the animated model
     S._update(jid, progress="building the animated .glb and .fbx (Blender)")
+    t_build = time.time()
     objs = PUPPET_DIR / "work" / rig_sid / "seq" / "objs"
     bundle = work / "bundle.zip"
     with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
@@ -271,10 +375,21 @@ def run_animate(client, jid: str) -> None:
     notes = [f"{(steps.get('rig') or {}).get('joints', '?')} bones (Puppeteer), {frames} frames at 10 fps "
              f"({frames / 10:.1f} s); at most 4 bone influences per vertex"] + \
         [n for n in res.get("notes") or [] if not re.match(r"^\d+ bones, ", n)]
+    sc = (steps.get("rig") or {}).get("skin_cleanup") or {}
+    if sc.get("islands_fixed") or sc.get("outliers_fixed"):
+        notes.append(f"Skin weights tidied: {sc.get('islands_fixed', 0)} loose piece(s) follow the body next to them, "
+                     f"{sc.get('outliers_fixed', 0)} stray vertices follow their neighbours (fewer tears in big poses).")
     notes.append("For Roblox: import the animated .fbx with the 3D Importer; the animation comes in with the rig "
                  "(an AnimationClip you can publish from the Animation Editor). The _compare video shows the guide "
                  "next to the fitted motion: if a limb drifts, try another view, a clearer motion prompt, or more "
                  "iterations.")
+    timing["build_s"] = round(time.time() - t_build, 1)
+    if timing.get("speed_patch"):
+        _record_timing({"job": jid, "seconds": p["seconds"], **timing})
+    if timing.get("total_s"):
+        ft = float(timing["total_s"])
+        notes.append(f"Fitting took {f'{round(ft / 60)} min' if ft >= 90 else f'{ft:.0f} s'} ({timing.get('iters')} "
+                     f"iterations, {timing.get('frames')} frames).")
     S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes, rig=rep)
     shutil.rmtree(work, ignore_errors=True)
 
@@ -304,14 +419,16 @@ seconds: 2-8 (default 5): the length of the guide video and the animation (10 ke
 iterations: 100-600 (default 200): longer fits follow the video more closely.
 smooth: true (default) smooths the motion over time.
 Uses non-commercial models (CoTracker3 and Video Depth Anything are CC-BY-NC), so it saves to a personal library only.
-Slow: roughly 15-40 minutes, and the first job downloads about 9.5 GB of models."""
+Slow: the queued reply gives the time for this clip and iteration count (measured from earlier jobs; a 5 s clip at
+200 iterations is the usual case), and the first job downloads about 9.5 GB of models.
+If the user did not say what motion they want (and gave no video), ask them; never make one up."""
 
 
 def register(server) -> None:
     global S
     S = server
     S.LOCAL_RUNNERS["animate3d"] = run_animate
-    S.RUN_TIMEOUTS["animate3d"] = 6 * 3600
+    S.RUN_TIMEOUTS["animate3d"] = 7 * 3600
     S.MODEL_LICENSES.update({"Puppeteer": "Apache-2.0 (code and weights); its animation step uses CoTracker3 and Video "
                                           "Depth Anything Large (CC-BY-NC-4.0): non-commercial"})
     mcp = S.mcp
@@ -375,9 +492,16 @@ def register(server) -> None:
                     raise ValueError(f"the guide video (made with LTX): {exc} Or pass your own guide video.") from exc
         h = health() or {}
         first = not all((h.get("models") or {"x": False}).values())
-        lo, hi = (15, 40) if not vid else (12, 35)
+        est = estimate(secs, params["iterations"], bool(vid))
+        if est["measured"] and est["fit_s"] > FIT_LIMIT_S * 0.85:
+            per = (est["fit_s"] - rates()[0]["prep_s"]) / params["iterations"]
+            most = int(max(100, (FIT_LIMIT_S * 0.8 - rates()[0]["prep_s"]) / max(per, 1e-6)) // 50 * 50)
+            raise ValueError(f"iterations={params['iterations']} for a {secs:g} s clip would take about "
+                             f"{est['fit_s'] / 3600:.1f} hours to fit on this server (measured), over the "
+                             f"{FIT_LIMIT_S // 3600}-hour limit. Use at most {most} iterations or a shorter clip; tell "
+                             "the user. Nothing was queued.")
         return S.submit(tool="animate_3d_model", workflow="animate3d", kind="model3d_rig", library=lib,
                         name=S.slug(name or _stem(path) + "_anim", "anim"), params=params,
                         model_label="Puppeteer + " + ("your video" if vid else "LTX-2.5") + " + Blender",
-                        eta=f"roughly {lo}-{hi} minutes" + (" (this first job also downloads about 9.5 GB of models)"
-                                                             if first else ""))
+                        eta=eta_text(est) + (" (this first job also downloads about 9.5 GB of models)"
+                                             if first else ""))

@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.28.0 (2026-11-25)
+Fixes from chat test round 2 (5.27.2 on ComfyUI 0.42.0). Rebuild media-mcp and the puppet image.
+- **animate_3d_model speed**: fitting a 5 s clip took 1.5-2.5 h, and 400 iterations ran past the limit. The time went to Puppeteer's own settings, patched in the puppet image (`puppet/patch_puppeteer.py`): autograd anomaly detection was left on (a debugging mode that slows every backward pass); the renderer used naive rasterisation (`bin_size=0`, every face tested at every pixel) and rasterised the same 50 meshes four times per iteration (colour, silhouette, depth, flow); the optical-flow files were read from disk on every iteration; CoTracker3 tracked every visible vertex (up to 15000) though the fit only uses 4000. Now: binned rasterisation sized to the mesh, one rasterisation per iteration shared by all four losses, flows read once, the depth model freed after use, at most 4000 tracked points (in chunks of 1000).
+- **animate_3d_model estimate**: the queued reply, the tool text and media_status give the time from measured runs (`state/animate_timing.json`: rig, guide video, tracking, seconds per iteration and frame, Blender), not a fixed "15-40 minutes"; until the first run on this image it says it is a first estimate. Progress shows "iteration N of M, about X min left". The fitting limit scales with the estimate (up to 5 h), and a request that the measured speed says cannot finish is refused at queue time with the largest iteration count that fits.
+- **STL / untextured models**: a model without a texture gets a plain grey material before Puppeteer reads it (an STL crashed on an empty material list).
+- **After a cancel**: the puppet job waits until the step's processes have really exited (and let go of the GPU) before it reports cancelled, media-gen then waits for the card to be free before the next job (also after a cancelled UniRig job). A comic with no panel drawn tries once more after the card is free and otherwise fails with the reason, instead of reporting done with blank panels.
+- **Comic bubbles**: bubbles are placed by a search for free space (the bubble, its oval and a shout's burst never overlap another), letter smaller when a panel is crowded, and tails stop before another bubble's words (no tail when there's no free path). The job's notes say when a panel was lettered smaller, or when it holds more talk than fits.
+- **Skin weights**: before the fit, loose small pieces take the weights of the body next to them, and stray vertices that follow a different bone than all their neighbours take their neighbours' weights (the shard at the waist in the wave pose); then a light smoothing and at most 4 bones per vertex. Hands without finger bones still can't open.
+- compare_mp4: the guide and the fitted motion side by side at 10 fps (it reported 61440 fps and was 41 MB).
+- media_status: speech, dialogue, convert_voice, personal songs and SVG tracing are in the Ready line; the latest ComfyUI release is the highest release number (GitHub's "latest" flag pointed at an older one); animate_3d_model's line gives the measured time.
+- create_music_video: the song is limited to about -1.4 dBFS (oversampled) before the AAC encode, so the true peak stays under -1 dBTP.
+- create_short_film from a story idea: the writer is asked for dialogue (about 40 % of the shots), and asked again if it returns none; a story that asks for a silent film stays silent.
+- transcribe_media: no speech is a finished job with an empty transcript and the reason, not a failure.
+- Graph check: the last ComfyUI version change is kept and shown even after later checks (restart, console button).
+- Tool text: animate_3d_model asks for a motion instead of inventing one; range and library refusals tell the model to tell the user and not work around the limit with another tool or library; the server instructions say the same and that an unlisted (private) library is "not available", never replaced by another.
+
+## 5.27.2 (2026-11-24)
+- Graph check: on a ComfyUI without the RelayVSR nodes (0.42), the two RelayVSR graphs show as "waiting for a newer ComfyUI" instead of red "won't run"; upscale_video keeps using SeedVR2. The Health dot stays green and media_status no longer calls them broken.
+- Puppet image: animate_3d_model ran the card out of memory while tracking the model's points (CoTracker3 tracked every visible vertex in one pass, a 9 GB correlation volume). The image now patches Puppeteer to track them 1000 at a time (`PUPPET_TRACK_CHUNK`; the same tracks, checked against the one-pass result) and sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Only the puppet image needs rebuilding.
+
 ## 5.27.1 (2026-11-24)
 Fixes from the first chat test of 5.27.
 - **preview_3d_model / check_3d_model thumbnails**: the turntable viewer now gets the model through the page's own request handler instead of a file:// fetch, which headless Chromium refuses (the job sat until its timeout). A model the viewer cannot read now fails at once with the viewer's reason.

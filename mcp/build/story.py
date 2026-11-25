@@ -319,8 +319,21 @@ def plan_film(p: dict) -> dict:
         user = (f"Turn this script into shots, keeping every spoken line word for word:\n{p['script']}\n"
                 f"Characters: {names}. Tone: {p['tone']}.")
     else:
+        n_shots = max(3, round(sec / 4.5))
+        silent = bool(re.search(r"\b(silent|no (dialogue|talking|words|lines)|without (dialogue|words))\b",
+                                str(p["story"]), re.I))
+        talk = ("It is a silent film: no spoken lines." if silent else
+                f"The characters talk: about {max(1, round(n_shots * 0.4))} of the shots are dialogue shots with a "
+                "spoken line (speaker and line set), the rest are action or reaction shots.")
         user = (f"Story idea: {p['story']}\nCharacters: {names}. Tone: {p['tone']}. Length: about {sec} seconds, "
-                f"about {max(3, round(sec / 4.5))} shots.")
+                f"about {n_shots} shots. {talk}")
+        plan = producer._llm_json(system, user, max_tokens=6000, temperature=0.7)
+        spoken = [sh for sh in (plan or {}).get("shots") or [] if isinstance(sh, dict) and sh.get("speaker")
+                  and str(sh.get("line") or "").strip()]
+        if not silent and not spoken:                  # the writer left everyone mute: ask once more, firmly
+            plan = producer._llm_json(system, user + " The first answer had no spoken lines at all; this time give "
+                                      "the dialogue shots a speaker and a line.", max_tokens=6000, temperature=0.7)
+        return plan
     return producer._llm_json(system, user, max_tokens=6000, temperature=0.7)
 
 

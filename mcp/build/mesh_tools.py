@@ -323,6 +323,8 @@ def _rig_loop(rc, client, jid: str, spec: dict, work: Path) -> dict:
         if job and job.get("status") == "cancelled":
             rc.post(f"/cancel/{jid}")
             time.sleep(2)
+            if client is not None and spec["kind"] == "rig":
+                S._wait_vram(client, timeout=60)        # UniRig's process may still hold the card for a moment
             rig_cleanup(jid)
             raise S.JobCancelled()
         st = rc.get(f"/status/{jid}")

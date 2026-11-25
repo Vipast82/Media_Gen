@@ -35,6 +35,11 @@ RUN pip install cython==0.29.36 numpy==1.26.4 setuptools==80.9.0 wheel==0.45.1 p
         -f https://dl.fbaipublicfiles.com/pytorch3d/packaging/wheels/py310_cu118_pyt211/download.html \
     && python -c "import torch, pytorch3d, torch_scatter, flash_attn, xformers, trimesh, pymeshlab; print('torch', torch.__version__, 'pytorch3d', pytorch3d.__version__)"
 
+# media-gen's patches to that checkout (CoTracker tracks in chunks so a 16 GB card has room; see the file)
+COPY patch_puppeteer.py /tmp/patch_puppeteer.py
+RUN python /tmp/patch_puppeteer.py /opt/puppeteer
+# fewer out-of-memory failures from a fragmented card; points CoTracker tracks per pass
+ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PUPPET_TRACK_CHUNK=1000
 COPY puppet_api.py puppet_job.py /app/
 EXPOSE 8199
 CMD ["python", "/app/puppet_api.py"]

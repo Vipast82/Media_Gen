@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.27.1"
+SERVER_VERSION = "5.28.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -786,7 +786,8 @@ def _check_duration(kind: str, seconds: float) -> float:
     except (TypeError, ValueError):
         raise ValueError("duration_seconds must be a number")
     if not lo <= seconds <= hi:
-        raise ValueError(f"duration_seconds must be between {lo:g} and {hi:g} for this tool (got {seconds:g}).")
+        raise ValueError(f"duration_seconds must be between {lo:g} and {hi:g} for this tool (got {seconds:g}). Tell the user; don't use "
+                         "another tool to get around the limit unless they ask.")
     return round(seconds, 2)
 
 
@@ -985,7 +986,8 @@ def _check_library(library: str, personal_only: bool = False) -> str:
     info = library_info(library)
     if not info or _hidden(library):
         names = ", ".join(f"{l['name']} ({l['type']})" for l in libraries() if not _hidden(l["name"]))
-        raise ValueError(f"library must be one of: {names}")
+        raise ValueError(f"library must be one of: {names}. If the user asked for a library that isn't in that list, "
+                         "tell them it isn't available here; don't save to another library instead.")
     if personal_only and info["type"] == "commercial":
         raise ValueError(f"'{library}' is a commercial library; this model is licensed for non-commercial use only. "
                          f"Use a personal library ({', '.join(library_names('personal') + library_names('household'))}).")
@@ -998,7 +1000,8 @@ def _check_range(name: str, value, lo: float, hi: float) -> float:
     except (TypeError, ValueError):
         raise ValueError(f"{name} must be a number")
     if not lo <= value <= hi:
-        raise ValueError(f"{name} must be between {lo:g} and {hi:g} (got {value:g})")
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g} (got {value:g}). Tell the user; don't use "
+                         "another tool or setting to get around the limit unless they ask.")
     return value
 
 
@@ -1662,6 +1665,31 @@ def _comfy_free(client: httpx.Client) -> None:
         client.post("/free", json={"unload_models": True, "free_memory": True}, timeout=30)
     except Exception as exc:  # noqa: BLE001
         log.warning("ComfyUI /free failed: %s", exc)
+
+
+# a true-peak-safe limiter for a song carried into a video as it is: oversampled 4x so peaks between samples are caught,
+# about -1.4 dBFS, so the AAC encode stays under -1 dBTP (the quality check's limit); quiet passages are untouched
+TP_LIMIT = "aresample=192000,alimiter=limit=0.85:attack=5:release=50:level=false,aresample=48000"
+
+
+def _wait_vram(client: httpx.Client, timeout: float = 120, slack_gb: float = 3.0) -> bool:
+    """After another GPU process (the puppet or rig service) stops: wait until the card is really free again (at most
+    slack_gb in use, ComfyUI's own models released). A killed process can hold its memory for some seconds after it
+    reports stopped, and a ComfyUI job started in that window fails to load its models. True when free."""
+    end = time.time() + timeout
+    _comfy_free(client)
+    while True:
+        try:
+            dev = (client.get("/system_stats", timeout=10).json().get("devices") or [{}])[0]
+            total, free = float(dev.get("vram_total") or 0), float(dev.get("vram_free") or 0)
+            if not total or total - free <= slack_gb * 1024 ** 3:      # no device figures (CPU ComfyUI): nothing to wait for
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        if time.time() > end:
+            log.warning("the GPU still had memory in use %d s after the other service stopped", timeout)
+            return False
+        time.sleep(3)
 
 
 def _outputs(entry: dict, key: str) -> list[dict]:
@@ -2398,7 +2426,8 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
         total = shots[-1]["end"]
         out = folder.parent / f"{job['name']}_{jid[:8]}.mp4"
         _ffmpeg_ok("-i", str(silent), "-i", p["inputs"]["song"], "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-                   "-c:a", "aac", "-b:a", "256k", "-af", f"afade=t=out:st={max(0.0, total - 1.5):.3f}:d=1.5",
+                   "-c:a", "aac", "-b:a", "256k", "-af", f"afade=t=out:st={max(0.0, total - 1.5):.3f}:d=1.5,"
+                   + TP_LIMIT, "-ar", "48000",
                    "-t", f"{total:.3f}", "-movflags", "+faststart", str(out), what="final mux")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -3088,7 +3117,11 @@ mcp = FastMCP(
         "ask, call media_check_job once (job_id \"last\" = newest job) and give them the download links it lists. "
         "Never call media_check_job in a loop. media_list_jobs finds a job_id. "
         "A job exists only when a tool returned its job_id: never tell the user about a job or job_id you did not get "
-        "from a tool in this conversation. Make one version (variations=1) unless the user asks for options; each "
+        "from a tool in this conversation. If the user names a library that isn't in a tool's library list (a private "
+        "library is hidden unless the console allows chat access), say it isn't available; never use another library "
+        "instead. When a tool refuses a value (a limit, a library, a licence), tell the user what it said; don't reach "
+        "the same result with a different tool unless they ask. Make one version (variations=1) unless the user asks "
+        "for options; each "
         "extra one is a full GPU run. To say a line in a registered voice use convert_voice or generate_speech; "
         "register_voice only saves a new voice and must not be used to overwrite one unless the user asks. "
         "Some chat programs wait for the job themselves and show its files under your reply: when a tool reply "
@@ -3309,7 +3342,8 @@ def _sa3_params(prompt, category, duration_seconds, model, expand_prompt, bpm, s
     except (TypeError, ValueError):
         raise ValueError("duration_seconds must be a number")
     if not lo <= duration <= hi:
-        raise ValueError(f"duration_seconds must be between {lo:g} and {hi:g} for this model (got {duration:g}).")
+        raise ValueError(f"duration_seconds must be between {lo:g} and {hi:g} for this model (got {duration:g}). Tell the user; don't use "
+                         "another tool to get around the limit unless they ask.")
     if bpm is not None and not 30 <= int(bpm) <= 300:
         raise ValueError("bpm must be between 30 and 300")
     if expand_prompt is None:

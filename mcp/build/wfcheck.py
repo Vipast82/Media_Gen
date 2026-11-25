@@ -127,6 +127,11 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
     return out
 
 
+# optional engines that need a newer ComfyUI than the one many installs keep: missing nodes there are not a breakage
+NEWER_ONLY = {"relayvsr_video": "needs a newer ComfyUI (0.46 or later has the RelayVSR nodes); upscale_video uses "
+                                "SeedVR2 until then"}
+
+
 # ------------------------------------------------------------------ validation against /object_info
 def _spec(info: dict) -> tuple[dict, dict]:
     inp = info.get("input") or {}
@@ -304,10 +309,25 @@ def run(reason: str = "requested") -> dict:
                 results.append({"label": label, "workflow": builder, "status": "error",
                                 "problems": [f"the graph could not be built: {str(exc)[:200]}"]})
                 continue
-            results.append({"label": label, "workflow": builder, **validate(g, oi)})
-        count = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "warn", "error", "skipped")}
+            r = {"label": label, "workflow": builder, **validate(g, oi)}
+            if (builder in NEWER_ONLY and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
+                r["status"] = "newer"                 # an optional engine whose nodes this ComfyUI doesn't have yet
+                r["why"] = NEWER_ONLY[builder]
+            results.append(r)
+        count = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "warn", "error", "skipped", "newer")}
         out = {"comfyui_version": ver, "checked": S.now(), "reason": reason, "results": results, "count": count,
                "nodes_known": len(oi)}
+        # keep the last ComfyUI version change in view: a later check (a restart, the console button) would otherwise
+        # replace "ComfyUI changed from X to Y" with a less useful reason
+        prev = last() or {}
+        if reason.startswith("ComfyUI changed from"):
+            out["comfyui_changed"] = {"text": reason, "at": out["checked"]}
+        elif prev.get("comfyui_changed") and prev.get("comfyui_version") == ver:
+            out["comfyui_changed"] = prev["comfyui_changed"]
+        elif prev.get("comfyui_version") and ver and prev.get("comfyui_version") != ver:
+            out["comfyui_changed"] = {"text": f"ComfyUI changed from {prev['comfyui_version']} to {ver}",
+                                      "at": out["checked"]}
+            out["reason"] = out["comfyui_changed"]["text"]
         _file().write_text(json.dumps(out, indent=1))
         log.info("workflow check against ComfyUI %s (%s): %s", ver, reason, count)
         return out
@@ -329,6 +349,11 @@ def summary() -> str:
     line = (f"Workflow check against ComfyUI {d.get('comfyui_version')} ({d.get('checked', '')[:16].replace('T', ' ')}): "
             f"{c.get('ok', 0)} ok, {c.get('warn', 0)} with models missing, {c.get('error', 0)} broken, "
             f"{c.get('skipped', 0)} not installed")
+    if c.get("newer"):
+        line += f", {c['newer']} waiting for a newer ComfyUI (RelayVSR; upscale_video uses SeedVR2)"
+    ch = d.get("comfyui_changed") or {}
+    if ch.get("text"):
+        line += f" (last version change: {ch['text'].replace('ComfyUI changed from ', '')}, {str(ch.get('at', ''))[:10]})"
     if bad:
         line += ". Broken: " + "; ".join(f"{r['label']}: " + "; ".join((r.get('missing_nodes') and
                                                                          [f"missing nodes {', '.join(r['missing_nodes'])}"]) or r.get("problems") or [])[:160]

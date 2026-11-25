@@ -92,8 +92,14 @@ def run_transcribe(client, jid: str) -> None:
         if st._cancelled(jid):
             raise S.JobCancelled()
         if not words:
-            raise RuntimeError("no speech found: the file has sound, but nothing in it was clear speech or singing "
-                               "(sound effects, music or noise only)")
+            # nothing went wrong: there is just nothing to transcribe (done, with an empty transcript and why)
+            base = S._dest(job["library"], "text") / f"{job['name']}_{jid[:8]}"
+            txt = base.with_suffix(".txt")
+            txt.write_text("(no speech found)\n", encoding="utf-8")
+            st._done(jid, job, {"txt": S._url(txt)}, txt, transcript="",
+                     notes=["No speech found: the file has sound, but nothing in it was clear speech or singing "
+                            "(sound effects, music or noise only). The transcript is empty."])
+            return
         S._update(jid, progress="writing the transcript")
         segs = _segments(words)
         paras = _paragraphs(segs)
@@ -437,13 +443,19 @@ def comfy_versions() -> dict:
         out["running"] = ((r.json() or {}).get("system") or {}).get("comfyui_version")
     except Exception:  # noqa: BLE001
         pass
-    if time.time() - _LATEST["t"] > 12 * 3600:
+    if time.time() - _LATEST["t"] > 6 * 3600:
         _LATEST["t"] = time.time()
         try:
-            r = httpx.get("https://api.github.com/repos/Comfy-Org/ComfyUI/releases/latest", timeout=8,
+            # the highest released version (GitHub's "latest" flag can sit on an older release when patch releases
+            # are published for an earlier line, which made 0.46.0 look newest while 0.46.3 was out)
+            r = httpx.get("https://api.github.com/repos/Comfy-Org/ComfyUI/releases?per_page=30", timeout=8,
                           headers={"Accept": "application/vnd.github+json"}, follow_redirects=True)
             if r.status_code == 200:
-                _LATEST["v"] = str(r.json().get("tag_name") or "").lstrip("v") or None
+                tags = [str(x.get("tag_name") or "").lstrip("v") for x in r.json()
+                        if isinstance(x, dict) and not x.get("draft") and not x.get("prerelease")]
+                tags = [t for t in tags if _ver(t)]
+                if tags:
+                    _LATEST["v"] = max(tags, key=_ver)
         except Exception:  # noqa: BLE001
             pass
     out["latest"] = _LATEST["v"]
@@ -535,8 +547,11 @@ def status_text(tool: Optional[str] = None) -> str:
             try:
                 st = rq.status(name, args)
             except Exception:  # noqa: BLE001
-                continue
+                st = {}
             if not st.get("known"):
+                # no file list to check (voice node packs, the LeVo service, CPU tracing): listed means usable
+                if not opt:
+                    ready.append(name)
                 continue
             miss = [e["file"] for e in st.get("files", []) if not e.get("installed")] + list(st.get("missing_nodes") or [])
             if opt:

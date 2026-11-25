@@ -170,6 +170,10 @@ class Renderer:
         try:
             page.evaluate("seek(0, true)")
             page.screenshot(path=str(out), type="png", omit_background=bool(spec.get("transparent")))
+            try:                                        # layout notes the page left (e.g. a crowded comic panel)
+                self.last_notes = list(page.evaluate("window.__NOTES__ || []"))
+            except Exception:  # noqa: BLE001
+                self.last_notes = []
         finally:
             page.close()
         return out

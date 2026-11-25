@@ -54,6 +54,8 @@ CHECKPOINTS = [
      "animation/third_partys/Video_Depth_Anything/ckpt/video_depth_anything_vitl.pth", 1.5),
 ]
 RIG_PARTS = {"rig": CHECKPOINTS[:4], "animate": CHECKPOINTS[4:]}
+# bumped when the image's Puppeteer patches change the fitting speed; media-gen only learns timings from this level
+SPEED_PATCH = 2
 _child: dict = {"p": None}
 
 
@@ -80,18 +82,55 @@ def on_term(signum, frame):  # noqa: ARG001
             os.killpg(p.pid, signal.SIGTERM)
         except OSError:
             pass
+        # wait until the step's processes are really gone (and have let go of the GPU) before saying cancelled:
+        # the next job on the card starts as soon as this one reports stopped
+        try:
+            p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+        for _ in range(30):                     # anything else left in its process group
+            try:
+                os.killpg(p.pid, 0)
+            except OSError:
+                break
+            time.sleep(0.5)
     status(state="cancelled", progress="cancelled")
     os._exit(1)
 
 
-def step(label: str, args: list[str], cwd: Path, timeout: int = 3600) -> None:
-    """Run one command in its own process group (a cancel stops everything it started)."""
+def step(label: str, args: list[str], cwd: Path, timeout: int = 3600, env_extra: dict | None = None,
+         on_line=None) -> None:
+    """Run one command in its own process group (a cancel stops everything it started). With on_line, every line
+    the command prints is passed through to the log and handed to on_line(line)."""
     status(state="running", progress=label)
     log("step:", label, "|", " ".join(args))
     # Puppeteer runs its utils/ scripts from the stage folder and imports from there (third_partys, renderer)
-    env = dict(os.environ, PYTHONPATH=str(cwd) + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    p = subprocess.Popen(args, cwd=str(cwd), start_new_session=True, env=env)
+    env = dict(os.environ, PYTHONPATH=str(cwd) + os.pathsep + os.environ.get("PYTHONPATH", ""), **(env_extra or {}))
+    p = subprocess.Popen(args, cwd=str(cwd), start_new_session=True, env=env,
+                         stdout=subprocess.PIPE if on_line else None, stderr=subprocess.STDOUT if on_line else None,
+                         text=True if on_line else None, bufsize=1 if on_line else -1)
     _child["p"] = p
+    reader = None
+    if on_line:
+        import threading
+
+        def pump():
+            for ln in p.stdout:
+                sys.stdout.write(ln)
+                try:
+                    on_line(ln.rstrip("\n"))
+                except Exception:  # noqa: BLE001
+                    pass
+            sys.stdout.flush()
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
     try:
         rc = p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -99,6 +138,8 @@ def step(label: str, args: list[str], cwd: Path, timeout: int = 3600) -> None:
         raise RuntimeError(f"{label}: took longer than {timeout // 60} minutes")
     finally:
         _child["p"] = None
+    if reader is not None:
+        reader.join(timeout=10)
     if rc != 0:
         raise RuntimeError(f"{label} failed (exit {rc}); see the puppet service log for details")
 
@@ -141,14 +182,24 @@ def glb_to_obj(src: Path, objs: Path) -> dict:
         raise RuntimeError(f"the model could not be read as a 3D model ({str(exc)[:160]})") from exc
     if not isinstance(mesh, trimesh.Trimesh) or not len(mesh.faces):
         raise RuntimeError("the model has no triangles")
+    vis = getattr(mesh, "visual", None)
+    mat = getattr(vis, "material", None)
+    has_image = bool(getattr(vis, "kind", None) == "texture" and getattr(vis, "uv", None) is not None
+                     and len(vis.uv) == len(mesh.vertices)
+                     and (getattr(mat, "image", None) is not None or getattr(mat, "baseColorTexture", None) is not None))
+    if not has_image:
+        # no texture (an STL, or a colour-only model): Puppeteer's OBJ loader needs a material with a texture, so give
+        # the model a plain grey one (it animates in grey); vertex order and count stay as they are
+        from PIL import Image
+        mesh.visual = trimesh.visual.TextureVisuals(uv=np.full((len(mesh.vertices), 2), 0.5),
+                                                    image=Image.new("RGB", (8, 8), (170, 170, 170)))
     objs.mkdir(parents=True, exist_ok=True)
     text, tex = export_obj(mesh, include_normals=False, include_color=False, include_texture=True,
                            return_texture=True, mtl_name="material.mtl", write_texture=True)
     (objs / "mesh.obj").write_text(text)
     for name, data in (tex or {}).items():
         (objs / name).write_bytes(data)
-    return {"vertices": int(len(mesh.vertices)), "faces": int(len(mesh.faces)),
-            "textured": any(n.lower().endswith((".png", ".jpg", ".jpeg")) for n in (tex or {}))}
+    return {"vertices": int(len(mesh.vertices)), "faces": int(len(mesh.faces)), "textured": bool(has_image)}
 
 
 def read_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -179,6 +230,68 @@ def merge_by_position(v: np.ndarray, f: np.ndarray, out: Path) -> np.ndarray:
         fh.writelines(f"v {a:.7f} {b:.7f} {c:.7f}\n" for a, b, c in mv)
         fh.writelines(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in mf)
     return inverse
+
+
+def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str]) -> tuple[dict, dict]:
+    """Tidy predicted skin weights on the merged mesh so big poses don't tear it:
+    - small loose pieces (under 2 % of the vertices, e.g. a buckle or a strap modelled separately) take the weights
+      of the nearest vertex on the main body, instead of whatever bone the prediction gave them;
+    - single vertices (or tiny clusters) that follow a different bone than nearly all their neighbours (spikes and
+      shards when that bone moves) take their neighbours' weights;
+    - a light smoothing pass, then at most 4 bones per vertex (weights under 2 % dropped), normalised.
+    Returns the new skin and a small report."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    nv, nj = len(mv), len(names)
+    jidx = {n: i for i, n in enumerate(names)}
+    W = np.zeros((nv, nj), dtype=np.float64)
+    for vi, pairs in skin.items():
+        if 0 <= vi < nv:
+            for n, w in pairs:
+                if n in jidx:
+                    W[vi, jidx[n]] += w
+    has = W.sum(1) > 0
+    rep = {"islands_fixed": 0, "outliers_fixed": 0}
+    if not len(mf) or not has.any():
+        return skin, rep
+    e = np.concatenate([mf[:, [0, 1]], mf[:, [1, 2]], mf[:, [2, 0]]])
+    e = np.concatenate([e, e[:, ::-1]])
+    A = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(nv, nv)).tocsr()
+    A.data[:] = 1.0
+    ncomp, lab = connected_components(A, directed=False)
+    sizes = np.bincount(lab, minlength=ncomp)
+    small = sizes < max(20, 0.02 * nv)
+    if small.any() and (~small).any():
+        from scipy.spatial import cKDTree
+        main = np.where(~small[lab] & has)[0]
+        if len(main):
+            tree = cKDTree(mv[main])
+            loose = np.where(small[lab])[0]
+            _, nn = tree.query(mv[loose])
+            W[loose] = W[main[nn]]
+            rep["islands_fixed"] = int(small.sum())
+            has = W.sum(1) > 0
+    deg = np.asarray(A.sum(1)).ravel()
+    for _ in range(3):                                   # outliers: a vertex that disagrees with its neighbours
+        Wn = (A @ W) / np.maximum(deg, 1)[:, None]
+        dom, ndom = W.argmax(1), Wn.argmax(1)
+        agree = (A @ (np.eye(nj)[dom])) [np.arange(nv), ndom] / np.maximum(deg, 1)
+        bad = has & (deg >= 3) & (dom != ndom) & (agree >= 0.75) & (np.abs(W - Wn).sum(1) > 0.8)
+        if not bad.any():
+            break
+        W[bad] = Wn[bad]
+        rep["outliers_fixed"] += int(bad.sum())
+    for _ in range(2):                                   # light smoothing
+        Wn = (A @ W) / np.maximum(deg, 1)[:, None]
+        W = np.where(has[:, None] & (deg[:, None] > 0), 0.8 * W + 0.2 * Wn, W)
+    out = {}
+    for vi in np.where(W.sum(1) > 0)[0]:
+        w = W[vi]
+        top = np.argsort(-w)[:4]
+        top = [j for j in top if w[j] >= 0.02 * w.max()]
+        tw = w[top] / max(w[top].sum(), 1e-12)
+        out[int(vi)] = [(names[j], float(x)) for j, x in zip(top, tw)]
+    return out, rep
 
 
 def read_rig(path: Path) -> dict:
@@ -241,7 +354,9 @@ def do_rig(spec: dict) -> dict:
     rig = read_rig(skin_txt)
     if len(rig["order"]) < 2:
         raise RuntimeError("Puppeteer found fewer than 2 joints for this shape")
-    merged_skin = rig["skin"]
+    mv, mf = read_obj(geo_dir / "model.obj")
+    merged_skin, cleaned = clean_skin(mv, mf, rig["skin"], rig["order"])
+    log("skin clean-up:", json.dumps(cleaned))
     skin = {vi: merged_skin[int(m)] for vi, m in enumerate(to_merged) if int(m) in merged_skin}
     write_rig(rig, skin, objs / "rig.txt")
     status(state="running", progress="rendering the 8 first-frame views")
@@ -255,7 +370,7 @@ def do_rig(spec: dict) -> dict:
     if "first_front" not in files:
         raise RuntimeError("the first-frame renders are missing")
     return {"files": files, "joints": len(rig["order"]), "bones": len(rig["hier"]), "mesh": info,
-            "skinned_vertices": len(skin)}
+            "skinned_vertices": len(skin), "skin_cleanup": cleaned}
 
 
 # ------------------------------------------------------------------ animation
@@ -293,6 +408,12 @@ def motion_matrices(seq: Path, out_dir: Path, rig: dict) -> dict:
     return {"frames": int(d.shape[0]), "joints": int(d.shape[1]), "source": src.name}
 
 
+def faces_per_bin(faces: int) -> int:
+    """Room per 64 px raster bin: every face for ordinary meshes (nothing can be dropped), a quarter of them for very
+    big ones (the model fills the 512 px frame, so one bin never holds that many; keeps the bin buffers under ~2 GB)."""
+    return max(1000, faces if faces <= 40000 else max(40000, faces // 4))
+
+
 def do_animate(spec: dict) -> dict:
     ensure_checkpoints("animate")
     rig_seq = ROOT / "work" / spec["rig_job"] / "seq"
@@ -307,7 +428,7 @@ def do_animate(spec: dict) -> dict:
     view = spec.get("view") if spec.get("view") in VIEWS else "front"
     video = WORK / spec["video"]
     # Puppeteer reads square frames at the render size, 10 per second
-    vf = f"scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"
+    vf = f"fps=10,scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"
     trim = ["-t", f"{float(spec['seconds']):.3f}"] if spec.get("seconds") else []
     step("cutting the guide video into frames", ["ffmpeg", "-y", "-v", "error", "-i", str(video), *trim, "-vf", vf, "-an",
                                                  "-c:v", "libx264", "-pix_fmt", "yuv420p", str(seq / "input.mp4")],
@@ -328,8 +449,32 @@ def do_animate(spec: dict) -> dict:
             "--img_fps", "10"]
     if spec.get("smooth", True):
         args.append("--gauss_filter")
-    step("fitting the skeleton to the video (depth, tracking and flow; the slow part)", args,
-         cwd=PUP / "animation", timeout=4 * 3600)
+    faces = int(len(read_obj(seq / "objs" / "mesh.obj")[1]))
+    iters = int(spec.get("iters") or 200)
+    label = "fitting the skeleton to the video (tracking and depth first, then the iterations)"
+    t_fit = time.time()
+    seen = {"first": None, "last": None, "n": 0}
+
+    def on_line(ln: str) -> None:
+        i = ln.find("MG_ITER ")                     # tqdm's carriage-return updates can share the line
+        if i < 0:
+            return
+        done_total, el = ln[i:].split()[1:3]
+        k, total = (int(x) for x in done_total.split("/"))
+        el = float(el)
+        if seen["first"] is None:
+            seen["first"] = time.time() - t_fit - el          # tracking, depth and setup before iteration 1
+        seen["last"], seen["n"] = el, k
+        if k == 1 or k % 5 == 0 or k == total:
+            left = el / k * (total - k)
+            status(state="running", progress=f"fitting the skeleton: iteration {k} of {total}, about "
+                                             f"{max(1, round(left / 60))} min left")
+    step(label, args, cwd=PUP / "animation", timeout=int(spec.get("fit_timeout") or 4 * 3600), on_line=on_line,
+         env_extra={"PUPPET_MAX_FACES_PER_BIN": str(faces_per_bin(faces))})
+    fit = {"frames": n, "iters": iters, "faces": faces, "total_s": round(time.time() - t_fit, 1),
+           "prep_s": round(seen["first"] or 0.0, 1),
+           "iter_s": round((seen["last"] or 0.0) / max(1, seen["n"]), 3), "speed_patch": SPEED_PATCH}
+    log("fit timing:", json.dumps(fit))
     out_dir = WORK / "results" / "seq" / "anim"
     if not (out_dir / "raw" / "local_quats.pt").is_file():
         raise RuntimeError("Puppeteer saved no motion")
@@ -338,11 +483,30 @@ def do_animate(spec: dict) -> dict:
     info = motion_matrices(seq, out_dir, rig)
     files = {"motion": "motion.npz"}
     sub = "smoothed" if (out_dir / "smoothed").is_dir() else "raw"
-    if (out_dir / "concat_output.mp4").is_file():
-        files["compare"] = "results/seq/anim/concat_output.mp4"
-    if (out_dir / sub / f"{view}_output_video.mp4").is_file():
+    render = out_dir / sub / f"{view}_output_video.mp4"
+    if render.is_file():
         files["render"] = f"results/seq/anim/{sub}/{view}_output_video.mp4"
-    return {"files": files, **info, "view": view, "frames_in": n}
+        # the guide next to the fitted motion, both at 10 fps (Puppeteer's own side-by-side joined two frame rates
+        # and came out at 61440 fps and 41 MB)
+        font = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+        lab = ""
+        if font.is_file():
+            lab = ("," + ",".join(f"drawtext=fontfile={font}:text='{t}':x=({x}*w/4-text_w/2):y=16:fontsize=22:"
+                                  "fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=8"
+                                  for t, x in (("guide", 1), ("fitted", 3))))
+        try:
+            step("joining the comparison video",
+                 ["ffmpeg", "-y", "-v", "error", "-i", str(seq / "input.mp4"), "-i", str(render), "-filter_complex",
+                  f"[0:v]fps=10,scale={size}:{size},setsar=1[a];[1:v]fps=10,scale={size}:{size},setsar=1[b];"
+                  f"[a][b]hstack=inputs=2{lab}[v]", "-map", "[v]", "-r", "10", "-c:v", "libx264", "-preset", "medium",
+                  "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_dir / "compare.mp4")],
+                 cwd=WORK, timeout=600)
+            files["compare"] = "results/seq/anim/compare.mp4"
+        except RuntimeError as exc:
+            log("comparison video:", exc)
+    if "compare" not in files and (out_dir / "concat_output.mp4").is_file():
+        files["compare"] = "results/seq/anim/concat_output.mp4"
+    return {"files": files, **info, "view": view, "frames_in": n, "fit": fit}
 
 
 def main() -> None:
