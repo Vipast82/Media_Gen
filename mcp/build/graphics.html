@@ -354,7 +354,7 @@ TPL.comic = () => {
   let html = `<div style="position:absolute;inset:0;background:${SPEC.page || "#fbf7ee"}"></div>`;
   if (SPEC.title && !single) {
     html += `<div style="position:absolute;left:3%;right:3%;top:${(SPEC.title_y || 0.012) * H}px;height:${(SPEC.title_h || 0.07) * H}px;display:flex;align-items:center;justify-content:center">
-      <div class="csfx" data-fit="${(SPEC.title_h || 0.07) * H / U}" style="font-size:${(SPEC.title_h || 0.07) * H * 0.78}px;color:var(--accent);transform:none;white-space:nowrap">${esc(SPEC.title)}</div></div>`;
+      <div class="csfx" data-fit="${(SPEC.title_h || 0.07) * H / U}" style="font-size:${(SPEC.title_h || 0.07) * H * 0.78}px;color:var(--accent);transform:none;white-space:nowrap;max-width:100%">${esc(SPEC.title)}</div></div>`;
   }
   P.forEach((p, i) => {
     const c = cells[Math.min(i, cells.length - 1)];
@@ -383,6 +383,7 @@ window.afterLayout = () => {
     const top0 = h * (SPEC.single && H > W * 1.3 ? 0.08 : 0.035);   // vertical videos: clear of the app's top buttons
     if (cap && SPEC.single && H > W * 1.3) cap.style.top = (h * 0.06) + "px";
     // lay the bubbles out; if they cannot all fit without covering each other's words, letter them smaller and retry
+    let lastPlaced = [];
     const layout = scale => {
     let leftY = top0 + (cap ? cap.offsetHeight + h * 0.02 : 0), rightY = top0, prevTop = -1, prevH = 0, crowded = false;
     const placed = [], geoms = [];
@@ -453,6 +454,7 @@ window.afterLayout = () => {
         bub.style.background = "transparent"; bub.style.borderColor = "transparent";
       }
     });
+    lastPlaced = placed;
     geoms.forEach(g => {
       const {wr, bub, kind, side, x, y, bw, bh, size} = g;
       const stroke = Math.max(2, m * 0.0045);
@@ -500,13 +502,39 @@ window.afterLayout = () => {
     else if (sc < 0.75) (window.__NOTES__ = window.__NOTES__ || []).push(`panel ${pi + 1}: lettered smaller to fit ${n} bubbles`);
     const sfx = panel.querySelector(".csfx");
     if (sfx) {
+      // the sound effect gets the same keep-out rule as the bubbles: never over a bubble, a burst or the caption.
+      // Its corner first, then the other corners and edges, then anywhere; smaller if needed; left out if no room.
       let size = m * 0.17;
       sfx.style.fontSize = size + "px";
       for (let g = 0; g < 30 && sfx.offsetWidth > w * 0.6 && size > 10; g++) { size *= 0.92; sfx.style.fontSize = size + "px"; }
-      sfx.style.webkitTextStroke = `${Math.max(2, size * 0.045)}px #111`;
       const at = sfx.dataset.at || "bottom_right";
-      sfx.style[at.includes("left") ? "left" : "right"] = (w * 0.05) + "px";
-      sfx.style[at.includes("top") ? "top" : "bottom"] = (h * 0.06) + "px";
+      const busy = lastPlaced.slice();
+      if (cap) busy.push({x: cap.offsetLeft, y: cap.offsetTop, w: cap.offsetWidth, h: cap.offsetHeight});
+      const tilted = () => { const c = Math.cos(9 * Math.PI / 180), si = Math.sin(9 * Math.PI / 180), ow = sfx.offsetWidth, oh = sfx.offsetHeight;
+                             return [ow * c + oh * si + 4, ow * si + oh * c + 4]; };
+      const spotFor = () => {
+        const [sw, sh] = tilted();                                           // its box once tilted 9 degrees
+        const mx = w * 0.03, my = h * 0.03, x1 = w - sw - mx, y1 = h - sh - my;
+        if (x1 < mx || y1 < my) return null;
+        const corners = {top_left: [mx, my], top_right: [x1, my], bottom_left: [mx, y1], bottom_right: [x1, y1]};
+        const order = [corners[at] || corners.bottom_right, corners.bottom_right, corners.bottom_left, corners.top_right,
+                       corners.top_left, [(mx + x1) / 2, y1], [(mx + x1) / 2, my], [mx, (my + y1) / 2], [x1, (my + y1) / 2]];
+        for (let gy = 0; gy <= 8; gy++) for (let gx = 0; gx <= 6; gx++) order.push([mx + (x1 - mx) * gx / 6, my + (y1 - my) * gy / 8]);
+        const gap = m * 0.01;
+        return order.find(([x, y]) => !busy.some(r => x - gap < r.x + r.w && x + sw + gap > r.x && y - gap < r.y + r.h && y + sh + gap > r.y)) || null;
+      };
+      let spot = spotFor();
+      for (let g = 0; !spot && g < 8 && size > m * 0.05; g++) { size *= 0.85; sfx.style.fontSize = size + "px"; spot = spotFor(); }
+      sfx.style.webkitTextStroke = `${Math.max(2, size * 0.045)}px #111`;
+      if (spot) {
+        const [sw, sh] = tilted();
+        sfx.style.left = (spot[0] + (sw - sfx.offsetWidth) / 2) + "px";
+        sfx.style.top = (spot[1] + (sh - sfx.offsetHeight) / 2) + "px";
+        sfx.style.right = sfx.style.bottom = "auto";
+      } else {
+        sfx.style.display = "none";
+        (window.__NOTES__ = window.__NOTES__ || []).push(`panel ${pi + 1}: the sound effect "${sfx.textContent}" was left out: no free space beside the bubbles`);
+      }
     }
   });
 };

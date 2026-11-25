@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.28.1 (2026-11-25)
+Fixes from chat test round 3 (5.28.0). Rebuild media-mcp and the puppet image.
+- **animate_3d_model, big poses**: the skin prediction works in straight-line distance, so the chest next to a raised arm's shoulder, or the hip beside a hanging hand, carried that arm's weight and bulged or tore when the arm moved. Each bone now keeps weight only on the surface it reaches along the mesh (geodesic distance from the bone; weight given to a much farther bone moves to the nearest one); small parts (joint caps, bolts: under 15 % of the model's size) move as one piece; the smoothing is a little stronger so the joints still bend softly. On a test body with a hanging arm raised overhead: torso movement mean 0.169 -> 0.013, hip side max 1.32 -> 0.09, the arm moving as before. The notes count each kind of change.
+- **Comic sound effects** follow the same keep-out rule as bubbles: never over a bubble, burst or the caption (its corner first, then other corners and edges, smaller if needed, left out with a note when there's no room).
+- **Comic title** shrinks to the page width instead of running off both edges.
+- **Comic bubbles per panel**: up to 6 (was 5); more is refused with "split the talk ... and tell the user which lines moved". The tool text says the same.
+- **media_status "newest version"**: ComfyUI's patch versions (0.46.1-0.46.3) are git tags without a GitHub release, so the check reads the tags (the releases list is the fallback) and takes the highest number.
+- **animate_3d_model first estimate**: before anything is measured on a server, the estimate uses the times measured on the 4060 Ti in round 3 (a 5 s clip at 200 iterations: about 17-19 min), not a cautious guess. (Older timings were already ignored: they carry no speed_patch mark.)
+- generate_image's description sends comics, panels and speech bubbles to create_comic.
+
 ## 5.28.0 (2026-11-25)
 Fixes from chat test round 2 (5.27.2 on ComfyUI 0.42.0). Rebuild media-mcp and the puppet image.
 - **animate_3d_model speed**: fitting a 5 s clip took 1.5-2.5 h, and 400 iterations ran past the limit. The time went to Puppeteer's own settings, patched in the puppet image (`puppet/patch_puppeteer.py`): autograd anomaly detection was left on (a debugging mode that slows every backward pass); the renderer used naive rasterisation (`bin_size=0`, every face tested at every pixel) and rasterised the same 50 meshes four times per iteration (colour, silhouette, depth, flow); the optical-flow files were read from disk on every iteration; CoTracker3 tracked every visible vertex (up to 15000) though the fit only uses 4000. Now: binned rasterisation sized to the mesh, one rasterisation per iteration shared by all four losses, flows read once, the depth model freed after use, at most 4000 tracked points (in chunks of 1000).

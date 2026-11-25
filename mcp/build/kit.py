@@ -677,7 +677,8 @@ whisper bubbles, captions, sound-effect words). The motion version voices each b
 pops it in as it is spoken, with sound effects.
 panels (1-8): {"scene": what it shows (no text), "bubbles": [{"who", "text", "kind": speech|thought|shout|whisper,
   "at": left|center|right}] or ["Fox: line"], "caption", "sfx": drawn word, "sound": generated sound (motion),
-  "characters", "duration"}.
+  "characters", "duration"}. At most 6 bubbles per panel; if the user gave more lines, put them in another panel and
+  say which lines moved.
 characters: saved character names, {"Fox": "description"} or {"Fox": {"image": ref (keeps them the same in
   every panel), "description", "voice", "voice_description"}}; a list of {"name", "description", ...} works too.
   narrator_voice / narrator_description: for captions.
@@ -826,8 +827,9 @@ def register(server) -> None:
             bl = pn.get("bubbles") or pn.get("dialogue") or pn.get("lines") or []   # models often say "dialogue"
             if isinstance(bl, (str, dict)):
                 bl = [bl]
-            if len(bl) > 5:
-                raise ValueError(f"panels[{i}]: at most 5 bubbles per panel (split the talk over more panels)")
+            if len(bl) > 6:
+                raise ValueError(f"panels[{i}]: at most 6 bubbles per panel (got {len(bl)}). Split the talk over more "
+                                 "panels, and tell the user which lines moved to which panel.")
             bubbles = []
             for k, b in enumerate(bl):
                 if isinstance(b, str):

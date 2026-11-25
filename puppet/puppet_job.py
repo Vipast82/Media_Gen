@@ -232,13 +232,70 @@ def merge_by_position(v: np.ndarray, f: np.ndarray, out: Path) -> np.ndarray:
     return inverse
 
 
-def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str]) -> tuple[dict, dict]:
+def _seg_dist(P: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ab = b - a
+    t = np.clip(((P - a) @ ab) / max(float(ab @ ab), 1e-12), 0.0, 1.0)
+    return np.linalg.norm(P - (a + t[:, None] * ab), axis=1)
+
+
+def bone_reach(mv: np.ndarray, A, lab: np.ndarray, big: np.ndarray, names: list[str], joints: dict,
+               hier: list, W: np.ndarray, diag: float) -> tuple[np.ndarray, int]:
+    """Limit each bone's weights to the surface it can reach along the mesh. The skin prediction works in straight-line
+    distance, so a chest near a raised arm's shoulder, or a hip next to a hanging hand, picks up that arm's weight and
+    bulges or tears when the arm moves. Geodesic distance (along the surface) from each bone tells the chest is far from
+    the upper arm. Weight a vertex gives a bone much farther along the surface than its nearest bone is moved to that
+    nearest bone. Returns the new weights and how many vertices changed."""
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.spatial import cKDTree
+    nv, nj = W.shape
+    kids = {}
+    for pa, ch in hier:
+        kids.setdefault(pa, []).append(ch)
+    G = np.full((nj, nv), np.inf)
+    comps = [np.where(lab == c)[0] for c in np.unique(lab) if big[c]]
+    trees = [cKDTree(mv[ix]) for ix in comps]
+    for j, n in enumerate(names):
+        if n not in joints:
+            continue
+        a = np.asarray(joints[n], float)
+        segs = [(a, np.asarray(joints[c], float)) for c in kids.get(n, []) if c in joints] or [(a, a)]
+        pts = np.concatenate([[s0 + (s1 - s0) * t for t in np.linspace(0, 1, 9)] for s0, s1 in segs])
+        seeds = []
+        for ix, tr in zip(comps, trees):
+            d, k = tr.query(pts, k=min(3, len(ix)))
+            d, k = np.atleast_2d(d), np.atleast_2d(k)
+            if d.min() > 0.06 * diag:                      # this bone doesn't pass through this part
+                continue
+            near = d.min(1) <= d.min() + 0.03 * diag
+            seeds.extend(ix[np.unique(k[near].ravel())].tolist())
+        if seeds:
+            G[j] = dijkstra(A, directed=False, indices=sorted(set(seeds)), min_only=True)
+    gmin = G.min(0)
+    ok = np.isfinite(gmin)
+    margin, tau = 0.03 * diag, 0.05 * diag
+    F = np.exp(-np.clip(G - gmin[None, :] - margin, 0, None) / tau)
+    F[~np.isfinite(G)] = 0.0
+    F = F.T                                                # nv x nj
+    Wn = W * F
+    lost = W.sum(1) - Wn.sum(1)
+    nearest = np.argmin(np.where(np.isfinite(G), G, np.inf).T, axis=1)
+    Wn[np.arange(nv), nearest] += np.clip(lost, 0, None)
+    use = ok & (W.sum(1) > 0) & (lost > 0.05 * np.maximum(W.sum(1), 1e-12))
+    out = W.copy()
+    out[use] = Wn[use]
+    return out, int(use.sum())
+
+
+def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str], joints: dict | None = None,
+               hier: list | None = None) -> tuple[dict, dict]:
     """Tidy predicted skin weights on the merged mesh so big poses don't tear it:
     - small loose pieces (under 2 % of the vertices, e.g. a buckle or a strap modelled separately) take the weights
       of the nearest vertex on the main body, instead of whatever bone the prediction gave them;
     - single vertices (or tiny clusters) that follow a different bone than nearly all their neighbours (spikes and
       shards when that bone moves) take their neighbours' weights;
-    - a light smoothing pass, then at most 4 bones per vertex (weights under 2 % dropped), normalised.
+    - each bone only keeps weight on surface it reaches along the mesh (bone_reach: no chest following an arm);
+    - small parts (joint caps, bolts: under 15 % of the model's size) move as one piece, with their average weights;
+    - a smoothing pass (softer bends at the joints), then at most 4 bones per vertex (under 2 % dropped).
     Returns the new skin and a small report."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -251,7 +308,7 @@ def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str]) -> 
                 if n in jidx:
                     W[vi, jidx[n]] += w
     has = W.sum(1) > 0
-    rep = {"islands_fixed": 0, "outliers_fixed": 0}
+    rep = {"islands_fixed": 0, "outliers_fixed": 0, "reach_fixed": 0, "parts_rigid": 0}
     if not len(mf) or not has.any():
         return skin, rep
     e = np.concatenate([mf[:, [0, 1]], mf[:, [1, 2]], mf[:, [2, 0]]])
@@ -271,6 +328,20 @@ def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str]) -> 
             W[loose] = W[main[nn]]
             rep["islands_fixed"] = int(small.sum())
             has = W.sum(1) > 0
+    diag = float(np.linalg.norm(mv.max(0) - mv.min(0))) or 1.0
+    if joints and hier is not None:
+        el = np.linalg.norm(mv[e[:, 0]] - mv[e[:, 1]], axis=1) + 1e-9
+        AL = coo_matrix((el, (e[:, 0], e[:, 1])), shape=(nv, nv)).tocsr()
+        try:
+            W, rep["reach_fixed"] = bone_reach(mv, AL, lab, ~small, names, joints, hier, W, diag)
+        except Exception as exc:  # noqa: BLE001
+            log("skin clean-up: bone reach skipped:", exc)
+        # small rigid parts: average their weights so they move as one piece instead of stretching into a shard
+        for c in np.where(~small)[0]:
+            ix = np.where(lab == c)[0]
+            if len(ix) < 0.5 * nv and np.linalg.norm(mv[ix].max(0) - mv[ix].min(0)) < 0.15 * diag and W[ix].sum() > 0:
+                W[ix] = W[ix].mean(0)
+                rep["parts_rigid"] += 1
     deg = np.asarray(A.sum(1)).ravel()
     for _ in range(3):                                   # outliers: a vertex that disagrees with its neighbours
         Wn = (A @ W) / np.maximum(deg, 1)[:, None]
@@ -281,9 +352,9 @@ def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str]) -> 
             break
         W[bad] = Wn[bad]
         rep["outliers_fixed"] += int(bad.sum())
-    for _ in range(2):                                   # light smoothing
+    for _ in range(6):                                   # smoothing (softer joints after bone_reach)
         Wn = (A @ W) / np.maximum(deg, 1)[:, None]
-        W = np.where(has[:, None] & (deg[:, None] > 0), 0.8 * W + 0.2 * Wn, W)
+        W = np.where(has[:, None] & (deg[:, None] > 0), 0.6 * W + 0.4 * Wn, W)
     out = {}
     for vi in np.where(W.sum(1) > 0)[0]:
         w = W[vi]
@@ -355,7 +426,7 @@ def do_rig(spec: dict) -> dict:
     if len(rig["order"]) < 2:
         raise RuntimeError("Puppeteer found fewer than 2 joints for this shape")
     mv, mf = read_obj(geo_dir / "model.obj")
-    merged_skin, cleaned = clean_skin(mv, mf, rig["skin"], rig["order"])
+    merged_skin, cleaned = clean_skin(mv, mf, rig["skin"], rig["order"], rig["joints"], rig["hier"])
     log("skin clean-up:", json.dumps(cleaned))
     skin = {vi: merged_skin[int(m)] for vi, m in enumerate(to_merged) if int(m) in merged_skin}
     write_rig(rig, skin, objs / "rig.txt")

@@ -823,7 +823,7 @@ AI-drawn panels with real lettering: speech, thought, shout and whisper bubbles,
 
 | Parameter | Default | Notes |
 | --- | --- | --- |
-| `panels` | required | 1-8: `{"scene", "bubbles": [{"who", "text", "kind", "at", "x", "y", "delivery"}] or ["Fox: line"], "caption", "sfx", "sfx_at", "sound", "characters", "duration"}`; up to 5 bubbles per panel |
+| `panels` | required | 1-8: `{"scene", "bubbles": [{"who", "text", "kind", "at", "x", "y", "delivery"}] or ["Fox: line"], "caption", "sfx", "sfx_at", "sound", "characters", "duration"}`; up to 6 bubbles per panel (more is refused: split the talk and tell the user which lines moved); bubbles, sound effects and the caption never overlap |
 | `characters` | none | `{"Fox": "description"}` or `{"Fox": {"image", "description", "voice", "voice_description"}}`; a reference picture keeps the character the same in every panel |
 | `style` | bold comic ink, flat colours, halftone | one drawing style for every panel |
 | `output` | page | `page`, `motion`, `both` |

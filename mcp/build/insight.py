@@ -445,19 +445,24 @@ def comfy_versions() -> dict:
         pass
     if time.time() - _LATEST["t"] > 6 * 3600:
         _LATEST["t"] = time.time()
-        try:
-            # the highest released version (GitHub's "latest" flag can sit on an older release when patch releases
-            # are published for an earlier line, which made 0.46.0 look newest while 0.46.3 was out)
-            r = httpx.get("https://api.github.com/repos/Comfy-Org/ComfyUI/releases?per_page=30", timeout=8,
-                          headers={"Accept": "application/vnd.github+json"}, follow_redirects=True)
-            if r.status_code == 200:
-                tags = [str(x.get("tag_name") or "").lstrip("v") for x in r.json()
-                        if isinstance(x, dict) and not x.get("draft") and not x.get("prerelease")]
-                tags = [t for t in tags if _ver(t)]
-                if tags:
-                    _LATEST["v"] = max(tags, key=_ver)
-        except Exception:  # noqa: BLE001
-            pass
+        found = []
+        # ComfyUI's patch versions (0.46.1-0.46.3) are git tags without a GitHub "release" (the releases page stops
+        # at 0.46.0), so read the tags; the releases list is only a fallback
+        for url, key in (("https://api.github.com/repos/Comfy-Org/ComfyUI/tags?per_page=100", "name"),
+                         ("https://api.github.com/repos/Comfy-Org/ComfyUI/releases?per_page=30", "tag_name")):
+            try:
+                r = httpx.get(url, timeout=8, headers={"Accept": "application/vnd.github+json"},
+                              follow_redirects=True)
+                if r.status_code == 200 and isinstance(r.json(), list):
+                    found = [str(x.get(key) or "") for x in r.json() if isinstance(x, dict)
+                             and not x.get("draft") and not x.get("prerelease")]
+                    found = [t.lstrip("v") for t in found if re.fullmatch(r"v?\d+\.\d+\.\d+", t)]
+                    if found:
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+        if found:
+            _LATEST["v"] = max(found, key=_ver)
     out["latest"] = _LATEST["v"]
     return out
 
@@ -503,7 +508,7 @@ def status_text(tool: Optional[str] = None) -> str:
     if v.get("reachable"):
         note = f"ComfyUI {v.get('running') or '(version not reported)'}"
         if v.get("latest") and v.get("running") and _ver(v["latest"]) > _ver(v["running"]):
-            note += f" (latest release {v['latest']})"
+            note += f" (newest version {v['latest']})"
         note += f"; built-in workflows last validated on {v['tested']}"
         lines.append(note)
     else:

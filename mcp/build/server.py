@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.28.0"
+SERVER_VERSION = "5.28.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3417,6 +3417,7 @@ def generate_sfx(
 # ---------------------------------------------------------------- image tools
 
 DOC_GENERATE_IMAGE = """Create an image from a text prompt: concept art, game icons, textures, UI graphics, posters, scenes.
+For a comic, comic strip, panels or speech bubbles use create_comic (real lettering, one picture per panel), not this.
 
 prompt: describe subject, setting, composition, lighting, style and medium. For game assets say what it is and the
   look, e.g. "Game inventory icon of a glowing blue health potion in a round glass flask, cel-shaded, thick dark

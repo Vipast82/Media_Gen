@@ -74,8 +74,9 @@ def status_line() -> str:
 # ================================================================== timing (measured, so the estimate is honest)
 SPEED_PATCH = 2            # the puppet image's patch level that made fitting fast; older timings are not used
 FIT_LIMIT_S = 5 * 3600     # the longest a fit may run
-# before anything is measured on this image: a guess from the patch's expected speed-up, said to be a guess
-DEFAULTS = {"prep_s": 300.0, "iter_frame_s": 0.12, "guide_s": 600.0, "rig_s": 240.0, "build_s": 120.0}
+# before anything is measured on this server: the times measured on the RTX 4060 Ti with this image (chat test round
+# 3: fitting 6 min for 50 frames x 200 iterations, 12 min at 400; a 5 s wave 17 min in all)
+DEFAULTS = {"prep_s": 60.0, "iter_frame_s": 0.035, "guide_s": 540.0, "rig_s": 120.0, "build_s": 60.0}
 
 
 def _timing_file() -> Path:
@@ -138,9 +139,9 @@ def eta_text(est: dict) -> str:
         lo = max(5, int(m * 0.8 // 5 * 5))
         hi = max(lo + 5, int(-(-m * 1.25 // 5) * 5))
         return f"roughly {lo}-{hi} minutes (from the measured speed of earlier jobs)"
-    lo = max(10, int(m * 0.7 // 5 * 5))
-    hi = max(lo + 10, int(-(-m * 1.8 // 5) * 5))
-    return f"roughly {lo}-{hi} minutes (a first estimate; it is measured from this job on)"
+    lo = max(5, int(m * 0.75 // 5 * 5))
+    hi = max(lo + 5, int(-(-m * 1.4 // 5) * 5))
+    return f"roughly {lo}-{hi} minutes (from reference timings; measured on this server from this job on)"
 
 
 def speed_line() -> str:
@@ -376,9 +377,11 @@ def run_animate(client, jid: str) -> None:
              f"({frames / 10:.1f} s); at most 4 bone influences per vertex"] + \
         [n for n in res.get("notes") or [] if not re.match(r"^\d+ bones, ", n)]
     sc = (steps.get("rig") or {}).get("skin_cleanup") or {}
-    if sc.get("islands_fixed") or sc.get("outliers_fixed"):
-        notes.append(f"Skin weights tidied: {sc.get('islands_fixed', 0)} loose piece(s) follow the body next to them, "
-                     f"{sc.get('outliers_fixed', 0)} stray vertices follow their neighbours (fewer tears in big poses).")
+    if any(sc.get(k) for k in ("islands_fixed", "outliers_fixed", "reach_fixed", "parts_rigid")):
+        notes.append(f"Skin weights tidied: {sc.get('reach_fixed', 0)} vertices kept to the bones they reach along the "
+                     f"surface (no chest or hip pulled by an arm), {sc.get('parts_rigid', 0)} small part(s) move as one "
+                     f"piece, {sc.get('islands_fixed', 0)} loose piece(s) follow the body next to them, "
+                     f"{sc.get('outliers_fixed', 0)} stray vertices follow their neighbours.")
     notes.append("For Roblox: import the animated .fbx with the 3D Importer; the animation comes in with the rig "
                  "(an AnimationClip you can publish from the Animation Editor). The _compare video shows the guide "
                  "next to the fitted motion: if a limb drifts, try another view, a clearer motion prompt, or more "
