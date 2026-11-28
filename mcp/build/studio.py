@@ -124,6 +124,7 @@ def _ts_srt(t: float, sep: str = ",") -> str:
 
 
 def _done(jid: str, job: dict, files: dict, main: Path, notes: Optional[list] = None, **extra) -> None:
+    notes = list(notes or []) + [n for n in (LEVEL_NOTES.get() or []) if n not in (notes or [])]
     info = S._probe(main) if main.suffix.lower() in (".mp4", ".mov", ".webm") else {}
     S._sidecar(main, job, **({"video": info} if info else {}), **extra)
     S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes or [],
@@ -172,8 +173,9 @@ class Renderer:
             page.screenshot(path=str(out), type="png", omit_background=bool(spec.get("transparent")))
             try:                                        # layout notes the page left (e.g. a crowded comic panel)
                 self.last_notes = list(page.evaluate("window.__NOTES__ || []"))
+                self.last_tails = list(page.evaluate("window.__TAILS__ || []"))
             except Exception:  # noqa: BLE001
-                self.last_notes = []
+                self.last_notes, self.last_tails = [], []
         finally:
             page.close()
         return out
@@ -422,6 +424,48 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
                 if text:
                     words.append({"w": text, "s": float(w.start), "e": float(w.end)})
     return words
+
+
+def voice_segments(media: str) -> list:
+    """[(start, end)] seconds of voice-like sound (Silero VAD; see voice_seconds)."""
+    import numpy as np
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    pcm = subprocess.run([S.FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(media), "-vn", "-f", "s16le",
+                          "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    if audio.size < 1600:
+        return []
+    ts = get_speech_timestamps(audio, VadOptions(threshold=0.5, min_speech_duration_ms=250, min_silence_duration_ms=300,
+                                                 speech_pad_ms=0))
+    return [(t["start"] / 16000.0, t["end"] / 16000.0) for t in ts]
+
+
+def cut_voices(media: str, work: Path, dest: Path) -> Optional[str]:
+    """The file with its voice-like parts silenced (short fades at each edge), or None."""
+    segs = voice_segments(media)
+    if not segs:
+        return None
+    # volume 0 inside each segment (padded 80 ms), ramped over 40 ms
+    expr = "+".join(f"between(t,{max(0.0, a - 0.08):.3f},{b + 0.08:.3f})" for a, b in segs)
+    out = Path(dest).with_name(Path(dest).stem + "_cut" + Path(dest).suffix)
+    r = S._ffmpeg("-y", "-loglevel", "error", "-i", str(media), "-af",
+                  f"volume='if(gt({expr},0),0,1)':eval=frame,afade=t=in:d=0.02", str(out))
+    return str(out) if r.returncode == 0 else None
+
+
+def voice_seconds(media: str, work: Path) -> float:
+    """Seconds of voice-like sound in a file's audio, by the speech detector Whisper uses (Silero VAD). It reacts to
+    a human voice whether or not there are real words in it (babble), and mostly not to wind, water, fire or steps."""
+    import numpy as np
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    pcm = subprocess.run([S.FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(media), "-vn", "-f", "s16le",
+                          "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    if audio.size < 1600:
+        return 0.0
+    ts = get_speech_timestamps(audio, VadOptions(threshold=0.5, min_speech_duration_ms=250, min_silence_duration_ms=300,
+                                                 speech_pad_ms=0))
+    return sum(t["end"] - t["start"] for t in ts) / 16000.0
 
 
 def align_lyrics(lyrics: str, heard: list[dict]) -> list[dict]:
@@ -704,10 +748,28 @@ def run_captions(client, jid: str) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+import contextvars
+LEVEL_NOTES: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("level_notes", default=None)
+# the true-peak limit: format, rate and layout pinned on both sides (ffmpeg 5.1, the container's, can't negotiate a
+# channel layout between aresample and alimiter: round 9's film failed at its last step)
+TP_CHAIN = ("aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,"
+            "alimiter=limit=0.79:attack=1:release=50:level=false,"
+            "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")
+
+
+def _level_note(text: str) -> None:
+    notes = LEVEL_NOTES.get()
+    if notes is not None and text not in notes:
+        notes.append(text)
+
+
 def level_final(tmp: Path, out: Path, lufs: Optional[float], what: str = "final sound") -> Optional[float]:
     """tmp (video + uncompressed sound) -> out (.mp4, AAC). With lufs: levelled in two passes, so the whole programme
-    gets one gain change (the one-pass mode rides the volume up and down as it goes). Returns the measured loudness."""
-    measured, af = None, []
+    gets one gain change (the one-pass mode rides the volume up and down as it goes), then a true-peak limit at
+    -2 dBFS (4x oversampled; room for the AAC encoder's overshoot). If the limit can't run, the levelled sound is kept
+    without it, and if levelling can't run, the sound as mixed: a long job never fails at its last step for this
+    (the job's notes say which). Returns the measured loudness."""
+    measured, plans = None, []
     if lufs is not None:
         probe = S._ffmpeg("-hide_banner", "-i", str(tmp), "-map", "0:a:0", "-af",
                           f"loudnorm=I={lufs}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-")
@@ -717,14 +779,63 @@ def level_final(tmp: Path, out: Path, lufs: Optional[float], what: str = "final 
             measured = float(st["input_i"])
             if math.isfinite(measured) and measured > -70:
                 lra = min(20.0, max(11.0, math.ceil(float(st["input_lra"]))))      # keep the mix's own dynamics
-                af = ["-af", f"loudnorm=I={lufs}:TP=-1.5:LRA={lra:g}:measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
-                             f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:"
-                             f"offset={st['target_offset']}:linear=true,aresample=48000"]
+                def ln_for(target, tp):
+                    return (f"loudnorm=I={target}:TP={tp}:LRA={lra:g}:measured_I={st['input_i']}:"
+                            f"measured_TP={st['input_tp']}:measured_LRA={st['input_lra']}:"
+                            f"measured_thresh={st['input_thresh']}:offset={st['target_offset']}:linear=true")
+                ln = ln_for(lufs, -1.5)
+                # with the limiter after it, levelling may go up to 0 dBTP: its own -1.5 ceiling made linear mode
+                # give up gain (round 11's film: -15.1 LUFS for a -14 target); the limiter takes the peaks
+                plans = [(["-af", f"{ln_for(lufs, 0)},{TP_CHAIN}"], None),
+                         (["-af", f"{ln},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"],
+                          f"{what}: the true-peak limit couldn't run, so the levelled sound is kept without it "
+                          "(peaks may go above -1 dBFS)")]
         except (KeyError, ValueError, TypeError):
             measured = None
-    S._ffmpeg_ok("-i", str(tmp), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", *af, "-c:a", "aac", "-b:a", "256k",
-                 "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out), what=what)
-    return measured
+    plans.append(([], None if not plans else f"{what}: the loudness levelling couldn't run, so the sound is kept as mixed"))
+    err = None
+    for af, note in plans:
+        try:
+            S._ffmpeg_ok("-i", str(tmp), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", *af, "-c:a", "aac", "-b:a", "256k",
+                         "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out), what=what)
+        except RuntimeError as exc:
+            err = err or exc
+            S.log.warning("%s: %s; trying the next way", what, str(exc)[-300:])
+            continue
+        if note:
+            _level_note(note)
+            if af == []:
+                measured = None
+        if af is plans[0][0] and lufs is not None and measured is not None:
+            got = _integrated(out)
+            if got is not None and lufs - got > 0.7:
+                # still low after the limiter: one more pass, asking for the difference
+                lift = min(3.0, lufs - got)
+                again = out.with_name(out.stem + "_lvl" + out.suffix)
+                try:
+                    S._ffmpeg_ok("-i", str(tmp), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af",
+                                 f"{ln_for(round(lufs + lift, 2), 0)},{TP_CHAIN}", "-c:a", "aac", "-b:a", "256k",
+                                 "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(again), what=what)
+                    got2 = _integrated(again)
+                    if got2 is not None and abs(lufs - got2) < abs(lufs - got):
+                        again.replace(out)
+                    else:
+                        again.unlink(missing_ok=True)
+                except RuntimeError as exc:
+                    again.unlink(missing_ok=True)
+                    S.log.warning("%s: the second levelling pass failed: %s", what, str(exc)[-200:])
+        return measured
+    raise err
+
+
+def _integrated(media: Path) -> Optional[float]:
+    """Integrated loudness (LUFS) of a file's sound."""
+    r = S._ffmpeg("-hide_banner", "-nostats", "-i", str(media), "-map", "0:a:0", "-af", "ebur128", "-f", "null", "-")
+    m = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr or "")
+    try:
+        return float(m[-1]) if m else None
+    except ValueError:
+        return None
 
 
 # ------------------------------------------------------------------ edit_video: one timeline
@@ -947,6 +1058,12 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
             fo = float(t["fade_out"]) if t.get("fade_out") is not None else (1.5 if role == "music" else 0.0)
             chain = (f"[{n_in}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{length:.3f},asetpts=PTS-STARTPTS,"
                      f"volume={float(t.get('volume', 1.0)):.3f}")
+            # dips: [[from, to], ...] in timeline seconds where this track is lowered to `dip_gain` (a film's sound
+            # effects under its spoken lines)
+            dips = [(float(a) - st, float(b) - st) for a, b in (t.get("dips") or []) if float(b) > st]
+            if dips:
+                expr = "+".join(f"between(t,{max(0.0, a):.3f},{b:.3f})" for a, b in dips)
+                chain += f",volume='if(gt({expr},0),{float(t.get('dip_gain', 0.4)):.3f},1)':eval=frame"
             if fi > 0:
                 chain += f",afade=t=in:st=0:d={fi:.3f}"
             if fo > 0:

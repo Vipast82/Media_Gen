@@ -12,10 +12,12 @@ story: Phase 3 (v5.8) - characters, talking presenters and short films.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 import shutil
 from pathlib import Path
+import difflib
 from typing import Literal, Optional
 
 import kit
@@ -235,7 +237,8 @@ def run_presenter(client, jid: str) -> None:
     if p.get("music") not in (None, "", "none") and not prod.get("music") and not (p.get("inputs") or {}).get("music"):
         prog("music bed")
         prod["music"] = producer.gen_music(client, jid, producer._music_prompt(p["music"], "calm"), total + 2,
-                                           p["seed"] + 7, parts / "music.flac") or ""
+                                           p["seed"] + 7, parts / "music.flac", notes=prod.setdefault("music_notes", []),
+                                           report=prod.setdefault("sound_report", {}).setdefault("music", {})) or ""
         _save(jid, prod)
         S._comfy_free(client)
     producer._hand_to_cpu(jid)
@@ -287,9 +290,45 @@ def finish_presenter(client, jid: str) -> None:
         n = sum(1 for k in video["files"] if k.endswith("_keyframe"))
         notes.insert(0, f"{n} segment(s), {float(S._probe(S._url_to_path(files['mp4'])).get('duration') or 0):.0f} s; "
                         f"lip-sync step {prod['video_job']}")
+        notes += producer.sound_note(prod, p.get("music") not in (None, "", "none"))
         studio._done(jid, job, files, S._url_to_path(files["mp4"]), notes=notes)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+FILM_SAME = ("story", "script", "shots", "length", "tone", "resolution", "captions", "engine", "title", "style",
+             "characters", "music")
+
+
+def _resume_source(job: dict) -> Optional[dict]:
+    """A failed run of the same film (the console's Retry, or the same request sent again within two days) whose
+    plan and finished steps can be reused."""
+    from datetime import datetime, timedelta, timezone
+    p = job.get("params") or {}
+    cands = []
+    rid = job.get("retry_of")
+    if rid and S._get(rid):
+        cands.append(S._get(rid))
+    cut = datetime.now(timezone.utc) - timedelta(days=2)
+    for j in list(S._jobs.values()):
+        if j.get("tool") != "create_short_film" or j.get("id") == job.get("id") or j.get("library") != job.get("library"):
+            continue
+        try:
+            t = datetime.fromisoformat(str(j.get("finished") or j.get("created")))
+            t = t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        except Exception:  # noqa: BLE001
+            continue
+        if t >= cut:
+            cands.append(j)
+    cands.sort(key=lambda j: str(j.get("finished") or ""), reverse=True)
+    for j in cands:
+        jp = j.get("params") or {}
+        if j.get("status") != "failed" or not (j.get("prod") or {}).get("plan") or j.get("resumed_by"):
+            continue
+        if all(jp.get(k) == p.get(k) for k in FILM_SAME):
+            S._update(j["id"], resumed_by=job.get("id"))
+            return j
+    return None
 
 
 def _prod(jid: str) -> dict:
@@ -304,7 +343,9 @@ def _save(jid: str, prod: dict) -> None:
 FILM_RULES = """Shot fields: "scene" (what the camera sees: setting, who, what they do; no text on screen),
 "characters" (names in the shot), "speaker" (name or null), "line" (what the speaker says, <= 20 words, or null),
 "delivery" (how it is said), "camera" (e.g. "slow push in", "static wide", "handheld close-up"), "duration"
-(seconds, 2-8; a dialogue shot must fit its line), "sound" (a sound effect, or null).
+(seconds, 2-8; a dialogue shot must fit its line), "sound" (what we hear in the shot besides the line: the
+place's own sound and any action, e.g. "rain on leaves, a twig snaps"; every shot has one; never music, voices,
+laughs, chuckles or any sound a character makes with its voice: the score and the lines cover those).
 Rules: only the speaker talks in a dialogue shot and is clearly visible (medium or close-up); open with an
 establishing shot; vary shot sizes; keep every character's look the same; total close to the target length."""
 
@@ -359,6 +400,13 @@ def parse_script(text: str) -> list[dict]:
     return shots
 
 
+def ambience_from_scene(scene: str) -> str:
+    """A shot with no sound note gets the place's own sound (a gap filled, not silence): from the scene's first
+    sentence, e.g. "natural ambience of an autumn forest clearing, leaves underfoot"."""
+    first = re.split(r"(?<=[.!?;])\s", (scene or "").strip())[0][:120].rstrip(".!?;")
+    return f"natural ambience of the place: {first}" if first else "quiet natural outdoor ambience, a light breeze"
+
+
 def clean_shot(s: dict, i: int, chars: dict) -> dict:
     if not isinstance(s, dict):
         raise ValueError(f"shots[{i}] must be an object")
@@ -373,7 +421,7 @@ def clean_shot(s: dict, i: int, chars: dict) -> dict:
     out.update(characters=names, speaker=sp if line else None, line=line[:300] if line else None,
                delivery=(str(s.get("delivery") or "").strip()[:100] or None),
                camera=(str(s.get("camera") or "").strip()[:120] or None),
-               sound=(str(s.get("sound") or "").strip()[:200] or None))
+               sound=(str(s.get("sound") or "").strip()[:200] or ambience_from_scene(out["scene"])))
     try:
         out["duration"] = max(2.0, min(8.0, float(s.get("duration") or 4)))
     except (TypeError, ValueError):
@@ -448,6 +496,14 @@ def run_film(client, jid: str) -> None:
     parts = producer._parts_dir(job)
     prog = producer._progress(jid)
     if not prod.get("plan"):
+        prev = _resume_source(job)
+        if prev:
+            # the same film failed earlier (ComfyUI went away, ...): continue from its plan, voices, keyframes and
+            # clips instead of starting over; the loops below skip every step whose file is still there
+            prod = copy.deepcopy(prev["prod"])
+            prod["resumed_from"] = prev["id"]
+            _save(jid, prod)
+    if not prod.get("plan"):
         prog("planning the shots" + (" (local LLM)" if not p.get("shots") else ""))
         prod["plan"] = film_plan(p)
         _save(jid, prod)
@@ -494,9 +550,12 @@ def run_film(client, jid: str) -> None:
             panel = {"scene": f"{s['scene']}. Framing: {s.get('camera') or 'cinematic'}", "characters": s["characters"]}
             kp = {k: {"description": v.get("description") or k, "image": v.get("image")} for k, v in chars.items()}
             steps[i]["keyframe"] = kit.gen_panel(client, jid, i, panel, kp, style + ", " + FILM_LOOK, aspect, p["seed"],
-                                                 parts / f"shot{i + 1:02d}_keyframe.png") or ""
+                                                 parts / f"shot{i + 1:02d}_keyframe.png", enhance=True) or ""
             if not steps[i]["keyframe"]:
-                raise RuntimeError(f"the keyframe for shot {i + 1} failed twice")
+                why = kit._PANEL_ERR.pop(jid, "")
+                raise RuntimeError(f"the keyframe for shot {i + 1} failed" + (f" ({why})" if why else "")
+                                   + ". The finished steps are kept: send the same film request again (or Retry) to "
+                                   "continue from here")
             _save(jid, prod)
         # 4. clips: dialogue shots lip-sync to their line (LTX-2.3), the others animate their keyframe (LTX-2.5 when
         # installed). Dialogue shots go first so the big model family switches only once.
@@ -528,6 +587,10 @@ def run_film(client, jid: str) -> None:
                     cp["prompt"] = text
                 except Exception:  # noqa: BLE001
                     pass
+            if not by_shot.get(i):
+                # the video model makes its own sound; with a character on screen it babbles speech-like gibberish
+                # unless told not to (round 8). Only the scene's own sounds.
+                cp["prompt"] = cp["prompt"].rstrip() + " " + SILENT_SHOT_SOUND
             clip = parts / f"shot{i + 1:02d}.mp4"
             for attempt in range(2):
                 try:
@@ -544,34 +607,133 @@ def run_film(client, jid: str) -> None:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     if attempt == 1:
-                        raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}")
+                        raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}. The finished shots are "
+                                           "kept: send the same film request again (or Retry) to continue from here")
             _save(jid, prod)
         # 5. sound effects and the score
         sfx = prod.setdefault("sfx", {})
+        cast_names = sorted({str(c) for sh in shots for c in (sh.get("characters") or []) if isinstance(c, str)}
+                            | {str(sh["speaker"]) for sh in shots if sh.get("speaker")})
         for i, s in enumerate(shots):
-            if s.get("sound") and str(i) not in sfx:
+            sound = s.get("sound") or ambience_from_scene(s.get("scene", ""))     # every shot gets its sound
+            if str(i) not in sfx:
                 prog(f"sound effect for shot {i + 1}")
-                params = S._sa3_params(s["sound"], "SFX", min(6.0, steps[i]["duration"]), S.pipeline_sfx_model(), None, None,
-                                       p["seed"] + 500 + i, "sfx")
-                try:
-                    entry = S._comfy_exec(client, jid, f"sfx{i}", lambda params=params, i=i: S.BUILDERS["sa3"](params, f"mcp/{jid}/sfx{i}", {}))
-                    audio = S._outputs(entry, "audio")
-                    sfx[str(i)] = str(S._take(audio[0], parts / f"sfx{i + 1:02d}.flac")) if audio else ""
-                except S.JobCancelled:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    S.log.warning("job %s sfx %d failed: %s", jid, i, exc)
-                    sfx[str(i)] = ""
+                # a sound effect only, checked for voices (round 10: every effect had 2.5-3 s of babble)
+                rep = prod.setdefault("sound_report", {}).setdefault(f"sfx{i}", {})
+                path, note = producer.gen_sfx(client, jid, f"sfx{i}", sound, min(6.0, steps[i]["duration"]),
+                                              p["seed"] + 500 + i, parts / f"sfx{i + 1:02d}.flac", f"shot {i + 1}",
+                                              report=rep, names=cast_names)
+                sfx[str(i)] = path
+                if note:
+                    prod.setdefault("sfx_notes", []).append(note)
                 _save(jid, prod)
         if p.get("music") not in (None, "", "none") and not prod.get("music") and not (p.get("inputs") or {}).get("music"):
             total = sum(st["duration"] for st in steps)
             prog("film score")
-            prompt = p["music"] if p["music"] != "auto" else f"cinematic film score, {p['tone']}, emotional, no vocals"
-            prod["music"] = producer.gen_music(client, jid, prompt, total + 2, p["seed"] + 7, parts / "score.flac") or ""
+            prompt = p["music"] if p["music"] != "auto" else f"cinematic film score, {p.get('tone') or 'gentle'}, emotional"
+            rep = prod.setdefault("sound_report", {}).setdefault("music", {})
+            prod["music"] = producer.gen_music(client, jid, prompt, total + 2, p["seed"] + 7, parts / "score.flac",
+                                               notes=prod.setdefault("sfx_notes", []), report=rep) or ""
+            if not prod["music"]:
+                prod["sfx_notes"].append("the score couldn't be made (see the job log); the film has no music")
             _save(jid, prod)
     finally:
         S._comfy_free(client)
     producer._hand_to_cpu(jid)
+
+
+SILENT_SHOT_SOUND = ("Sound: only the natural ambient sound of the scene (wind, leaves, footsteps, water); nobody "
+                     "speaks, no voices, no talking, no murmuring, no singing.")
+VOICE_LIMIT_S = 0.6          # seconds of voice-like sound in a shot without a line that mutes its sound
+
+
+def _sound_sheet(parts: Path, shots: list, line_of: dict, prod: dict, muted: list, voices: dict, p: dict,
+                 heard_in: list = ()) -> str:
+    """sound.txt in the parts folder: for each shot what was asked for and what came back (line, effect prompt and its
+    voice check, the clip's own sound), and the score's prompt and check. Returns the one-line summary for the notes."""
+    rep = prod.get("sound_report") or {}
+    sfx = prod.get("sfx") or {}
+    rows = []
+    for i, s in enumerate(shots):
+        r = rep.get(f"sfx{i}") or {}
+        ln = line_of.get(i)
+        rows.append(f"shot {i + 1}:")
+        rows.append(f"  line: {s.get('speaker')}: {s.get('line')}" if ln else "  line: none")
+        rows.append("  sound note: " + (s.get("sound") or "(none: the place's ambience was used)"))
+        rows.append(f"  effect prompt sent: {r.get('prompt', '?')}")
+        rows.append(f"  effect: {'made' if sfx.get(str(i)) else 'NOT MADE'}"
+                    + (f", voice-like {r.get('voice_s')} s after {r.get('takes')} take(s)" if r else "")
+                    + (", voice parts cut" if r.get("cut") else ""))
+        rows.append("  clip's own sound: " + ("off (the line plays)" if ln else
+                                              f"{'muted (words heard there in the finished film)' if i in heard_in else 'muted' if i in muted else 'kept as ambience'}"
+                                              f", voice-like {voices.get(str(i), 0)} s"))
+    m = rep.get("music") or {}
+    rows.append("score:")
+    rows.append(f"  prompt sent: {m.get('prompt', '(none)' if not prod.get('music') else '?')}")
+    rows.append(f"  {'made' if prod.get('music') else 'NOT MADE'}"
+                + (f", voice-like {m.get('voice_s')} s after {m.get('takes')} take(s)" if m else "")
+                + (", vocals split off" if m.get("split") else "") + (", kept quieter" if m.get("quieter") else ""))
+    try:
+        (parts / "sound.txt").write_text("\n".join(rows) + "\n")
+    except OSError:
+        pass
+    n_fx = len([v for v in sfx.values() if v])
+    music = ("no music" if not prod.get("music") else
+             "instrumental score, checked: " + ("no singing" if (m.get("voice_s") or 0) <= producer.SCORE_VOICE_LIMIT_S
+                                                else "vocals split off" if m.get("split") else "some singing left"))
+    return (f"sound: {len(line_of and [k for k in line_of if line_of[k]])} spoken line(s), {n_fx} of {len(shots)} sound "
+            f"effects, {music}; every shot's prompts and checks are in sound.txt in the _parts folder")
+
+
+def _stray_words(media: Path, work: Path, windows: list, starts: list, total: float,
+                 lines_at: Optional[dict] = None) -> tuple:
+    """([(word, shot index)] the recogniser hears outside the scripted lines' time windows, [shot indexes whose
+    scripted line it doesn't hear: under half of the line's words in its window])."""
+    try:
+        heard = studio.transcribe_words(str(media), work, vad=False)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("film transcript check skipped: %s", exc)
+        return [], []
+    unheard = []
+    for i, (a, b, text) in (lines_at or {}).items():
+        want = S._spoken_words(text)
+        got = [t for w in heard if a <= (w["s"] + w["e"]) / 2 <= b for t in S._spoken_words(w["w"])]
+        hit = sum(m.size for m in difflib.SequenceMatcher(a=want, b=got, autojunk=False).get_matching_blocks())
+        S.log.info("film transcript check: shot %d's line: %d of %d word(s) heard in the mix", i + 1, hit, len(want))
+        if want and hit < len(want) / 2:
+            unheard.append(i)
+    # the recogniser invents words over music and noise ("You", "Thank you"): a word only counts where the speech
+    # detector also hears voice-like sound (which is how babble shows up), so guesses over plain music are dropped
+    try:
+        voiced = studio.voice_segments(str(media))
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("film transcript check: speech detector skipped: %s", exc)
+        voiced = None
+    out, guesses = [], []
+    for w in heard:
+        mid = (w["s"] + w["e"]) / 2
+        if mid > total or any(a <= mid <= b for a, b in windows) or len(re.sub(r"\W", "", w["w"])) < 2:
+            continue
+        shot = max((k for k, st in enumerate(starts) if st <= mid), default=0)
+        if voiced is not None and not any(a - 0.3 <= mid <= b + 0.3 for a, b in voiced):
+            guesses.append((w["w"].strip(), shot))
+            continue
+        out.append((w["w"].strip(), shot))
+    S.log.info("film transcript check: %d word(s) outside the lines: %s; %d recogniser guess(es) over sound with no "
+               "voice in it, ignored: %s", len(out), out[:12], len(guesses), guesses[:12])
+    return out, unheard
+
+
+def _clip_voices(clip: str, work: Path) -> float:
+    """Seconds of voice-like sound in a clip's own audio (the speech detector, which also hears babble that has no
+    real words), 0 when it has no sound."""
+    try:
+        if not S._probe(clip).get("has_audio"):
+            return 0.0
+        return studio.voice_seconds(clip, work)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("voice check of %s skipped: %s", clip, exc)
+        return 0.0
 
 
 def assemble_film(jid: str) -> None:
@@ -588,14 +750,26 @@ def assemble_film(jid: str) -> None:
             line_of[i] = speech[k] if k < len(speech) else None
             k += 1
     work = studio._work(jid)
+    parts = producer._parts_dir(job)
     prog = producer._progress(jid)
     size = TIMELINE_SIZE[p["resolution"]]
+    # shots without a line keep the video model's own sound as ambience, unless it has voices in it (babble)
+    voices = prod.setdefault("voices", {})
+    for i, s in enumerate(shots):
+        if not line_of.get(i) and str(i) not in voices and Path(steps[i]["clip"]).is_file():
+            prog(f"listening to shot {i + 1}'s sound")
+            voices[str(i)] = round(_clip_voices(steps[i]["clip"], work), 2)
+            S.log.info("job %s shot %d: the clip's own sound has %.2f s of voice-like sound%s", jid, i + 1,
+                       voices[str(i)], " (muted)" if voices[str(i)] > VOICE_LIMIT_S else "")
+    _save(jid, prod)
+    muted = [i for i in range(len(shots)) if not line_of.get(i) and float(voices.get(str(i)) or 0) > VOICE_LIMIT_S]
+    heard_in = []  # muted after the finished film's transcript heard words there
     try:
         clips, starts, t = [], [], 0.0
         for i, s in enumerate(shots):
             d = steps[i]["duration"]
             clips.append({"src": steps[i]["clip"], "kind": "video", "duration": d, "fit": "cover",
-                          "volume": 0.0 if line_of.get(i) else float(p.get("ambience", 0.35)),
+                          "volume": 0.0 if (line_of.get(i) or i in muted) else float(p.get("ambience", 0.35)),
                           "transition": "fadeblack" if i == 0 else "cut", "transition_seconds": 0.4})
             starts.append(t)
             t += d
@@ -605,9 +779,13 @@ def assemble_film(jid: str) -> None:
         if items:
             audio.append({"src": str(kit.place_audio(items, total, work / "dialogue.flac")), "role": "voice", "start": 0,
                           "volume": 1.0})
+        # the sound effects dip about 8 dB under every spoken line (round 13: the last line played over a tin lid
+        # popping open and the score, the loudest moment of the film, and the recogniser lost it there)
+        spoken = {i: (starts[i] + 0.25 - 0.15, starts[i] + 0.25 + line_of[i]["dur"] + 0.15) for i in line_of if line_of[i]}
         for i, path in (prod.get("sfx") or {}).items():
             if path:
-                audio.append({"src": path, "role": "sfx", "start": round(starts[int(i)] + 0.2, 3), "volume": 0.8})
+                audio.append({"src": path, "role": "sfx", "start": round(starts[int(i)] + 0.2, 3), "volume": 0.8,
+                              "dips": [list(w) for w in spoken.values()], "dip_gain": 0.4})
         music = (p.get("inputs") or {}).get("music") or prod.get("music")
         if music:
             audio.append({"src": music, "role": "music", "start": 0, "volume": float(p.get("music_volume", 0.3)),
@@ -616,6 +794,45 @@ def assemble_film(jid: str) -> None:
               "keep_clip_audio": True, "loudness": "youtube"}
         raw = work / "film.mp4"
         studio.render_timeline(tl, raw, work, lambda m: prog(f"editing: {m}"), lambda: studio._cancelled(jid))
+        # the last test, whatever the source: words heard outside the spoken lines (round 11: "I know." over shot 1)
+        windows = [(starts[i] + 0.25 - 0.4, starts[i] + 0.25 + line_of[i]["dur"] + 0.4) for i in line_of if line_of[i]]
+        lines_at = {i: (starts[i] + 0.25 - 0.4, starts[i] + 0.25 + line_of[i]["dur"] + 0.4, shots[i]["line"])
+                    for i in line_of if line_of[i]}
+        stray, unheard = _stray_words(raw, work, windows, starts, total, lines_at)
+        if unheard:
+            # a scripted line the recogniser can't pick out of the mix: the bed under it goes down further, once
+            prog("lowering the sound effects and music under a line that was hard to hear, and mixing again")
+            for t in audio:
+                if t["role"] == "sfx":
+                    t["dip_gain"] = 0.2
+                elif t["role"] == "music":
+                    t["dips"] = [list(spoken[i]) for i in unheard]
+                    t["dip_gain"] = 0.45
+            studio.render_timeline(tl, raw, work, lambda m: prog(f"editing: {m}"), lambda: studio._cancelled(jid))
+            prod["lines_lowered_under"] = [i + 1 for i in unheard]
+            stray, unheard = _stray_words(raw, work, windows, starts, total, lines_at)
+            if unheard:
+                prod.setdefault("sfx_notes", []).append(
+                    "speech recognition couldn't pick out the line(s) in shot(s) " + ", ".join(str(k + 1) for k in unheard)
+                    + " in the finished mix, even with the effects and music lowered under them (each is clear in its "
+                    "own file in the _parts folder): listen there")
+        if stray:
+            shots_hit = sorted({k for _, k in stray})
+            fixable = [k for k in shots_hit if not line_of.get(k) and k not in muted]
+            if fixable:
+                prog("muting the video model's own sound where words were heard, and mixing again")
+                muted += fixable
+                heard_in += fixable
+                for k in fixable:
+                    clips[k]["volume"] = 0.0
+                studio.render_timeline(tl, raw, work, lambda m: prog(f"editing: {m}"), lambda: studio._cancelled(jid))
+                stray, _unheard = _stray_words(raw, work, windows, starts, total, lines_at)
+            if stray:
+                prod.setdefault("sfx_notes", []).append(
+                    "the finished film's transcript still hears words outside the spoken lines in shot(s) "
+                    + ", ".join(str(k + 1) for k in sorted({k for _, k in stray})) + " (\""
+                    + " ".join(w for w, _ in stray[:8]) + "\"): listen there; it may be the recogniser guessing over "
+                    "music, or voice-like sound in the music")
         words = []
         for i, s in enumerate(shots):
             if line_of.get(i):
@@ -650,10 +867,29 @@ def assemble_film(jid: str) -> None:
         notes = list(plan.get("notes") or [])
         notes.insert(0, f"{len(shots)} shots, {total:.0f} s, {len(items)} spoken line(s)"
                      + (f"; title: {plan['title']}" if plan.get("title") else ""))
+        notes += [n for n in prod.get("sfx_notes") or [] if n not in notes]
+        ln = producer.lines_note(prod)
+        if ln:
+            notes.append(ln)
+        if prod.get("lines_lowered_under") and not unheard:
+            notes.append("the effects and music were lowered further under the line(s) in shot(s) "
+                         + ", ".join(map(str, prod["lines_lowered_under"])) + " so they stand out in the mix")
+        notes.append(_sound_sheet(parts, shots, line_of, prod, muted, voices, p, heard_in))
+        babble = [i for i in muted if i not in heard_in]
+        if babble:
+            notes.append("the video model's own sound had voice-like babble in shot(s) "
+                         + ", ".join(str(i + 1) for i in babble) + "; their sound was muted (music and sound effects kept)")
+        if heard_in:
+            notes.append("the finished film's transcript heard words in shot(s) " + ", ".join(str(i + 1) for i in heard_in)
+                         + ", so the video model's own sound there was muted and the film mixed again")
+        if prod.get("resumed_from"):
+            notes.append(f"Continued from the failed run {prod['resumed_from']}: its plan and finished shots were reused.")
         made = [n for n, v in (prod.get("refs") or {}).items() if v]
         if made:
             notes.append(f"character references made for: {', '.join(made)} (in the _parts folder; save the ones you "
                          "like as characters in the console to reuse them)")
+        if not prod.get("resumed_from"):
+            _record_film(job, len(shots), total, len(items))
         studio._done(jid, job, files, S._url_to_path(files["mp4"]), notes=notes)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -680,7 +916,120 @@ shots: [{"scene", "characters", "speaker", "line", "delivery", "camera", "durati
 length: target seconds for an idea (15-180). style: one look for every shot.
 resolution: 720p | 720p_vertical | 480p (half the time) | 480p_vertical | square. music: auto | none | prompt | ref.
 captions: none (default; .srt still made) | clean | boxed | pop. engine: voxcpm | breeze (personal only).
-Time: roughly 1 minute per 2-3 s of film at 720p, plus voices and keyframes."""
+Time: long. About 7 minutes per shot plus about 1 minute per second of film at 720p (half at 480p), and more for
+spoken lines: a 30 s film takes about an hour. The queued reply gives the time for this film, measured from earlier
+films on this server."""
+
+
+# ================================================================== film timing (measured, so the estimate is honest)
+# reference times on the RTX 4060 Ti at 720p (chat tests): 5 shots / 30 s with no speech took 66 min, 11 shots / 45 s
+# took 121 min, so roughly 7 min per shot (keyframe, clip set-up) plus 52 s per second of film (LTX clips) and a few
+# minutes for planning, music and editing; a spoken line adds its voice and a lip-synced clip
+FILM_REF = {"shot_s": 420.0, "sec_s": 52.0, "line_s": 90.0, "fixed_s": 300.0}
+
+
+def _film_file():
+    return S.STATE_DIR / "film_timing.json"
+
+
+def _film_rows() -> list:
+    """Measured films: the timing file, plus finished films in the job history from before the file existed (the
+    same runs media_status already counts)."""
+    try:
+        rows = [r for r in json.loads(_film_file().read_text()) if isinstance(r, dict) and r.get("total_s")]
+    except Exception:  # noqa: BLE001
+        rows = []
+    seen = {r.get("job") for r in rows}
+    from datetime import datetime
+    for j in list(getattr(S, "_jobs", {}).values()):
+        if j.get("tool") != "create_short_film" or j.get("status") != "done" or j.get("id") in seen \
+                or j.get("resumed") or (j.get("prod") or {}).get("resumed_from"):
+            continue
+        try:
+            total = (datetime.fromisoformat(str(j["finished"])) - datetime.fromisoformat(str(j["started"]))).total_seconds()
+            shots = (j.get("prod") or {}).get("plan", {}).get("shots") or []
+            secs = float((j.get("video") or {}).get("duration") or 0) or sum(float(x.get("duration") or 0) for x in shots)
+        except Exception:  # noqa: BLE001
+            continue
+        if total > 60 and shots and secs:
+            rows.append({"job": j["id"], "t": str(j["finished"]), "shots": len(shots), "seconds": secs, "total_s": total,
+                         "lines": sum(1 for x in shots if x.get("line")),
+                         "res": (j.get("params") or {}).get("resolution", "720p")})
+    # oldest first (rows recorded before the time was kept count as oldest)
+    return sorted(rows, key=lambda r: str(r.get("t") or ""))
+
+
+def _film_ref(shots: int, seconds: float, lines: int, res: str) -> float:
+    k = 0.5 if str(res).startswith("480p") else 1.0
+    return FILM_REF["fixed_s"] + k * (FILM_REF["shot_s"] * shots + FILM_REF["sec_s"] * seconds) + FILM_REF["line_s"] * lines
+
+
+def _film_ratios() -> list:
+    """measured / reference for the most recent films on this server (newest last)."""
+    rows = _film_rows()[-5:]                            # the newest films: the speed of the current setup
+    return [r["total_s"] / max(60.0, _film_ref(r["shots"], r["seconds"], r.get("lines", 0), r.get("res", "720p")))
+            for r in rows if r.get("shots") and r.get("seconds")]
+
+
+def film_estimate(shots: int, seconds: float, lines: int, res: str) -> tuple[float, bool]:
+    """Seconds for a film of this shape, and whether it comes from measured films on this server (the reference
+    model scaled by the median of measured / reference) or from the reference times alone."""
+    ratios = sorted(_film_ratios())
+    base = _film_ref(shots, seconds, lines, res)
+    if ratios:
+        return base * __import__("statistics").median(ratios), True
+    return base, False
+
+
+def film_band() -> tuple[float, float]:
+    """The range around the estimate, from how far the measured films spread around their median: wide with one or
+    two films, narrowing as more are measured (round 5 ran 3x over a first estimate, round 7 15% under)."""
+    r = sorted(_film_ratios())
+    if len(r) < 2:
+        return 0.8, 1.3
+    med = __import__("statistics").median(r)
+    if len(r) >= 4:                                     # drop the single most extreme film on each side
+        r = r[1:-1]
+    lo = min(0.9, max(0.6, r[0] / med * 0.95))
+    hi = max(1.1, min(1.6, r[-1] / med * 1.05))
+    return lo, hi
+
+
+def film_eta_text(secs: float, measured: bool) -> str:
+    m = secs / 60
+    lo_f, hi_f = film_band() if measured else (0.8, 1.3)
+    lo, hi = max(5, int(m * lo_f // 5 * 5)), int(-(-m * hi_f // 5) * 5)
+    hi = max(hi, lo + 5)
+    return f"roughly {lo}-{hi} minutes" + (" (from the measured times of earlier films)" if measured else
+                                " (a first estimate from reference times; measured on this server from this film on)")
+
+
+def film_speed_line() -> str:
+    secs, measured = film_estimate(7, 30, 3, "720p")
+    return (f"create_short_film: a 30 s film (7 shots, 3 spoken lines, 720p) takes about {round(secs / 60)} minutes"
+            + (" (measured)" if measured else " (estimate)"))
+
+
+def _record_film(job: dict, shots: int, seconds: float, lines: int) -> None:
+    from datetime import datetime, timezone
+    try:
+        t0 = datetime.fromisoformat(str(job.get("started") or job.get("created")))
+        total = (datetime.now(timezone.utc) - (t0 if t0.tzinfo else t0.replace(tzinfo=timezone.utc))).total_seconds()
+    except Exception:  # noqa: BLE001
+        return
+    if total < 60 or job.get("resumed"):
+        return
+    try:
+        rows = json.loads(_film_file().read_text()) if _film_file().is_file() else []
+    except Exception:  # noqa: BLE001
+        rows = []
+    rows = [r for r in rows if isinstance(r, dict)][-29:] + [{
+        "job": job.get("id"), "t": datetime.now(timezone.utc).isoformat(), "shots": int(shots), "seconds": round(float(seconds), 1), "lines": int(lines),
+        "res": job["params"].get("resolution", "720p"), "total_s": round(total, 1)}]
+    try:
+        _film_file().write_text(json.dumps(rows, indent=0))
+    except OSError:
+        pass
 
 
 def register(server) -> None:
@@ -791,8 +1140,18 @@ def register(server) -> None:
             raise ValueError("writing a film from an idea needs the local LLM; give script or shots instead")
         producer._music_param(music, params)
         n_est = len(params.get("shots") or []) or max(3, round(params["length"] / 4.5))
-        secs = n_est * (45 + 60 + 30 * 4.5) * (0.5 if resolution.startswith("480p") else 1.0) + 180
+        if params.get("shots"):
+            n_lines = sum(1 for sh in params["shots"] if sh.get("line"))
+            film_s = sum(float(sh.get("duration") or 4.5) for sh in params["shots"])
+        elif script:
+            n_lines = sum(1 for ln in script.splitlines() if re.match(r"\s*[A-Za-z][\w .'-]{0,30}:\s*\S", ln))
+            film_s = params["length"]
+        else:
+            n_lines = 0 if re.search(r"\b(silent|no (dialogue|talking|words))\b", story or "", re.I) \
+                else max(1, round(n_est * 0.4))
+            film_s = params["length"]
+        secs, measured = film_estimate(n_est, film_s, n_lines, resolution)
         return S.submit(tool="create_short_film", workflow="short_film", kind="video", library=library,
                         name=S.slug(name or title or (story or script or "short film")[:40], "film"), params=params,
                         model_label="FLUX 3 Klein + VoxCPM2 + LTX-2.3/2.5 + Stable Audio + studio",
-                        eta=f"roughly {secs / 60:.0f} minutes")
+                        eta=film_eta_text(secs, measured))

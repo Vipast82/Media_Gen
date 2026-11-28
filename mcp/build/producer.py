@@ -317,10 +317,16 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
             batches.append((todo[1:], "first"))
     else:
         batches.append((todo, ref))
-    for b, (idx, r) in enumerate(batches):
+    fixes: dict = {}
+    retake_from = None
+    b = 0
+    while b < len(batches):
+        idx, r = batches[b]
+        retake = b if retake_from is not None and b >= retake_from else None
+        b += 1
         if r == "first":
             first = result[todo[0]]
-            r = {"voice_key": "voice_narrator", "path": first["path"], "transcript": texts[todo[0]]}
+            r = {"voice_key": "voice_narrator", "path": clone_reference(first["path"]), "transcript": texts[todo[0]]}
         lines, inputs = [], {}
         for i in idx:
             line = {"text": texts[i], "style": voice.get("style") or None}
@@ -330,30 +336,297 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
             else:
                 line["description"] = voice.get("description") or DEFAULT_NARRATOR
             lines.append(line)
-        params = dict(common, lines=lines, seed=int(seed) + b * 100, inputs=inputs)
-        prog(f"voice: {len(idx)} line(s)" + (" (designing the narrator's voice first)" if r is None and len(todo) > 1 else ""))
+        bb = b - 1
+        params = dict(common, lines=lines, seed=int(seed) + bb * 100 + (900 if retake is not None else 0), inputs=inputs)
+        prog(f"voice: {len(idx)} line(s)" + (" (designing the narrator's voice first)" if r is None and len(todo) > 1
+                                             else " again (a take left out scripted words)" if retake is not None else ""))
 
-        def make_graph(params=params, inputs=inputs, b=b):
+        def make_graph(params=params, inputs=inputs, bb=bb):
             names = {k: S._comfy_upload(client, v, f"mcp_{jid}_{k}{Path(v).suffix.lower()}") for k, v in inputs.items()}
-            return S.BUILDERS["speech"](params, f"mcp/{jid}/speech{b}", names)
-        entry = S._comfy_exec(client, jid, f"speech{b}", make_graph)
+            return S.BUILDERS["speech"](params, f"mcp/{jid}/speech{bb}", names)
+        entry = S._comfy_exec(client, jid, f"speech{bb}", make_graph)
         for k, i in enumerate(idx):
             out = (entry.get("outputs", {}).get(str(300 + k)) or {}).get("audio") or []
             if not out:
                 raise RuntimeError(f"ComfyUI returned no audio for narration line {i + 1}")
-            raw = S._take(out[0], parts / f"line{i + 1:02d}_raw.flac")
-            wav = parts / f"line{i + 1:02d}.flac"
-            S._ffmpeg_ok("-i", str(raw), "-af",
-                         "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse,"
-                         "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.12,areverse,"
-                         "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(wav),
-                         what="trimming narration")
-            raw.unlink(missing_ok=True)
+            wav = parts / (f"line{i + 1:02d}.flac" if retake is None else f"line{i + 1:02d}_retake.flac")
+            take_line(out[0], wav)
+            if retake is None:
+                fixes[i] = tidy_spoken_line(wav, texts[i], parts)
+                record_line(prod, i + 1, fixes[i])
+            else:
+                fixes[i], kept = keep_better_take(parts / f"line{i + 1:02d}.flac", wav, texts[i], parts, fixes[i])
+                record_line(prod, i + 1, fixes[i], kept)
+                wav = parts / f"line{i + 1:02d}.flac"
             result[i] = {"path": str(wav), "dur": round(float(S._probe(wav).get("duration") or 0), 3)}
+        # a take that left out scripted words is made once more on another seed (round 13: "Look!" was never said);
+        # the designed narrator's first take is the voice itself, so it stays
+        if retake is None and b == len(batches):
+            again = [i for i in todo if missing_matters(fixes.get(i)) and not (ref is None and i == todo[0])]
+            if again:
+                rr = ref or {"voice_key": "voice_narrator", "path": clone_reference(result[todo[0]]["path"]),
+                             "transcript": texts[todo[0]]}
+                batches.append((again, rr))
+                retake_from = len(batches) - 1
     prod["speech"] = result
     _save_prod(jid, prod)
     return result
 
+
+def take_line(out: dict, wav: Path) -> None:
+    """A voice take from ComfyUI -> wav: silence trimmed off both ends, 48 kHz mono."""
+    raw = S._take(out, wav.with_name(wav.stem + "_raw.flac"))
+    S._ffmpeg_ok("-i", str(raw), "-af",
+                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse,"
+                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.12,areverse,"
+                 "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(wav),
+                 what="trimming a voice line")
+    raw.unlink(missing_ok=True)
+
+
+LINE_TAIL_PAD_S = 0.18       # kept after a spoken line's last scripted word
+REF_PAD_S = 0.5              # silence after a take used as a voice reference
+
+
+def clone_reference(path: str) -> str:
+    """A copy of a take with half a second of silence after it, for the voice engine to clone. Round 12: the
+    explainer's lines 2-4 cloned line 1's take, trimmed tight after its last word ("...Fuel, Heat, and Air."), and each
+    began by saying "Air." again: the engine carries on from the end of the reference."""
+    out = Path(path).with_name(Path(path).stem + "_ref.flac")
+    if not out.is_file():
+        try:
+            S._ffmpeg_ok("-i", str(path), "-af", f"apad=pad_dur={REF_PAD_S}", "-c:a", "flac", str(out),
+                         what="voice reference")
+        except Exception as exc:  # noqa: BLE001
+            S.log.warning("voice reference padding skipped: %s", exc)
+            return str(path)
+    return str(out)
+
+
+def _silences(wav: Path) -> list:
+    """[(start, end)] of the quiet stretches (under -40 dB for 0.08 s or more) in a voice line."""
+    r = S._ffmpeg("-i", str(wav), "-af", "silencedetect=noise=-40dB:d=0.08", "-f", "null", "-")
+    out, st = [], None
+    for ln in (r.stderr or "").splitlines():
+        m = re.search(r"silence_start: (-?[\d.]+)", ln)
+        if m:
+            st = max(0.0, float(m.group(1)))
+        m = re.search(r"silence_end: ([\d.]+)", ln)
+        if m and st is not None:
+            out.append((st, float(m.group(1))))
+            st = None
+    return out
+
+
+def _starts_with(wav: Path, at: float, want: list, work: Path) -> bool:
+    """Does the line, played from `at` seconds, still say all of its script, from its first word?"""
+    import tempfile
+    import studio
+    try:
+        with tempfile.TemporaryDirectory(prefix="linehead_", dir=str(work)) as tmp:
+            part = Path(tmp) / "rest.flac"
+            S._ffmpeg_ok("-ss", f"{at:.3f}", "-i", str(wav), "-c:a", "flac", str(part), what="line head check")
+            heard = studio.transcribe_words(str(part), Path(tmp), vad=False)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("line head check of %s skipped: %s", wav, exc)
+        return False
+    import difflib
+    toks = [t for w in heard for t in S._spoken_words(w["w"])]
+    if not toks or toks[0] != want[0]:
+        return False
+    # every scripted word is still there without the sound (a line opening "No, no, ..." loses one: not cut)
+    sm = difflib.SequenceMatcher(a=want, b=toks, autojunk=False)
+    return sum(m.size for m in sm.get_matching_blocks()) == len(want)
+
+
+def tidy_spoken_line(wav: Path, text: str, work: Path) -> Optional[dict]:
+    """Speech recognition reads a voice line back and words it says that aren't in the line are taken out. Round 12:
+    the explainer's narration said "Air." at the start of three cloned lines (the end of the reference take). Words
+    before the line's first scripted word or after its last are cut off at the pause between them; an added word
+    after one of the line's sentence ends, or two or more added words together, are silenced. Returns
+    {"extra": [...], "cut": [...]} when it heard added words, else None."""
+    import difflib
+    import tempfile
+    import studio
+    want, ends = [], []
+    for raw in (text or "").split():
+        toks = S._spoken_words(raw)
+        want += toks
+        ends += [False] * (len(toks) - 1) + ([bool(re.search(r"[.!?\u2026]['\")\]]*$", raw))] if toks else [])
+    try:
+        with tempfile.TemporaryDirectory(prefix="linecheck_", dir=str(work)) as tmp:
+            # no voice filter: it drops a short word at the very start (round 12's leading "air.")
+            heard = studio.transcribe_words(str(wav), Path(tmp), vad=False)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("line check of %s skipped: %s", wav, exc)
+        return None
+    toks, owner = [], []
+    for k, w in enumerate(heard):
+        for t in S._spoken_words(w["w"]):
+            toks.append(t)
+            owner.append(k)
+    if len(want) < 2 or not toks:
+        return None
+    sm = difflib.SequenceMatcher(a=want, b=toks, autojunk=False)
+    blocks = [m for m in sm.get_matching_blocks() if m.size]
+    if not blocks:
+        return None
+    first_hit, last_hit = blocks[0].b, blocks[-1].b + blocks[-1].size - 1
+    extra, silence, head_to, tail_from = [], [], None, None
+    # scripted words not heard at all (round 13: the take of "Look! It leads to treasure! ..." never said "Look!");
+    # a word heard differently ("douse" as "gouse") is the recogniser, not a missing word
+    missing = [w for tag, i1, i2, _j1, _j2 in sm.get_opcodes() if tag == "delete" for w in want[i1:i2]]
+    if missing:
+        S.log.info("line %s: scripted word(s) not heard: %s", Path(wav).name, missing)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "insert":
+            continue
+        words = sorted({owner[j] for j in range(j1, j2)})
+        extra.append(" ".join(heard[k]["w"].strip() for k in words))
+        if j2 <= first_hit:
+            head_to = owner[first_hit]
+        elif j1 > last_hit:
+            tail_from = words[0]
+        elif (i1 > 0 and ends[i1 - 1]) or len(words) >= 2:
+            a = heard[words[0]]["s"] - 0.04
+            b = heard[words[-1]]["e"] + 0.04
+            if words[0] > 0:
+                a = max(a, heard[words[0] - 1]["e"] + 0.03)
+            if words[-1] + 1 < len(heard):
+                b = min(b, heard[words[-1] + 1]["s"] - 0.03)
+            if b > a:
+                silence.append((a, b))
+    dur = float(S._probe(wav).get("duration") or 0)
+    quiet = _silences(wav)
+    cut, filt = [], []
+    start, end = 0.0, dur
+    if head_to is None and first_hit == 0:
+        # a short sound, a pause, then the line: the recogniser may not hear the added word at all (round 12 line 2,
+        # "Air." then "First, fuel."). If the line read from after the pause still starts with its first word, the
+        # sound before the pause wasn't part of it.
+        gap = next(((a, b) for a, b in quiet if 0.1 < a < 0.8 and b - a >= 0.2 and b < 1.4), None)
+        if gap and _starts_with(wav, gap[1], want, work):
+            start = max(0.0, gap[1] - 0.04)
+            extra.append("(a short sound before the first word)")
+            cut.append("(the sound before the first word)")
+    if not extra:
+        return {"extra": [], "cut": [], "missing": missing}     # read back: nothing added
+    if head_to is not None and head_to > 0:
+        # the pause between the added words and the first scripted word (recogniser timings at a file's start are
+        # loose, so the pause is found in the sound itself)
+        lo, hi = heard[0]["s"], heard[head_to]["e"]
+        gaps = [(a, b) for a, b in quiet if lo < b < hi and a > 0.05]
+        if gaps:
+            start = max(0.0, gaps[-1][1] - 0.04)
+            cut += [heard[k]["w"].strip() for k in range(head_to)]
+    if tail_from is not None and tail_from > 0:
+        lo, hi = heard[tail_from - 1]["s"], heard[tail_from]["e"]
+        gaps = [(a, b) for a, b in quiet if lo < a < hi]
+        if gaps:
+            end = min(dur, gaps[0][0] + LINE_TAIL_PAD_S)
+        elif heard[tail_from]["s"] > heard[tail_from - 1]["e"] - 0.05:
+            end = min(dur, heard[tail_from - 1]["e"] + LINE_TAIL_PAD_S)
+        if end < dur - 0.05:
+            cut += [heard[k]["w"].strip() for k in range(tail_from, len(heard))]
+        else:
+            end = dur
+    if silence:
+        expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in silence)
+        filt.append(f"volume='if(gt({expr},0),0,1)':eval=frame")
+        cut += [heard[k]["w"].strip() for k in range(len(heard))
+                if any(a <= (heard[k]["s"] + heard[k]["e"]) / 2 <= b for a, b in silence)]
+    if start > 0 or end < dur:
+        filt.append(f"atrim={start:.3f}:{end:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.02,"
+                    f"afade=t=out:st={max(0.0, end - start - 0.06):.3f}:d=0.06")
+    if filt:
+        tmp = Path(wav).with_name(Path(wav).stem + "_tidy" + Path(wav).suffix)
+        r = S._ffmpeg("-y", "-loglevel", "error", "-i", str(wav), "-af", ",".join(filt), "-c:a", "flac", str(tmp))
+        if r.returncode == 0 and tmp.is_file():
+            tmp.replace(wav)
+        else:
+            cut = []
+    S.log.info("line %s: added word(s) heard %s; taken out: %s", Path(wav).name, extra, cut)
+    return {"extra": extra, "cut": cut, "missing": missing}
+
+
+def missing_matters(fix: Optional[dict]) -> bool:
+    """A take worth making again: a scripted word of three letters or more, or two words, not said."""
+    m = (fix or {}).get("missing") or []
+    return len(m) >= 2 or any(len(w) >= 3 for w in m)
+
+
+def keep_better_take(path: Path, new: Path, text: str, work: Path, old_fix: Optional[dict]) -> tuple:
+    """Read a second take back and keep it if it says more of the script; -> (fix of the kept take, kept new?)."""
+    fix2 = tidy_spoken_line(new, text, work)
+    if fix2 is not None and len(fix2.get("missing") or []) < len((old_fix or {}).get("missing") or []):
+        new.replace(path)
+        return fix2, True
+    new.unlink(missing_ok=True)
+    return old_fix, False
+
+
+def record_line(prod: dict, n: int, fix: Optional[dict], retaken: Optional[bool] = None) -> None:
+    """Keep what reading line n back found, for the notes."""
+    if fix is not None and n not in (prod.get("lines_read") or []):
+        prod.setdefault("lines_read", []).append(n)
+    fixes = prod.setdefault("line_fixes", {})
+    if fix and (fix.get("extra") or fix.get("missing") or retaken is not None):
+        fixes[str(n)] = dict(fix, **({} if retaken is None else {"retaken": retaken}))
+    else:
+        fixes.pop(str(n), None)
+
+
+def line_check_note(fixed: dict) -> Optional[str]:
+    """One note for what reading the voice lines back found: {line number: its result}."""
+    if not fixed:
+        return None
+    done = {n: r for n, r in fixed.items() if r.get("cut")}
+    left = {n: r for n, r in fixed.items() if r.get("extra") and not r.get("cut")}
+    again = {n: r for n, r in fixed.items() if r.get("retaken")}
+    short = {n: r for n, r in fixed.items() if r.get("missing") and missing_matters(r)}
+    out = []
+    if done:
+        out.append("the voice engine added words the script doesn't have; they were taken out: "
+                   + "; ".join(f'line {n}: "{" ".join(r["cut"])}"' for n, r in sorted(done.items())))
+    if left:
+        out.append("speech recognition heard words that aren't in the script (left in, listen there): "
+                   + "; ".join(f'line {n}: "{" / ".join(r["extra"])}"' for n, r in sorted(left.items())))
+    if again:
+        out.append("a take that left out scripted words was made again: line(s) " + ", ".join(sorted(again, key=int)))
+    if short:
+        out.append("scripted words not heard in the take (listen there): "
+                   + "; ".join(f'line {n}: "{" ".join(r["missing"])}"' for n, r in sorted(short.items())))
+    return "; ".join(out)
+
+
+def sound_note(prod: dict, music_asked: bool) -> list:
+    """Notes on a voiced video's sound (explainers, tutorials, presenters, motion comics): the music's check, words
+    the voice engine added, as the film's "sound:" note does."""
+    out = list(prod.get("music_notes") or [])
+    m = (prod.get("sound_report") or {}).get("music") or {}
+    if prod.get("music") and m:
+        out.append("sound: music instrumental, checked: " + (
+            "no singing" if (m.get("voice_s") or 0) <= SCORE_VOICE_LIMIT_S else
+            "vocals split off" if m.get("split") else "some singing left, kept quieter")
+            + f" (voice-like {m.get('voice_s')} s after {m.get('takes')} take(s))")
+    elif music_asked and not prod.get("music"):
+        out.append("the music couldn't be made (see the job log); the video has no music")
+    ln = lines_note(prod)
+    if ln:
+        out.append(ln)
+    return out
+
+
+def lines_note(prod: dict) -> Optional[str]:
+    """What reading the voice lines back found: words taken out, or that nothing was added."""
+    ln = line_check_note(prod.get("line_fixes") or {})
+    if ln:
+        return ln
+    said = [x for x in prod.get("speech") or [] if x]
+    read = len(set(prod.get("lines_read") or []))
+    if said and read:
+        return f"voice lines read back: no words outside the script ({read} of {len(said)} line(s) checked)"
+    return None
 
 def _env_float(name: str, default: float, low: float, high: float) -> float:
     try:
@@ -389,21 +662,199 @@ def gen_image(client, jid: str, key: str, prompt: str, aspect: str, seed: int, d
     return None
 
 
-def gen_music(client, jid: str, prompt: str, seconds: float, seed: int, dest: Path) -> Optional[str]:
+SFX_VOICE_LIMIT_S = 0.4       # voice-like sound in a sound effect that makes it be made again
+_NOT_FOLEY = re.compile(r"\b(?:music|musical|melody|song|singing|sings?|vocals?|voices?|talk(?:s|ing)?|speech|speak(?:s|ing)?|"
+                        r"dialogue|says?|saying|shout(?:s|ing|ed)?|yell(?:s|ing|ed)?|whisper(?:s|ing|ed)?|laugh(?:s|ing|ter)?|"
+                        r"giggl(?:e|es|ing)|chatter(?:ing)?|scream(?:s|ing)?|cheer(?:s|ing)?|narrat\w*|comedic|"
+                        r"cartoon(?:ish|y)?|character)\b", re.I)
+
+
+_VOICE_PART = re.compile(r"\b(?:music|musical|melody|song|singing|sings?|vocals?|voices?|speech|dialogue|talk\w*|"
+                         r"laugh\w*|chuckl\w*|giggl\w*|snicker\w*|snort\w*|sob(?:s|bing)?|weep\w*|scream\w*|"
+                         r"shout\w*|yell\w*|whisper\w*|sigh\w*|cheer\w*|hum(?:s|ming)?|mutter\w*|mumbl\w*|"
+                         r"grumbl\w*|groan\w*|moan\w*|gasp\w*|says?|said|saying|calls? out|exclaim\w*|"
+                         r"breath\w*|panting|wheez\w*|snor\w*|sniff\w*|cough\w*|hiccup\w*)\b", re.I)
+
+
+def foley_prompt(sound: str, seconds: float, names: Optional[list] = None) -> str:
+    """A pipeline's sound note as a literal Stable Audio prompt for a sound effect only. Round 10: notes like "rustling
+    leaves and upbeat pizzicato music" or "comedic running sound" went through the model's prompt expander and came
+    back with voices in them (2.5-3 s of babble in every effect). Parts about music or voices are dropped (the score
+    and the dubbed lines cover those), and so are parts naming a character (round 12: "soft chuckle from Barnaby"
+    went in as an effect, and its voice was cut out of both takes); the expander is off, and the prompt asks for the
+    sound alone."""
+    parts = [x.strip(" .,;") for x in re.split(r"\band\b|,|;|\bwith\b|\bthen\b", sound or "") if x.strip(" .,;")]
+    names = [n for n in (names or []) if n and len(n) > 1]
+    keep = [x for x in parts if not _VOICE_PART.search(x)
+            and not any(re.search(rf"\b{re.escape(n)}\b", x, re.I) for n in names)]
+    text = _NOT_FOLEY.sub("", ", ".join(keep or parts)).strip(" ,.")
+    text = re.sub(r"\s+,", ",", re.sub(r"\s{2,}", " ", text)).strip(" ,.") or "soft ambient room tone"
+    return (f"Foley sound effect: {text}. Natural sound only, recorded without people: no voices, no speech, no "
+            f"singing, no music. Length: {max(1, round(seconds))} seconds.")
+
+
+def gen_sfx(client, jid: str, key: str, sound: str, seconds: float, seed: int, dest: Path, label: str,
+            report: Optional[dict] = None, names: Optional[list] = None) -> tuple:
+    """A sound effect for a pipeline (film shot, comic panel), checked for voices: made once more on a new seed when
+    it has voice-like sound, and if that one has it too, the voice-like parts are cut out. Trimmed to the length asked
+    plus a short tail. Returns (path or "", note or None)."""
+    work = studio._work(jid)
+    best, best_v = None, None
+    rep = report if report is not None else {}
+    rep.update(prompt=foley_prompt(sound, seconds, names), takes=0)
+    for attempt, sd in enumerate((seed, seed + 50)):
+        rep["takes"] = attempt + 1
+        params = S._sa3_params(foley_prompt(sound, seconds, names), "SFX", seconds, S.pipeline_sfx_model(), False, None, sd, "sfx")
+        try:
+            entry = S._comfy_exec(client, jid, f"{key}_{attempt}" if attempt else key,
+                                  lambda params=params: S.BUILDERS["sa3"](params, f"mcp/{jid}/{key}_{attempt}", {}))
+            audio = S._outputs(entry, "audio")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            S.log.warning("job %s %s failed: %s", jid, key, exc)
+            audio = None
+        if not audio:
+            continue
+        raw = S._take(audio[0], dest.with_name(f"{dest.stem}_{attempt}{dest.suffix}"))
+        trimmed = dest.with_name(f"{dest.stem}_{attempt}t{dest.suffix}")
+        keep_s = seconds + 0.6
+        r = S._ffmpeg("-y", "-loglevel", "error", "-i", str(raw), "-t", f"{keep_s}",
+                      "-af", f"afade=t=out:st={max(0.0, keep_s - 0.4)}:d=0.4", str(trimmed))
+        cand = trimmed if r.returncode == 0 else Path(raw)
+        if cand != Path(raw):
+            Path(raw).unlink(missing_ok=True)
+        try:
+            v = studio.voice_seconds(str(cand), work)
+        except Exception as exc:  # noqa: BLE001
+            S.log.warning("job %s %s voice check skipped: %s", jid, key, exc)
+            v = 0.0
+        S.log.info("job %s %s: voice-like %.2f s (attempt %d)", jid, key, v, attempt + 1)
+        if best is None or v < best_v:
+            if best:
+                Path(best).unlink(missing_ok=True)
+            best, best_v = cand, v
+        else:
+            Path(cand).unlink(missing_ok=True)
+        if v <= SFX_VOICE_LIMIT_S:
+            break
+    if best is None:
+        return "", None
+    rep["voice_s"] = round(best_v or 0.0, 2)
+    note = None
+    if best_v > SFX_VOICE_LIMIT_S:
+        gated = studio.cut_voices(str(best), work, dest)
+        if gated:
+            Path(best).unlink(missing_ok=True)
+            best = Path(gated)
+            rep["cut"] = True
+            note = f"{label}: its sound effect had voice-like babble in both tries; the voice-like parts were cut out"
+    if Path(best) != dest:
+        Path(best).replace(dest)
+    return str(dest), note
+
+
+SCORE_VOICE_LIMIT_S = 1.5     # voice-like seconds in a score that make it be made again
+
+
+def instrumental_prompt(prompt: str) -> str:
+    """A music prompt for an instrumental: the words about vocals taken out (an encoder reads "no vocals" as vocals)
+    and the instruments asked for in plain words. Round 11's film score had 25 s of voice-like sound in 38 s."""
+    text = re.sub(r"(?i)\b(?:no|without|zero)\s+(?:vocals?|voices?|singing|choir|lyrics)\b", "", prompt or "")
+    text = re.sub(r"(?i)\b(?:vocals?|voices?|singing|singer|choir|choral|humming|chant(?:ing)?|lyrics|a cappella)\b", "", text)
+    text = re.sub(r"\s+,", ",", re.sub(r"\s{2,}", " ", text)).strip(" ,.") or "gentle background music"
+    return (f"Instrumental music: {text}. Played only on instruments (strings, piano, woodwinds, plucked strings, light "
+            "percussion); a purely instrumental track.")
+
+
+def gen_music(client, jid: str, prompt: str, seconds: float, seed: int, dest: Path,
+              notes: Optional[list] = None, report: Optional[dict] = None) -> Optional[str]:
+    """Background music or a film score, made as an instrumental and checked for voices: one more take on a new seed
+    when it has voice-like sound; if that one has it too, the vocals are split off with the singer service (when there
+    is one) and only the instrumental is kept. What happened goes into notes."""
     if dest.is_file():
         return str(dest)
     hi = S.SA3_MAX["medium"] - max(0.0, S.SA3_TAIL_PAD)
-    params = S._sa3_params(prompt, "Music", round(min(hi, max(12.0, seconds + 1.5)), 2), "medium", None, None, seed, "bgm")
+    length = round(min(hi, max(12.0, seconds + 1.5)), 2)
+    work = studio._work(jid)
+    best, best_v = None, None
+    rep = report if report is not None else {}
+    rep.update(prompt=instrumental_prompt(prompt), takes=0)
+    for attempt, sd in enumerate((seed, seed + 61)):
+        rep["takes"] = attempt + 1
+        params = S._sa3_params(instrumental_prompt(prompt), "Music", length, "medium", False, None, sd, "bgm")
+        key = "music" if not attempt else f"music_{attempt}"
+        try:
+            entry = S._comfy_exec(client, jid, key, lambda params=params, key=key: S.BUILDERS["sa3"](params, f"mcp/{jid}/{key}", {}))
+            audio = S._outputs(entry, "audio")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            S.log.warning("job %s music failed: %s", jid, exc)
+            audio = None
+        if not audio:
+            continue
+        cand = S._take(audio[0], dest.with_name(f"{dest.stem}_{attempt}{dest.suffix}"))
+        try:
+            v = studio.voice_seconds(str(cand), work)
+        except Exception as exc:  # noqa: BLE001
+            S.log.warning("job %s music voice check skipped: %s", jid, exc)
+            v = 0.0
+        S.log.info("job %s %s: voice-like %.2f s in %.0f s of music (take %d)", jid, key, v, length, attempt + 1)
+        if best is None or v < best_v:
+            if best:
+                Path(best).unlink(missing_ok=True)
+            best, best_v = Path(cand), v
+        else:
+            Path(cand).unlink(missing_ok=True)
+        if v <= SCORE_VOICE_LIMIT_S:
+            break
+    if best is None:
+        return None
+    rep["voice_s"] = round(best_v or 0.0, 2)
+    if best_v > SCORE_VOICE_LIMIT_S:
+        inst = _split_off_vocals(client, jid, best)
+        if inst:
+            Path(best).unlink(missing_ok=True)
+            best = inst
+            rep["split"] = True
+            if notes is not None:
+                notes.append(f"the music had voice-like singing in both takes ({best_v:.0f} s); the vocals were split "
+                             "off and only the instrumental was kept")
+        elif notes is not None:
+            notes.append(f"the music has voice-like singing in both takes ({best_v:.0f} s of {length:.0f} s); there was no "
+                         "way to split it off here (no singer service), so it was kept quieter")
+            try:
+                quiet = dest.with_name(dest.stem + "_quiet" + dest.suffix)
+                if S._ffmpeg("-y", "-loglevel", "error", "-i", str(best), "-af", "volume=-8dB", str(quiet)).returncode == 0:
+                    Path(best).unlink(missing_ok=True)
+                    best = quiet
+                    rep["quieter"] = True
+            except Exception:  # noqa: BLE001
+                pass
+    Path(best).replace(dest)
+    return str(dest)
+
+
+def _split_off_vocals(client, jid: str, path: Path) -> Optional[Path]:
+    """The instrumental of a music file, by the singer service's stem split (Mel-Band RoFormer), or None."""
+    if not S.SINGER_URL:
+        return None
+    import reuse
     try:
-        entry = S._comfy_exec(client, jid, "music", lambda: S.BUILDERS["sa3"](params, f"mcp/{jid}/music", {}))
-        audio = S._outputs(entry, "audio")
-        if audio:
-            S._take(audio[0], dest)
-            return str(dest)
+        job = S._get(jid) or {}
+        cid = reuse._child(jid, "music_stems", "separate_stems", song=reuse._as_upload(path, f"{jid}_score.wav"),
+                           library=job.get("library") or "personal", name=(job.get("name") or "music") + "_score_stems")
+        sj = reuse._run(client, jid, cid, "the music's vocal split")
+        inst = reuse._file(sj, "instrumental_flac")
+        if inst and Path(inst).is_file():
+            out = path.with_name(path.stem + "_inst.flac")
+            shutil.copyfile(inst, out)
+            return out
     except S.JobCancelled:
         raise
     except Exception as exc:  # noqa: BLE001
-        S.log.warning("job %s music failed: %s", jid, exc)
+        S.log.warning("job %s: vocal split of the music failed: %s", jid, exc)
     return None
 
 
@@ -582,7 +1033,8 @@ def run_explainer(client, jid: str) -> None:
             total = slots[-1][0] + slots[-1][1]
             prog("music bed")
             prod["music"] = gen_music(client, jid, _music_prompt(p["music"], p["tone"]), total, p["seed"] + 7,
-                                      parts / "music.flac") or ""
+                                      parts / "music.flac", notes=prod.setdefault("music_notes", []),
+                                      report=prod.setdefault("sound_report", {}).setdefault("music", {})) or ""
             _save_prod(jid, prod)
     finally:
         S._comfy_free(client)   # voice, image and music models out of VRAM/RAM before the next GPU job
@@ -688,6 +1140,7 @@ def assemble_explainer(jid: str) -> None:
                      + ", ".join(f"{v} {k}" for k, v in kinds.items()))
         if plan.get("title"):
             notes.insert(1, f"title: {plan['title']}")
+        notes += sound_note(prod, p.get("music") not in (None, "", "none"))
         notes.append("Parts (narration lines, pictures, plan.json, script) are kept in the _parts folder for re-edits "
                      "with edit_video.")
         finish_outputs(jid, job, fmt_files, words, p, work, notes, extra)
@@ -861,7 +1314,8 @@ def run_tutorial(client, jid: str) -> None:
             slots = slot_times(speech, scenes)
             _progress(jid)("music bed")
             prod["music"] = gen_music(client, jid, _music_prompt(p["music"], "calm"), slots[-1][0] + slots[-1][1] + 2,
-                                      p["seed"] + 7, parts / "music.flac") or ""
+                                      p["seed"] + 7, parts / "music.flac", notes=prod.setdefault("music_notes", []),
+                                      report=prod.setdefault("sound_report", {}).setdefault("music", {})) or ""
             _save_prod(jid, prod)
     finally:
         if any(texts) or p.get("music") not in (None, "", "none"):
@@ -934,6 +1388,7 @@ def assemble_tutorial(jid: str) -> None:
             words = caption_words(speech, texts, slots, work)
         steps_n = sum(1 for s in scenes if s["kind"] == "step")
         notes.insert(0, f"{steps_n} step(s), {total:.0f} s, " + ", ".join(p["formats"]))
+        notes += sound_note(prod, p.get("music") not in (None, "", "none"))
         extra = {}
         if narration:
             nar = _parts_dir(job) / "narration.flac"

@@ -273,7 +273,8 @@ def bone_reach(mv: np.ndarray, A, lab: np.ndarray, big: np.ndarray, names: list[
     gmin = G.min(0)
     ok = np.isfinite(gmin)
     margin, tau = 0.03 * diag, 0.05 * diag
-    F = np.exp(-np.clip(G - gmin[None, :] - margin, 0, None) / tau)
+    with np.errstate(invalid="ignore"):
+        F = np.exp(-np.clip(G - gmin[None, :] - margin, 0, None) / tau)
     F[~np.isfinite(G)] = 0.0
     F = F.T                                                # nv x nj
     Wn = W * F
@@ -286,6 +287,109 @@ def bone_reach(mv: np.ndarray, A, lab: np.ndarray, big: np.ndarray, names: list[
     return out, int(use.sum())
 
 
+def _bone_dirs(names: list[str], joints: dict, hier: list) -> dict:
+    """name -> (joint position, unit direction of its bone, bone length, parent name)."""
+    parent = {ch: pa for pa, ch in hier}
+    kids = {}
+    for pa, ch in hier:
+        kids.setdefault(pa, []).append(ch)
+    out = {}
+    for n in names:
+        if n not in joints:
+            continue
+        a = np.asarray(joints[n], float)
+        ends = [np.asarray(joints[c], float) for c in kids.get(n, []) if c in joints]
+        if ends:
+            d = np.mean(ends, 0) - a
+        elif parent.get(n) in joints:
+            d = a - np.asarray(joints[parent[n]], float)
+        else:
+            continue
+        ln = float(np.linalg.norm(d))
+        if ln > 1e-9:
+            out[n] = (a, d / ln, ln, parent.get(n))
+    return out
+
+
+def joint_side(mv: np.ndarray, W: np.ndarray, names: list[str], joints: dict, hier: list,
+               diag: float = 1.0) -> tuple[np.ndarray, int]:
+    """A bone's weight should not reach far behind its own joint: chest points next to the shoulder (behind the
+    shoulder joint, seen along the arm) that follow the upper arm get pulled up into the shoulder when the arm rises.
+    Weight a bone gives a point more than ~20 % of the bone's length behind its joint, or more than about twice the
+    limb's thickness out to the side of the bone, fades to the parent bone."""
+    info = _bone_dirs(names, joints, hier)
+    idx = {n: i for i, n in enumerate(names)}
+    W = W.copy()
+    changed = np.zeros(len(mv), bool)
+    for n, (a, u, ln, pa) in info.items():
+        if not pa or pa not in idx:
+            continue
+        j, pj = idx[n], idx[pa]
+        col = W[:, j]
+        if not col.any():
+            continue
+        t = ((mv - a) @ u) / ln                              # along the bone, in bone lengths (0 = at the joint)
+        keep = 1.0 / (1.0 + np.exp(-(t + 0.2) / 0.06))       # 1 in front of the joint, fading out behind it
+        # ... nor far out to the side: a limb's weight stays within about twice the limb's own thickness of its bone
+        # (the chest beside a hanging arm is close in a straight line, but far wider than the arm)
+        d = _seg_dist(mv, a, a + u * ln)
+        own = (W.argmax(1) == j) & (col > 0.5)
+        if own.sum() >= 8:
+            r = float(np.median(d[own]))
+            if r > 1e-6:
+                keep = keep / (1.0 + np.exp((d - 2.0 * r - 0.01 * diag) / (0.25 * r)))
+        moved = col * (1.0 - keep)
+        hit = moved > 1e-4
+        W[hit, j] -= moved[hit]
+        W[hit, pj] += moved[hit]
+        changed |= moved > 0.02
+    return W, int(changed.sum())
+
+
+def rigid_parts(mv: np.ndarray, W: np.ndarray, lab: np.ndarray, names: list[str], joints: dict, hier: list,
+                main: int) -> tuple[np.ndarray, int]:
+    """A separate part that doesn't bend at a joint (a chest plate, a shoulder pad, a visor) moves as one piece with the
+    bone most of it follows, instead of being sheared between bones. A part bends at a joint when a bone and its child
+    bone both carry a good share of it and the child's share lies beyond the joint (an arm or leg modelled apart)."""
+    info = _bone_dirs(names, joints, hier)
+    idx = {n: i for i, n in enumerate(names)}
+    W = W.copy()
+    count = 0
+    for c in np.unique(lab):
+        if c == main:
+            continue
+        ix = np.where(lab == c)[0]
+        if len(ix) < 4 or not W[ix].any():
+            continue
+        dom = W[ix].argmax(1)
+        share = np.bincount(dom, minlength=W.shape[1]) / len(ix)
+        bends = False
+        for n, (a, u, ln, pa) in info.items():
+            if not pa or pa not in idx:
+                continue
+            j, pj = idx[n], idx[pa]
+            if share[j] >= 0.15 and share[pj] >= 0.15:
+                t = ((mv[ix[dom == j]] - a) @ u) / ln
+                if np.median(t) > 0.15:
+                    bends = True
+                    break
+        if bends:
+            continue
+        mode = int(share.argmax())
+        if share[mode] < 0.5:
+            continue
+        w = W[ix[dom == mode]].mean(0)
+        parent = {ch: pa for pa, ch in hier}
+        keep, n = {mode}, names[mode]
+        while n in parent and parent[n] in idx:              # the bone and its chain up to the root (no arm on a plate)
+            n = parent[n]
+            keep.add(idx[n])
+        w = np.where(np.isin(np.arange(len(w)), list(keep)), w, 0.0)
+        W[ix] = w / max(w.sum(), 1e-12)
+        count += 1
+    return W, count
+
+
 def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str], joints: dict | None = None,
                hier: list | None = None) -> tuple[dict, dict]:
     """Tidy predicted skin weights on the merged mesh so big poses don't tear it:
@@ -294,7 +398,9 @@ def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str], joi
     - single vertices (or tiny clusters) that follow a different bone than nearly all their neighbours (spikes and
       shards when that bone moves) take their neighbours' weights;
     - each bone only keeps weight on surface it reaches along the mesh (bone_reach: no chest following an arm);
-    - small parts (joint caps, bolts: under 15 % of the model's size) move as one piece, with their average weights;
+    - a bone's weight fades behind its own joint (to the parent bone): no chest pulled up into a raised shoulder;
+    - separate parts that don't bend at a joint (chest plate, pads, caps, bolts) move as one piece with the bone most of
+      them follow;
     - a smoothing pass (softer bends at the joints), then at most 4 bones per vertex (under 2 % dropped).
     Returns the new skin and a small report."""
     from scipy.sparse import coo_matrix
@@ -308,7 +414,7 @@ def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str], joi
                 if n in jidx:
                     W[vi, jidx[n]] += w
     has = W.sum(1) > 0
-    rep = {"islands_fixed": 0, "outliers_fixed": 0, "reach_fixed": 0, "parts_rigid": 0}
+    rep = {"islands_fixed": 0, "outliers_fixed": 0, "reach_fixed": 0, "behind_joint_fixed": 0, "parts_rigid": 0}
     if not len(mf) or not has.any():
         return skin, rep
     e = np.concatenate([mf[:, [0, 1]], mf[:, [1, 2]], mf[:, [2, 0]]])
@@ -336,12 +442,12 @@ def clean_skin(mv: np.ndarray, mf: np.ndarray, skin: dict, names: list[str], joi
             W, rep["reach_fixed"] = bone_reach(mv, AL, lab, ~small, names, joints, hier, W, diag)
         except Exception as exc:  # noqa: BLE001
             log("skin clean-up: bone reach skipped:", exc)
-        # small rigid parts: average their weights so they move as one piece instead of stretching into a shard
-        for c in np.where(~small)[0]:
-            ix = np.where(lab == c)[0]
-            if len(ix) < 0.5 * nv and np.linalg.norm(mv[ix].max(0) - mv[ix].min(0)) < 0.15 * diag and W[ix].sum() > 0:
-                W[ix] = W[ix].mean(0)
-                rep["parts_rigid"] += 1
+        try:
+            W, rep["behind_joint_fixed"] = joint_side(mv, W, names, joints, hier, diag)
+            # parts that don't bend at a joint move as one piece (no shearing plate, no shard)
+            W, rep["parts_rigid"] = rigid_parts(mv, W, lab, names, joints, hier, int(np.argmax(sizes)))
+        except Exception as exc:  # noqa: BLE001
+            log("skin clean-up: joint side / rigid parts skipped:", exc)
     deg = np.asarray(A.sum(1)).ravel()
     for _ in range(3):                                   # outliers: a vertex that disagrees with its neighbours
         Wn = (A @ W) / np.maximum(deg, 1)[:, None]

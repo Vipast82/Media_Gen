@@ -377,17 +377,18 @@ def run_animate(client, jid: str) -> None:
              f"({frames / 10:.1f} s); at most 4 bone influences per vertex"] + \
         [n for n in res.get("notes") or [] if not re.match(r"^\d+ bones, ", n)]
     sc = (steps.get("rig") or {}).get("skin_cleanup") or {}
-    if any(sc.get(k) for k in ("islands_fixed", "outliers_fixed", "reach_fixed", "parts_rigid")):
+    if any(sc.get(k) for k in ("islands_fixed", "outliers_fixed", "reach_fixed", "behind_joint_fixed", "parts_rigid")):
         notes.append(f"Skin weights tidied: {sc.get('reach_fixed', 0)} vertices kept to the bones they reach along the "
-                     f"surface (no chest or hip pulled by an arm), {sc.get('parts_rigid', 0)} small part(s) move as one "
-                     f"piece, {sc.get('islands_fixed', 0)} loose piece(s) follow the body next to them, "
+                     f"surface, {sc.get('behind_joint_fixed', 0)} kept off a limb's bone when beside or behind its joint "
+                     f"(no chest pulled into a raised shoulder), {sc.get('parts_rigid', 0)} separate part(s) that don't "
+                     f"bend move as one piece, {sc.get('islands_fixed', 0)} loose piece(s) follow the body next to them, "
                      f"{sc.get('outliers_fixed', 0)} stray vertices follow their neighbours.")
     notes.append("For Roblox: import the animated .fbx with the 3D Importer; the animation comes in with the rig "
                  "(an AnimationClip you can publish from the Animation Editor). The _compare video shows the guide "
                  "next to the fitted motion: if a limb drifts, try another view, a clearer motion prompt, or more "
                  "iterations.")
     timing["build_s"] = round(time.time() - t_build, 1)
-    if timing.get("speed_patch"):
+    if timing.get("speed_patch") and not (S._get(jid) or {}).get("resumed"):
         _record_timing({"job": jid, "seconds": p["seconds"], **timing})
     if timing.get("total_s"):
         ft = float(timing["total_s"])

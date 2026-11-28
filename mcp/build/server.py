@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.28.1"
+SERVER_VERSION = "5.28.12"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -748,6 +748,9 @@ def load_state() -> None:
                 job.update(status="cancelled", finished=now(), error="its pipeline job is no longer running")
                 _save(job)
             continue
+        if job["status"] == "running":
+            job["resumed"] = True                # its run time spans a restart: not used for timing estimates
+            _save(job)
         (_light_queue if job.get("phase") == "finish" else _lane_queue(job.get("workflow", ""))).put(job["id"])
         resumed.append(job)
     pending = resumed
@@ -1470,10 +1473,20 @@ def _pad_audio(src: str, dest: Path) -> Path:
     return dest
 
 
-def _comfy_upload(client: httpx.Client, local: str | Path, name: str) -> str:
-    """Copy a local file into ComfyUI's input folder (LoadImage/LoadAudio/LoadVideo only list that folder)."""
-    with open(local, "rb") as fh:
-        resp = client.post("/upload/image", files={"image": (name, fh)}, data={"type": "input", "overwrite": "true"})
+def _comfy_upload(client: httpx.Client, local: str | Path, name: str, jid: Optional[str] = None) -> str:
+    """Copy a local file into ComfyUI's input folder (LoadImage/LoadAudio/LoadVideo only list that folder). If ComfyUI
+    is restarting, waits for it (the job's id comes from the running job when not given)."""
+    jid = jid or CURRENT_JOB.get("id")
+    for attempt in range(COMFY_DOWN_RETRIES + 1):
+        try:
+            with open(local, "rb") as fh:
+                resp = client.post("/upload/image", files={"image": (name, fh)},
+                                   data={"type": "input", "overwrite": "true"})
+            break
+        except Exception as exc:  # noqa: BLE001
+            if not jid or not _comfy_down(exc) or attempt == COMFY_DOWN_RETRIES:
+                raise
+            _wait_comfy_back(client, jid, str(exc)[:120])
     if resp.status_code != 200:
         raise RuntimeError(f"upload of {name} to ComfyUI failed: HTTP {resp.status_code} {resp.text[:200]}")
     data = resp.json()
@@ -1485,6 +1498,67 @@ def _comfy_upload(client: httpx.Client, local: str | Path, name: str) -> str:
 
 def _llm_ready() -> bool:
     return bool(PROMPT_LLM_URL and PROMPT_LLM_MODEL)
+
+
+_VISION = {"state": "not checked yet", "at": 0.0, "busy": False}
+
+
+def _vision_probe() -> None:
+    """Ask the prompt LLM about a panel-size test picture the way the comic check does (system prompt, picture, JSON
+    answer, the same request code): answers that, or why not. Round 9: the comic picture checks got no answer and
+    nobody could tell."""
+    import base64
+    import io
+    import random as _r
+    from PIL import Image, ImageDraw
+    import producer as _producer
+    try:
+        rnd = _r.Random(7)
+        im = Image.new("RGB", (1216, 832), (90, 120, 150))
+        d = ImageDraw.Draw(im)
+        for _ in range(60):                                  # some busy background, like a drawn panel
+            x, y = rnd.randrange(1216), rnd.randrange(832)
+            d.ellipse([x, y, x + rnd.randrange(20, 120), y + rnd.randrange(20, 120)],
+                      fill=tuple(rnd.randrange(60, 200) for _ in range(3)))
+        d.rectangle([508, 316, 708, 516], fill=(225, 25, 25), outline=(0, 0, 0), width=6)
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        t0 = time.time()
+        data = _producer._llm_json("You check pictures. Answer only with JSON: {\"colour\": \"<the colour of the big "
+                                   "square in the middle>\"}",
+                                   [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                                        + base64.b64encode(buf.getvalue()).decode()}},
+                                    {"type": "text", "text": "What colour is the square in the middle?"}], 200, 0.0)
+        said = str(data.get("colour") or data).lower()
+        took = time.time() - t0
+        state = (f"ok ({took:.0f} s for a panel-size picture)" if "red" in said else
+                 f"answers, but doesn't see the picture (said: {said[:40]!r})")
+    except Exception as exc:  # noqa: BLE001
+        state = f"not answering pictures ({str(exc)[:160] or type(exc).__name__})"
+    _VISION.update(state=state, at=time.time(), busy=False)
+
+
+def note_comic_vision(missed: int, total: int, why: str) -> None:
+    """Record how the last comic's picture checks went, for the status line."""
+    _VISION["comic"] = (time.time(), missed, total, why)
+
+
+def vision_status(wait: bool = False) -> str:
+    """The picture check's state, refreshed in the background at most every 10 minutes."""
+    if not (_llm_ready() and PROMPT_LLM_VISION):
+        return "off (no prompt LLM, or PROMPT_LLM_VISION=false)"
+    if time.time() - _VISION["at"] > 600 and not _VISION["busy"]:
+        _VISION["busy"] = True
+        t = threading.Thread(target=_vision_probe, daemon=True)
+        t.start()
+        if wait:
+            t.join(95)
+    state = _VISION["state"]
+    last = _VISION.get("comic")
+    if last and last[1] and time.time() - last[0] < 6 * 3600:
+        state += (f"; but the last comic got no answer for {last[1]} of {last[2]} panel(s) at "
+                  f"{time.strftime('%H:%M', time.gmtime(last[0]))} UTC ({last[3]})")
+    return state
 
 
 def _llm_video_prompt(prompt: str, image: Optional[str] = None) -> str:
@@ -1593,7 +1667,71 @@ def _run_timeout(job: dict) -> int:
     return RUN_TIMEOUTS.get(job.get("workflow"), JOB_TIMEOUT)
 
 
+# How long a job waits for ComfyUI to come back when it goes away mid-job (a crash or a restart): it restarts on its
+# own in a minute or two; the job then submits its step again instead of failing (round-6 chat test: a 48-minute film
+# was lost to two quick "Connection refused" tries).
+COMFY_DOWN_WAIT = int(os.environ.get("COMFY_DOWN_WAIT", "900") or 900)
+COMFY_DOWN_RETRIES = 2
+
+
+def _comfy_down(exc: BaseException) -> bool:
+    """Is this error ComfyUI being unreachable (stopped, restarting), rather than a fault in the job?"""
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError,
+                        httpx.WriteError, ConnectionError)):
+        return True
+    t = str(exc)
+    return ("Connection refused" in t or "Errno 111" in t or "lost this job" in t
+            or "Server disconnected" in t or "Connection reset" in t)
+
+
+def _wait_comfy_back(client: httpx.Client, jid: str, why: str) -> None:
+    """Wait (up to COMFY_DOWN_WAIT) until ComfyUI answers again; the job shows that it is waiting, and a cancel ends
+    the wait. Raises when it doesn't come back in time."""
+    start = time.time()
+    log.warning("job %s: ComfyUI went away (%s); waiting up to %d s for it to come back", jid, why, COMFY_DOWN_WAIT)
+    prog = (_get(jid) or {}).get("progress")
+    while time.time() - start < COMFY_DOWN_WAIT:
+        if (_get(jid) or {}).get("status") == "cancelled":
+            raise JobCancelled()
+        try:
+            r = client.get("/system_stats", timeout=5)
+            if r.status_code == 200:
+                time.sleep(10)                         # let it finish starting (nodes, models list)
+                log.info("job %s: ComfyUI is back after %d s; trying the step again", jid, time.time() - start)
+                _update(jid, progress=prog)
+                _ltx_loaded["family"] = None
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        j = _get(jid) or {}
+        _update(jid, progress=f"ComfyUI went away and is restarting; waiting for it ({int(time.time() - start)} s)",
+                **({"status": "running", "started": j.get("started") or now()} if j.get("status") == "queued" else {}))
+        time.sleep(10)
+    raise RuntimeError(f"ComfyUI went away during this job ({why}) and didn't come back within "
+                       f"{COMFY_DOWN_WAIT // 60} minutes; the steps already made are kept, so running the job again "
+                       "continues from here")
+
+
 def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
+    """Run one ComfyUI prompt for a job, waiting out a ComfyUI restart (it submits the step again once ComfyUI is back,
+    up to COMFY_DOWN_RETRIES times)."""
+    for attempt in range(COMFY_DOWN_RETRIES + 1):
+        try:
+            return _comfy_exec_once(client, jid, key, make_graph)
+        except JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not _comfy_down(exc) or attempt == COMFY_DOWN_RETRIES:
+                raise
+            _update(jid, pending=None)
+            _wait_comfy_back(client, jid, str(exc)[:120])
+            j = _get(jid) or {}
+            notes = list(j.get("comfy_restarts") or []) + [f"{now()} during {key}"]
+            _update(jid, comfy_restarts=notes)
+    raise RuntimeError("unreachable")
+
+
+def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
     """Run one ComfyUI prompt for a job. Remembers the prompt id under `key`, so after a restart of this
     container it waits for the same prompt instead of submitting it twice."""
     job = _get(jid)
@@ -1669,7 +1807,8 @@ def _comfy_free(client: httpx.Client) -> None:
 
 # a true-peak-safe limiter for a song carried into a video as it is: oversampled 4x so peaks between samples are caught,
 # about -1.4 dBFS, so the AAC encode stays under -1 dBTP (the quality check's limit); quiet passages are untouched
-TP_LIMIT = "aresample=192000,alimiter=limit=0.85:attack=5:release=50:level=false,aresample=48000"
+TP_LIMIT = ("aformat=sample_fmts=dbl:sample_rates=192000:channel_layouts=stereo,alimiter=limit=0.85:attack=5:release=50:"
+            "level=false,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")   # layouts pinned (ffmpeg 5.1)
 
 
 def _wait_vram(client: httpx.Client, timeout: float = 120, slack_gb: float = 3.0) -> bool:
@@ -3030,10 +3169,17 @@ def run_job(client: httpx.Client, jid: str) -> None:
         return
     token = PRIVATE_OK.set(True) if is_private(job.get("library")) else None    # its own steps may use the library
     try:
+        import studio as _studio
+        ltoken = _studio.LEVEL_NOTES.set([])        # notes from the sound levelling's fallbacks, for this job only
+    except Exception:  # noqa: BLE001
+        _studio, ltoken = None, None
+    try:
         _run_job(client, jid, job)
     finally:
         if token is not None:
             PRIVATE_OK.reset(token)
+        if ltoken is not None:
+            _studio.LEVEL_NOTES.reset(ltoken)
 
 
 def _run_job(client: httpx.Client, jid: str, job: dict) -> None:
@@ -4422,6 +4568,9 @@ def _describe(job: dict) -> str:
             if not kept or any(k in gone for k in main):
                 lines.append("Tell the user the result is no longer on the server; run the tool again to make a new one.")
         lines.extend(job.get("notes") or [])          # tool-specific summary lines (studio tools)
+        if job.get("comfy_restarts"):
+            lines.append(f"ComfyUI went away {len(job['comfy_restarts'])} time(s) during this job (a crash or restart); "
+                         "the job waited for it to come back and carried on.")
         if finisher is not None:
             lines.extend(finisher.describe_checks(job))
         if job["kind"] in AUDIO_KINDS:
@@ -4738,7 +4887,8 @@ async def health(request: Request):
 
 async def health_info() -> tuple[dict, bool]:
     info: dict = {"comfyui": "unknown", "workflows": {}, "active_jobs": _active_count(),
-                  "prompt_llm": f"{PROMPT_LLM_MODEL} at {PROMPT_LLM_URL}" if _llm_ready() else "not configured"}
+                  "prompt_llm": f"{PROMPT_LLM_MODEL} at {PROMPT_LLM_URL}" if _llm_ready() else "not configured",
+                  "picture_check": vision_status()}
     try:
         async with httpx.AsyncClient(base_url=COMFY_URL, timeout=5) as c:
             r = await c.get("/system_stats")

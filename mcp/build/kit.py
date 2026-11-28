@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 import shutil
 import subprocess
 from pathlib import Path
@@ -315,43 +316,1112 @@ def panel_characters(panel: dict, chars: dict) -> list[str]:
     return [n for n in names if n in chars]
 
 
-def panel_prompt(panel: dict, chars: dict, names: list[str], style: str, with_refs: list[str]) -> str:
+# The lettering is added afterwards, so the art must hold no writing at all. The words "comic panel" and "speech
+# bubbles" in a picture prompt make the model draw its own bubbles and captions (round-4 chat test), so they are never
+# used; the prompt describes a wordless picture, and the prompt enhancer is off for panels (it added dialogue).
+PANEL_NO_TEXT = (" The picture is wordless: no lettering, no writing, no word balloons, no caption panels. Any papers, "
+                 "letters, envelopes, parcels, books, signs, labels, cards and screens are blank and unmarked (cards "
+                 "show only simple symbols). Leave the upper part of the picture as calm open background (sky, wall "
+                 "or shadow).")
+PANEL_NO_TEXT_STRONG = (" Strictly wordless art: absolutely no text, letters, numbers, scribbles that look like writing, "
+                        "word balloons, caption panels or labels anywhere. Every sign, letter, envelope, parcel and "
+                        "paper is completely blank. Plain open background in the upper third.")
+
+
+def speaking_order(panel: dict, names: list[str]) -> list[str]:
+    """The cast in the order the picture prompt places them (left to right): the first speaker on the left, the second
+    on the right, anyone else between, so that the bubbles' default sides (first left, second right) match where
+    the prompt asks for the speakers even when the picture can't be checked (round 7: the badger's line pointed at
+    the hedgehog because the cast was listed the other way round)."""
+    spk = []
+    for b in panel.get("bubbles") or []:
+        if b.get("who") in names and b["who"] not in spk:
+            spk.append(b["who"])
+    rest = [n for n in names if n not in spk]
+    if len(spk) < 2:
+        return spk + rest
+    return [spk[0]] + spk[2:] + rest + [spk[1]]
+
+
+SPOTS = {1: ["in the centre"], 2: ["on the left", "on the right"], 3: ["on the left", "in the middle", "on the right"],
+         4: ["at the far left", "left of centre", "right of centre", "at the far right"]}
+
+
+def cast_clause(names: list[str], chars: dict) -> str:
+    """The cast in a form the picture model keeps: a count, one place each, and each look in its own clause (round 6:
+    "appears exactly once" still gave two hedgehogs, and a bat's wings ended up on a fox)."""
+    if not names:
+        return ""
+    spots = SPOTS.get(len(names)) or []
+    parts = []
+    for k, n in enumerate(names):
+        d = (chars.get(n) or {}).get("description") or ""
+        parts.append(f"{n}" + (f" ({d})" if d else "") + (f" {spots[k]}" if k < len(spots) else ""))
+    count = {1: "one character", 2: "two characters", 3: "three characters", 4: "four characters"}.get(
+        len(names), f"{len(names)} characters")
+    return (f"Exactly {count}, one of each and never twice: " + "; ".join(parts) + ". Each keeps only its own look "
+            "(no features swapped between them). No other characters apart from any the scene itself names. ")
+
+
+PROP_HINTS = ((r"\bcards?\b", "The cards are playing cards with suit symbols (hearts, spades), not envelopes or "
+                                "letters."),)
+
+
+def panel_prompt(panel: dict, chars: dict, names: list[str], style: str, with_refs: list[str],
+                 strong: bool = False, recount: Optional[dict] = None, no_others: bool = False) -> str:
     desc = [f"{n}: {chars[n]['description']}" for n in names if chars[n].get("description")]
     ref_txt = ""
     if with_refs:
         ref_txt = ("Keep each character exactly as in the reference pictures (" +
                    ", ".join(f"picture {k + 1} is {n}" for k, n in enumerate(with_refs)) + "). ")
-    return (f"{ref_txt}Comic book panel in this style: {style}. {panel['scene']}. "
-            + (f"Characters: {'; '.join(desc)}. " if desc else "")
-            + "Clear, readable composition with expressive faces; keep the top of the frame fairly plain so "
-              "speech bubbles can go there" + NO_TEXT)
+    return (f"{ref_txt}A single illustration in this style: {style}. {panel['scene']}. "
+            + cast_clause(names, chars)
+            + ("" if not recount else
+               "Draw " + " and ".join(f"the {n}" for n in recount) + " only once each: no second, smaller or "
+               "background copy, none in a fire, a reflection, a picture or a crowd, and no look-alike animals. ")
+            + ("" if not no_others else "Nobody else is in the picture: no other person, animal or figure anywhere. ")
+            + "".join(h + " " for rx, h in PROP_HINTS if re.search(rx, panel.get("scene") or "", re.I)
+                      and "card" not in " ".join(names).lower())
+            + "Clear, readable composition with expressive faces. The scene fills the whole picture edge to edge "
+              "(full bleed): no border, no frame, no margin, no blank paper around it."
+            + (PANEL_NO_TEXT_STRONG if strong else PANEL_NO_TEXT)
+            + NO_TEXT)
 
 
-def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, aspect: str, seed: int, dest: Path) -> Optional[str]:
+def ocr_multi(path: str) -> list[dict]:
+    """OCR lines at more than one scale: as drawn, at half size (big letters, which the detector misses at full size),
+    and with local contrast raised (pale or chalky letters on a dark, textured board; round 7 missed "BE" on a sign).
+    The extra passes only add lines they read with good confidence that the first pass didn't find."""
+    import tempfile
+    import numpy as np
+    from PIL import Image
+    lines = list(studio.ocr_lines(path))
+    try:
+        import cv2
+    except ImportError:
+        return lines
+    src = cv2.imread(path)
+    if src is None:
+        return lines
+    H, W = src.shape[:2]
+    lab = cv2.cvtColor(src, cv2.COLOR_BGR2LAB)
+    lab[..., 0] = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(lab[..., 0])
+    boosted = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+    def half(img):
+        # the detector scales a small picture back up, so the half-size copy goes on a full-size grey canvas
+        sm = cv2.resize(img, (max(32, W // 2), max(32, H // 2)), interpolation=cv2.INTER_AREA)
+        canvas = np.full_like(img, 128)
+        canvas[:sm.shape[0], :sm.shape[1]] = sm
+        return canvas
+    variants = [(half(src), 2.0), (boosted, 1.0), (half(boosted), 2.0)]
+
+    def nlet(ln):
+        return len(re.sub(r"[^A-Za-z0-9]", "", str(ln.get("text") or "")))
+
+    def overlaps(a, b):
+        ix = max(0, min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"]))
+        iy = max(0, min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]))
+        return ix * iy > 0.3 * min(a["w"] * a["h"], b["w"] * b["h"])
+    with tempfile.TemporaryDirectory() as td:
+        for k, (img, f) in enumerate(variants):
+            tp = str(Path(td) / f"v{k}.png")
+            cv2.imwrite(tp, img)
+            for ln in studio.ocr_lines(tp):
+                if ln.get("score", 0) < 0.75:
+                    continue
+                ln = dict(ln, x=ln["x"] * f, y=ln["y"] * f, w=ln["w"] * f, h=ln["h"] * f)
+                if ln["x"] >= W or ln["y"] >= H:
+                    continue
+                same = [o for o in lines if overlaps(ln, o)]
+                if not same:
+                    lines.append(ln)
+                elif all(ln["score"] > o.get("score", 0) + 0.1 or (ln["score"] >= 0.85 and nlet(ln) > nlet(o))
+                         for o in same):                                    # a clearer or fuller reading of it
+                    allb = same + [ln]
+                    x0, y0 = min(o["x"] for o in allb), min(o["y"] for o in allb)
+                    x1, y1 = max(o["x"] + o["w"] for o in allb), max(o["y"] + o["h"] for o in allb)
+                    lines = [o for o in lines if o not in same] + [dict(ln, x=x0, y=y0, w=x1 - x0, h=y1 - y0)]
+    return lines
+
+
+def panel_check(path: str) -> dict:
+    """What the picture model drew that the lettering would collide with:
+    words: text OCR reads with some confidence (the same engine as check_text; a card symbol or a texture read as one
+           letter doesn't count);
+    boxes: the areas to paint over: each word's box, grown, plus the pale balloon or sign it sits on;
+    balloons: drawn balloons found by shape (a flat white rounded region with a dark outline), with or without words.
+    """
+    out = {"words": [], "boxes": [], "balloons": 0, "mask": None}
+    try:
+        lines = ocr_multi(path)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("panel text check skipped: %s", exc)
+        return out
+    try:
+        import numpy as np
+        from PIL import Image
+        from scipy import ndimage
+        im = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
+        H, W = im.shape[:2]
+        L = im.mean(2)
+        sat = (im.max(2) - im.min(2)) / np.maximum(im.max(2), 1)
+        pale = (L > 205) & (sat < 0.2)
+        lab, n = ndimage.label(pale)
+        sizes = ndimage.sum(np.ones_like(L), lab, range(1, n + 1)) if n else []
+        mask = np.zeros((H, W), bool)
+        for ln in lines:
+            t = str(ln.get("text") or "").strip()
+            letters = len(re.sub(r"[^A-Za-z0-9]", "", t))
+            if ln.get("score", 0) < 0.5 or letters < 2:
+                continue
+            # a word: three letters or more, or two big clear ones (sign lettering, like "BE" on a board)
+            if (ln.get("score", 0) >= 0.7 and letters >= 3) or \
+                    (ln.get("score", 0) >= 0.85 and letters >= 2 and ln["h"] >= 0.05 * H):
+                out["words"].append(t)
+            x0, y0, w, h = ln["x"], ln["y"], ln["w"], ln["h"]
+            g = 0.5 * h
+            box = (max(0, int(x0 - g)), max(0, int(y0 - g)), min(W, int(x0 + w + g)), min(H, int(y0 + h + g)))
+            mask[box[1]:box[3], box[0]:box[2]] = True
+            # the surface the words sit on (a balloon, a note, a chalkboard, a sign board), light or dark: the pixels
+            # around the box in that surface's colour, joined to it, unless that is half the picture (the sky)
+            ring = np.zeros((H, W), bool)
+            ring[box[1]:box[3], box[0]:box[2]] = True
+            inner = np.zeros((H, W), bool)
+            inner[min(H, box[1] + 2):max(0, box[3] - 2), min(W, box[0] + 2):max(0, box[2] - 2)] = True
+            ring &= ~inner
+            if ring.any():
+                med = np.median(im[ring], axis=0)
+                same = np.linalg.norm(im - med, axis=2) < 32
+                slab, sn = ndimage.label(same)
+                for k in np.unique(slab[ring & same]):
+                    if k and (slab == k).sum() < 0.2 * H * W:
+                        surf = ndimage.binary_closing(slab == k, iterations=3)
+                        if med.mean() > 200 and surf.sum() < 0.12 * H * W:
+                            # a pale surface: a balloon (or a note); its outline and tail go too, or the repaint
+                            # draws the balloon back from the outline left around it (round 13 panel 4)
+                            surf = ndimage.binary_dilation(ndimage.binary_fill_holes(surf),
+                                                           iterations=max(4, int(0.012 * max(H, W))))
+                        mask |= surf
+            out["boxes"].append(box)
+        # drawn balloons by shape: flat white, rounded (ellipse-like fill of its box), a dark outline around it
+        for k in range(1, n + 1):
+            a = sizes[k - 1]
+            if not (0.008 * H * W <= a <= 0.12 * H * W):
+                continue
+            ys, xs = np.nonzero(lab == k)
+            bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+            fill = a / float(bw * bh)
+            if not (0.66 <= fill <= 0.88) or not (0.3 <= bw / bh <= 3.5):
+                continue
+            region = lab == k
+            if ys.mean() > 0.75 * H:                        # balloons sit high; low white shapes are props
+                continue
+            filled = ndimage.binary_fill_holes(region)
+            if (filled & ~region).sum() > 0.01 * a:         # something dark inside (an eye's pupil, a pattern)
+                continue
+            inside = L[region]
+            if inside.mean() < 232 or inside.std() > 14:
+                continue
+            # a drawn outline: a thin dark line between the white inside and what lies beyond it (a plain white
+            # cloud or moon on a darker sky has no such line)
+            near = ndimage.binary_dilation(region, iterations=4)
+            ring = near & ~region
+            outer = ndimage.binary_dilation(near, iterations=6) & ~near
+            if not ring.any() or not outer.any():
+                continue
+            if L[ring].mean() > 110 or L[ring].mean() > L[outer].mean() - 35:
+                continue
+            out["balloons"] += 1
+            mask |= region
+        if mask.any():
+            mask = ndimage.binary_dilation(mask, iterations=max(2, int(0.006 * max(H, W))))
+            out["mask"] = mask
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("panel balloon check skipped: %s", exc)
+    return out
+
+
+def balloon_shapes(path: str, within=None) -> list:
+    """Drawn balloon shapes left in a picture, also blank or with blurred letters (round 13: after the words were
+    painted over, panel 4 kept two balloon shapes, one empty, one with blurred letters; the outline check missed them
+    because their outlines were blurred too). A pale flat rounded shape, not a card or a sign (a rectangle), not a
+    moon (a full disc), high in the picture, standing out from what is around it. With `within` (the areas first
+    masked for words and balloons) only shapes mostly inside it count. -> [(mask, box)]."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    rgb = np.asarray(Image.open(path).convert("RGB"))
+    H, W = rgb.shape[:2]
+    sm = cv2.medianBlur(rgb, 7).astype(np.float32)
+    L = sm.mean(2)
+    sat = (sm.max(2) - sm.min(2)) / np.maximum(sm.max(2), 1)
+    pale = cv2.morphologyEx(((L > 195) & (sat < 0.22)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(pale, 8)
+    out = []
+    for k in range(1, n):
+        x, y, bw, bh, a = (int(v) for v in st[k])
+        if a < 0.003 * H * W or a > 0.12 * H * W:
+            continue
+        region = (lab == k).astype(np.uint8)
+        cnts, hier = cv2.findContours(region, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        outer_c = [c for c, h in zip(cnts, hier[0]) if h[3] < 0]
+        filled = np.zeros_like(region)
+        cv2.drawContours(filled, outer_c, -1, 1, -1)
+        fa = int(filled.sum())
+        if not (0.004 * H * W <= fa <= 0.12 * H * W):
+            continue
+        if within is not None and (filled.astype(bool) & within).sum() < 0.3 * fa:
+            continue
+        (_, _), (rw, rh), _ = cv2.minAreaRect(max(outer_c, key=cv2.contourArea))
+        rect = fa / max(1.0, rw * rh)              # 1.0 a card or a sign, about 0.79 an oval, less with a tail
+        fill = fa / float(bw * bh)
+        if (rect > 0.88 or fill < 0.35 or not 0.3 <= bw / bh <= 3.5 or np.nonzero(filled)[0].mean() > 0.75 * H
+                or x <= 1 or y <= 1 or x + bw >= W - 1 or y + bh >= H - 1):
+            continue
+        ins = L[region > 0]
+        if ins.mean() < 205 or ins.std() > 25:
+            continue
+        near = cv2.dilate(filled, np.ones((9, 9), np.uint8))
+        ring = (near > 0) & (filled == 0)
+        outer = (cv2.dilate(near, np.ones((25, 25), np.uint8)) > 0) & (near == 0)
+        if not ring.any() or not outer.any():
+            continue
+        outline = L[ring].mean() <= 110 and L[ring].mean() <= L[outer].mean() - 35
+        stands_out = L[outer].mean() <= ins.mean() - 70
+        disc = 0.82 <= bw / bh <= 1.22 and fill >= 0.7
+        if outline or (stands_out and not disc):
+            out.append((filled.astype(bool), (x / W, y / H, (x + bw) / W, (y + bh) / H)))
+    return out
+
+
+def drawn_text(path: str) -> list[str]:
+    """Words the picture model drew into a panel."""
+    return panel_check(path)["words"]
+
+
+LOOK_SYSTEM = """You check a picture for a comic. You get the cast list. For each cast member give:
+- how many times it is drawn in the picture. A duplicate is the same character drawn twice, also as a smaller copy in
+  the background, in a fire, in a reflection or in a picture on the wall;
+- where its head is: a box [left, top, right, bottom] in percent of the picture's width and height (0-100), for its
+  largest copy, or null if it is not in the picture;
+- for a character drawn more than once, a box around each extra (smaller) copy's whole body, under "extra";
+- any other person, animal or figure in the picture that is not in the cast and not named in the scene (a crowd the
+  scene asks for doesn't count), with a few words saying what it is and a box around its whole body, under "others".
+Answer only with JSON: {"counts": {"<name>": <number>}, "heads": {"<name>": [left, top, right, bottom] or null},
+"extra": [{"name": "<name>", "box": [left, top, right, bottom]}], "others": [{"what": "...", "box": [...]}]}"""
+
+
+def _head_boxes(raw: dict, names: list[str], W: int, H: int) -> dict:
+    """{name: [l, t, r, b] as fractions of the picture} from the model's boxes (percent asked; fractions, 0-1000 and
+    pixels are recognised too). Implausible boxes, and two characters given the same place, are left out."""
+    vals = {}
+    for n in names:
+        b = raw.get(n) if isinstance(raw, dict) else None
+        if isinstance(b, dict):
+            b = [b.get(k) for k in ("left", "top", "right", "bottom")]
+        try:
+            b = [float(v) for v in b][:4] if isinstance(b, (list, tuple)) and len(b) >= 4 else None
+        except (TypeError, ValueError):
+            b = None
+        if b:
+            vals[n] = b
+    if not vals:
+        return {}
+    top = max(max(b) for b in vals.values())
+    out = {}
+    for n, (l, t, r, bt) in vals.items():
+        if top <= 1.0:
+            f = (l, t, r, bt)
+        elif top <= 100.0:
+            f = (l / 100, t / 100, r / 100, bt / 100)
+        elif top <= 1000.0 and max(W, H) < 1000:
+            f = (l / W, t / H, r / W, bt / H)
+        elif top <= 1000.0:
+            f = (l / 1000, t / 1000, r / 1000, bt / 1000)
+        else:
+            f = (l / W, t / H, r / W, bt / H)
+        l, t, r, bt = (min(1.0, max(0.0, v)) for v in f)
+        if r - l < 0.02 or bt - t < 0.02 or (r - l) * (bt - t) > 0.5:
+            continue
+        out[n] = [round(l, 4), round(t, 4), round(r, 4), round(bt, 4)]
+    for a in list(out):
+        for b in list(out):
+            if a < b and a in out and b in out:
+                ca = ((out[a][0] + out[a][2]) / 2, (out[a][1] + out[a][3]) / 2)
+                cb = ((out[b][0] + out[b][2]) / 2, (out[b][1] + out[b][3]) / 2)
+                if abs(ca[0] - cb[0]) < 0.05 and abs(ca[1] - cb[1]) < 0.05:
+                    out.pop(a, None)
+                    out.pop(b, None)
+    return out
+
+
+_LOOK_ERR: dict = {}          # path -> why the last cast check of it got no answer
+
+
+def look_cast(path: str, names: list[str], chars: dict, scene: str = "") -> Optional[dict]:
+    """{"counts": {name: times drawn}, "heads": {name: [l, t, r, b]}, "extra": [...], "others": [...]} from the local
+    vision LLM, or None when there is none or it doesn't answer (asked twice; why is kept in _LOOK_ERR)."""
+    if not names or not (S._llm_ready() and S.PROMPT_LLM_VISION):
+        return None
+    for attempt in range(2):
+        got = _look_cast_once(path, names, chars, scene)
+        if got is not None:
+            _LOOK_ERR.pop(path, None)
+            return got
+        if attempt == 0:
+            time.sleep(15)                  # a model that is loading or swapping often answers a little later
+    return None
+
+
+def _look_cast_once(path: str, names: list[str], chars: dict, scene: str) -> Optional[dict]:
+    import base64
+    import mimetypes
+    try:
+        from PIL import Image
+        W, H = Image.open(path).size
+        mime = mimetypes.guess_type(path)[0] or "image/png"
+        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        cast = "; ".join(f"{n}: {(chars.get(n) or {}).get('description') or n}" for n in names)
+        data = producer._llm_json(LOOK_SYSTEM, [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                                {"type": "text", "text": f"Cast: {cast}"
+                                                 + (f"\nScene: {scene}" if scene else "")}], 800, 0.0)
+        got = data.get("counts") or {}
+        heads = data.get("heads")
+        boxes = _head_boxes(heads, names, W, H) if isinstance(heads, dict) else None
+        moved = False
+        if boxes and len(names) >= 3:           # crowded panels: check each head against the cast once more
+            boxes, moved = verify_heads(path, boxes, names, chars)
+        extra = []
+        for b in data.get("extra") or []:       # the second copies of a character drawn twice
+            if isinstance(b, dict) and b.get("name") in names:
+                eb = _head_boxes({"x": b.get("box")}, ["x"], W, H).get("x")
+                if eb:
+                    extra.append({"name": b["name"], "box": eb})
+        others = []
+        for b in data.get("others") or []:      # people or animals outside the cast (round 9: a figure in a hoodie)
+            if isinstance(b, dict):
+                ob = _head_boxes({"x": b.get("box")}, ["x"], W, H).get("x")
+                if ob:
+                    others.append({"what": str(b.get("what") or "a figure")[:40], "box": ob})
+        return {"counts": {n: int(got.get(n, 1) or 0) for n in names}, "heads": boxes, "checked": moved,
+                "extra": extra, "others": others}
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("panel cast check got no answer: %s", exc)
+        _LOOK_ERR[path] = (str(exc) or type(exc).__name__)[:160]
+        return None
+
+
+VERIFY_SYSTEM = """You check where the characters of a comic panel are. You get a sheet of squares, each cut from the
+panel around a head and labelled with a letter, and the cast list. For each letter, say which cast member's head
+that square shows, by its look and kind of animal. Answer "none" if it shows none of them, or several heads equally.
+Answer only with JSON: {"A": "<cast name or none>", "B": ...}"""
+
+
+def _head_sheet(path: str, heads: dict) -> tuple:
+    """A sheet of the head crops (each grown 40 %, labelled A, B, ...) for the check; (png bytes, [names in order])."""
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.open(path).convert("RGB")
+    W, H = im.size
+    order = list(heads)
+    cell, strip = 256, 44
+    sheet = Image.new("RGB", (cell * len(order), cell + strip), "white")
+    d = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype(str(Path(__file__).with_name("fonts") / "Inter[opsz,wght].ttf"), 34)
+    except Exception:  # noqa: BLE001
+        font = ImageFont.load_default()
+    for k, n in enumerate(order):
+        l, t, r, b = heads[n]
+        gw, gh = (r - l) * 0.4, (b - t) * 0.4
+        box = (max(0, int((l - gw) * W)), max(0, int((t - gh) * H)), min(W, int((r + gw) * W)), min(H, int((b + gh) * H)))
+        crop = im.crop(box)
+        crop.thumbnail((cell, cell))
+        sheet.paste(crop, (k * cell + (cell - crop.width) // 2, strip + (cell - crop.height) // 2))
+        d.text((k * cell + 10, 4), chr(65 + k), fill="black", font=font)
+        if k:
+            d.line([(k * cell, 0), (k * cell, cell + strip)], fill="black", width=3)
+    buf = io.BytesIO()
+    sheet.save(buf, "PNG")
+    return buf.getvalue(), order
+
+
+def verify_heads(path: str, heads: dict, names: list[str], chars: dict) -> tuple:
+    """Check each head box against the cast with a second look at the crops (round 8: with four characters the first
+    answer mixed up the owl and the hedgehog). A head the check names as someone else moves to that name if no other
+    crop claims it; a head it can't place is dropped. Returns (heads, changed)."""
+    if len(heads) < 2:
+        return heads, False
+    import base64
+    try:
+        png, order = _head_sheet(path, heads)
+        cast = "; ".join(f"{n}: {(chars.get(n) or {}).get('description') or n}" for n in names)
+        data = producer._llm_json(VERIFY_SYSTEM, [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                   + base64.b64encode(png).decode()}},
+                                                  {"type": "text", "text": f"Cast: {cast}"}], 300, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("head check skipped: %s", exc)
+        return heads, False
+    if not isinstance(data, dict) or not any(chr(65 + k) in data for k in range(len(order))):
+        return heads, False                     # no usable answer: keep the first look's places
+    low = {n.lower(): n for n in names}
+    said = {}
+    for k, n in enumerate(order):
+        a = str(data.get(chr(65 + k)) or "").strip().lower()
+        said[n] = low.get(a) or next((low[x] for x in low if x and x in a), None)
+    out, claims = {}, {}
+    for n, who in said.items():
+        if who:
+            claims.setdefault(who, []).append(n)
+    for who, srcs in claims.items():
+        src = who if who in srcs else (srcs[0] if len(srcs) == 1 else None)
+        if src:
+            out[who] = heads[src]
+    return out, out != heads
+
+
+def count_cast(path: str, names: list[str], chars: dict) -> Optional[dict]:
+    """{name: times drawn}, or None."""
+    got = look_cast(path, names, chars)
+    return got["counts"] if got else None
+
+
+def _extras(look: Optional[dict]) -> dict:
+    return {n: c for n, c in ((look or {}).get("counts") or {}).items() if c > 1}
+
+
+def _others(look: Optional[dict]) -> list:
+    return list((look or {}).get("others") or [])
+
+
+def _surplus(look: Optional[dict]) -> int:
+    """figures that shouldn't be there: extra copies of cast members plus anyone outside the cast"""
+    return sum(c - 1 for c in _extras(look).values()) + len(_others(look))
+
+
+_VISION_MISS: dict = {}       # job id -> [(panel, why)] where the cast check got no answer
+
+
+def _issues(chk: dict) -> int:
+    return len(chk["words"]) + chk["balloons"]
+
+
+def fill_words(path: str, chk: dict) -> Optional[str]:
+    """Last resort for words that three repaints left: fill each word box from the picture around it (diffused in from
+    the edges rather than one flat colour), with the surroundings' grain added and soft edges, so it doesn't show as
+    a box (round 7: flat beige rectangles)."""
+    import numpy as np
+    from PIL import Image
+    if not chk.get("boxes"):
+        return None
+    import cv2
+    src = cv2.imread(path)
+    if src is None:
+        return None
+    H, W = src.shape[:2]
+    mask = np.zeros((H, W), np.uint8)
+    for x0, y0, x1, y1 in chk["boxes"]:
+        g = max(2, int(0.15 * (y1 - y0)))
+        mask[max(0, y0 - g):min(H, y1 + g), max(0, x0 - g):min(W, x1 + g)] = 255
+    hmax = max(y1 - y0 for x0, y0, x1, y1 in chk["boxes"])
+    filled = cv2.inpaint(src, mask, max(3, int(0.3 * hmax)), cv2.INPAINT_TELEA).astype(np.float32)
+    # the fill is diffused from the box's edges, so it meets the picture without a seam; add the grain of the
+    # surroundings, fading in from the edge, so it doesn't read as a flat patch
+    ring = (cv2.dilate(mask, np.ones((9, 9), np.uint8), iterations=2) > 0) & (mask == 0)
+    res = filled
+    if ring.any():
+        grain = np.clip(src[ring].astype(np.float32).std(axis=0) * 0.8, 0, 12)
+        k = max(3, int(0.2 * hmax)) | 1
+        fade = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (k, k), 0)[..., None] * (mask[..., None] > 0)
+        res = filled + np.random.default_rng(7).normal(0, 1, (H, W, 1)).astype(np.float32) * grain * fade
+    dest = Path(path).with_name(Path(path).stem + "_filled.png")
+    cv2.imwrite(str(dest), np.clip(res + 0.5, 0, 255).astype(np.uint8))
+    return str(dest)
+
+
+def repair_panel(client, jid: str, i: int, path: str, chk: dict, style: str, seed: int, grow: int = 0,
+                 prompt: Optional[str] = None, tag: str = "") -> Optional[str]:
+    """Paint over the drawn words and balloons only (FLUX Klein masked repaint, the paint_image graph): everything
+    outside the mask stays as drawn. Returns the repaired picture, or None if the repaint failed."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    ga = __import__("sys").modules.get("gameassets")
+    if ga is None or chk.get("mask") is None:
+        return None
+    src = Image.open(path).convert("RGB")
+    W, H = src.size
+    gw, gh = max(16, W // 16 * 16), max(16, H // 16 * 16)
+    work = studio._work(jid)
+    gin, gm = work / f"panelfix{i}_in.png", work / f"panelfix{i}_mask.png"
+    src.resize((gw, gh), Image.LANCZOS).save(gin)
+    mk = chk["mask"]
+    if grow:
+        from scipy import ndimage
+        mk = ndimage.binary_dilation(mk, iterations=int(grow))
+    m = Image.fromarray((mk * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(3))
+    m.resize((gw, gh), Image.BILINEAR).save(gm)
+    try:
+        got = ga._comfy_step(client, jid, f"panelfix{i}_{seed}", ga.build_klein_inpaint,
+                             {"prompt": prompt or (f"Continue the surrounding picture seamlessly in this style: {style}. "
+                                        "Plain background; any board, sign, paper or label here is completely blank (a "
+                                        "blank dark wooden board, a blank card); no text, no letters, no word balloon."),
+                              "seed": int(seed), "denoise": 1.0}, {"image": str(gin), "mask": str(gm)})
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("job %s panel %d: repaint failed: %s", jid, i + 1, exc)
+        return None
+    gen = Image.open(got).convert("RGB").resize((W, H), Image.LANCZOS)
+    soft = np.asarray(m.resize((W, H), Image.BILINEAR), dtype=np.float32)[..., None] / 255.0
+    final = np.asarray(gen, dtype=np.float32) * soft + np.asarray(src, dtype=np.float32) * (1 - soft)
+    out = Path(path).with_name(Path(path).stem + f"_fixed{tag}{grow}.png")
+    Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)).save(out)
+    return str(out)
+
+
+ONE_PLACE_SYSTEM = """You rewrite one comic panel's scene description for a picture model. Each cast member must be in
+the picture exactly once: in one place, doing one thing. If the scene describes a character in two places or doing two
+separate things (for example diving, and then over the fire), keep its single most important moment. Keep the
+setting, the props and the mood; don't add characters; don't mention any character twice. One or two sentences.
+Answer only with JSON: {"scene": "..."}"""
+
+
+BUSY_PROPS = ("sign", "book", "shelf", "paper", "letter", "map", "card", "label", "poster", "menu", "newspaper",
+              "note", "chalkboard", "board", "scroll", "parcel", "envelope", "shop", "library", "post office")
+
+
+_SOUND_THINGS = set("""bell bells doorbell door phone telephone clock alarm kettle radio tv television bus train car horn
+engine siren whistle buzzer timer oven microwave toaster speaker intercom drum drums thunder wind rain sea waves
+fire printer computer machine register till""".split())
+_ONOMATOPOEIA = re.compile(r"(?i)^[\W_]*(?:[a-z]+(?:-[a-z]+)+|(?:ding|dong|ting|ring|bong|beep|boop|buzz|bzz+|tick|tock|"
+                           r"knock|bang|boom|crash|clang|clank|honk|toot|whoosh|swoosh|splash|thud|thump|pop|"
+                           r"creak|squeak|hiss|rumble|crack|zap|zoom|vroom|ping|plink|clink|chime)\w*)"
+                           r"(?:[\s!.,-]+(?:[a-z]+(?:-[a-z]+)*))*[\W_]*$")
+
+
+def sound_speaker(who: str, text: str) -> bool:
+    """A bubble that is a thing's sound (a bell's "TING-A-LING!", a phone's "RING RING"), not a character's line."""
+    w = re.sub(r"(?i)^(?:the|a|an)\s+", "", who.strip()).lower()
+    thing = w in _SOUND_THINGS or w.split()[-1:] and w.split()[-1] in _SOUND_THINGS
+    # only a thing (a bell, a phone, a door), with a short line that is a sound word or all capitals; a character
+    # shouting "BANG!" keeps its line
+    return bool(thing and len(text.split()) <= 4 and (_ONOMATOPOEIA.match(text.strip()) or text.upper() == text))
+
+
+def guess_description(name: str, scenes: list) -> str:
+    """A look for a cast member named only as a speaker: "Fox" -> "a fox"; "Finnick" -> what the scenes call him
+    ("Finnick the fox" / "Finnick, a young fox"), else the name."""
+    for sc in scenes:
+        m = re.search(rf"\b{re.escape(name)}\b\s*(?:,\s*|\s+the\s+|\s+is\s+)(an?\s+)?((?:[a-z]+\s+){{0,2}}[a-z]+)",
+                      sc or "", re.I)
+        if m and not re.match(r"(?i)(?:who|and|with|is|was|in|at|on)\b", m.group(2)):
+            words = m.group(2).split()
+            k = next((j for j, w in enumerate(words) if w.lower().rstrip("s") in COMMON_KINDS or w.lower() in COMMON_KINDS), 0)
+            return ((m.group(1) or "a ") + " ".join(words[:k + 1])).strip()
+    if re.fullmatch(r"[A-Za-z]+", name) and name.lower() in COMMON_KINDS:
+        return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name.lower()}"
+    return name
+
+
+COMMON_KINDS = set("""fox owl hedgehog badger bat bear wolf rabbit bunny hare mouse rat cat dog puppy kitten squirrel
+raccoon otter beaver deer moose frog toad turtle tortoise snake lizard dragon unicorn horse pony donkey cow pig sheep
+goat chicken hen rooster duck goose swan crow raven robin sparrow eagle hawk penguin parrot seal walrus whale dolphin
+shark octopus crab lobster fish bee ant spider snail beetle butterfly moth monkey gorilla elephant giraffe lion tiger
+leopard cheetah zebra hippo rhino kangaroo koala panda sloth camel llama alpaca yak boar mole hamster ferret weasel
+skunk porcupine armadillo platypus robot ghost wizard witch knight pirate astronaut chef baker teacher farmer""".split())
+
+
+def line_count_note(panels: list) -> Optional[str]:
+    """When all panels but one or two share a line count and those differ (round 9: one line in panel 1 where two per
+    panel were asked), say so, so the chat model can check it against the request."""
+    from collections import Counter
+    counts = [len(pn.get("bubbles") or []) for pn in panels]
+    if len(counts) < 3:
+        return None
+    common, n = Counter(counts).most_common(1)[0]
+    odd = [k for k, c in enumerate(counts) if c < common]           # only panels short of the rest
+    if not odd or n < len(counts) - 2 or common == 0:
+        return None
+    return ("; ".join(f"panel {k + 1} has {counts[k]} spoken line(s)" for k in odd) + f" where the other panels have "
+            f"{common}. If the request asked for {common} per panel, send it again with the missing lines.")
+
+
+TITLE_SYSTEM = """You title a short comic. Give it a title of two to five words that fits the story, in title case,
+no quotes, no subtitle. Answer only with JSON: {"title": "..."}"""
+
+
+def comic_title(p: dict) -> Optional[str]:
+    try:
+        lines = [f"- {pn.get('scene', '')} " + " ".join(f"{b.get('who') or ''}: {b['text']}" for b in pn.get("bubbles") or [])
+                 for pn in p["panels"]]
+        t = str(producer._llm_json(TITLE_SYSTEM, "Panels:\n" + "\n".join(lines)[:3000], 60, 0.4).get("title") or "")
+        t = re.sub(r"[\"\u201c\u201d]", "", t).strip()
+        return t[:60] if 2 <= len(t) <= 60 else None
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("comic title skipped: %s", exc)
+        return None
+
+
+def comic_eta(panels: list, chars: dict) -> str:
+    """The queued estimate: 1-2 minutes a panel, up to about 5 for a panel that is likely to be drawn again or
+    repainted (props that invite drawn words, three or more characters). Round 8: 13.7 min for a 3-panel bookshop."""
+    # round 11, with the picture check and references running: fox 4 busy panels + 4 refs 27.8 min, bookshop 3 + 2
+    # 21.3 min, post office 3 + 2 8.0 min; about 6 min a busy panel, 2.5 a plain one, 1 a reference
+    typ = 0.0
+    for pn in panels:
+        busy = any(w in (pn.get("scene") or "").lower() for w in BUSY_PROPS) or len(panel_characters(pn, chars)) >= 3
+        typ += 6.0 if busy else 2.5
+    nref = len([n for n in chars if not chars[n].get("image") and any(n in panel_characters(pn, chars) for pn in panels)])
+    typ += 1.0 * nref                                  # a reference picture for each character without one
+    lo, hi = max(2, round(typ * 0.35)), max(4, round(typ * 1.3))
+    return (f"about {lo}-{hi} minutes for {len(panels)} panel(s)" + (f" and {nref} character reference(s)" if nref else "")
+            + " (a panel with signs, papers or several characters may be drawn again or repainted, which takes longer; "
+            "the job's progress says when)")
+
+
+def _clip(text: str, n: int = 90) -> str:
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0] + "..."
+
+
+def _aliases(name: str, desc: str) -> set:
+    """words that name a character in a scene: its name and the animal or person its description ends on
+    ("a small black bat" -> bat, "a red fox in a green scarf" -> fox)."""
+    import re
+    out = {w.lower() for w in re.findall(r"[A-Za-z]+", name) if len(w) > 2}
+    head = re.split(r"\b(?:in|with|wearing|holding|who|that|on|at)\b|,", (desc or "").lower())[0]
+    words = re.findall(r"[a-z]+", head)
+    if words:
+        out.add(words[-1])
+    return out
+
+
+def _names_in(scene: str, name: str, chars: dict) -> bool:
+    import re
+    low = (scene or "").lower()
+    return any(re.search(rf"\b{re.escape(a)}(?:'s|s)?\b", low)
+               for a in _aliases(name, (chars.get(name) or {}).get("description", "")))
+
+
+def mentioned_twice(scene: str, names: list[str], chars: dict) -> list[str]:
+    """cast members the scene text names more than once (the picture model tends to draw each mention)."""
+    import re
+    low = (scene or "").lower()
+    out = []
+    for n in names:
+        al = "|".join(sorted((re.escape(a) for a in _aliases(n, (chars.get(n) or {}).get("description", ""))), key=len,
+                             reverse=True))
+        # "the hedgehog shopkeeper" is one mention: a run of its words counts once
+        hits = len(re.findall(rf"\b(?:{al})s?(?:\s+(?:{al})s?)*\b", low)) if al else 0
+        if hits >= 2:
+            out.append(n)
+    return out
+
+
+def one_place_scene(scene: str, names: list[str], chars: dict, focus: list[str]) -> Optional[str]:
+    """The scene rewritten so each character is in one place doing one thing (local LLM), or None."""
+    if not (scene and S._llm_ready()):
+        return None
+    try:
+        cast = "; ".join(f"{n}: {(chars.get(n) or {}).get('description') or n}" for n in names)
+        data = producer._llm_json(ONE_PLACE_SYSTEM, f"Cast: {cast}\nDrawn or described more than once: "
+                                  f"{', '.join(focus)}\nScene: {scene}", 300, 0.2)
+        new = str(data.get("scene") or "").strip()
+        if 10 < len(new) <= max(400, 2 * len(scene)) and not mentioned_twice(new, focus, chars):
+            return new
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("scene rewrite skipped: %s", exc)
+    return None
+
+
+_PAINT_SKIP: dict = {}         # picture path -> why an extra copy wasn't painted out
+
+
+def paint_out_extras(client, jid: str, i: int, path: str, look: dict, style: str, seed: int, grow: float = 0.15,
+                     head_keep: float = 0.12) -> Optional[str]:
+    """Paint the extra copies the cast check boxed out of the picture (masked repaint with the background). The main
+    characters' heads are kept out of the mask (round 11: a big extra-bat box reached the hedgehog's head, so the
+    whole paint-out was skipped); a box that covers most of the same character's main head is left alone (it would
+    paint out the one meant to stay). Returns the new picture or None (why goes to _PAINT_SKIP)."""
+    import numpy as np
+    from PIL import Image
+    look = look or {}
+    items = [(e.get("name"), e["box"]) for e in look.get("extra") or []] + [(None, e["box"]) for e in look.get("others") or []]
+    heads = look.get("heads") or {}
+
+    def overlap(a, b):
+        ix = max(0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        return ix * iy / max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    W, H = Image.open(path).size
+    mask = np.zeros((H, W), bool)
+    skipped = []
+    for name, (l, t, r, b) in items:
+        if name and name in heads and overlap((l, t, r, b), heads[name]) > 0.5:
+            skipped.append(f"the extra {name}'s box covers the {name} that should stay")
+            continue
+        gw, gh = (r - l) * grow, (b - t) * grow
+        box = np.zeros((H, W), bool)
+        box[max(0, int((t - gh) * H)):min(H, int((b + gh) * H)), max(0, int((l - gw) * W)):min(W, int((r + gw) * W))] = True
+        area = box.sum()
+        for hn, (hl, ht, hr, hb) in heads.items():           # keep everyone's head out of the mask
+            g2w, g2h = (hr - hl) * head_keep, (hb - ht) * head_keep
+            box[max(0, int((ht - g2h) * H)):min(H, int((hb + g2h) * H)), max(0, int((hl - g2w) * W)):min(W, int((hr + g2w) * W))] = False
+        if area and box.sum() < 0.3 * area:
+            skipped.append(f"the {'extra ' + name if name else 'extra figure'} sits over other characters' heads")
+            continue
+        mask |= box
+    if skipped:
+        _PAINT_SKIP[path] = "; ".join(skipped)
+    if not mask.any():
+        return None
+    return repair_panel(client, jid, i, path, {"mask": mask}, style, seed, prompt=(
+        f"Continue the surrounding background seamlessly in this style: {style}. Nothing here: no animal, no person, "
+        "no character, no creature; just the scene's own background (sky, wall, ground, fire, leaves)."), tag="x")
+
+
+def trim_bands(path: str) -> Optional[str]:
+    """Crop plain bands off a panel picture's edges (round 8: the picture model drew a square scene with blank paper
+    above and below inside a tall picture, which left bare bands in the panel). A band is a run of edge rows (or
+    columns) of one flat colour covering at least 4 % of the picture; the picture is then cropped to the scene and
+    the page's cover fit fills the panel. Returns the cropped file, or None when there are no bands."""
+    import numpy as np
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    a = np.asarray(im, np.float32)
+    H, W = a.shape[:2]
+
+    def run(lines, ref):
+        n = 0
+        for ln in lines:
+            if ln.std(axis=0).max() < 7 and np.abs(ln.mean(axis=0) - ref).max() < 14:
+                n += 1
+            else:
+                break
+        return n
+    top = run(a, a[0].mean(axis=0))
+    bot = run(a[::-1], a[-1].mean(axis=0))
+    left = run(a.transpose(1, 0, 2), a[:, 0].mean(axis=0))
+    right = run(a.transpose(1, 0, 2)[::-1], a[:, -1].mean(axis=0))
+    # a framed picture has matching bands on opposite edges; one flat edge alone is sky or ground, not a band
+    same = lambda c1, c2: np.abs(c1 - c2).max() < 20
+    t = b = l = r = 0
+    if top >= 0.04 * H and bot >= 0.04 * H and same(a[0].mean(axis=0), a[-1].mean(axis=0)):
+        t, b = top, bot
+    if left >= 0.04 * W and right >= 0.04 * W and same(a[:, 0].mean(axis=0), a[:, -1].mean(axis=0)):
+        l, r = left, right
+    # a thin paper-coloured strip on one edge (round 11: post office panels 1-2), up to a tenth of the picture
+    light = lambda c: c.min() > 185
+    for name, n, lim, col in (("t", top, H, a[0].mean(axis=0)), ("b", bot, H, a[-1].mean(axis=0)),
+                              ("l", left, W, a[:, 0].mean(axis=0)), ("r", right, W, a[:, -1].mean(axis=0))):
+        if 0.008 * lim <= n <= 0.1 * lim and light(col):
+            if name == "t" and not t: t = n
+            if name == "b" and not b: b = n
+            if name == "l" and not l: l = n
+            if name == "r" and not r: r = n
+
+    # a drawn frame line just inside a trimmed band goes too (round 11: post office panel 3's own frame)
+    def frame(lines, start):
+        k = 0
+        while start + k < len(lines) and k < 0.025 * len(lines):
+            ln = lines[start + k]
+            if ln.mean() < 80 and ln.std(axis=0).max() < 40:
+                k += 1
+            else:
+                break
+        return k
+    if t: t += frame(a, t)
+    if b: b += frame(a[::-1], b)
+    if l: l += frame(a.transpose(1, 0, 2), l)
+    if r: r += frame(a.transpose(1, 0, 2)[::-1], r)
+    if not (t or b or l or r) or H - t - b < 0.5 * H or W - l - r < 0.5 * W:
+        return None
+    out = Path(path).with_name(Path(path).stem + "_trim.png")
+    im.crop((l, t, W - r, H - b)).save(out)
+    return str(out)
+
+
+def _height(path: str) -> int:
+    from PIL import Image
+    try:
+        return Image.open(path).height
+    except Exception:  # noqa: BLE001
+        return 1000
+
+
+FILL_MIN_PX = 16        # drawn words at least this tall where the page shows them are blended away
+
+
+def panel_shown_px(p: dict, i: int) -> Optional[float]:
+    """How many pixels tall panel i's picture is where it is shown (the page's panel box, which the picture fills;
+    or the motion comic's frame)."""
+    try:
+        a, b = (int(x) for x in p["aspects"][i].split(":"))
+        ar = a / b
+        if p.get("motion") and not p.get("page"):
+            fw, fh = studio.SIZES[MOTION_SIZE[p["motion_size"]]]
+            return float(max(fh, fw / ar))
+        pw, ph = COMIC_PAGE[p.get("layout_size") or "square"]
+        c = p["cells"][i]
+        return float(max(c["h"] * ph, c["w"] * pw / ar))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _balloons_left(path: str, first_mask) -> list:
+    if first_mask is None:                          # only where words or balloons were first found
+        return []
+    try:
+        return balloon_shapes(path, first_mask)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("balloon shape check skipped: %s", exc)
+        return []
+
+
+def _clean_text(client, jid: str, i: int, best: str, chk: dict, style: str, seed: int,
+                shown_px: Optional[float] = None) -> tuple:
+    """Paint over drawn words and balloons: a repaint, one with a bigger mask, one bigger again on a new seed; words
+    still legible after that are covered with the surrounding colour, blended in. Returns (picture, check, note)."""
+    if not _issues(chk):
+        return best, chk, None
+    start = _issues(chk)
+    first_mask = chk.get("mask")
+    how = "painted over"
+    for k, grow in enumerate((0, max(8, int(0.02 * 1024)), max(20, int(0.05 * 1024)))):
+        fixed = repair_panel(client, jid, i, best, chk, style, seed + 2500 + 97 * k, grow=grow)
+        if not fixed:
+            break
+        after = panel_check(fixed)
+        if _issues(after) < _issues(chk) or (_issues(after) == _issues(chk) and k == 0):
+            Path(best).unlink(missing_ok=True)
+            best, chk = fixed, after
+        else:
+            Path(fixed).unlink(missing_ok=True)
+        if not _issues(chk):
+            break
+    # how tall the words will be on the page decides (round 12: words 1 % of the picture height were left, but the
+    # tall narrow panel showed the picture 2100 px high, so they still read as letters)
+    lim = (FILL_MIN_PX / shown_px) if shown_px else 0.015
+    # words inside a drawn balloon aren't blended: the balloon goes as a whole (below); blending left an empty
+    # balloon in round 13
+    shapes = _balloons_left(best, first_mask)
+    in_shape = lambda b: any(sm[int((b[1] + b[3]) / 2), int((b[0] + b[2]) / 2)] for sm, _ in shapes
+                             if 0 <= int((b[1] + b[3]) / 2) < sm.shape[0] and 0 <= int((b[0] + b[2]) / 2) < sm.shape[1])
+    big = [b for b in chk.get("boxes") or [] if (b[3] - b[1]) >= lim * _height(best) and not in_shape(b)]
+    if chk["words"] and big:          # still legible at page size: blend it away (small ones aren't, and their fill
+        filled = fill_words(best, dict(chk, boxes=big))          # left dark smudges in round 11)
+        if filled:
+            after = panel_check(filled)
+            if len(after["words"]) < len(chk["words"]):
+                Path(best).unlink(missing_ok=True)
+                best, chk, how = filled, after, "painted over (the last words blended into the background)"
+    # balloon shapes still there, blank or with blurred letters: repainted as a whole, outline and tail included
+    shapes = _balloons_left(best, first_mask)
+    if shapes:
+        import numpy as np
+        from scipy import ndimage
+        m = np.zeros_like(shapes[0][0])
+        for sm, _ in shapes:
+            m |= sm
+        m = ndimage.binary_dilation(m, iterations=max(8, int(0.025 * max(m.shape))))
+        S.log.info("job %s panel %d: %d drawn balloon shape(s) left after the words were painted over: %s; "
+                   "painting them out whole", jid, i + 1, len(shapes), [tuple(round(v, 2) for v in b) for _, b in shapes])
+        fixed = repair_panel(client, jid, i, best, dict(chk, mask=m), style, seed + 2900, tag="b")
+        if fixed:
+            left = _balloons_left(fixed, first_mask)
+            after = panel_check(fixed)
+            if len(left) < len(shapes) and _issues(after) <= _issues(chk):
+                Path(best).unlink(missing_ok=True)
+                best, chk, shapes = fixed, after, left
+                how = "painted over (drawn balloons removed whole)"
+            else:
+                Path(fixed).unlink(missing_ok=True)
+        if shapes:
+            chk = dict(chk, balloons=max(chk.get("balloons") or 0, len(shapes)))
+    if _issues(chk) < start:
+        note = (f"panel {i + 1}: the picture model drew words or balloons in it; those areas were {how}"
+                + ("" if not _issues(chk) else f", some remain ({', '.join(chk['words'][:3]) or 'a drawn balloon'})"))
+    else:
+        what = ", ".join(chk["words"][:3]) or f"{chk['balloons']} drawn balloon(s)"
+        note = (f"panel {i + 1}: the picture still has drawn words or balloons in it ({what}) after three tries and "
+                "the repaints; run again to redraw")
+    return best, chk, note
+
+
+def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, aspect: str, seed: int, dest: Path,
+              check_text: bool = True, enhance: bool = False, look_out: Optional[dict] = None,
+              shown_px: Optional[float] = None) -> Optional[str]:
+    """Draw one panel picture. With check_text, a picture with drawn words or balloons is drawn again (a stricter
+    wordless prompt, then a new seed); if the best one still has some, just those areas are painted over. Then the
+    cast is checked (vision LLM): a character drawn twice gets one redraw with a stricter count, and the picture with
+    fewer extra characters is kept. look_out[i] gets the check (counts and where each head is) for the lettering."""
     if dest.is_file():
         return str(dest)
-    names = panel_characters(panel, chars)
+    names = speaking_order(panel, panel_characters(panel, chars))
     refs = [n for n in names if chars[n].get("image")][:4]
-    prompt = panel_prompt(panel, chars, names, style, refs)
+    snote = None
+    twice = mentioned_twice(panel.get("scene", ""), names, chars) if check_text else []
+    if twice:                         # "the bat dives ... the bat over the fire" draws two bats (round 8)
+        new_scene = one_place_scene(panel["scene"], names, chars, twice)
+        if new_scene:
+            snote = (f"panel {i + 1}: the scene described the {' and the '.join(twice)} more than once; it was "
+                     f"rewritten so each character appears once (\"{_clip(new_scene)}\")")
+            panel = dict(panel, scene=new_scene)
+    tries = [(False, 0), (True, 500), (True, 1500)] if check_text else [(False, 0)]
+    best, best_chk = None, None
+    for k, (strong, ds) in enumerate(tries):
+        prompt = panel_prompt(panel, chars, names, style, refs, strong=strong)
+        tmp = dest.with_name(f"{dest.stem}_{'abc'[k]}{dest.suffix}")
+        got = _draw_panel(client, jid, i, prompt, refs, chars, aspect, seed + ds, tmp, enhance)
+        if not got:
+            continue
+        chk = panel_check(got) if check_text else {"words": [], "boxes": [], "balloons": 0, "mask": None}
+        if best is None or _issues(chk) < _issues(best_chk):
+            if best:
+                Path(best).unlink(missing_ok=True)
+            best, best_chk = got, chk
+        else:
+            Path(got).unlink(missing_ok=True)
+        if not _issues(chk):
+            break
+        S.log.info("job %s panel %d: drawn words %s, %d drawn balloon(s); drawing it again", jid, i + 1,
+                   chk["words"][:4], chk["balloons"])
+    if not best:
+        return None
+    note = None
+    trimmed = trim_bands(best) if check_text else None
+    if trimmed:
+        Path(best).unlink(missing_ok=True)
+        best, best_chk = trimmed, panel_check(trimmed)
+        _PANEL_TEXT.setdefault(jid, []).append(f"panel {i + 1}: the picture had blank bands at its edges; they were "
+                                               "cropped off so it fills the panel")
+    if check_text:
+        S._update(jid, progress=f"panel {i + 1}: checking the picture for drawn words and the cast") if _issues(best_chk) else None
+        best, best_chk, note = _clean_text(client, jid, i, best, best_chk, style, seed, shown_px)
+    scene = panel.get("scene", "")
+    look = look_cast(best, names, chars, scene) if check_text else None
+    if check_text and names and look is None and S._llm_ready() and S.PROMPT_LLM_VISION:
+        _VISION_MISS.setdefault(jid, []).append((i, _LOOK_ERR.get(best, "no answer")))
+    dups, others = _extras(look), _others(look)
+    dnote = None
+    if dups or others:
+        # one redraw on a new seed with the stricter count, cleaned the same way; keep whichever has fewer extras
+        what = ("a character was drawn twice" if dups else f"the picture has {others[0]['what']}, who isn't in the cast")
+        S.log.info("job %s panel %d: %s (%s %s); drawing it again", jid, i + 1, what, dups, [o["what"] for o in others])
+        S._update(jid, progress=f"panel {i + 1}: {what}; drawing the panel again (about 1-2 more minutes)")
+        rp = panel
+        if not snote and dups:
+            new_scene = one_place_scene(scene, names, chars, list(dups))
+            if new_scene:
+                rp = dict(panel, scene=new_scene)
+                snote = (f"panel {i + 1}: the scene was rewritten for the redraw so each character appears once "
+                         f"(\"{_clip(new_scene)}\")")
+        tmp = dest.with_name(f"{dest.stem}_d{dest.suffix}")
+        got = _draw_panel(client, jid, i, panel_prompt(rp, chars, names, style, refs, strong=True, recount=dups or None,
+                                                       no_others=bool(others)),
+                          refs, chars, aspect, seed + 3000, tmp, enhance)
+        kept = False
+        if got:
+            tg = trim_bands(got)
+            if tg:
+                Path(got).unlink(missing_ok=True)
+                got = tg
+            chk2 = panel_check(got)
+            got, chk2, note2 = _clean_text(client, jid, i, got, chk2, style, seed + 3100, shown_px)
+            look2 = look_cast(got, names, chars, scene)
+            if look2 is not None:
+                if (_surplus(look2), _issues(chk2)) < (_surplus(look), _issues(best_chk)):
+                    Path(best).unlink(missing_ok=True)
+                    best, best_chk, note, look, kept = got, chk2, note2, look2, True
+            if not kept:
+                Path(got).unlink(missing_ok=True)
+        before = (_extras(look), [o["what"] for o in _others(look)])
+        painted = False
+        why_left = None
+        if _surplus(look) and ((look or {}).get("extra") or (look or {}).get("others")):
+            # still there: paint the extra copies and the uncast figures out where the check boxed them, look again.
+            # A second try grows the extra's box and keeps more room around the main heads (round 13: two tries'
+            # worth of extras stayed and no note said why)
+            S.log.info("job %s panel %d: kept %s; extra copies boxed at %s", jid, i + 1,
+                       {n: [round(v, 2) for v in b] for n, b in (look.get("heads") or {}).items()},
+                       [(e.get("name") or e.get("what"), [round(v, 2) for v in e["box"]])
+                        for e in (look.get("extra") or []) + (look.get("others") or [])])
+            S._update(jid, progress=f"panel {i + 1}: painting out what shouldn't be there")
+            for attempt, (gr, hk) in enumerate(((0.15, 0.12), (0.35, 0.45))):
+                fixed = paint_out_extras(client, jid, i, best, look, style, seed + 3300 + 41 * attempt, gr, hk)
+                if not fixed:
+                    why_left = _PAINT_SKIP.pop(best, None) or "the repaint didn't come back"
+                    break
+                look3 = look_cast(fixed, names, chars, scene)
+                lost = [n for n in names if look3 is not None and look3["counts"].get(n, 1) < 1]
+                after = panel_check(fixed) if look3 is not None and not lost and _surplus(look3) < _surplus(look) else None
+                if after is not None and _issues(after) > _issues(best_chk):
+                    fixed2, after2, _n = _clean_text(client, jid, i, fixed, after, style, seed + 3350, shown_px)
+                    fixed, after = fixed2, after2
+                if look3 is None:
+                    why_left = "the cast check didn't answer after the paint-out"
+                elif lost:
+                    why_left = "painting it out also took the " + ", ".join(lost) + " away"
+                elif _surplus(look3) >= _surplus(look):
+                    why_left = ("the cast check still counted " + ", ".join(f"{n} x{c}" for n, c in _extras(look3).items())
+                                + " after the paint-out") if _extras(look3) else "the paint-out didn't remove it"
+                elif after is not None and _issues(after) > _issues(best_chk):
+                    why_left = "the paint-out drew words or balloons in their place"
+                else:
+                    Path(best).unlink(missing_ok=True)
+                    best, best_chk, look, painted = fixed, after, look3, True
+                    _PAINT_SKIP.pop(best, None)
+                    break
+                Path(fixed).unlink(missing_ok=True)
+                S.log.info("job %s panel %d: paint-out %d not kept: %s", jid, i + 1, attempt + 1, why_left)
+                if not _surplus(look) or attempt == 1:
+                    break
+            if painted and _surplus(look):
+                why_left = None
+        left, left_o = _extras(look), [o["what"] for o in _others(look)]
+        gone = [n for n in before[0] if n not in left] + [w for w in before[1] if w not in left_o]
+        bits = []
+        if left:
+            why = _PAINT_SKIP.pop(best, None) or why_left
+            bits.append("drawn more than once even after a redraw: " + ", ".join(f"{n} x{c}" for n, c in left.items())
+                        + (f" (not painted out: {why})" if why else ""))
+        if left_o:
+            bits.append("a figure that isn't in the cast is still in the picture after a redraw: " + ", ".join(left_o))
+        if bits:
+            dnote = f"panel {i + 1}: " + "; ".join(bits)
+        elif painted:
+            dnote = (f"panel {i + 1}: painted out after the redraw, as not in the cast or drawn twice: "
+                     + ", ".join(f"the extra {g}" if g in names else g for g in gone))
+        elif kept:
+            dnote = f"panel {i + 1}: {what}; the panel was drawn again and the new one is right"
+    for n in (snote, note, dnote):
+        if n:
+            _PANEL_TEXT.setdefault(jid, []).append(n)
+    if look_out is not None and look is not None:
+        look_out[i] = look
+    Path(best).replace(dest)
+    return str(dest)
+
+
+def _draw_panel(client, jid: str, i: int, prompt: str, refs: list, chars: dict, aspect: str, seed: int,
+                dest: Path, enhance: bool = False) -> Optional[str]:
     for attempt in range(2):
         sd = int(seed) + 31 * i + attempt * 1000
         try:
+            kp = {"prompt": prompt[:1800], "enhance": bool(enhance), "aspect": aspect, "megapixels": producer.SCENE_MEGAPIXELS,
+                  "seed": sd}
             if refs:
-                kp = {"prompt": prompt[:1800], "enhance": True, "aspect": aspect, "megapixels": producer.SCENE_MEGAPIXELS, "seed": sd}
-
                 def make_graph():
                     up = {f"image{k}": S._comfy_upload(client, chars[n]["image"], f"mcp_{jid}_ref{k}{Path(chars[n]['image']).suffix.lower()}")
                           for k, n in enumerate(refs)}
                     return S.BUILDERS["klein_edit"](kp, f"mcp/{jid}/panel{i:02d}", up)
-                entry = S._comfy_exec(client, jid, f"panel{i}_{attempt}", make_graph)
-                images = S._outputs(entry, "images")
-                if images:
-                    S._take(images[0], dest)
-                    return str(dest)
+                entry = S._comfy_exec(client, jid, f"panel{i}_{dest.stem[-1]}{attempt}", make_graph)
             else:
-                got = producer.gen_image(client, jid, f"panel{i:02d}_{attempt}", prompt, aspect, sd, dest)
-                if got:
-                    return got
+                entry = S._comfy_exec(client, jid, f"panel{i}_{dest.stem[-1]}{attempt}",
+                                      lambda: S.BUILDERS["klein_t2i"](kp, f"mcp/{jid}/panel{i:02d}", {}))
+            images = S._outputs(entry, "images")
+            if images:
+                S._take(images[0], dest)
+                return str(dest)
         except S.JobCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -360,6 +1430,7 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
     return None
 
 
+_PANEL_TEXT: dict = {}
 _PANEL_ERR: dict = {}
 
 
@@ -393,8 +1464,24 @@ def gen_cast(client, jid: str, lines: list[dict], cast: dict, engine: str, seed:
             b1.append(i)
         else:
             b2.append(i)
-    for b, idx in enumerate((b1, b2)):
+    fixes: dict = {}
+    batches = [b1, b2]
+
+    def queue_retakes():
+        # a take that left out scripted words is made once more on another seed (round 13: the film's "Look! It
+        # leads to treasure!" came out without "Look!"); a designed voice's first take is that voice, so it stays
+        again = [i for i in range(len(lines)) if producer.missing_matters(fixes.get(i))
+                 and (cast[lines[i]["who"]].get("path") or first.get(lines[i]["who"]) != i)]
+        if again:
+            batches.append(again)
+    b = -1
+    while b + 1 < len(batches):
+        b += 1
+        idx = batches[b]
+        retake = b >= 2
         if not idx:
+            if b == 1:
+                queue_retakes()
             continue
         glines, inputs = [], {}
         for i in idx:
@@ -403,16 +1490,17 @@ def gen_cast(client, jid: str, lines: list[dict], cast: dict, engine: str, seed:
             if v.get("path"):
                 line.update(voice_key=v["voice_key"], transcript=None if line["style"] else v.get("transcript"))
                 inputs[v["voice_key"]] = v["path"]
-            elif b == 1:
+            elif b >= 1:
                 f = first[ln["who"]]
                 key = "take_" + re.sub(r"\W+", "_", ln["who"]).strip("_").lower()
                 line.update(voice_key=key, transcript=None if line["style"] else lines[f]["text"])
-                inputs[key] = result[f]["path"]
+                inputs[key] = producer.clone_reference(result[f]["path"])
             else:
                 line["description"] = v.get("description") or producer.DEFAULT_NARRATOR
             glines.append(line)
-        params = dict(common, lines=glines, seed=int(seed) + b * 100, inputs=inputs)
-        producer._progress(jid)(f"voices: {len(idx)} line(s)" + (" (each character's first line)" if b == 0 and b2 else ""))
+        params = dict(common, lines=glines, seed=int(seed) + b * 100 + (900 if retake else 0), inputs=inputs)
+        producer._progress(jid)(f"voices: {len(idx)} line(s)" + (" (each character's first line)" if b == 0 and b2 else
+                                                                 " again (a take left out scripted words)" if retake else ""))
 
         def make_graph(params=params, inputs=inputs, b=b):
             names = {k: S._comfy_upload(client, v, f"mcp_{jid}_{k}{Path(v).suffix.lower()}") for k, v in inputs.items()}
@@ -422,15 +1510,19 @@ def gen_cast(client, jid: str, lines: list[dict], cast: dict, engine: str, seed:
             out = (entry.get("outputs", {}).get(str(300 + k)) or {}).get("audio") or []
             if not out:
                 raise RuntimeError(f"ComfyUI returned no audio for line {i + 1}")
-            raw = S._take(out[0], parts / f"line{i + 1:02d}_raw.flac")
-            fl = parts / f"line{i + 1:02d}.flac"
-            S._ffmpeg_ok("-i", str(raw), "-af",
-                         "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse,"
-                         "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.12,areverse,"
-                         "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(fl),
-                         what="trimming a voice line")
-            raw.unlink(missing_ok=True)
+            fl = parts / (f"line{i + 1:02d}_retake.flac" if retake else f"line{i + 1:02d}.flac")
+            producer.take_line(out[0], fl)
+            if not retake:
+                fixes[i] = producer.tidy_spoken_line(fl, lines[i]["text"], parts)
+                producer.record_line(prod, i + 1, fixes[i])
+            else:
+                fixes[i], kept = producer.keep_better_take(parts / f"line{i + 1:02d}.flac", fl, lines[i]["text"], parts,
+                                                           fixes[i])
+                producer.record_line(prod, i + 1, fixes[i], kept)
+                fl = parts / f"line{i + 1:02d}.flac"
             result[i] = {"path": str(fl), "dur": round(float(S._probe(fl).get("duration") or 0), 3)}
+        if b == 1:
+            queue_retakes()
     prod["speech"] = result
     _save_prod(jid, prod)
     return result
@@ -476,14 +1568,55 @@ def run_comic(client, jid: str) -> None:
     prod = _prod(jid)
     parts = producer._parts_dir(job)
     prog = producer._progress(jid)
+    if p.get("title_auto") and not p.get("title"):
+        # no title given (round 9's bookshop page had none): a short one from the script, or the space goes back
+        t = comic_title(p)
+        if t:
+            p["title"] = t
+            prod.setdefault("text_notes_pre", []).append(f"no title was given; the page is titled \"{t}\" from the script")
+        else:
+            pw, ph = COMIC_PAGE[p.get("layout_size") or "square"]
+            cells, ty, th = comic_cells(len(p["panels"]), pw, ph, False, None)
+            p.update(cells=cells, title_y=ty, title_h=th)
+            if not p.get("motion"):
+                p["aspects"] = [nearest_aspect(c["w"] * pw / (c["h"] * ph)) for c in cells]
+        p.pop("title_auto", None)
+        S._update(jid, params=p)
+        _save_prod(jid, prod)
     try:
+        # a reference portrait for each character without a picture, so every panel draws the same fox from it
+        # (round 10: without a cast check the pictures drifted to dogs and raccoons). The panels then use them.
+        if p.get("character_refs", True):
+            import story
+            refs = prod.setdefault("refs", {})
+            cast = [n for n in p["characters"] if any(n in panel_characters(pn, p["characters"]) for pn in p["panels"])]
+            for k, n in enumerate(cast):
+                c = p["characters"][n]
+                if c.get("image") or refs.get(n) is not None:
+                    continue
+                prog(f"character reference: {n}")
+                dest = parts / f"character_{story.character_key(n)}.png"
+                prompt = (f"Character reference portrait of {n}: {c.get('description') or n}. One character only, full "
+                          f"body and face clearly visible, neutral pose, plain light grey background, in this style: "
+                          f"{p['style']}" + producer.NO_TEXT)
+                refs[n] = producer.gen_image(client, jid, f"ref_{story.character_key(n)}", prompt, "3:4",
+                                             p["seed"] + 900 + k, dest, megapixels=1.0) or ""
+                _save_prod(jid, prod)
+            for n, path in refs.items():
+                if path and n in p["characters"] and Path(path).is_file():
+                    p["characters"][n]["image"] = path
         imgs = prod.setdefault("images", {})
+        looks = prod.setdefault("looks", {})
+        got_look: dict = {}
         for i, panel in enumerate(p["panels"]):
             if imgs.get(str(i)) and Path(imgs[str(i)]).is_file():
                 continue
             prog(f"drawing panel {i + 1} of {len(p['panels'])}")
             imgs[str(i)] = gen_panel(client, jid, i, panel, p["characters"], p["style"], p["aspects"][i], p["seed"],
-                                     parts / f"panel{i + 1:02d}.png") or ""
+                                     parts / f"panel{i + 1:02d}.png", look_out=got_look,
+                                     shown_px=panel_shown_px(p, i)) or ""
+            if i in got_look:
+                looks[str(i)] = got_look[i]
             _save_prod(jid, prod)
         if not any(imgs.get(str(i)) for i in range(len(p["panels"]))):
             # not one picture: most often the card was still busy (another service had just stopped); wait for
@@ -492,13 +1625,41 @@ def run_comic(client, jid: str) -> None:
             for i, panel in enumerate(p["panels"]):
                 prog(f"drawing panel {i + 1} of {len(p['panels'])} (second round)")
                 imgs[str(i)] = gen_panel(client, jid, i, panel, p["characters"], p["style"], p["aspects"][i],
-                                         p["seed"] + 7, parts / f"panel{i + 1:02d}.png") or ""
+                                         p["seed"] + 7, parts / f"panel{i + 1:02d}.png", look_out=got_look,
+                                         shown_px=panel_shown_px(p, i)) or ""
+                if i in got_look:
+                    looks[str(i)] = got_look[i]
                 _save_prod(jid, prod)
             if not any(imgs.get(str(i)) for i in range(len(p["panels"]))):
                 why = _PANEL_ERR.pop(jid, "")
                 raise RuntimeError(f"none of the {len(p['panels'])} panel pictures could be drawn"
                                    + (f" (last error: {why})" if why else "") + "; nothing was assembled")
         _PANEL_ERR.pop(jid, None)
+        # where the speakers are, for the bubble tails: panels drawn before a restart are looked at now
+        for i, panel in enumerate(p["panels"]):
+            if str(i) not in looks and imgs.get(str(i)) and Path(imgs[str(i)]).is_file():
+                prog(f"finding the speakers in panel {i + 1}")
+                lk = look_cast(imgs[str(i)], speaking_order(panel, panel_characters(panel, p["characters"])),
+                               p["characters"], panel.get("scene", ""))
+                if lk is not None:
+                    looks[str(i)] = lk
+                    _save_prod(jid, prod)
+                    _VISION_MISS[jid] = [m for m in _VISION_MISS.get(jid, []) if m[0] != i]
+        miss = _VISION_MISS.pop(jid, [])
+        try:
+            S.note_comic_vision(len(miss), len(p["panels"]), miss[0][1] if miss else "")
+        except AttributeError:
+            pass
+        if miss:
+            # round 9: the vision model didn't answer, and the page was lettered blind without anyone being told
+            _PANEL_TEXT.setdefault(jid, []).append(
+                "the picture check (the local vision model) didn't answer for panel(s) "
+                + ", ".join(str(m[0] + 1) for m in miss) + f" ({miss[0][1]}): there the bubbles were placed without "
+                "knowing where the characters are (tails to the panel's sides, faces not kept clear), and twice-drawn or "
+                "extra figures weren't checked. media_status says whether the picture check is answering")
+        if _PANEL_TEXT.get(jid):
+            prod["text_notes"] = list(_PANEL_TEXT[jid])
+            _save_prod(jid, prod)
         if p["motion"]:
             lines = comic_lines(p)
             if lines and p.get("voices", True):
@@ -508,45 +1669,125 @@ def run_comic(client, jid: str) -> None:
                 if panel.get("sound") and str(i) not in sfx:
                     prog(f"sound effect for panel {i + 1}")
                     dest = parts / f"sfx{i + 1:02d}.flac"
-                    params = S._sa3_params(panel["sound"], "SFX", float(panel.get("sound_seconds") or 2.5), S.pipeline_sfx_model(),
-                                           None, None, p["seed"] + 500 + i, "sfx")
-                    try:
-                        entry = S._comfy_exec(client, jid, f"sfx{i}", lambda params=params, i=i: S.BUILDERS["sa3"](params, f"mcp/{jid}/sfx{i}", {}))
-                        audio = S._outputs(entry, "audio")
-                        sfx[str(i)] = str(S._take(audio[0], dest)) if audio else ""
-                    except S.JobCancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        S.log.warning("job %s sfx %d failed: %s", jid, i, exc)
-                        sfx[str(i)] = ""
+                    path, note = producer.gen_sfx(client, jid, f"sfx{i}", panel["sound"],
+                                                  float(panel.get("sound_seconds") or 2.5), p["seed"] + 500 + i, dest,
+                                                  f"panel {i + 1}", names=list(p.get("characters") or {}))
+                    sfx[str(i)] = path
+                    if note:
+                        prod.setdefault("text_notes_pre", []).append(note)
                     _save_prod(jid, prod)
             if p.get("music") not in (None, "", "none") and not prod.get("music") and not (p.get("inputs") or {}).get("music"):
                 plan = motion_timing(p, comic_lines(p), prod.get("speech"))
                 total = sum(x["length"] for x in plan)
                 prog("music bed")
                 prod["music"] = producer.gen_music(client, jid, producer._music_prompt(p["music"], "funny playful"),
-                                                   total, p["seed"] + 7, parts / "music.flac") or ""
+                                                   total, p["seed"] + 7, parts / "music.flac",
+                                                   notes=prod.setdefault("music_notes", []),
+                                                   report=prod.setdefault("sound_report", {}).setdefault("music", {})) or ""
                 _save_prod(jid, prod)
     finally:
         S._comfy_free(client)
     producer._hand_to_cpu(jid)
 
 
-def _panel_spec(p: dict, i: int, image: Optional[str], plan: Optional[dict] = None) -> dict:
+def crop_window(ar: float, box_ar: float, focus: Optional[list] = None) -> tuple:
+    """The part of a picture (aspect ar) a panel box (aspect box_ar) shows when the picture fills it, as fractions of
+    the picture (x0, y0, x1, y1), centred on focus (fractions of the picture) as far as the edges allow."""
+    fx, fy = (focus or [0.5, 0.5])[:2]
+    if ar > box_ar:                              # wider picture: a vertical strip shows
+        vw = box_ar / ar
+        x0 = min(max(fx - vw / 2, 0.0), 1.0 - vw)
+        return (x0, 0.0, x0 + vw, 1.0)
+    vh = ar / box_ar
+    y0 = min(max(fy - vh / 2, 0.0), 1.0 - vh)
+    return (0.0, y0, 1.0, y0 + vh)
+
+
+def speaker_focus(panel: dict, heads: dict, ar: Optional[float] = None, box_ar: Optional[float] = None) -> Optional[list]:
+    """Where a crop should centre: the middle of the speakers' heads (round 12: a narrow panel cut the speaking
+    badger to a sliver because the crop was centred on the picture), else of everyone's heads. When the speakers
+    are further apart than the panel shows, the first speaker."""
+    who = [b.get("who") for b in panel.get("bubbles") or [] if b.get("who") in heads]
+    boxes = [heads[w] for w in dict.fromkeys(who)] or list(heads.values())
+    if not boxes:
+        return None
+    if ar and box_ar and len(boxes) > 1:
+        vw, vh = (box_ar / ar, 1.0) if ar > box_ar else (1.0, ar / box_ar)
+        if (max(b[2] for b in boxes) - min(b[0] for b in boxes) > vw * 0.95
+                or max(b[3] for b in boxes) - min(b[1] for b in boxes) > vh * 0.95):
+            boxes = boxes[:1]
+    x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+    return [round((x0 + x1) / 2, 4), round((y0 + y1) / 2 + 0.08, 4)]     # a little below the heads: bodies show
+
+
+def crop_notes(p: dict, looks: dict, ars: dict, box_ars: dict) -> list[str]:
+    """A note for each speaker whose head the panel's crop leaves out."""
+    out = []
+    for i, panel in enumerate(p["panels"]):
+        heads = (looks.get(str(i)) or {}).get("heads") or {}
+        if not heads or not ars.get(i) or not box_ars.get(i):
+            continue
+        x0, y0, x1, y1 = crop_window(ars[i], box_ars[i], speaker_focus(panel, heads, ars[i], box_ars[i]))
+        for w in dict.fromkeys(b.get("who") for b in panel.get("bubbles") or []):
+            hb = heads.get(w or "")
+            if not hb:
+                continue
+            cx, cy = (hb[0] + hb[2]) / 2, (hb[1] + hb[3]) / 2
+            if not (x0 <= cx <= x1 and y0 <= cy <= y1):
+                out.append(f"panel {i + 1}: the {w} is outside the cropped panel (its picture is wider than the panel "
+                           "box); its bubble points to the panel's edge. A page with rows instead of tall columns "
+                           "keeps the cast in frame")
+    return out
+
+
+def _panel_spec(p: dict, i: int, image: Optional[str], plan: Optional[dict] = None, look: Optional[dict] = None,
+                ar: Optional[float] = None, box_ar: Optional[float] = None) -> dict:
+    """One panel for the renderer. With the cast check of the finished picture (look), each bubble's tail goes to
+    where its speaker's head actually is (head box as fractions of the picture; the page works out where that lands
+    in the cropped panel), and the bubbles keep off the faces."""
     panel = p["panels"][i]
+    heads = (look or {}).get("heads") or {}
     bubbles = []
     for k, b in enumerate(panel.get("bubbles") or []):
         bb = {"text": b["text"], "kind": b.get("kind") or "speech", "at": b.get("at") or ""}
-        for key in ("x", "y"):
-            if b.get(key) is not None:
-                bb[key] = b[key]
+        hb = heads.get(b.get("who") or "")
+        if hb:
+            bb["head"] = hb
+            bb["at"] = ""                       # the side follows the speaker, not a guess made before the picture
+        else:
+            for key in ("x", "y"):
+                if b.get(key) is not None:
+                    bb[key] = b[key]
         if plan:
             bb["t"] = plan["bubbles"][k]
         bubbles.append(bb)
     out = {"image": image, "caption": panel.get("caption"), "sfx": panel.get("sfx"), "sfx_at": panel.get("sfx_at"),
-           "bubbles": bubbles}
+           "bubbles": bubbles, "faces": list(heads.values())}
+    focus = speaker_focus(panel, heads, ar, box_ar)
+    if focus:
+        out["focus"] = focus
+    if ar:
+        out["ar"] = round(float(ar), 4)
     if plan:
         out.update(caption_t=plan["caption_t"], sfx_t=plan["sfx_t"])
+    return out
+
+
+def speaker_notes(p: dict, looks: dict) -> list[str]:
+    """A note for each speaker the cast check couldn't find in its panel (its bubble keeps the default side)."""
+    out = []
+    for i, panel in enumerate(p["panels"]):
+        lk = looks.get(str(i))
+        if lk is None or lk.get("heads") is None:
+            continue
+        miss = []
+        for b in panel.get("bubbles") or []:
+            w = b.get("who")
+            if w and w in p["characters"] and w not in (lk.get("heads") or {}) and w not in miss:
+                miss.append(w)
+        for w in miss:
+            out.append(f"panel {i + 1}: couldn't find the {w} in the picture; its bubble points to the panel's side")
     return out
 
 
@@ -564,12 +1805,34 @@ def assemble_comic(jid: str) -> None:
         raise RuntimeError("none of the panel pictures could be drawn; nothing was assembled. Run it again")
     if missing:
         notes.append(f"panel(s) {', '.join(map(str, missing))}: the picture failed twice, so the panel is blank")
-    local = {}
+    _PANEL_TEXT.pop(jid, None)
+    notes += [n for n in (prod.get("text_notes_pre") or []) + (prod.get("text_notes") or []) if n not in notes]
+    if p.get("layout_note"):
+        notes.append(p["layout_note"])
+    if p.get("sfx_from_speakers"):
+        notes.append("a sound given as a speaker's line was lettered as the panel's sound effect instead: "
+                     + "; ".join(p["sfx_from_speakers"]))
+    if p.get("cast_from_speakers"):
+        notes.append("no characters were given, so the cast was taken from the speakers: "
+                     + ", ".join(p["cast_from_speakers"]) + " (looks guessed from the names and scenes)")
+    made = [n for n, v in (prod.get("refs") or {}).items() if v]
+    if made:
+        notes.append(f"character references made for: {', '.join(made)} (in the _parts folder; every panel was drawn "
+                     "from them; save the ones you like as characters in the console to reuse them)")
+    local, ars = {}, {}
+    looks = prod.get("looks") or {}
+    notes += [n for n in speaker_notes(p, looks) if n not in notes]
     for i in range(len(p["panels"])):                      # the page loads pictures from its own folder
         if imgs.get(str(i)):
             dst = work / f"panel{i:02d}{Path(imgs[str(i)]).suffix}"
             shutil.copyfile(imgs[str(i)], dst)
             local[i] = dst.name
+            try:
+                from PIL import Image
+                with Image.open(dst) as im:
+                    ars[i] = im.width / im.height
+            except Exception:  # noqa: BLE001
+                pass
     renderer = studio.Renderer()
     main = None
     try:
@@ -578,12 +1841,21 @@ def assemble_comic(jid: str) -> None:
         if p["page"]:
             prog("lettering the page")
             w, h = COMIC_PAGE[p["layout_size"]]
+            box_ars = {i: c["w"] * w / (c["h"] * h) for i, c in enumerate(p["cells"])}
             spec = {"template": "comic", "w": w, "h": h, "cells": p["cells"], "title": p.get("title"),
                     "title_y": p.get("title_y"), "title_h": p.get("title_h"), "accent": p.get("accent") or "#e8402a",
-                    "panels": [_panel_spec(p, i, local.get(i)) for i in range(len(p["panels"]))]}
+                    "panels": [_panel_spec(p, i, local.get(i), None, looks.get(str(i)), ars.get(i), box_ars.get(i))
+                               for i in range(len(p["panels"]))]}
+            notes += [n for n in crop_notes(p, looks, ars, box_ars) if n not in notes]
             png = dest / f"{base}.png"
             renderer.still(spec, work, png)
             notes += [n for n in getattr(renderer, "last_notes", []) if n not in notes]
+            tails = getattr(renderer, "last_tails", [])
+            S.log.info("job %s tails (tip against the speaker's head box, gap as a share of the panel): %s", jid, tails)
+            far = [t for t in tails if t.get("gap", 0) > 0.06]
+            if far:
+                notes.append("tails that end short of their speaker: " + ", ".join(
+                    f"panel {t['panel']} bubble {t['bubble']}" for t in far))
             files["png"] = S._url(png)
             jpg = png.with_suffix(".jpg")
             if S._ffmpeg("-y", "-loglevel", "error", "-i", str(png), "-q:v", "2", str(jpg)).returncode == 0:
@@ -606,7 +1878,7 @@ def assemble_comic(jid: str) -> None:
                 prog(f"motion comic: panel {i + 1} of {len(plan)}")
                 spec = {"template": "comic", "w": fw, "h": fh, "single": True, "zoom": True, "duration": round(length, 3),
                         "accent": p.get("accent") or "#e8402a", "page": "#111",
-                        "panels": [_panel_spec(p, i, local.get(i), pl)]}
+                        "panels": [_panel_spec(p, i, local.get(i), pl, looks.get(str(i)), ars.get(i), fw / fh)]}
                 out = work / f"m{i:02d}.mp4"
                 renderer.animation(spec, work, out, fps, progress=lambda m, i=i: prog(f"motion comic: panel {i + 1}, {m}"))
                 clips.append({"src": str(out), "kind": "video", "duration": round(length, 3), "fit": "cover", "volume": 0.0,
@@ -635,6 +1907,7 @@ def assemble_comic(jid: str) -> None:
             files["mp4"] = S._url(mp4)
             main = main or mp4
             notes.append(f"motion comic: {len(plan)} panels, {total:.1f} s, {len(voice_items)} voiced line(s)")
+            notes += producer.sound_note(prod, p.get("music") not in (None, "", "none"))
         notes.insert(0, f"{len(p['panels'])} panel(s); panel pictures kept in the _parts folder")
         studio._done(jid, job, files, main, notes=notes)
     finally:
@@ -683,8 +1956,10 @@ characters: saved character names, {"Fox": "description"} or {"Fox": {"image": r
   every panel), "description", "voice", "voice_description"}}; a list of {"name", "description", ...} works too.
   narrator_voice / narrator_description: for captions.
 style (drawing style), output: page | motion | both, page_size: square | portrait | landscape | vertical, rows
-  (e.g. [1, 2]), motion_size: vertical | landscape | square, voices, narrate_captions, music, transition, title,
-  accent. Original characters, or people who agreed to appear."""
+  (e.g. [1, 2]), motion_size: vertical | landscape | square, voices, narrate_captions, music, transition, title
+  (left out: one is made from the script; "" for none), accent, character_refs (default true: a reference portrait
+  for each character without a picture, and every panel drawn from them). Original characters, or people who agreed
+  to appear."""
 
 
 def _cast_entry(name, voice, desc, engine, library) -> dict:
@@ -797,6 +2072,7 @@ def register(server) -> None:
         music: str = "none",
         transition: Literal["slideleft", "slideright", "fade", "cut", "wipeleft", "circleopen"] = "slideleft",
         accent: str = "#e8402a",
+        character_refs: bool = True,
         seed: Optional[int] = None,
         name: Optional[str] = None,
     ) -> str:
@@ -853,6 +2129,49 @@ def register(server) -> None:
                 bubbles.append(bb)
             item["bubbles"] = bubbles
             clean.append(item)
+        # a "speaker" that is a thing making a sound, not in the cast (round 12: the shop bell said "TING-A-LING!",
+        # and the cast step made a Bell character with guessed looks): its line becomes the panel's sound effect
+        low = {k.lower(): k for k in chars}
+        as_sfx = []
+        for item in clean:
+            keep = []
+            for b in item.get("bubbles") or []:
+                who = (b.get("who") or "").strip()
+                if who and who.lower() not in low and sound_speaker(who, b["text"]):
+                    if not item.get("sfx"):
+                        item["sfx"] = re.sub(r"\s+", " ", b["text"]).strip()[:40]
+                    item["characters"] = [c for c in item.get("characters") or [] if c.lower() != who.lower()]
+                    as_sfx.append(f"{who}: \"{b['text']}\"")
+                    continue
+                keep.append(b)
+            item["bubbles"] = keep
+        # speakers and panel casts that aren't in characters (round 10: the chat model sent characters={} and only
+        # named the speakers, so no panel had a cast: the picture model drew dogs and raccoons, and nothing could be
+        # checked). Names match the cast without regard to case.
+        added = []
+        for item in clean:
+            for b in item.get("bubbles") or []:
+                if b.get("who"):
+                    b["who"] = low.get(b["who"].lower(), b["who"])
+            if item.get("characters"):
+                item["characters"] = [low.get(x.lower(), x) for x in item["characters"]]
+            for who in [b.get("who") for b in item.get("bubbles") or []] + list(item.get("characters") or []):
+                if who and who.lower() not in low and not re.fullmatch(r"(?i)narrator|caption|sfx|sound|everyone|all", who):
+                    name = who.title() if who.islower() else who
+                    chars[name] = {"description": guess_description(name, [c["scene"] for c in clean])}
+                    low[who.lower()] = name
+                    added.append(name)
+        for item in clean:                          # the speakers spelled as the cast is
+            for b in item.get("bubbles") or []:
+                if b.get("who"):
+                    b["who"] = low.get(b["who"].lower(), b["who"])
+            if item.get("characters"):
+                item["characters"] = [low.get(x.lower(), x) for x in item["characters"]]
+                # a cast member the scene names joins the panel's cast (round 11: "the bat's silhouette flies off
+                # into the moon" in a panel cast without the bat came out as two bats, and nothing counted them)
+                for n in chars:
+                    if n not in item["characters"] and _names_in(item.get("scene", ""), n, chars):
+                        item["characters"].append(n)
         page = output in ("page", "both")
         motion = output in ("motion", "both")
         params = {"panels": clean, "characters": {k: {kk: vv for kk, vv in v.items() if kk in ("description", "image")}
@@ -861,15 +2180,35 @@ def register(server) -> None:
                   or "bold comic book ink lines, flat bright colours, halftone shading",
                   "page": page, "motion": motion, "layout_size": page_size, "motion_size": motion_size,
                   "voices": bool(voices), "narrate_captions": bool(narrate_captions), "engine": engine,
-                  "transition": transition, "accent": studio._hex(accent, "#e8402a"), "seed": S._seed(seed)}
+                  "transition": transition, "accent": studio._hex(accent, "#e8402a"), "seed": S._seed(seed),
+                  "character_refs": bool(character_refs)}
+        if added:
+            params["cast_from_speakers"] = added
+        if as_sfx:
+            params["sfx_from_speakers"] = as_sfx
         if title:
             params["title"] = S._check_text("title", title, 80)
+        elif title is None and page and S._llm_ready():
+            title = "(made from the story)"            # room for one; the job writes it (title="" means no title)
+            params["title_auto"] = True
         pw, ph = COMIC_PAGE[page_size]
         if rows:
             if sum(int(r) for r in rows) != len(clean) or any(int(r) < 1 or int(r) > 4 for r in rows):
                 raise ValueError("rows must add up to the number of panels, with 1-4 panels per row")
             rows = [int(r) for r in rows]
         cells, ty, th = comic_cells(len(clean), pw, ph, bool(title), rows)
+        if rows:
+            params["rows_asked"] = rows
+            thin = [c for c in cells if not 0.5 <= c["w"] * pw / (c["h"] * ph) <= 3.2]
+            if thin:
+                # round 12: rows=[3] on a portrait page made three 1:4 columns; a shop scene cropped to a strip left
+                # the speaking badger as a sliver at the edge
+                auto = comic_rows(len(clean), pw, ph)
+                cells, ty, th = comic_cells(len(clean), pw, ph, bool(title), auto)
+                r = [c["w"] * pw / (c["h"] * ph) for c in thin]
+                shape = (f"1:{1 / min(r):.0f} columns" if min(r) < 0.5 else f"{max(r):.0f}:1 strips")
+                params["layout_note"] = (f"rows {rows} would make {shape} on a {page_size} page, too thin for a scene; "
+                                         f"laid out as rows {auto} instead")
         params.update(cells=cells, title_y=ty, title_h=th)
         if motion:
             fw, fh = studio.SIZES[MOTION_SIZE[motion_size]]
@@ -891,7 +2230,15 @@ def register(server) -> None:
             params["cast"] = cast
         producer._music_param(music, params)
         gpu = "FLUX 3 Klein" + (" + VoxCPM2" if motion and voices else "") + (" + Stable Audio" if motion else "")
-        return S.submit(tool="create_comic", workflow="comic", kind="image" if not motion else "video", library=library,
-                        name=S.slug(name or title or clean[0]["scene"][:40], "comic"), params=params,
-                        model_label=gpu + " + studio",
-                        eta="about 1 minute per panel" + (" plus voices and a few minutes of motion rendering" if motion else ""))
+        reply = S.submit(tool="create_comic", workflow="comic", kind="image" if not motion else "video", library=library,
+                         name=S.slug(name or params.get("title") or clean[0]["scene"][:40], "comic"), params=params,
+                         model_label=gpu + " + studio",
+                         eta=comic_eta(clean, chars) + (" plus voices and a few minutes of motion rendering" if motion else ""))
+        odd = line_count_note(clean)
+        extra = ""
+        if added:
+            extra += (f"\nNote: no characters were given, so the cast was taken from the speakers: {', '.join(added)} "
+                      "(looks guessed from the names and scenes; pass characters with a description for a steadier look).")
+        if odd:
+            extra += f"\nNote for the user: {odd}"
+        return reply + extra

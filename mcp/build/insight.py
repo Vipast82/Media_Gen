@@ -513,6 +513,9 @@ def status_text(tool: Optional[str] = None) -> str:
         lines.append(note)
     else:
         lines.append("ComfyUI: not reachable right now (GPU tools will wait or fail until it is back)")
+    vs = S.vision_status(wait=True)
+    lines.append("Picture check (the local vision model, used by comics for where characters are, twice-drawn "
+                 f"characters and extra figures): {vs}")
     lines += _queue_lines()
     if tool:
         tool = tool.strip()

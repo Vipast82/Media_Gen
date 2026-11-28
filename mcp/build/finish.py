@@ -623,6 +623,9 @@ def _script_words(job: dict, files: dict) -> list[str]:
     return S._spoken_words(text)
 
 
+_SLIP_WORDS = {"a", "an", "the", "and", "uh", "um", "oh", "so", "i", "to", "of"}
+
+
 def _voice_check(job: dict, files: dict) -> Optional[dict]:
     """Does the narration say the script? Speech recognition reads the narration back and it is compared word by
     word: a skipped sentence, a garbled name or a cut-off ending shows up as missing words."""
@@ -638,12 +641,23 @@ def _voice_check(job: dict, files: dict) -> Optional[dict]:
     sm = difflib.SequenceMatcher(a=want, b=heard, autojunk=False)
     hit = sum(m.size for m in sm.get_matching_blocks())
     ratio = hit / len(want)
-    missed = []
-    for tag, i1, i2, _j1, _j2 in sm.get_opcodes():
+    missed, added = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag in ("replace", "delete") and i2 - i1 >= 2:
             missed.append(" ".join(want[i1:i2][:8]))
+        if tag == "insert":
+            extra = heard[j1:j2]
+            # both directions (round 12: "Air." said again three times passed as "100% heard"); a lone small word
+            # the recogniser slips in doesn't count
+            if len(extra) >= 2 or extra[0] not in _SLIP_WORDS or (i1 > 0 and want[i1 - 1] == extra[0]):
+                added.append(" ".join(extra[:6]))
+    if ratio >= 0.92 and not added:
+        return _item("voice", "ok", f"the narration says the script ({ratio:.0%} of {len(want)} words heard, "
+                                    "no words added)")
     if ratio >= 0.92:
-        return _item("voice", "ok", f"the narration says the script ({ratio:.0%} of {len(want)} words heard)")
+        return _item("voice", "warn", f"the narration says the script ({ratio:.0%} of {len(want)} words heard) but "
+                                      f"adds {len(added)} word(s) the script doesn't have: "
+                     + "; ".join(f'"{a}"' for a in added[:4]))
     return _item("voice", "warn" if ratio >= 0.75 else "fail",
                  f"only {ratio:.0%} of the script was heard in the narration"
                  + (". Not heard: " + "; ".join(f'"{m}"' for m in missed[:3]) if missed else ""))

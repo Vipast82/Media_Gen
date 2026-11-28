@@ -834,6 +834,8 @@ AI-drawn panels with real lettering: speech, thought, shout and whisper bubbles,
 
 Result: `png` + `jpg` page, `mp4` motion comic. Panel pictures stay in the `_parts` folder.
 
+Each panel picture is checked: drawn words, balloons and signs are painted out, and when the local LLM can see pictures, a character drawn twice is redrawn once and each bubble's tail is aimed at where its speaker actually is in the picture (bubbles keep off faces when there's room). A scene that describes a character twice is rewritten so each appears once; a duplicate that survives the redraw is painted out, and so is a figure that isn't in the cast. Each character without a picture gets a reference portrait first, and every panel is drawn from them (character_refs=false to skip); speakers missing from characters are added to the cast. Without a title, the page is titled from the script (title="" for none). If the vision model doesn't answer, the notes say so and media_status shows it. The notes say what was changed or what remains. Time: 1-2 minutes per panel, up to about 5 for a panel with signs, papers or several characters.
+
 **Recipes.**
 - Parody Short: `create_parody_music_video(..., resolution "720p_vertical", section_start_seconds, section_end_seconds)` for a 30-60 s hook.
 - Comedy line in a friend's voice (with their OK): record it yourself, `convert_voice(audio, voice "friend")`.

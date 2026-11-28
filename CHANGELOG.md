@@ -1,5 +1,142 @@
 # Changelog
 
+## 5.28.12 (2026-11-28)
+Fixes from chat test round 13 (5.28.11). Round 13 passed the explainer (narration = script, 82 of 82 words, no
+"Air."), the bookshop (rows, all tails joined and reaching their speaker) and the film's sound records. Rebuild
+media-mcp only.
+- **Blank balloons after the paint-out** (345b2ac20b9d panel 4): words in a drawn balloon were blended into the
+  balloon, which left the shape (one empty, one with blurred letters); the outline check missed them because the
+  outlines were blurred too. Now a pale surface under drawn words gets its outline and tail in the repaint mask; words
+  inside a balloon shape aren't blended; and balloon_shapes() finds balloon shapes left over (pale, rounded, not a
+  card or sign, not a full disc, not touching the picture's edge, inside the areas first masked) and repaints them
+  whole. Bench on the real panel 4: both shapes found, none found on the other 13 panels from rounds 12-13 within
+  their word areas; none left after the whole-balloon repaint.
+- **Twice-drawn characters**: the paint-out tries twice (the second with a bigger box and more room kept around the
+  main heads), cleans words a paint-out drew, and the note always says why an extra stayed ("the cast check still
+  counted Bat x2 after the paint-out", "painting it out also took the Fox away", "the cast check didn't answer", ...).
+  The log names the heads kept and the extra boxes.
+- **Tails**: a shout's tail is always longer than its jagged burst (the owl's "...What was that?" was beside the owl
+  and its short tail was hidden under the burst), and that length is part of choosing the aim; tails end a little
+  inside the speaker's head box instead of at its edge (a loose box left "THIEF!" at a second bat's ear). Every tail's
+  end against its speaker's box is logged, and a note names tails that end short. Replay of round 11's fox page: 16 of
+  16 tails end in their own speaker's box.
+- **A take that leaves out scripted words is made again** once on another seed, and the better one kept (round 13:
+  the film's line01 never said "Look!"; the read-back didn't cut it, the take didn't have it). The notes say so, and
+  name scripted words still not heard. Bench (espeak takes through the real read-back): line 1 without "Look!" was
+  made again and the full take kept.
+- **Film mix**: the sound effects dip about 8 dB under every spoken line. The finished film's transcript also checks
+  that each scripted line is heard; one that isn't gets the effects and music lowered further under it and the film is
+  mixed again once, with a note if the recogniser still can't pick it out. (Victor: round 13's last line is audible in
+  the film; the recogniser lost it under the tin lid and the score.)
+- **Effect prompts**: breathing, panting, wheezing, snoring, sniffing, coughing are dropped like laughs.
+
+## 5.28.11 (2026-11-27)
+Fixes from chat test round 12 (5.28.10). Round 12 passed the film (no babble, -14.0 LUFS; Victor: no gibberish, music
+under it, lip sync right), both fox comics and the explainer's music. Rebuild media-mcp only.
+- **The explainer's narration said "Air." three times** (1d4e70d8de93): measured on the job's own line files, lines
+  3 and 4 begin with "air." and line 2 with a short sound before "First, fuel."; line 1 is clean. Lines 2-4 clone line
+  1's take, which was trimmed tight after "...Fuel, Heat, and Air.", and the voice engine carries on from the end of
+  its reference. Now: (1) a take used as a voice reference gets half a second of silence after it (narration and
+  comic/film character voices); (2) every voice line is read back with speech recognition and words that aren't in
+  its script are taken out: before the first scripted word or after the last, cut at the pause (found in the sound
+  itself, since recogniser timings at a file's start are loose); after a sentence end inside the line, silenced; a
+  short sound then a pause before a line whose remainder still says the whole script is cut. Bench on the round 12
+  lines: lines 2-4 cleaned, line 1 untouched; the joined narration transcribes as the script, with VAD on and off.
+  Applies to explainers, tutorials, presenters, motion comics and films. The notes say what was taken out, or "voice
+  lines read back: no words outside the script (N of M line(s) checked)".
+- **The voice check counts both directions**: words heard that the script doesn't have make it a warning ("adds N
+  word(s) the script doesn't have: ..."); a lone small word the recogniser slips in (a, the, and, uh) doesn't count.
+- **Tall narrow comic panels** (bd86378c9211: rows [3] on a portrait page, three 1:4 columns; the speaking badger cut
+  to a sliver): rows that would make panels thinner than 1:2 or wider than 3.2:1 are replaced with the default layout
+  (portrait, 3 panels: rows [1, 2]), noted. The panel picture's crop is aimed at the speakers' heads instead of the
+  picture's centre (at the first speaker when they are further apart than the panel shows), and a speaker the crop
+  still leaves out is named in a note.
+- **Comic tails**: a tail's base sits on its bubble's own outline (on tall thin bubbles it stuck out past the oval and
+  looked like a separate triangle), and a tail always reaches its speaker however far (it was capped at 0.9 of the
+  panel's short side: round 12's "Seize the winged pickpocket!" ended by the bat).
+- **Drawn words left on panel pictures**: the last-resort fill now goes by how tall the words are where the page
+  shows them (16 px or more), not by a share of the picture height (the tall panel showed its picture 2100 px high,
+  so 1 % words still read as letters).
+- **Voices in film sound notes**: parts of a sound note that are a voice (laugh, chuckle, sigh, gasp, ...) or name a
+  character are dropped from the effect prompt (round 12 shot 7: "soft chuckle from Barnaby" was made and its voice
+  cut out of both takes); the writer's rule says so too.
+- **A thing as a comic speaker**: a bubble from a bell, a phone, a door and the like with a short sound line
+  ("TING-A-LING!") becomes the panel's sound effect instead of a character with guessed looks, noted.
+- **Explainers, tutorials, presenters and motion comics** have a "sound: music instrumental, checked: ..." note like
+  the film's, and a note when the music couldn't be made.
+
+## 5.28.10 (2026-11-27)
+Victor's check of the round 11 film's sound (fb9310d5bfdb, made on 5.28.8). Rebuild media-mcp only.
+- **What that film's sound was**: the spoken lines and the sound effects were right and on cue; the clips' own sound measured clean. The gibberish was the score: 25 of its 38 s were sung, voice-like babble, so there was no real music either. 5.28.9 already makes every score instrumental and checks it; this release makes sure every shot's sound is asked for, made and accounted for.
+- **Every shot gets a sound**: the film writer must give each shot a sound note (natural sound of the place, never music or voices). A shot with none gets the place's ambience from its scene ("natural ambience of the place: ..."), so there are no silent gaps between effects.
+- **sound.txt in the _parts folder**: for each shot the line, the sound note, the exact effect prompt sent, whether it was made, its voice check and takes, and what happened to the clip's own sound; and the score's prompt and check. One note sums it up ("sound: N spoken line(s), X of Y sound effects, instrumental score, checked: no singing ...").
+- **A film without music says so**: if the score can't be made, the notes say the film has no music.
+- **The transcript check ignores the recogniser's guesses**: a word heard outside the lines only counts where the speech detector also hears voice-like sound (babble does; Whisper's invented "You" over music doesn't), so a clean shot isn't muted for nothing. A shot muted because of the transcript is named as such in the notes and sound.txt (it used to be called babble).
+
+## 5.28.9 (2026-11-27)
+Fixes from chat test round 11 (5.28.8) and Victor's report of gibberish in the film. Rebuild media-mcp only.
+- **Voices in the film's music**: the score of the round 11 film (fb9310d5bfdb) had voice-like singing for 25 of its 38 s (the speech detector on the job's own files; the clips and the sound effects measured clean, so 5.28.8's fixes held). The score prompt "cinematic film score, ..., emotional, no vocals" went through the prompt expander, and an encoder reads "no vocals" as vocals. All background music and film scores (producer.gen_music: films, explainers, tutorials, motion comics) now use a literal instrumental prompt (the words about vocals removed, instruments named, the expander off) and are checked with the speech detector: more than 1.5 s of voice makes a second take on a new seed; if that one has it too, the vocals are split off with the singer service (Mel-Band RoFormer) and only the instrumental is kept, or without the singer service the music is kept 8 dB quieter; noted.
+- **The finished film is transcribed** before it's delivered: words outside the scripted lines' time windows mute the video model's own sound in those shots and the film is mixed again once; words still heard are named in a note with their shots.
+- **Film loudness**: with the limiter after it, the levelling step may go up to 0 dBTP (its -1.5 ceiling made linear mode give up gain: round 11 measured -15.1 LUFS for -14), and one more pass runs if the result is still more than 0.7 LU low.
+- **Crowded comic panels** (replayed on round 11's fox page with its real head boxes and lines): tails always reach their own speaker, running behind other bubbles where the way is blocked, with the route that crosses the fewest bubbles and doesn't end near someone else's head; tails drawn behind all bubbles. When a panel has no room off the faces, covering a face now counts far more than being near the speaker, the lettering may shrink to 0.4 first, and the keep-off-earlier-tails rule is dropped before a face is covered. Replay: 16 of 16 tails reach their speaker (round 11: 5 wrong); the two shouts in the two most crowded panels still touch the edge of a face (round 11: one covered the owl's whole head).
+- **Extra copies painted out around the main characters**: the main characters' heads are kept out of the paint-out mask instead of skipping the paint-out (round 11 panel 2's big extra-bat box reached the hedgehog's head); a box over most of the same character's main head is left, and the note says why. A cast member the panel's scene names joins that panel's cast (round 11 panel 4: "the bat's silhouette" in a panel cast without the bat became two bats).
+- **Comic estimate** refit on round 11 (about 6 min a busy panel, 2.5 a plain one, 1 per character reference).
+- Panel pictures: a thin paper-coloured strip on one edge is cropped, and a drawn frame line inside a cropped band goes with it; the last-resort word fill only covers words big enough to read on the page (round 11's dark smudges were small leftovers).
+
+## 5.28.8 (2026-11-26)
+Fixes from chat test round 10 (5.28.7) and Victor's report of babble in the film. Rebuild media-mcp only.
+- **Babble in films came from the sound effects**: the film's shots without a line were already near-silent (-59 to -65 dBFS, the 5.28.6 prompt worked); the voice-like babble was in every Stable Audio sound effect (2.5-3 s of voice in each of round 10's five, measured with the speech detector on the job's own files), and the effects run under the dubbed lines too. The effect notes ("rustling leaves and upbeat pizzicato music", "comedic running sound") went through Stable Audio's prompt expander, which writes voices into them. Now films and motion comics make their effects with producer.gen_sfx(): a literal Foley prompt (the music and voice parts of the note dropped, the expander off, "no voices, no speech, no singing, no music"), trimmed to the shot plus 0.6 s (they ran 9-10 s into the next shots), and checked with the speech detector; an effect with voice in it is made again on a new seed, and if that one has it too, its voice-like parts are cut out (noted). Each shot's measurement is logged.
+- **Comics without characters** (the real cause of rounds 9-10's blind pages): the chat model sent characters={} and named only the speakers, so no panel had a cast: the picture prompt named nobody (round 10: dogs and raccoons), and the picture check had nothing to look for (its "no answer"). The cast is now taken from the speakers and the panel cast lists when they aren't in characters (case doesn't matter; "Fox" -> "a fox", "Finnick the fox" in a scene -> "a fox"), with a note in the queued reply and the job.
+- **Character references for comics**: a reference portrait is made for each character without a picture (as films do), and every panel is drawn from them, so the cast keeps its look panel to panel (noted; character_refs=false turns it off). The estimate counts them.
+- **The picture-check status tests what comics send**: a panel-size picture with a system prompt and a JSON answer through the same request code, and it says so when the last comic's checks failed ("but the last comic got no answer for N of M panels at HH:MM UTC (reason)"). A timeout's reason is named. A panel with no cast isn't counted as a missed check.
+
+## 5.28.7 (2026-11-26)
+Fixes from chat test round 9 (5.28.6). Rebuild media-mcp only.
+- **The final sound no longer fails on the server's ffmpeg** (high, new in 5.28.6): the true-peak limit (aresample then alimiter after the loudness levelling) can't agree a channel layout on ffmpeg 5.1, the version in the container (Debian bookworm); a 30 s film failed at its last step after 73 min. The chain now pins the sample format, rate and layout on both sides of the limiter, and the music video's limiter the same way. If the limit fails anyway the levelled sound is kept without it, and if levelling fails the sound as mixed; the job's notes say which (a long job never fails at its last step for this). Bench: ffmpeg 5.1.9 from bookworm: stereo, mono and 5.1 mixes -14.1 LUFS, true peak -2.0 dBFS; the whole bench regression run on 5.1 (films, edits, explainers, presenters, motion comics, music videos).
+- **The comic picture check said nothing when it got no answer**: round 9's three comics have no head positions at all (the vision model didn't answer), so their bubbles were placed blind: tails to the panel's sides, faces not kept clear, no duplicate or extra-figure check, and no note. Now the check is asked twice (15 s apart), and a page lettered without it says so in its notes, with the reason. The health page ("picture_check") and media_status show whether the vision model answers pictures (a small test picture, at most every 10 minutes). The placement with head positions is unchanged (round 8's two-speaker pages were right with it).
+- **Figures outside the cast**: the cast check also lists people or animals that aren't in the cast or the scene (round 9: a figure in a hoodie by the fire). They count like a twice-drawn character: one redraw ("nobody else is in the picture"), then painted out where the check boxed them, with a note.
+- Panels with cards ask for playing cards with suit symbols (round 9 drew envelopes).
+- **A comic with no title gets one**: the local LLM titles it from the script (noted); title="" still means no title.
+- The queued reply notes a panel with fewer spoken lines than the others ("panel 1 has 1 spoken line(s) where the other panels have 2").
+
+## 5.28.6 (2026-11-26)
+Fixes from chat test round 8 (5.28.5), and the short film's babble. Rebuild media-mcp only.
+- **No babble in silent film shots**: the video model makes its own sound with each clip, and with a character on screen it often babbles speech-like gibberish; shots without a line kept that sound as ambience (round 8's film). Their clip prompt now asks for the scene's ambient sound only ("nobody speaks, no voices..."), and each such clip is checked with the speech detector (Silero VAD, which reacts to a voice with or without real words): more than 0.6 s of voice mutes that clip's own sound (music and sound effects stay) and the notes name the shots. Bench: espeak babble 3.4 s and English 4.0 s caught, babble under wind caught; wind, water and fire crackle 0 s.
+- **True-peak limit on every levelled video** (films, edits, comics with motion): after the two-pass loudness levelling, a 4x oversampled limiter at -2 dBFS, so the AAC file stays under -1 dBTP (round 8's film: +0.5 dBFS). Bench: -14.1 LUFS, true peak -2.0 dBFS.
+- **Tails in crowded panels**: with three or four characters the head positions are checked once more: each head is cut out, the crops go on one labelled sheet, and the vision model names who each is; a head it names as someone else moves to that name, one it can't place is dropped (round 8 mixed up the owl and the hedgehog). Every bubble now gets a tail, at least a short one: nine aims at the head are tried and the one with a clear path that gets closest wins; tails aren't cut short by a length cap and avoid crossing another character's head. Bubbles are placed with their tail's path in mind, later bubbles keep off earlier tails, and faces stay off-limits (with room for a tail, then touching, and only then the spot that covers the least of a face) while the lettering shrinks to about half size. A bubble without a found speaker gets a short tail instead of none. Sound effects keep off faces too. Bench: fox script (6+3+3+4 bubbles, four characters, owl/hedgehog mixed up in every other panel) and bookshop script, two seeds each: 44 of 44 tails reach their own speaker, none missing, no bubble or sound effect over a face; the round 7 two-speaker bench still 0 wrong.
+- **Duplicates that survive the redraw**: a scene that names a character more than once ("the bat dives ... the bat over the fire") is rewritten by the local LLM before drawing so each character is in one place doing one thing (noted); the redraw gets the same rewrite for the doubled character. The cast check now also boxes extra copies, and an extra copy still there after the redraw is painted out with the background (never where the box reaches a main character's head), then checked again ("the extra Bat was painted out after the redraw"). The picture graph has no working negative prompt (cfg 1.0), so none is added. Bench: the fox bat panels and the bookshop ladder panels, two seeds each.
+- **Panel pictures fill their panel**: the prompt asks for a full-bleed picture, and a picture drawn with blank bands on opposite edges (a square scene on paper inside a tall picture, round 8's post office panel 3) is cropped to the scene. A flat sky or ground on one edge is left alone.
+- **Comic estimate**: a range for the whole comic, 1.5-2 minutes a panel and up to about 5 for a panel with signs, books, papers or three or more characters; the job's progress says when a panel is being drawn again or a copy painted out.
+
+## 5.28.5 (2026-11-26)
+Fixes from chat test round 7 (5.28.4). Rebuild media-mcp only.
+- **Speech-bubble tails point at the speaker the picture actually shows**: the panel's cast check (local vision LLM) now also returns where each character's head is. Each bubble is placed in the free spot nearest its speaker's head (above it if there's room, in reading order where possible) and its tail runs from the bubble's edge towards that head from any side, stopping just short of it. Before, the tails followed the bubble order (first left, second right) while the picture model put the characters elsewhere (round 7: every line swapped in the bookshop comic). The cast in the panel prompt is also listed in speaking order (first speaker on the left, second on the right), so the default sides match where the prompt asks for the speakers. A speaker the check can't find keeps the default side, with a note ("panel 2: couldn't find the badger in the picture; its bubble points to the panel's side"). Bubbles keep off the faces (with room left for a tail) when there's space, lettered a little smaller if that finds it. Bench: bookshop and post-office scripts, four layouts each, every tail reaches its own speaker.
+- **Characters drawn twice are redrawn**: a panel whose cast check finds a duplicate is drawn once more on a new seed with a stricter count ("draw the fox and the owl only once each: no second, smaller or background copy, none in a fire, a reflection or a picture"), cleaned of drawn words the same way, and checked again; the picture with fewer extra characters is kept. The notes say "drawn again and the new one is right", or name what remains "even after a redraw". Before, a redraw that still had one duplicate, or that had drawn words, was thrown away.
+- **Drawn signs the final check missed**: panels are now read at full size, at half size (big sign letters the detector misses at full size; on a grey canvas so the detector doesn't scale it back up) and with local contrast raised (chalky letters on dark, grainy wood). Big two-letter lettering ("BE") counts as words. Bench: a sign board with "BE" / "NOMER & MAERTS" in six sizes and contrasts: "BE" found in 6 of 6 (was 2).
+- **No flat patches**: a third repaint with a larger mask runs before the last resort, and the last resort no longer fills a flat colour box: the area is filled in from its edges (OpenCV inpaint) with the surroundings' grain added. Bench on a textured wall: the step at the patch edge 3.4 -> 0.5 grey levels.
+- **Film estimate**: from the five most recent films (by finish time), and the range follows how far they spread, so it narrows as films are measured (a 30 s film after round 7: about 45-85 min, then 45-65 min after a few more). Films are stored with their finish time.
+- Comic queued estimate: about 1-2 minutes per panel.
+
+## 5.28.4 (2026-11-25)
+Fixes from chat test round 6 (5.28.3). Rebuild media-mcp only.
+- **ComfyUI going away mid-job**: every ComfyUI step (and every upload to it) now waits when ComfyUI stops answering (connection refused, reset, or "lost this job" after a restart): the job shows "ComfyUI went away and is restarting; waiting for it", polls for up to 15 minutes (`COMFY_DOWN_WAIT`), and submits the step again once ComfyUI is back (up to 2 times). A cancel ends the wait. The finished job's notes say ComfyUI went away and the job carried on. Before, two quick tries failed the job (a 48-minute film was lost).
+- **Short films continue after a failure**: a film whose run failed is picked up again by the console's Retry, or by the same request sent again within two days (same story/script/shots, length, resolution, characters...): the plan, voices, keyframes and finished clips are reused, and the notes say so. The failure message says to send the request again to continue. Resumed runs aren't used for timing.
+- **Film estimate from the job history too**: films finished before the timing file existed count as measured, so the queued reply and media_status agree.
+- **Each character once**: the cast is written as a count with a place each ("Exactly three characters, one of each and never twice: the fox (...) on the left; the owl (...) in the middle; the bat (...) on the right. Each keeps only its own look ..."). When the local LLM can see pictures, each panel's cast is counted; a character drawn twice gets one redraw on a new seed, and the notes say if it remains.
+- **Signs that survived the repaint**: the repaint mask now takes the whole surface the words sit on, light or dark (a chalkboard, a sign board), found by its colour around the words, and the repaint prompt asks for a blank board. If words remain, a second repaint with a bigger mask runs, and words still legible after that are covered with the plain colour of the surface around them.
+
+## 5.28.3 (2026-11-25)
+Fixes from chat test round 5 (5.28.2). Rebuild media-mcp (the puppet image is the same as 5.28.2's; rebuild it too if 5.28.2 isn't installed yet).
+- **Drawn words and balloons in busy scenes** (a post office full of letters): the panel prompt now asks for blank, unmarked papers, letters, envelopes, parcels, signs and screens, not only "no words". A panel the check flags is drawn up to three times (the normal prompt, a stricter one, the stricter one on a new seed); if the best of them still has drawn words or balloons, only those areas are painted over (the paint_image masked repaint: each word's box grown, plus the pale balloon or sign it sits on), then checked again. Drawn balloons are also found by shape (a flat white rounded region with a thin dark outline, nothing inside, in the upper part of the picture), so an empty balloon counts too; clouds without an outline, eye whites, teeth and white props don't. The notes say when areas were painted over, and name a panel that still has some.
+- **Each character once**: the panel prompt says each named character appears exactly once (a hedgehog was drawn twice).
+- **Short-film estimate**: from a reference model of the measured chat-test films (about 7 min per shot plus about 52 s per second of film at 720p, half at 480p, plus time per spoken line), scaled by the films measured on this server (`state/film_timing.json`); the queued reply says which. A film with no speech gets no voice time. media_status has a short-film line. A job that resumed after a restart isn't used for timing (films or animate).
+
+## 5.28.2 (2026-11-25)
+Fixes from chat test round 4 (5.28.1). Rebuild media-mcp and the puppet image.
+- **Comic panels with drawn bubbles and words**: the panel picture prompt said "comic book panel" and asked to keep room "so speech bubbles can go there", and the prompt enhancer turned that into drawn bubbles and dialogue. Panel prompts now describe a single wordless illustration (no lettering, balloons, boxes, signs or cards with words; open background at the top) with the enhancer off for comic panels. Each panel picture is then read with the same OCR as check_text; a picture with drawn words is drawn once more with a stricter wordless prompt, the cleaner one is kept, and the notes name any panel that still has words. (Empty drawn balloons with no words can't be found by OCR; the new prompt is what prevents them.)
+- **Wave pose, chest and plate**: two more skin rules before the fit. A limb bone's weight fades when a point is behind its joint (along the bone) or out to the side more than about twice the limb's own thickness, going to the parent bone; so the chest beside a raised arm no longer follows it. Separate parts that don't bend at a joint (chest plate, pads, caps) move as one piece with the bone most of them follow, keeping only that bone and its chain to the root (no arm weight on a chest plate). A part bends when a bone and its child both carry it and the child's share lies beyond the joint (an arm or leg modelled apart keeps bending). Test bodies (hanging arm raised overhead, and a T-pose arm raised): torso beside the shoulder moved 0.262 -> 0.067, a chest plate sheared 5.2x -> no shear and stays put, shoulder-area stretch lower, elbow bend unchanged.
+- Film keyframes keep the prompt enhancer (only comic panels turn it off) and also get the wordless prompt and the drawn-text check.
+
 ## 5.28.1 (2026-11-25)
 Fixes from chat test round 3 (5.28.0). Rebuild media-mcp and the puppet image.
 - **animate_3d_model, big poses**: the skin prediction works in straight-line distance, so the chest next to a raised arm's shoulder, or the hip beside a hanging hand, carried that arm's weight and bulged or tore when the arm moved. Each bone now keeps weight only on the surface it reaches along the mesh (geodesic distance from the bone; weight given to a much farther bone moves to the nearest one); small parts (joint caps, bolts: under 15 % of the model's size) move as one piece; the smoothing is a little stronger so the joints still bend softly. On a test body with a hanging arm raised overhead: torso movement mean 0.169 -> 0.013, hip side max 1.32 -> 0.09, the arm moving as before. The notes count each kind of change.
