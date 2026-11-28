@@ -350,6 +350,23 @@ Rules: only the speaker talks in a dialogue shot and is clearly visible (medium 
 establishing shot; vary shot sizes; keep every character's look the same; total close to the target length."""
 
 
+_SILENT = re.compile(r"\b(silent|wordless|no (dialogue|talking|words|lines|speech)|without (dialogue|words|speech))\b",
+                     re.I)
+
+
+def _silent_ask(p: dict) -> bool:
+    """A film asked to have no spoken lines, in the story idea or the tone (round 14: the tone "warm and whimsical,
+    wordless, playful" got three spoken lines, and "wordless" went into the score's prompt)."""
+    return bool(_SILENT.search(str(p.get("story") or "")) or _SILENT.search(str(p.get("tone") or "")))
+
+
+def music_tone(tone: str) -> str:
+    """The tone for the score's prompt, without the words about speech (a silent film's "wordless" isn't music)."""
+    t = _SILENT.sub("", tone or "")
+    t = re.sub(r"\s*,\s*(,\s*)+", ", ", t).strip(" ,;")
+    return t or "gentle"
+
+
 def plan_film(p: dict) -> dict:
     sec = p["length"]
     names = ", ".join(f"{n}: {c.get('description') or 'as saved'}" for n, c in p["characters"].items()) or "invent them"
@@ -361,8 +378,7 @@ def plan_film(p: dict) -> dict:
                 f"Characters: {names}. Tone: {p['tone']}.")
     else:
         n_shots = max(3, round(sec / 4.5))
-        silent = bool(re.search(r"\b(silent|no (dialogue|talking|words|lines)|without (dialogue|words))\b",
-                                str(p["story"]), re.I))
+        silent = _silent_ask(p)
         talk = ("It is a silent film: no spoken lines." if silent else
                 f"The characters talk: about {max(1, round(n_shots * 0.4))} of the shots are dialogue shots with a "
                 "spoken line (speaker and line set), the rest are action or reaction shots.")
@@ -479,6 +495,21 @@ def film_plan(p: dict) -> dict:
         raise RuntimeError("the film plan has no usable shots")
     if p.get("story"):
         notes.append("The script was written by the local LLM: read it in plan.json / script.txt.")
+        if _silent_ask(p):
+            dropped = sum(1 for sh in shots if sh.get("line"))
+            for sh in shots:                            # a silent film asked for: no spoken lines, whatever was written
+                sh.pop("speaker", None), sh.pop("line", None), sh.pop("delivery", None)
+            notes.append("the story or tone asks for a film without words (" + _SILENT.search(
+                f"{p.get('story') or ''} {p.get('tone') or ''}").group(0) + "), so it has no spoken lines"
+                + (f" ({dropped} written line(s) left out)" if dropped else ""))
+        # the shots fill the length asked for (round 14: 24 s of shots for a 30 s request)
+        want, have = float(p.get("length") or 0), sum(sh["duration"] for sh in shots[:30])
+        if want and have and abs(have - want) > 0.1 * want:
+            k = want / have
+            for sh in shots[:30]:
+                sh["duration"] = round(max(2.0, min(8.0, sh["duration"] * k)), 2)
+            got = sum(sh["duration"] for sh in shots[:30])
+            S.log.info("film plan: shots %.1f s for %.0f s asked; scaled to %.1f s", have, want, got)
     return {"title": p.get("title") or raw.get("title") or "", "style": p.get("style") or raw.get("style") or "",
             "characters": chars_new, "shots": shots[:30], "notes": notes}
 
@@ -589,8 +620,9 @@ def run_film(client, jid: str) -> None:
                     pass
             if not by_shot.get(i):
                 # the video model makes its own sound; with a character on screen it babbles speech-like gibberish
-                # unless told not to (round 8). Only the scene's own sounds.
-                cp["prompt"] = cp["prompt"].rstrip() + " " + SILENT_SHOT_SOUND
+                # unless told not to (round 8). Only the scene's own sounds, and nobody's mouth moving (round 15:
+                # the badger talked without a line, and with its babble muted his lips moved in silence)
+                cp["prompt"] = cp["prompt"].rstrip() + " " + SILENT_SHOT_SOUND + " " + SILENT_SHOT_FACES
             clip = parts / f"shot{i + 1:02d}.mp4"
             for attempt in range(2):
                 try:
@@ -609,6 +641,36 @@ def run_film(client, jid: str) -> None:
                     if attempt == 1:
                         raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}. The finished shots are "
                                            "kept: send the same film request again (or Retry) to continue from here")
+            if not by_shot.get(i):
+                # voice-like sound in a shot with no line means the video model made someone talk: their mouth moves.
+                # One more take on another seed with the closed-mouth wording first; the take with less of it is kept
+                v1 = round(_clip_voices(str(clip), studio._work(jid)), 2)
+                prod.setdefault("voices", {})[str(i)] = v1
+                if v1 > VOICE_LIMIT_S:
+                    prog(f"video clips: shot {i + 1} again (someone talked where the script has no line)")
+                    S.log.info("job %s shot %d: %.2f s of voice-like sound with no line; making the clip again",
+                               jid, i + 1, v1)
+                    clip2 = parts / f"shot{i + 1:02d}_b.mp4"
+                    try:
+                        cpb = dict(cp, seed=cp["seed"] + 2000,
+                                   prompt=SILENT_SHOT_FACES + " " + cp["prompt"])
+                        entry = S._comfy_exec(client, jid, f"clip{i}_quiet",
+                                              lambda cpb=cpb: S.build_ltx(cpb, f"mcp/{jid}/clip{i:02d}q", names))
+                        vids = S._outputs(entry, "images")
+                        if vids:
+                            S._take(vids[0], clip2)
+                            v2 = round(_clip_voices(str(clip2), studio._work(jid)), 2)
+                            S.log.info("job %s shot %d: the second take has %.2f s of voice-like sound", jid, i + 1, v2)
+                            if v2 < v1:
+                                clip2.replace(clip)
+                                prod["voices"][str(i)] = v2
+                                prod.setdefault("talk_retakes", []).append(i + 1)
+                            else:
+                                clip2.unlink(missing_ok=True)
+                    except S.JobCancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        S.log.warning("job %s shot %d: second take failed: %s", jid, i + 1, exc)
             _save(jid, prod)
         # 5. sound effects and the score
         sfx = prod.setdefault("sfx", {})
@@ -630,7 +692,7 @@ def run_film(client, jid: str) -> None:
         if p.get("music") not in (None, "", "none") and not prod.get("music") and not (p.get("inputs") or {}).get("music"):
             total = sum(st["duration"] for st in steps)
             prog("film score")
-            prompt = p["music"] if p["music"] != "auto" else f"cinematic film score, {p.get('tone') or 'gentle'}, emotional"
+            prompt = p["music"] if p["music"] != "auto" else f"cinematic film score, {music_tone(p.get('tone'))}, emotional"
             rep = prod.setdefault("sound_report", {}).setdefault("music", {})
             prod["music"] = producer.gen_music(client, jid, prompt, total + 2, p["seed"] + 7, parts / "score.flac",
                                                notes=prod.setdefault("sfx_notes", []), report=rep) or ""
@@ -645,6 +707,8 @@ def run_film(client, jid: str) -> None:
 SILENT_SHOT_SOUND = ("Sound: only the natural ambient sound of the scene (wind, leaves, footsteps, water); nobody "
                      "speaks, no voices, no talking, no murmuring, no singing.")
 VOICE_LIMIT_S = 0.6          # seconds of voice-like sound in a shot without a line that mutes its sound
+SILENT_SHOT_FACES = ("Nobody talks in this shot: every character keeps its mouth closed, no lip movement, no "
+                     "speaking; only gestures and expressions.")
 
 
 def _sound_sheet(parts: Path, shots: list, line_of: dict, prod: dict, muted: list, voices: dict, p: dict,
@@ -876,9 +940,13 @@ def assemble_film(jid: str) -> None:
                          + ", ".join(map(str, prod["lines_lowered_under"])) + " so they stand out in the mix")
         notes.append(_sound_sheet(parts, shots, line_of, prod, muted, voices, p, heard_in))
         babble = [i for i in muted if i not in heard_in]
+        if prod.get("talk_retakes"):
+            notes.append("the video model made a character talk where the script has no line in shot(s) "
+                         + ", ".join(map(str, prod["talk_retakes"])) + "; the clip was made again with mouths closed")
         if babble:
             notes.append("the video model's own sound had voice-like babble in shot(s) "
-                         + ", ".join(str(i + 1) for i in babble) + "; their sound was muted (music and sound effects kept)")
+                         + ", ".join(str(i + 1) for i in babble) + "; their sound was muted (music and sound effects "
+                         "kept), so a character there may move its lips without sound: listen and look there")
         if heard_in:
             notes.append("the finished film's transcript heard words in shot(s) " + ", ".join(str(i + 1) for i in heard_in)
                          + ", so the video model's own sound there was muted and the film mixed again")

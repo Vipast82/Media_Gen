@@ -564,7 +564,7 @@ window.afterLayout = () => {
           let need = far, clear = far;
           // into the head box a little, not stopping at its edge (round 13: a loose box left "THIEF!"'s tip at the
           // ear of a second bat beside the fox)
-          const into = Math.min(head.w, head.h) * 0.15;
+          const into = Math.min(head.w, head.h) * 0.28;     // round 14: 15 % still read as ending at a neighbour
           for (let q = 1; q <= 80; q++) { const d = far * q / 80; if (inHead(sx + ux * d, sy + uy * d)) { need = Math.min(far, Math.max(0, d - far / 80) + into); break; } }
           for (let q = 1; q <= 80; q++) { const d = need * q / 80; if (hits(sx + ux * d, sy + uy * d)) { clear = Math.max(0, d - need / 40); break; } }
           clear = Math.min(clear, need);
@@ -577,23 +577,31 @@ window.afterLayout = () => {
           const burstOut = kind === "shout" ? Math.max(0, 1 / Math.sqrt((ux / (rx * 1.28)) ** 2 + (uy / (ry * 1.38)) ** 2)
                                                          - 1 / Math.sqrt((ux / rx) ** 2 + (uy / ry) ** 2)) : 0;
           const L = Math.max(need, burstOut + m * 0.035);
-          let crossesOther = false, under = 0;
+          // round 15: a tail crossed the owl's eyes, and a long one ran over the bat's card hand and read as the
+          // bat's line. Faces are kept clear (a far heavier cost), and bodies (under each other head, about twice its
+          // height) are avoided where there is another way
+          let crossesOther = false, under = 0, overBody = 0;
+          const bodyHit = (X, Y) => otherF.some(f => X > f.x - f.w * 0.2 && X < f.x + f.w * 1.2 && Y > f.y + f.h && Y < f.y + f.h * 3);
           for (let q = 1; q <= 40; q++) {
             const d = L * q / 40, X = sx + ux * d, Y = sy + uy * d;
             if (otherF.some(f => X > f.x && X < f.x + f.w && Y > f.y && Y < f.y + f.h)) crossesOther = true;
             if (hits(X, Y)) under += L / 40;
+            if (bodyHit(X, Y)) overBody += L / 40;
           }
+          const tipUnder = hits(sx + ux * L, sy + uy * L);
           // where it ends must read as its own speaker: not as close to someone else's head
           const tx3 = sx + ux * L, ty3 = sy + uy * L;
           const rdist = f => Math.hypot(Math.max(0, f.x - tx3, tx3 - (f.x + f.w)), Math.max(0, f.y - ty3, ty3 - (f.y + f.h)));
           const ownD = rdist(head), nearOther = otherF.some(f => rdist(f) < ownD + m * 0.03);
           // score: crossing someone else's head or ending near one, then running under other bubbles, then length
-          const over = Math.max(0, L - need), sc = over * 2 + (crossesOther ? m : 0) + (nearOther ? m : 0) + under * 2 + L * 0.5;
-          if (!best || sc < best.sc) best = {sx, sy, ux, uy, L, sc};
+          const over = Math.max(0, L - need);
+          const sc = over * 2 + (crossesOther ? 3 * m : 0) + (nearOther ? m : 0) + under * 4 + (tipUnder ? m : 0)
+                     + overBody * 1.5 + L * 0.5;
+          if (!best || sc < best.sc) best = {sx, sy, ux, uy, L, sc, under, burstOut};
         }
         if (!best) {                                              // the speaker's head is under the bubble
           const ux = 0, uy = 1, sx = cx, sy = cy + ry;
-          best = {sx, sy, ux, uy, L: m * 0.035, sc: 0};
+          best = {sx, sy, ux, uy, L: m * 0.035, sc: 0, under: 0, burstOut: 0};
         }
         let {sx, sy, ux, uy, L} = best;
         if (L < m * 0.035) L = m * 0.035;                         // always visible
@@ -603,7 +611,20 @@ window.afterLayout = () => {
         wr.dataset.tipx = (tx2 / w).toFixed(4); wr.dataset.tipy = (ty2 / h).toFixed(4);
         {                                                         // where each tail ends against its speaker's box
           const gap = Math.hypot(Math.max(0, head.x - tx2, tx2 - (head.x + head.w)), Math.max(0, head.y - ty2, ty2 - (head.y + head.h)));
+          // what shows: samples along the tail that aren't under another bubble (or burst) or its own burst
+          let seen = 0;
+          const own = kind === "shout" ? [rx * 1.28, ry * 1.38] : [rx, ry];
+          for (let q = 1; q <= 40; q++) {
+            const d = L * q / 40, X = sx + ux * d, Y = sy + uy * d;
+            const inOwn = ((X - cx) / own[0]) ** 2 + ((Y - cy) / own[1]) ** 2 < 1;
+            const inOther = placed.some((r, k) => k !== g.idx && X > r.x && X < r.x + r.w && Y > r.y && Y < r.y + r.h);
+            if (!inOwn && !inOther) seen++;
+          }
+          const shown = L * seen / 40, tipHidden = placed.some((r, k) => k !== g.idx && tx2 > r.x && tx2 < r.x + r.w && ty2 > r.y && ty2 < r.y + r.h);
           (window.__TAILS__ = window.__TAILS__ || []).push({panel: pi + 1, bubble: g.idx + 1, kind,
+            hidden: seen < 20 || shown < m * 0.03 || tipHidden, shown: +(seen / 40).toFixed(2), tip_hidden: tipHidden,
+            crosses_face: otherF.some(f => { for (let q = 1; q < 40; q++) { const X = sx + ux * L * q / 40, Y = sy + uy * L * q / 40;
+              if (X > f.x && X < f.x + f.w && Y > f.y && Y < f.y + f.h) return true; } return false; }),
             tip: [+(tx2 / w).toFixed(3), +(ty2 / h).toFixed(3)], head: [+(head.x / w).toFixed(3), +(head.y / h).toFixed(3),
             +((head.x + head.w) / w).toFixed(3), +((head.y + head.h) / h).toFixed(3)], gap: +(gap / m).toFixed(3)});
         }

@@ -1,5 +1,52 @@
 # Changelog
 
+## 5.28.14 (2026-11-28)
+Fixes from chat test round 15 (5.28.13) and Victor's look at film 2. Round 15 passed transcribe_media's second listen
+(round 14's three lines found), the wordless rule, film 2's lines and length, the film sound, and both fox comics'
+clean-ups. Rebuild media-mcp only.
+- **Lips moving with no sound** (42696c23a5e0 shot 4, Victor): the video model made the badger talk in a shot with no
+  line; its babble was muted, so his mouth moved in silence before his real line in shot 5. Shots without a line now
+  tell the video model that nobody talks and mouths stay closed, and each such clip is checked for voice-like sound
+  right after it is made: over 0.6 s, the clip is made once more on another seed with the closed-mouth wording first,
+  and the take with less of it is kept, with a note.
+- **Paint-outs that drew the character again** (3 of 8 panels): the area is first filled with the scene around it
+  (smeared in), then repainted at 0.8 strength with a background-only prompt and a mask grown past the figure, so the
+  fill has no fur or wing to continue. When that fails, an extra at an edge is cropped off (if no main head goes and
+  65 % of each side stays), else the panel is drawn a third time with one of each character. Notes say which.
+- **Tails**: crossing any other character's face costs three times what it did and their bodies are avoided where
+  there is another way; a tail whose tip ends under another bubble is avoided. The page measures what shows of each tail
+  (not under another bubble or its own burst): under half, or its tip covered, gives "tails mostly hidden" with the
+  panel and bubble, and "tails that cross another character's face" names any that do.
+- **Voice lines**: 0.15 s is kept before the first sound plus a soft 0.1 s lead-in ("Jackpot!" began at "pot"); a take
+  whose first or last word (4 letters or more) is missing or heard wrong is made again; every line is levelled to a
+  -20 dB mean with its peak under -1.5 dB (a deadpan line sat 15 dB under an excited one).
+
+## 5.28.13 (2026-11-28)
+Fixes from chat test round 14 (5.28.12). Round 14 passed fox take 2 and the bookshop (rows rule, paint-out reasons,
+bell to sfx), the owl's shout tail and the film's sound records. Rebuild media-mcp only.
+- **The film's lines were there** (e3e1aa1077ba; Victor heard all three, scratchy but understandable). Each line file
+  transcribes as its script without the voice filter ("Oh! What is this?", "The treasure is that way!", "The whole
+  world!"); the voice filter (Silero VAD) didn't take the high, squeaky voice for speech, so transcribe_media said
+  "No speech found". transcribe_media now listens a second time without the filter (files up to 20 min) and keeps
+  what Whisper rates as speech: on the three lines joined, "(nothing)" before, all three lines after.
+- **Rough voices**: "squeaky", "shrill", "scratchy", "raspy", "croaky", "gravelly", "breathless", "hoarse" are left out
+  of voice descriptions and deliveries sent to the voice engine; "hushed" becomes "softly".
+- **The read-back counts a take it hears nothing in as missing every word** (it used to pass), and a take with under
+  half its words heard is made again; the better take is kept, and a note says when a line still can't be made out.
+- **Pale patches where words were blended** (fox baa648d956ad: moon-like blobs in panel 4, a grey patch in panel 2,
+  which the balloon-shape finder skipped as round, cream-coloured shapes): every area where words were found is
+  checked for a patch much brighter than its surroundings, which is repainted from the scene with a background-only
+  prompt. Bench on the real panels: the two blobs and a smaller one in panel 4 and the patch in panel 2 found; plain
+  ground not.
+- **Paint-outs**: the first try's box is larger (22 %), and after a paint-out the vision model is asked whether the
+  filled area shows an animal, person, creature or face (round 14: a grey seal-like creature); if so it is filled
+  again with a background-only prompt, or the paint-out is turned down with that reason.
+- **Tails** end further into the speaker's head box (28 % of its short side, at most its middle), and a tail mostly
+  hidden behind other bubbles or its own burst is named in a note.
+- **Films**: a story or tone asking for no words ("wordless", "silent", "no dialogue") gets no spoken lines, with a
+  note, and those words are kept out of the score's prompt; the shots are scaled to fill the length asked for
+  (round 14: 24 s of shots for 30 s).
+
 ## 5.28.12 (2026-11-28)
 Fixes from chat test round 13 (5.28.11). Round 13 passed the explainer (narration = script, 82 of 82 words, no
 "Air."), the bookshop (rows, all tails joined and reaching their speaker) and the film's sound records. Rebuild

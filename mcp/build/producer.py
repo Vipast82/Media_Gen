@@ -329,12 +329,12 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
             r = {"voice_key": "voice_narrator", "path": clone_reference(first["path"]), "transcript": texts[todo[0]]}
         lines, inputs = [], {}
         for i in idx:
-            line = {"text": texts[i], "style": voice.get("style") or None}
+            line = {"text": texts[i], "style": plain_voice(voice.get("style")) or None}
             if r:
                 line.update(voice_key=r["voice_key"], transcript=r.get("transcript"))
                 inputs[r["voice_key"]] = r["path"]
             else:
-                line["description"] = voice.get("description") or DEFAULT_NARRATOR
+                line["description"] = plain_voice(voice.get("description")) or DEFAULT_NARRATOR
             lines.append(line)
         bb = b - 1
         params = dict(common, lines=lines, seed=int(seed) + bb * 100 + (900 if retake is not None else 0), inputs=inputs)
@@ -373,15 +373,45 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
     return result
 
 
+LINE_MEAN_DB = -20.0        # every voice line is brought to this mean level (round 15: a deadpan line sat 15 dB
+                            # under an excited one, and 8 dB under it in the film)
+LINE_PEAK_DB = -1.5
+
+
+def _mean_peak_db(path: Path) -> tuple:
+    r = S._ffmpeg("-i", str(path), "-af", "volumedetect", "-f", "null", "-")
+    mean = re.search(r"mean_volume: (-?[\d.]+) dB", r.stderr or "")
+    peak = re.search(r"max_volume: (-?[\d.]+) dB", r.stderr or "")
+    return (float(mean.group(1)) if mean else None, float(peak.group(1)) if peak else None)
+
+
 def take_line(out: dict, wav: Path) -> None:
-    """A voice take from ComfyUI -> wav: silence trimmed off both ends, 48 kHz mono."""
+    """A voice take from ComfyUI -> wav: silence trimmed off both ends (keeping 0.15 s before the first sound, and a
+    soft 0.1 s lead-in, so a word's first consonant isn't clipped: round 15's "Jackpot!" began at "pot"), 48 kHz
+    mono, brought to one mean level with its peak kept under -1.5 dB."""
     raw = S._take(out, wav.with_name(wav.stem + "_raw.flac"))
+    trimmed = wav.with_name(wav.stem + "_trim.flac")
     S._ffmpeg_ok("-i", str(raw), "-af",
-                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse,"
-                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.12,areverse,"
-                 "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(wav),
+                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.15,areverse,"
+                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.15,areverse,"
+                 "adelay=100:all=1,afade=t=in:d=0.01,"
+                 "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(trimmed),
                  what="trimming a voice line")
     raw.unlink(missing_ok=True)
+    gain = 0.0
+    try:
+        mean, peak = _mean_peak_db(trimmed)
+        if mean is not None and peak is not None:
+            gain = max(-12.0, min(LINE_MEAN_DB - mean, LINE_PEAK_DB - peak, 18.0))
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("level check of %s skipped: %s", wav, exc)
+    if abs(gain) >= 0.5:
+        S._ffmpeg_ok("-i", str(trimmed), "-af", f"volume={gain:.2f}dB", "-c:a", "flac", str(wav),
+                     what="levelling a voice line")
+        trimmed.unlink(missing_ok=True)
+        S.log.info("voice line %s levelled by %+.1f dB", wav.name, gain)
+    else:
+        trimmed.replace(wav)
 
 
 LINE_TAIL_PAD_S = 0.18       # kept after a spoken line's last scripted word
@@ -465,17 +495,30 @@ def tidy_spoken_line(wav: Path, text: str, work: Path) -> Optional[dict]:
         for t in S._spoken_words(w["w"]):
             toks.append(t)
             owner.append(k)
-    if len(want) < 2 or not toks:
+    if len(want) < 2:
         return None
+    if not toks:
+        # nothing heard is every scripted word missing, not a pass (round 14)
+        S.log.info("line %s: no speech heard in the take", Path(wav).name)
+        return {"extra": [], "cut": [], "missing": list(want), "heard_share": 0.0}
     sm = difflib.SequenceMatcher(a=want, b=toks, autojunk=False)
     blocks = [m for m in sm.get_matching_blocks() if m.size]
+    share = round(sum(m.size for m in blocks) / len(want), 2)
     if not blocks:
-        return None
+        return {"extra": [], "cut": [], "missing": list(want), "heard_share": 0.0}
     first_hit, last_hit = blocks[0].b, blocks[-1].b + blocks[-1].size - 1
     extra, silence, head_to, tail_from = [], [], None, None
     # scripted words not heard at all (round 13: the take of "Look! It leads to treasure! ..." never said "Look!");
     # a word heard differently ("douse" as "gouse") is the recogniser, not a missing word
     missing = [w for tag, i1, i2, _j1, _j2 in sm.get_opcodes() if tag == "delete" for w in want[i1:i2]]
+    # the first and last words are where a cut shows (round 15: "Jackpot!" heard as "Pot!"): one heard wrong or
+    # missing counts as missing
+    edge_words = []
+    if blocks and blocks[0].a > 0:
+        edge_words.append(want[0])
+    if blocks and blocks[-1].a + blocks[-1].size < len(want):
+        edge_words.append(want[-1])
+    missing += [w for w in edge_words if w not in missing and len(w) >= 4]     # not "Ooh" heard as "Oh"
     if missing:
         S.log.info("line %s: scripted word(s) not heard: %s", Path(wav).name, missing)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -510,7 +553,7 @@ def tidy_spoken_line(wav: Path, text: str, work: Path) -> Optional[dict]:
             extra.append("(a short sound before the first word)")
             cut.append("(the sound before the first word)")
     if not extra:
-        return {"extra": [], "cut": [], "missing": missing}     # read back: nothing added
+        return {"extra": [], "cut": [], "missing": missing, "heard_share": share}     # read back: nothing added
     if head_to is not None and head_to > 0:
         # the pause between the added words and the first scripted word (recogniser timings at a file's start are
         # loose, so the pause is found in the sound itself)
@@ -546,19 +589,39 @@ def tidy_spoken_line(wav: Path, text: str, work: Path) -> Optional[dict]:
         else:
             cut = []
     S.log.info("line %s: added word(s) heard %s; taken out: %s", Path(wav).name, extra, cut)
-    return {"extra": extra, "cut": cut, "missing": missing}
+    return {"extra": extra, "cut": cut, "missing": missing, "heard_share": share}
 
 
 def missing_matters(fix: Optional[dict]) -> bool:
-    """A take worth making again: a scripted word of three letters or more, or two words, not said."""
+    """A take worth making again: a scripted word of three letters or more, or two words, not said; or a take the
+    recogniser heard nothing (or under half the script) in."""
     m = (fix or {}).get("missing") or []
-    return len(m) >= 2 or any(len(w) >= 3 for w in m)
+    return bool(fix) and (len(m) >= 2 or any(len(w) >= 3 for w in m) or (fix.get("heard_share", 1.0) < 0.5))
+
+
+_HARD_VOICE = re.compile(r"(?i)\b(?:squeak\w*|shrill\w*|screech\w*|scratch\w*|rasp\w*|croak\w*|gravel\w*|"
+                         r"breathless\w*|wheez\w*|hoarse\w*|crackl\w*)\b")
+
+
+def plain_voice(text: Optional[str]) -> Optional[str]:
+    """A voice description or delivery without the words that make the voice engine's takes rough or hard to make out
+    (round 14: "High-pitched, energetic, squeaky but clear" with "Excited and breathless" came out scratchy, and the
+    speech detector didn't take two of the three lines for speech). "hushed" becomes "softly"."""
+    if not text:
+        return text
+    t = re.sub(r"(?i)\bhushed\b", "softly", text)
+    t = _HARD_VOICE.sub("", t)
+    t = re.sub(r"\s*(?:,\s*)+", ", ", re.sub(r"\b(?:but|and)\s*(?=,|$)", "", t)).strip(" ,;")
+    t = re.sub(r"\s{2,}", " ", t)
+    t = re.sub(r"(?i)\b(a)\s+(?=[aeiou])", lambda m: m.group(1) + "n ", t)
+    return t or None
 
 
 def keep_better_take(path: Path, new: Path, text: str, work: Path, old_fix: Optional[dict]) -> tuple:
     """Read a second take back and keep it if it says more of the script; -> (fix of the kept take, kept new?)."""
     fix2 = tidy_spoken_line(new, text, work)
-    if fix2 is not None and len(fix2.get("missing") or []) < len((old_fix or {}).get("missing") or []):
+    score = lambda f: (f.get("heard_share", 1.0), -len(f.get("missing") or []))
+    if fix2 is not None and score(fix2) > score(old_fix or {}):
         new.replace(path)
         return fix2, True
     new.unlink(missing_ok=True)
@@ -593,6 +656,12 @@ def line_check_note(fixed: dict) -> Optional[str]:
                    + "; ".join(f'line {n}: "{" / ".join(r["extra"])}"' for n, r in sorted(left.items())))
     if again:
         out.append("a take that left out scripted words was made again: line(s) " + ", ".join(sorted(again, key=int)))
+    lost = {n: r for n, r in short.items() if r.get("heard_share", 1.0) < 0.5}
+    short = {n: r for n, r in short.items() if n not in lost}
+    if lost:
+        out.append("speech recognition couldn't make out line(s) " + ", ".join(sorted(lost, key=int))
+                   + (" even after making them again" if any(r.get("retaken") is not None for r in lost.values()) else "")
+                   + "; they may still be audible: listen there")
     if short:
         out.append("scripted words not heard in the take (listen there): "
                    + "; ".join(f'line {n}: "{" ".join(r["missing"])}"' for n, r in sorted(short.items())))

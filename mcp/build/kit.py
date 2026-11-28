@@ -841,7 +841,8 @@ def fill_words(path: str, chk: dict) -> Optional[str]:
 
 
 def repair_panel(client, jid: str, i: int, path: str, chk: dict, style: str, seed: int, grow: int = 0,
-                 prompt: Optional[str] = None, tag: str = "") -> Optional[str]:
+                 prompt: Optional[str] = None, tag: str = "", prefill: bool = False,
+                 denoise: float = 1.0) -> Optional[str]:
     """Paint over the drawn words and balloons only (FLUX Klein masked repaint, the paint_image graph): everything
     outside the mask stays as drawn. Returns the repaired picture, or None if the repaint failed."""
     import numpy as np
@@ -854,11 +855,23 @@ def repair_panel(client, jid: str, i: int, path: str, chk: dict, style: str, see
     gw, gh = max(16, W // 16 * 16), max(16, H // 16 * 16)
     work = studio._work(jid)
     gin, gm = work / f"panelfix{i}_in.png", work / f"panelfix{i}_mask.png"
-    src.resize((gw, gh), Image.LANCZOS).save(gin)
     mk = chk["mask"]
     if grow:
         from scipy import ndimage
         mk = ndimage.binary_dilation(mk, iterations=int(grow))
+    start = src
+    if prefill:
+        # the area starts as the scene around it, smeared in (round 15: from the picture as drawn, the fill kept
+        # drawing the character it was meant to remove, an owl, a hedgehog in a sweater); a partial repaint then
+        # turns the smear into scenery instead of growing a figure from what was there
+        import cv2
+        a = np.asarray(src)
+        m8 = (np.asarray(Image.fromarray((mk * 255).astype(np.uint8)).resize((W, H))) > 127).astype(np.uint8) * 255
+        filled = cv2.inpaint(a, m8, max(3, int(0.01 * max(W, H))), cv2.INPAINT_TELEA)
+        blurred = cv2.GaussianBlur(filled, (0, 0), max(4, 0.012 * max(W, H)))
+        soft0 = cv2.GaussianBlur(m8.astype(np.float32) / 255.0, (0, 0), 4)[..., None]
+        start = Image.fromarray(np.clip(blurred * soft0 + a * (1 - soft0), 0, 255).astype(np.uint8))
+    start.resize((gw, gh), Image.LANCZOS).save(gin)
     m = Image.fromarray((mk * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(3))
     m.resize((gw, gh), Image.BILINEAR).save(gm)
     try:
@@ -866,7 +879,7 @@ def repair_panel(client, jid: str, i: int, path: str, chk: dict, style: str, see
                              {"prompt": prompt or (f"Continue the surrounding picture seamlessly in this style: {style}. "
                                         "Plain background; any board, sign, paper or label here is completely blank (a "
                                         "blank dark wooden board, a blank card); no text, no letters, no word balloon."),
-                              "seed": int(seed), "denoise": 1.0}, {"image": str(gin), "mask": str(gm)})
+                              "seed": int(seed), "denoise": float(denoise)}, {"image": str(gin), "mask": str(gm)})
     except S.JobCancelled:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -1037,7 +1050,11 @@ def one_place_scene(scene: str, names: list[str], chars: dict, focus: list[str])
 _PAINT_SKIP: dict = {}         # picture path -> why an extra copy wasn't painted out
 
 
-def paint_out_extras(client, jid: str, i: int, path: str, look: dict, style: str, seed: int, grow: float = 0.15,
+_PAINT_MASK: dict = {}      # picture -> the mask its last paint-out used
+PAINT_DENOISE = 0.8         # a paint-out repaints a pre-filled area this far (1.0 = from noise)
+
+
+def paint_out_extras(client, jid: str, i: int, path: str, look: dict, style: str, seed: int, grow: float = 0.22,
                      head_keep: float = 0.12) -> Optional[str]:
     """Paint the extra copies the cast check boxed out of the picture (masked repaint with the background). The main
     characters' heads are kept out of the mask (round 11: a big extra-bat box reached the hedgehog's head, so the
@@ -1074,9 +1091,88 @@ def paint_out_extras(client, jid: str, i: int, path: str, look: dict, style: str
         _PAINT_SKIP[path] = "; ".join(skipped)
     if not mask.any():
         return None
+    _PAINT_MASK[path] = mask
     return repair_panel(client, jid, i, path, {"mask": mask}, style, seed, prompt=(
-        f"Continue the surrounding background seamlessly in this style: {style}. Nothing here: no animal, no person, "
-        "no character, no creature; just the scene's own background (sky, wall, ground, fire, leaves)."), tag="x")
+        f"Only the scene's background, in this style: {style}: the ground, plants, trees, rocks, sky, walls or "
+        "firelight that surround this area, continued. Nothing here: no animal, no person, no character, no creature, "
+        "no face, no body, no fur, feathers or wings."), tag="x", prefill=True, denoise=PAINT_DENOISE,
+        grow=max(4, int(0.012 * max(mask.shape))))
+
+
+def crop_away_extras(path: str, look: dict) -> Optional[str]:
+    """Crop a panel picture so the extra copies at its edges fall outside it, when no main character's head would go
+    and at least 65 % of the width and height stays (round 15: a second owl on a branch at the top right). The page
+    fills the panel box from what is left. None when no extra can go that way."""
+    from PIL import Image
+    heads = list((look.get("heads") or {}).values())
+    extras = [e["box"] for e in (look.get("extra") or []) + (look.get("others") or []) if e.get("box")]
+    if not extras:
+        return None
+    l, t, r, b = 0.0, 0.0, 1.0, 1.0
+    for x0, y0, x1, y1 in extras:
+        options = []
+        if x1 > 0.85:
+            options.append(("r", x0 - 0.01))
+        if x0 < 0.15:
+            options.append(("l", x1 + 0.01))
+        if y1 > 0.85:
+            options.append(("b", y0 - 0.01))
+        if y0 < 0.15:
+            options.append(("t", y1 + 0.01))
+        best = None
+        for side, v in options:
+            nl, nt, nr, nb = (v if side == "l" else l, v if side == "t" else t, v if side == "r" else r,
+                              v if side == "b" else b)
+            if nr - nl < 0.65 or nb - nt < 0.65:
+                continue
+            if any(not (nl <= (h[0] + h[2]) / 2 <= nr and nt <= (h[1] + h[3]) / 2 <= nb) for h in heads):
+                continue
+            keep = (nr - nl) * (nb - nt)
+            if best is None or keep > best[0]:
+                best = (keep, nl, nt, nr, nb)
+        if best is None:
+            return None
+        _k, l, t, r, b = best
+    im = Image.open(path)
+    W, H = im.size
+    out = Path(path).with_name(Path(path).stem + "_crop.png")
+    im.crop((int(l * W), int(t * H), int(r * W), int(b * H))).save(out)
+    S.log.info("panel picture cropped to %.2f-%.2f x %.2f-%.2f to leave out the extra(s) at its edge", l, r, t, b)
+    return str(out)
+
+
+def figure_in_fill(path: str, mask) -> Optional[str]:
+    """What the vision model sees in a painted-out area, if it is a figure (round 14: a paint-out made a grey,
+    seal-like creature with a face where the extra bat was). None when the area is plain scene, or no answer."""
+    import base64
+    import io
+    import numpy as np
+    from PIL import Image
+    if mask is None or not mask.any() or not (S._llm_ready() and getattr(S, "PROMPT_LLM_VISION", "")):
+        return None
+    ys, xs = np.nonzero(mask)
+    im = Image.open(path).convert("RGB")
+    W, H = im.size
+    sy, sx = H / mask.shape[0], W / mask.shape[1]
+    x0, x1, y0, y1 = xs.min() * sx, xs.max() * sx, ys.min() * sy, ys.max() * sy
+    gx, gy = (x1 - x0) * 0.15, (y1 - y0) * 0.15
+    crop = im.crop((int(max(0, x0 - gx)), int(max(0, y0 - gy)), int(min(W, x1 + gx)), int(min(H, y1 + gy))))
+    buf = io.BytesIO()
+    crop.save(buf, "PNG")
+    try:
+        data = producer._llm_json(
+            "You look at a small part of an illustration. Answer with one JSON object only: "
+            '{"figure": true or false, "what": "a few words"}. figure is true when the part shows an animal, a person, '
+            "a creature, a face or a body, even a partial or blurred one; false for plain scenery (sky, trees, "
+            "ground, fire, rocks, objects).",
+            [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}},
+             {"type": "text", "text": "Is there a figure here?"}], 200, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("painted-out area check skipped: %s", exc)
+        return None
+    if isinstance(data, dict) and data.get("figure") is True:
+        return str(data.get("what") or "a figure")[:60]
+    return None
 
 
 def trim_bands(path: str) -> Optional[str]:
@@ -1167,6 +1263,58 @@ def panel_shown_px(p: dict, i: int) -> Optional[float]:
         return None
 
 
+SCENE_FILL = ("Only the scene's own background continues here: the same sky, trees, wall or ground as around it. "
+              "Nothing new: no animals, people, faces, figures, balloons, signs, lights, moons or text.")
+
+
+def pale_leftovers(path: str, boxes: list) -> list:
+    """Pale blurred patches left where words were filled (boxes in pixels, as panel_check gives them): the patch
+    around a box that stays much brighter than what is around it. -> [(mask, box as fractions, contrast)]."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    rgb = np.asarray(Image.open(path).convert("RGB"))
+    H, W = rgb.shape[:2]
+    L = cv2.GaussianBlur(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32), (0, 0), 3)
+    out, seen = [], np.zeros((H, W), bool)
+    for x0, y0, x1, y1 in boxes:
+        x0, y0, x1, y1 = (max(0, int(v)) for v in (x0, y0, x1, y1))
+        bw, bh = max(2, x1 - x0), max(2, y1 - y0)
+        core = np.zeros((H, W), bool)
+        core[y0:y1, x0:x1] = True
+        if not core.any() or (core & seen).sum() > 0.5 * core.sum():
+            continue
+        ring = np.zeros((H, W), bool)
+        ring[max(0, y0 - 2 * bh):min(H, y1 + 2 * bh), max(0, x0 - bw):min(W, x1 + bw)] = True
+        ring &= ~cv2.dilate(core.astype(np.uint8), np.ones((bh | 1, int(bw * 0.3) | 1), np.uint8)).astype(bool)
+        if not ring.any():
+            continue
+        inside, around = float(np.median(L[core])), float(np.percentile(L[ring], 40))
+        c = inside - around
+        if c < 30:
+            continue
+        pale = (L > around + 0.5 * c).astype(np.uint8)
+        _n, lab = cv2.connectedComponents(pale, 8)
+        ks = np.unique(lab[core & (pale > 0)])
+        m = np.isin(lab, ks[ks > 0])
+        if not m.any() or m.sum() > 0.15 * H * W:          # a sky or a lit wall, not a patch
+            continue
+        seen |= m
+        ys, xs = np.nonzero(m)
+        out.append((m, (xs.min() / W, ys.min() / H, xs.max() / W, ys.max() / H), round(c)))
+    return out
+
+
+def _pale_left(path: str, boxes: list) -> list:
+    if not boxes:
+        return []
+    try:
+        return pale_leftovers(path, boxes)
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("pale patch check skipped: %s", exc)
+        return []
+
+
 def _balloons_left(path: str, first_mask) -> list:
     if first_mask is None:                          # only where words or balloons were first found
         return []
@@ -1185,6 +1333,7 @@ def _clean_text(client, jid: str, i: int, best: str, chk: dict, style: str, seed
         return best, chk, None
     start = _issues(chk)
     first_mask = chk.get("mask")
+    first_boxes = list(chk.get("boxes") or [])
     how = "painted over"
     for k, grow in enumerate((0, max(8, int(0.02 * 1024)), max(20, int(0.05 * 1024)))):
         fixed = repair_panel(client, jid, i, best, chk, style, seed + 2500 + 97 * k, grow=grow)
@@ -1237,6 +1386,34 @@ def _clean_text(client, jid: str, i: int, best: str, chk: dict, style: str, seed
                 Path(fixed).unlink(missing_ok=True)
         if shapes:
             chk = dict(chk, balloons=max(chk.get("balloons") or 0, len(shapes)))
+    # pale blurred patches where words were (round 14: blended balloons left moon-like blobs, a grey patch on the
+    # trees): repainted from the scene around them
+    blobs = _pale_left(best, first_boxes)
+    if blobs:
+        import numpy as np
+        from scipy import ndimage
+        m = np.zeros_like(blobs[0][0])
+        for bm, _b, _c in blobs:
+            m |= bm
+        m = ndimage.binary_dilation(m, iterations=max(6, int(0.015 * max(m.shape))))
+        S.log.info("job %s panel %d: %d pale patch(es) left where words were: %s; repainting them from the scene",
+                   jid, i + 1, len(blobs), [(tuple(round(v, 2) for v in b), c) for _m, b, c in blobs])
+        fixed = repair_panel(client, jid, i, best, dict(chk, mask=m), style, seed + 2950, tag="p",
+                             prompt=SCENE_FILL)
+        if fixed:
+            left = _pale_left(fixed, first_boxes)
+            after = panel_check(fixed)
+            if len(left) < len(blobs) and _issues(after) <= _issues(chk):
+                Path(best).unlink(missing_ok=True)
+                best, chk = fixed, after
+                how += "; pale patches left by the fill repainted from the scene"
+                blobs = left
+            else:
+                Path(fixed).unlink(missing_ok=True)
+        if blobs:
+            S.log.info("job %s panel %d: pale patch(es) still there: %s", jid, i + 1,
+                       [tuple(round(v, 2) for v in b) for _m, b, _c in blobs])
+            how += f"; {len(blobs)} pale patch(es) where words were may still show"
     if _issues(chk) < start:
         note = (f"panel {i + 1}: the picture model drew words or balloons in it; those areas were {how}"
                 + ("" if not _issues(chk) else f", some remain ({', '.join(chk['words'][:3]) or 'a drawn balloon'})"))
@@ -1337,6 +1514,7 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
         before = (_extras(look), [o["what"] for o in _others(look)])
         painted = False
         why_left = None
+        gone_how = "painted out after the redraw"
         if _surplus(look) and ((look or {}).get("extra") or (look or {}).get("others")):
             # still there: paint the extra copies and the uncast figures out where the check boxed them, look again.
             # A second try grows the extra's box and keeps more room around the main heads (round 13: two tries'
@@ -1346,7 +1524,7 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
                        [(e.get("name") or e.get("what"), [round(v, 2) for v in e["box"]])
                         for e in (look.get("extra") or []) + (look.get("others") or [])])
             S._update(jid, progress=f"panel {i + 1}: painting out what shouldn't be there")
-            for attempt, (gr, hk) in enumerate(((0.15, 0.12), (0.35, 0.45))):
+            for attempt, (gr, hk) in enumerate(((0.22, 0.12), (0.35, 0.45))):
                 fixed = paint_out_extras(client, jid, i, best, look, style, seed + 3300 + 41 * attempt, gr, hk)
                 if not fixed:
                     why_left = _PAINT_SKIP.pop(best, None) or "the repaint didn't come back"
@@ -1367,6 +1545,23 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
                 elif after is not None and _issues(after) > _issues(best_chk):
                     why_left = "the paint-out drew words or balloons in their place"
                 else:
+                    # the filled area is scenery, not a new creature (round 14 panel 3); one more fill if it isn't
+                    pm = _PAINT_MASK.pop(best, None)
+                    made = figure_in_fill(fixed, pm)
+                    if made:
+                        S.log.info("job %s panel %d: the paint-out drew %s; filling again", jid, i + 1, made)
+                        again = repair_panel(client, jid, i, fixed, {"mask": pm}, style, seed + 3390 + attempt,
+                                             prompt=SCENE_FILL, tag="y")
+                        if again and not figure_in_fill(again, pm):
+                            Path(fixed).unlink(missing_ok=True)
+                            fixed, after = again, panel_check(again)
+                        else:
+                            if again:
+                                Path(again).unlink(missing_ok=True)
+                            why_left = f"the paint-out drew {made} in its place"
+                            Path(fixed).unlink(missing_ok=True)
+                            S.log.info("job %s panel %d: paint-out %d not kept: %s", jid, i + 1, attempt + 1, why_left)
+                            continue
                     Path(best).unlink(missing_ok=True)
                     best, best_chk, look, painted = fixed, after, look3, True
                     _PAINT_SKIP.pop(best, None)
@@ -1377,6 +1572,48 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
                     break
             if painted and _surplus(look):
                 why_left = None
+            # still there: crop it off when it sits at an edge, else draw the panel a third time (round 15: three
+            # extras stayed because every fill drew the character again)
+            if _surplus(look) and not painted:
+                cut = crop_away_extras(best, look)
+                if cut:
+                    look4 = look_cast(cut, names, chars, scene)
+                    if (look4 is not None and _surplus(look4) < _surplus(look)
+                            and all(look4["counts"].get(n, 1) >= 1 for n in names)):
+                        Path(best).unlink(missing_ok=True)
+                        best, best_chk, look, painted = cut, panel_check(cut), look4, True
+                        why_left = None
+                        gone_how = "cropped off at the panel's edge"
+                    else:
+                        Path(cut).unlink(missing_ok=True)
+                        S.log.info("job %s panel %d: cropping the extra off didn't fix the count", jid, i + 1)
+            if _surplus(look) and not painted:
+                S._update(jid, progress=f"panel {i + 1}: drawing it a third time with one of each character")
+                tmp3 = dest.with_name(f"{dest.stem}_t{dest.suffix}")
+                got3 = _draw_panel(client, jid, i, panel_prompt(rp, chars, names, style, refs, strong=True,
+                                                                recount=_extras(look) or None,
+                                                                no_others=bool(_others(look))),
+                                   refs, chars, aspect, seed + 5000, tmp3, enhance)
+                if got3:
+                    tg = trim_bands(got3)
+                    if tg:
+                        Path(got3).unlink(missing_ok=True)
+                        got3 = tg
+                    chk3 = panel_check(got3)
+                    got3, chk3, note3 = _clean_text(client, jid, i, got3, chk3, style, seed + 5100, shown_px)
+                    look5 = look_cast(got3, names, chars, scene)
+                    if (look5 is not None and (_surplus(look5), _issues(chk3)) < (_surplus(look), _issues(best_chk) + 1)
+                            and all(look5["counts"].get(n, 1) >= 1 for n in names)):
+                        Path(best).unlink(missing_ok=True)
+                        best, best_chk, note, look = got3, chk3, note3, look5
+                        painted = not _surplus(look5)
+                        gone_how = "the panel was drawn a third time"
+                        if painted:
+                            why_left = None
+                    else:
+                        Path(got3).unlink(missing_ok=True)
+                        why_left = (why_left or "") + ("; a third drawing had it too" if why_left else
+                                                        "a third drawing had it too")
         left, left_o = _extras(look), [o["what"] for o in _others(look)]
         gone = [n for n in before[0] if n not in left] + [w for w in before[1] if w not in left_o]
         bits = []
@@ -1389,7 +1626,7 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
         if bits:
             dnote = f"panel {i + 1}: " + "; ".join(bits)
         elif painted:
-            dnote = (f"panel {i + 1}: painted out after the redraw, as not in the cast or drawn twice: "
+            dnote = (f"panel {i + 1}: {gone_how}, as not in the cast or drawn twice: "
                      + ", ".join(f"the extra {g}" if g in names else g for g in gone))
         elif kept:
             dnote = f"panel {i + 1}: {what}; the panel was drawn again and the new one is right"
@@ -1486,7 +1723,7 @@ def gen_cast(client, jid: str, lines: list[dict], cast: dict, engine: str, seed:
         glines, inputs = [], {}
         for i in idx:
             ln, v = lines[i], cast[lines[i]["who"]]
-            line = {"text": ln["text"], "style": ln.get("style") or v.get("style")}
+            line = {"text": ln["text"], "style": producer.plain_voice(ln.get("style") or v.get("style"))}
             if v.get("path"):
                 line.update(voice_key=v["voice_key"], transcript=None if line["style"] else v.get("transcript"))
                 inputs[v["voice_key"]] = v["path"]
@@ -1496,7 +1733,7 @@ def gen_cast(client, jid: str, lines: list[dict], cast: dict, engine: str, seed:
                 line.update(voice_key=key, transcript=None if line["style"] else lines[f]["text"])
                 inputs[key] = producer.clone_reference(result[f]["path"])
             else:
-                line["description"] = v.get("description") or producer.DEFAULT_NARRATOR
+                line["description"] = producer.plain_voice(v.get("description")) or producer.DEFAULT_NARRATOR
             glines.append(line)
         params = dict(common, lines=glines, seed=int(seed) + b * 100 + (900 if retake else 0), inputs=inputs)
         producer._progress(jid)(f"voices: {len(idx)} line(s)" + (" (each character's first line)" if b == 0 and b2 else
@@ -1856,6 +2093,14 @@ def assemble_comic(jid: str) -> None:
             if far:
                 notes.append("tails that end short of their speaker: " + ", ".join(
                     f"panel {t['panel']} bubble {t['bubble']}" for t in far))
+            hid = [t for t in tails if t.get("hidden")]
+            if hid:
+                notes.append("tails mostly hidden behind other bubbles (under half showing, or the tip covered): "
+                             + ", ".join(f"panel {t['panel']} bubble {t['bubble']}" for t in hid))
+            face = [t for t in tails if t.get("crosses_face")]
+            if face:
+                notes.append("tails that cross another character's face: " + ", ".join(
+                    f"panel {t['panel']} bubble {t['bubble']}" for t in face))
             files["png"] = S._url(png)
             jpg = png.with_suffix(".jpg")
             if S._ffmpeg("-y", "-loglevel", "error", "-i", str(png), "-q:v", "2", str(jpg)).returncode == 0:

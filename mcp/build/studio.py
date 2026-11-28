@@ -384,6 +384,9 @@ def _syl(word: str) -> int:
     return max(1, n)
 
 
+GAP_PASS_MAX_S = 20 * 60      # files up to this long get a second listen without the voice filter
+
+
 def transcribe_words(media: str, work: Path, language: str = "auto", progress=None, vad: bool = True,
                      speech_only: bool = False) -> list[dict]:
     """[{w, s, e}] with word timings, from the audio of a video or audio file (faster-whisper on the CPU).
@@ -408,21 +411,35 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
         pcm = subprocess.run([S.FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(wav), "-f", "s16le", "-ac", "1",
                               "-ar", "16000", "-"], capture_output=True, check=True).stdout
         audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-        segments, info = model.transcribe(audio, language=None if language in ("", "auto") else language,
-                                          word_timestamps=True, vad_filter=vad, beam_size=5,
-                                          condition_on_previous_text=False)
-        words = []
-        for seg in segments:
-            if speech_only:
-                probs = [float(getattr(w, "probability", 1.0)) for w in seg.words or []]
-                mean_p = sum(probs) / len(probs) if probs else 0.0
-                if (seg.no_speech_prob > 0.6 or (seg.no_speech_prob > 0.3 and seg.avg_logprob < -0.8)
-                        or mean_p < 0.35):
-                    continue
-            for w in seg.words or []:
-                text = w.word.strip()
-                if text:
-                    words.append({"w": text, "s": float(w.start), "e": float(w.end)})
+        def run(use_vad: bool) -> list:
+            segments, _info = model.transcribe(audio, language=None if language in ("", "auto") else language,
+                                               word_timestamps=True, vad_filter=use_vad, beam_size=5,
+                                               condition_on_previous_text=False)
+            got = []
+            for seg in segments:
+                if speech_only:
+                    probs = [float(getattr(w, "probability", 1.0)) for w in seg.words or []]
+                    mean_p = sum(probs) / len(probs) if probs else 0.0
+                    if (seg.no_speech_prob > 0.6 or (seg.no_speech_prob > 0.3 and seg.avg_logprob < -0.8)
+                            or mean_p < 0.35):
+                        continue
+                for w in seg.words or []:
+                    text = w.word.strip()
+                    if text:
+                        got.append({"w": text, "s": float(w.start), "e": float(w.end)})
+            return got
+        words = run(vad)
+        if vad and speech_only and len(audio) <= 16000 * GAP_PASS_MAX_S:
+            # the voice filter skips some voices altogether (round 14: a high, squeaky cartoon voice; three clear
+            # lines came out as "No speech found"): a second listen without it fills the gaps, keeping only what
+            # Whisper itself rates as speech
+            if progress:
+                progress("listening again without the voice filter")
+            extra = [w for w in run(False)
+                     if not any(o["s"] - 0.2 < (w["s"] + w["e"]) / 2 < o["e"] + 0.2 for o in words)]
+            if extra:
+                S.log.info("transcription: %d word(s) found only without the voice filter", len(extra))
+                words = sorted(words + extra, key=lambda w: w["s"])
     return words
 
 
