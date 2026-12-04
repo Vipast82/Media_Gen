@@ -1,5 +1,108 @@
 # Changelog
 
+## 5.28.18 (2026-12-04)
+Uploads without scripts: one identity per file, named and searchable, for people and MCP agents alike. Rebuild
+media-mcp only.
+- **One file, one reference.** The same bytes always get the same `upload:<hash>_<name>` reference, whichever way they
+  arrive (console, upload page, Router attachment, multipart or JSON). Uploading again is harmless and returns the
+  same reference; a later upload from a folder improves the stored name.
+- **Folder uploads.** The console's Uploads page and the /upload page take a whole folder (button or drag and drop);
+  the reference keeps the folder name (`bs_king_concept_v2_production`), non-media files are skipped quietly.
+- **Uploads are searchable.** Every uploaded picture is read once in the background (OCR), and `search_library` finds
+  uploads by name or by the words printed on them ("King Coon boss" finds the BS-KING sheet). Pictures uploaded before
+  5.28.18 are read once after start-up. The Uploads page shows each file's path and the words found on it.
+- **MCP instructions** tell agents how to get a file in without pasting it: chat front ends attach it (the Router
+  uploads attachments), and an agent with a shell sends `curl -F file=@<path> <server>/upload` (with
+  `;filename=<folder>/<name>` to keep the folder name), then uses the reference. `tools/upload_concepts.py` still works
+  but is no longer needed.
+- The framed views a sheet model makes are kept apart from the uploads list.
+
+## 5.28.17 (2026-12-04)
+3D models from concept sheets. Rebuild media-mcp only; the first job downloads Pixal3D's multi-view model (5.6 GB,
+MIT) from the console's Models page or the tool form.
+- **generate_3d_model takes a concept or turnaround sheet** (`sheet=`) or separate views (`views={"front", "left",
+  "back", "right"}`). The drawings labelled FRONT, SIDE (or LEFT / RIGHT) and BACK are found by their labels (the
+  server's OCR), cut out on their own panel's background, framed alike (one scale, each centred on its own box) and
+  given to ComfyUI 0.42's Pixal3D multi-view conditioning, so the sides and back come from the drawings instead of
+  being guessed. Hi3D still refines the shape from the front view; texture, game version and Roblox limits are as
+  before. The views used are saved as `views_png`; the notes say which drawings were used.
+- **Side views**: which way the SIDE drawing faces decides whether it is the character's left or right side (auto,
+  or `side_view="faces_left" / "faces_right"`); the note says which was used.
+- **Sheets with several objects** (prop sets, stations, wall tiers, a hero's accessory views): a character sheet uses
+  its main turnaround when it is much bigger than the rest and lists the others; otherwise the tool refuses at once
+  with a numbered list. `object=` picks one by number or title, `object="all"` queues one job per object, and the
+  label of a single drawing without views (a module such as "STONE WALL BLOCK", an accessory such as "TANK VALVE HELM")
+  builds that one picture with the one-picture pipeline.
+- Labels above or below drawings, "WALL PANEL (FRONT)", "SIDE VIEW" read as "SIDEVIEW", panel header bars and drawings
+  touching across a row are handled. Tested on 15 of the Animal Uprising sheets: every character, NPC, enemy, boss,
+  the castle, lantern, chompy trap and the four hall stations read correctly; the walls sheet's lower tiers still mix
+  rows (pick its objects by number).
+- `tools/upload_concepts.py`: uploads every concept sheet under a folder (standard-library Python) and lists their
+  `upload:` references; `--queue` also queues one model per sheet.
+- Graph check: a multi-view case; the multi-view graphs pass ComfyUI 0.42.0's own validator.
+
+## 5.28.16 (2026-11-29)
+Fixes from chat test round 17 (5.28.15). Round 17 passed comic take 2 (no twice-drawn character), both films' lines
+(every word heard, -20 dB each), the narrator film's off-screen handling (no Narrator reference picture, the fox never
+mouths the narration), and Victor watched both films with no lip problems. Rebuild media-mcp only.
+- **A scene's unnamed figure** ("a black shape dives in from above"): before the panel is drawn, the local LLM is
+  asked which cast member not named in the scene it is; the words are replaced by that name (note: "\"a black shape\"
+  in the scene was taken to be the Bat"), so the figure is drawn as the bat and the cast check expects it. The
+  redraw's rewrite gets the other cast too and is told an unnamed figure is never a named character; a rewrite that
+  drops the figure without naming one of them is turned down (round 17: it became the owl diving, so the owl was
+  drawn twice and the bat not at all).
+- **"the Bat is missing from the picture"** when a cast member of the panel (named in the scene, a speaker, or the
+  unnamed figure) isn't drawn.
+- **An extra copy under the lettering**: the page reports every bubble's box; an extra whose box is fully under the
+  bubbles gets "the extra Bat the picture model drew is hidden under a bubble" instead of "drawn more than once". The
+  placement also prefers to cover an extra that couldn't be painted out.
+- **Tails, after every bubble is placed**: each tail is routed, then any that crosses a face, ends under a bubble or
+  nearer someone else, is half hidden or very long, or whose bubble sits on another character's body nearer that
+  character's head, moves its bubble (next to its speaker first, then anywhere in the panel), and every tail is routed
+  again after each move, up to three passes. If bad tails are left, the panel is lettered a little smaller once or
+  twice when that fixes more of them. Shouts count their own burst as part of the bubble when measuring how much of a
+  tail shows.
+- **A bubble whose speaker wasn't found** points into empty picture, at least a head-box width from every character
+  found (round 17: the owl's "WINGS!" ended on the fox's ear). Notes for any that can't, and for a bubble left on
+  another character's body. Replay of round 17's two pages with their real head boxes and panel shapes: 28 of 28 tails
+  end at their own speaker (or clear of everyone when the speaker wasn't found), none hidden, none under a bubble,
+  none crossing a face. Two bubbles in take 1's crowded panels ("Then let us listen carefully!" and "Squeak! Free
+  cards!") found no free room off another character's body and get the new note.
+- **sound.txt** records each clip's voice check, the off-screen lines' clips included: "off (the line plays); checked
+  first: voice-like 0.0 s", and the retake with which take was kept.
+- **Films**: an on-screen speaker keeps its mouth free and faces the camera for its line ("holds a map in its teeth and
+  walks away" becomes "holds a map in its paws and faces the camera", with a note); "over-shoulder" framing in a shot
+  with one character becomes "close-up from behind the Fox" (or a medium close-up when that character speaks). When
+  media-gen writes the script, each dialogue shot is made long enough for its line and the other shots shorter, to
+  keep the length asked for. A film more than 10% over its asked length says why: "40 s, 10 s over the 30 s asked: the
+  spoken lines are longer than their shots".
+- **create_comic and lists**: a list given where text is expected (a scene, a description, a bubble's text) is joined;
+  a list of speakers takes the first; a panel's characters given as one string is split. Anything else that isn't
+  text is refused naming the parameter.
+- **transcribe_media** drops a word that overlaps the next word and repeats it ("the The", "it It" from the second
+  listen spanning the pause before a sentence).
+
+## 5.28.15 (2026-11-28)
+Fixes from chat test round 16 (5.28.14). Round 16 passed the voice lines (every word, lead-in, levels -20 dB each), no
+talking without a line (Victor watched: no lip-sync problems or gibberish), the tail notes, and both comics' clean-ups.
+Rebuild media-mcp only.
+- **The fallbacks for a twice-drawn character didn't take effect**: a third drawing with the same count of extras was
+  taken as better (an equal count compared with fewer words or balloons), so it replaced the panel with the same
+  problem and no note said so. Now it must have fewer extras; otherwise the note says "a third drawing had it too".
+  The crop needs every kept head whole inside it (a crop line would have cut the kept bat's head), and the log says
+  which fallback ran or why it was skipped. Notes read "the extra Bat cropped off at the panel's edge" or "drawn a
+  third time to get rid of the extra Bat". Bench (stand-ins for the picture model and checks): central extra -> third
+  drawing kept; edge extra -> cropped; nothing helps -> both reasons in the note.
+- **Tails that cross a face, end under another bubble or nearer someone else move their bubble** next to the speaker
+  (above, beside or below its head, wherever it fits clear of other bubbles and faces) and are routed again; a long
+  tail, or one mostly behind other bubbles, moves only for a clearly better route. The notes stay for any that still
+  do. Replay of round 16's take 1 with its real head boxes: 16 of 16 tails end at their own speaker, none hidden or
+  crossing a face (the solitaire whisper, "I wrote the rule down!" and "Then let us listen carefully!" were the three
+  in the round).
+- **Lines spoken off screen** (a narrator, or a character the shot doesn't show): the clip is made like a shot without
+  a line (no lip-sync to the line, mouths closed, and the voice check with one retake), with a note. A narrator, or a
+  character never in a shot, gets no reference picture.
+
 ## 5.28.14 (2026-11-28)
 Fixes from chat test round 15 (5.28.13) and Victor's look at film 2. Round 15 passed transcribe_media's second listen
 (round 14's three lines found), the wordless rule, film 2's lines and length, the film sound, and both fox comics'

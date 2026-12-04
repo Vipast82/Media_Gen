@@ -907,14 +907,17 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             return []
         active = _active_text()
         items = []
+        idx = S._upload_index()
         for p in d.iterdir():
             if not p.is_file() or re.match(r"^[0-9a-f]{12}_.*padded", p.name):
                 continue
-            if p.name.startswith(("brand-", "mcp_ltx25_blank")):     # brand kit assets and internal files
+            if p.name.startswith(("brand-", "mcp_ltx25_blank", "mv_")):     # brand kit assets and internal files
                 continue
             st = p.stat()
+            rec = idx.get(p.name) or {}
             items.append({"name": p.name, "ref": f"upload:{p.name}", "kind": _kind_of(p), "size": st.st_size,
-                          "mtime": st.st_mtime, "url": f"/api/uploads/file/{p.name}", "in_use": p.name in active})
+                          "mtime": st.st_mtime, "url": f"/api/uploads/file/{p.name}", "in_use": p.name in active,
+                          "label": rec.get("name") or p.name[9:], "text": (rec.get("text") or "")[:300]})
         items.sort(key=lambda x: x["mtime"], reverse=True)
         return items
 

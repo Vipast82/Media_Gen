@@ -740,10 +740,12 @@ key_frames: how many frames to save, 1-24 (default 12; one per scene, spread out
 read_text: also read the words shown on screen in each key frame (default false).
 Gives: report_json, contact_sheet, frameNN_jpg (the key frames, which other tools accept as pictures)."""
 
-DOC_SEARCH = """Find earlier results in the library to reuse them: search by words in the name, prompt, lyrics or text, and
-filter by tool, kind of file, library, project or age. Answers at once with job_ids; pass a job_id as the input of
-another tool (image="<job_id>", "<job_id>#1" for its second file). Use it when the user means something made before
-("the logo from last week", "my fox song") and the job_id isn't in the chat.
+DOC_SEARCH = """Find earlier results and uploaded files to reuse them: search by words in the name, prompt, lyrics or text, and
+filter by tool, kind of file, library, project or age. Answers at once with job_ids, and with upload:... references for
+uploaded files (found by their file and folder name, e.g. "BS-KING concept", or by the words printed on a picture,
+e.g. "King Coon"); pass either as the input of another tool (image="<job_id>", "<job_id>#1" for its second file,
+sheet="upload:..."). Use it when the user means something made or uploaded before ("the logo from last week", "my fox
+song", "the King Coon concept sheet") and the job_id or reference isn't in the chat.
 query: words to look for (all must match; empty lists the newest).
 tool: only this tool's results (e.g. "generate_image"). kind: "image", "video", "audio", "3d" or "text".
 library: only this library. project: only this project. days: only the last N days. limit: 1-50 (default 10)."""
@@ -809,10 +811,22 @@ def register(server) -> None:
         if library:
             library = S._check_library(library)
         hits = search_jobs(query, tool, kind, library, project, days, limit)
-        if not hits:
+        # uploaded files (pictures, sheets, clips): found by their name, folder or the words printed on them
+        ups = [] if (tool or library or project) else S.find_uploads(
+            query, {"3d": "model", "text": "document"}.get(kind or "", kind), limit)
+        if days:
+            cutoff = datetime.now(timezone.utc).timestamp() - float(days) * 86400
+            ups = [u for u in ups if u["mtime"] >= cutoff]
+        if not hits and not ups:
             return ("Nothing matches." + (" Try fewer or other words, or leave out the filters." if query or tool or kind
                                           or project or days else " The library has no finished results yet."))
         rows = []
+        for u in ups:
+            txt = (u["text"] or "")[:90]
+            rows.append(f"upload:{u['file']}  {_when(u['uploaded'])}  uploaded {u['kind']:<6} {u['name']}"
+                        + (f'  "{txt}"' if txt else ""))
+        if ups:
+            rows.append("(uploads: pass the upload:... reference as a tool's input, e.g. sheet= or image=)")
         for h in hits:
             j = h["job"]
             snip = _snippet(j)

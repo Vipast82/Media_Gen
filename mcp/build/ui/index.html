@@ -2055,18 +2055,20 @@ async function pgFiles(main) {
 /* ------------------------------------------------------------------ uploads */
 const upState = {q: "", kind: ""};
 async function pgUploads(main) {
-  main.innerHTML = `<div class="head"><div><h1>Uploads</h1><p class="sub">Photos, clips and audio for tools to use. Pass the <code>upload:</code> reference in chat or pick it in Create.</p></div></div>
-    <div class="drop" id="drop">Drop files here or click to upload</div><input type="file" id="ufile" hidden>
+  main.innerHTML = `<div class="head"><div><h1>Uploads</h1><p class="sub">Photos, clips, audio, concept sheets and 3D files for tools to use. Each file gets one <code>upload:</code> reference (the same file always gets the same one); chat assistants find uploads by name or by the words on a picture.</p></div>
+    <button class="btn" id="ufolder">Upload a folder</button></div>
+    <div class="drop" id="drop">Drop files or folders here, or click to upload</div><input type="file" id="ufile" hidden multiple><input type="file" id="udir" hidden webkitdirectory multiple>
     <div class="grid2" style="margin-top:18px"><section class="panel" style="grid-column:1/-1" id="ul"></section><section class="panel" id="ci"></section></div>`;
   const load = async () => {
     const d = await api("/api/uploads");
-    if (upState.q && !d.uploads.some(u => u.name.toLowerCase().includes(upState.q.trim().toLowerCase()))) upState.q = "";   // nothing left that matches
+    const hay = u => (u.label + " " + u.name + " " + (u.text || "")).toLowerCase();
+    if (upState.q && !d.uploads.some(u => hay(u).includes(upState.q.trim().toLowerCase()))) upState.q = "";   // nothing left that matches
     $("#ul").innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Uploaded files</h2><span class="muted">${d.uploads.length} · ${fmtBytes(d.total_bytes)} · max ${d.max_mb} MB each</span></div>`
-      + (d.uploads.length > 6 ? `<div class="listtools"><input type="search" id="uq" placeholder="Search names" value="${esc(upState.q)}">
+      + (d.uploads.length > 6 ? `<div class="listtools"><input type="search" id="uq" placeholder="Search names, folders, words on pictures" value="${esc(upState.q)}">
           <div class="chips" id="uk">${[["", "all"], ["image", "pictures"], ["video", "video"], ["audio", "audio"], ["unused", "not in use"]].map(([v, l]) => `<button class="chip ${upState.kind === v ? "on" : ""}" data-k="${v}">${l}</button>`).join("")}</div></div>` : "")
-      + (d.uploads.length ? `<div class="vlist ulist">${d.uploads.map(u => `<div class="urow" data-n="${esc(u.name)}" data-ref="${esc(u.ref)}" data-kind="${esc(u.kind)}" data-use="${u.in_use ? 1 : 0}">
+      + (d.uploads.length ? `<div class="vlist ulist">${d.uploads.map(u => `<div class="urow" data-n="${esc(u.name)}" data-h="${esc(hay(u))}" data-ref="${esc(u.ref)}" data-kind="${esc(u.kind)}" data-use="${u.in_use ? 1 : 0}">
         <div class="pvw">${u.kind === "audio" ? `<audio controls preload="none" src="${esc(u.url)}"></audio>` : preview({kind: u.kind, url: u.url})}</div>
-        <div class="who"><b>${esc(u.name.replace(/^[0-9a-f]{8}_/, ""))}</b>${u.in_use ? ' <span class="pill s-running">in use</span>' : ""}<code title="The reference tools take for this file">${esc(u.ref)}</code></div>
+        <div class="who"><b>${esc(u.label || u.name.replace(/^[0-9a-f]{8}_/, ""))}</b>${u.in_use ? ' <span class="pill s-running">in use</span>' : ""}<code title="The reference tools take for this file">${esc(u.ref)}</code>${u.text ? `<span class="muted clamp" title="Words read on the picture">${esc(u.text.slice(0, 140))}</span>` : ""}</div>
         <div class="muted nowrap meta" title="${esc(fullTime(u.mtime))}">${fmtBytes(u.size)} · ${ago(u.mtime)}</div>
         <div class="act"><button class="btn sm" data-copy="${esc(u.ref)}" title="Copy ${esc(u.ref)}">Copy reference</button><button class="btn ghost sm" data-del="${esc(u.name)}" ${u.in_use ? "disabled" : ""}>Delete</button></div></div>`).join("")}</div>`
       : `<div class="empty">Nothing uploaded yet.</div>`);
@@ -2082,7 +2084,7 @@ async function pgUploads(main) {
     const filter = () => {
       const q = upState.q.trim().toLowerCase(), k = upState.kind;
       const rowsAll = $$(".urow", $("#ul"));
-      rowsAll.forEach(el => { el.hidden = !!((q && !el.dataset.n.toLowerCase().includes(q)) || (k === "unused" ? el.dataset.use === "1" : k && el.dataset.kind !== k)); });
+      rowsAll.forEach(el => { el.hidden = !!((q && !el.dataset.h.includes(q)) || (k === "unused" ? el.dataset.use === "1" : k && el.dataset.kind !== k)); });
       let none = $("#unone");
       if (!none) { none = document.createElement("div"); none.id = "unone"; none.className = "empty"; none.textContent = "No uploads match. Clear the search or pick another type."; $(".ulist", $("#ul")).after(none); }
       none.hidden = rowsAll.some(el => !el.hidden);
@@ -2108,7 +2110,50 @@ async function pgUploads(main) {
       toast(`Removed ${r.removed} file(s), freed ${fmtBytes(r.freed_bytes)}`); load();
     });
   };
-  bindDrop($("#drop"), $("#ufile"), () => load());
+  // files and whole folders: sent in small batches with their folder path, so each keeps a findable name
+  const MEDIA = /\.(png|jpe?g|webp|bmp|gif|tiff?|mp4|mov|webm|mkv|avi|m4v|wav|mp3|flac|ogg|m4a|opus|aac|glb|gltf|fbx|obj|stl|pdf|txt|md|docx|html?)$/i;
+  const sendAll = async list => {
+    const files = list.filter(x => MEDIA.test(x.path || x.file.name));
+    if (!files.length) { toast("No pictures, video, audio, 3D or document files there", true); return; }
+    let done = 0, errs = [];
+    for (let i = 0; i < files.length; i += 8) {
+      const fd = new FormData();
+      files.slice(i, i + 8).forEach(x => fd.append("file", x.file, x.path || x.file.name));
+      toast(`Uploading ${Math.min(i + 8, files.length)} of ${files.length}…`);
+      try {
+        const r = await fetch("/upload", {method: "POST", body: fd, headers: {Accept: "application/json"}});
+        const d = await r.json();
+        done += (d.uploads || []).length; errs = errs.concat(d.errors || []);
+      } catch (e) { errs.push(String(e)); }
+    }
+    toast(`Uploaded ${done} file(s)` + (errs.length ? `; ${errs.length} not: ${errs[0]}` : ""), !!errs.length && !done);
+    load();
+  };
+  const walk = (entry, prefix) => new Promise(res => {
+    if (entry.isFile) entry.file(f => res([{file: f, path: prefix + f.name}]), () => res([]));
+    else if (entry.isDirectory) {
+      const rd = entry.createReader(), all = [];
+      const more = () => rd.readEntries(async ents => {
+        if (!ents.length) { const subs = await Promise.all(all.map(e => walk(e, prefix + entry.name + "/"))); res(subs.flat()); }
+        else { all.push(...ents); more(); }
+      }, () => res([]));
+      more();
+    } else res([]);
+  });
+  const zone = $("#drop");
+  zone.onclick = () => $("#ufile").click();
+  zone.ondragover = e => { e.preventDefault(); zone.classList.add("over"); };
+  zone.ondragleave = () => zone.classList.remove("over");
+  zone.ondrop = async e => {
+    e.preventDefault(); zone.classList.remove("over");
+    const items = [...(e.dataTransfer.items || [])].map(it => it.webkitGetAsEntry && it.webkitGetAsEntry()).filter(Boolean);
+    const list = items.length ? (await Promise.all(items.map(en => walk(en, "")))).flat()
+      : [...e.dataTransfer.files].map(f => ({file: f, path: f.name}));
+    sendAll(list);
+  };
+  $("#ufile").onchange = e => { sendAll([...e.target.files].map(f => ({file: f, path: f.name}))); e.target.value = ""; };
+  $("#ufolder").onclick = () => $("#udir").click();
+  $("#udir").onchange = e => { sendAll([...e.target.files].map(f => ({file: f, path: f.webkitRelativePath || f.name}))); e.target.value = ""; };
   await load();
 }
 

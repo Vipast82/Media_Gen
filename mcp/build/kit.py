@@ -896,8 +896,42 @@ def repair_panel(client, jid: str, i: int, path: str, chk: dict, style: str, see
 ONE_PLACE_SYSTEM = """You rewrite one comic panel's scene description for a picture model. Each cast member must be in
 the picture exactly once: in one place, doing one thing. If the scene describes a character in two places or doing two
 separate things (for example diving, and then over the fire), keep its single most important moment. Keep the
-setting, the props and the mood; don't add characters; don't mention any character twice. One or two sentences.
-Answer only with JSON: {"scene": "..."}"""
+setting, the props and the mood; don't add characters; don't mention any character twice. A figure the scene doesn't
+name ("a black shape", "a shadow", "something") is never one of the named cast: name it as the member of "Other cast"
+it fits, or leave it unnamed. Never give a named character a second action that is really another figure's (round 17:
+"a black shape dives from above" became the owl diving, so the owl was drawn twice and the bat not at all). One or two
+sentences. Answer only with JSON: {"scene": "..."}"""
+
+# a figure a scene doesn't name: "a black shape dives in", "a shadow sweeps over", "something swoops"
+_UNNAMED = re.compile(r"(?i)\b(?:a|an|the|some)\s+(?:[a-z-]+\s+){0,3}?(?:shape|shadow|figure|silhouette|form|creature|"
+                      r"blur|thing)s?\b|\bsomething\b|\bsomeone\b")
+
+UNNAMED_SYSTEM = """A comic panel's scene names some of the comic's cast and also has a figure it doesn't name (for
+example "a black shape dives in from above"). Say which member of "Other cast" that figure is, going by the scene and the
+descriptions, or null if it isn't one of them (it may be scenery, a shadow cast by someone off the picture, or a cast
+member already named). Answer only with JSON: {"who": "<name or null>", "phrase": "<the exact words that name the figure,
+as in the scene>"}"""
+
+
+def unnamed_figure(scene: str, names: list[str], chars: dict) -> Optional[tuple]:
+    """(who, phrase, new scene) when the scene's unnamed figure is a cast member who isn't named in it (local LLM):
+    the phrase is replaced by the name, so the figure is drawn as that character and the cast check expects it."""
+    others = [n for n in chars if n not in names]
+    if not (scene and others and _UNNAMED.search(scene) and S._llm_ready()):
+        return None
+    try:
+        data = producer._llm_json(UNNAMED_SYSTEM, "Named cast: " + "; ".join(names) + "\nOther cast: " + "; ".join(
+            f"{n}: {(chars.get(n) or {}).get('description') or n}" for n in others) + f"\nScene: {scene}", 200, 0.0)
+        who, phrase = str(data.get("who") or "").strip(), str(data.get("phrase") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("unnamed figure check skipped: %s", exc)
+        return None
+    who = next((n for n in others if n.lower() == who.lower()), None)
+    k = scene.lower().find(phrase.lower()) if phrase else -1
+    if not who or k < 0 or not _UNNAMED.search(phrase):
+        return None
+    sub = ("The " if k == 0 or scene[:k].rstrip().endswith((".", "!", "?", ":")) else "the ") + who
+    return who, phrase, scene[:k] + sub + scene[k + len(phrase):]
 
 
 BUSY_PROPS = ("sign", "book", "shelf", "paper", "letter", "map", "card", "label", "poster", "menu", "newspaper",
@@ -1032,14 +1066,23 @@ def mentioned_twice(scene: str, names: list[str], chars: dict) -> list[str]:
 
 
 def one_place_scene(scene: str, names: list[str], chars: dict, focus: list[str]) -> Optional[str]:
-    """The scene rewritten so each character is in one place doing one thing (local LLM), or None."""
+    """The scene rewritten so each character is in one place doing one thing (local LLM), or None. A figure the
+    scene doesn't name goes to the other cast member it fits, or stays unnamed; a rewrite that drops it without naming
+    one of them (its action went to a named character) is turned down."""
     if not (scene and S._llm_ready()):
         return None
+    others = [n for n in chars if n not in names]
     try:
         cast = "; ".join(f"{n}: {(chars.get(n) or {}).get('description') or n}" for n in names)
-        data = producer._llm_json(ONE_PLACE_SYSTEM, f"Cast: {cast}\nDrawn or described more than once: "
-                                  f"{', '.join(focus)}\nScene: {scene}", 300, 0.2)
+        other = "; ".join(f"{n}: {(chars.get(n) or {}).get('description') or n}" for n in others)
+        data = producer._llm_json(ONE_PLACE_SYSTEM, f"Cast: {cast}" + (f"\nOther cast: {other}" if other else "")
+                                  + f"\nDrawn or described more than once: {', '.join(focus)}\nScene: {scene}", 300, 0.2)
         new = str(data.get("scene") or "").strip()
+        lost = (others and _UNNAMED.search(scene) and not _UNNAMED.search(new)
+                and not any(re.search(rf"\b{re.escape(n.lower())}\b", new.lower()) for n in others))
+        if lost:
+            S.log.info("scene rewrite turned down: the unnamed figure in %r is gone from %r", scene[:80], new[:80])
+            return None
         if 10 < len(new) <= max(400, 2 * len(scene)) and not mentioned_twice(new, focus, chars):
             return new
     except Exception as exc:  # noqa: BLE001
@@ -1125,7 +1168,8 @@ def crop_away_extras(path: str, look: dict) -> Optional[str]:
                               v if side == "b" else b)
             if nr - nl < 0.65 or nb - nt < 0.65:
                 continue
-            if any(not (nl <= (h[0] + h[2]) / 2 <= nr and nt <= (h[1] + h[3]) / 2 <= nb) for h in heads):
+            # every kept head stays whole (round 16: a crop line would have run through the kept bat's head)
+            if any(not (nl <= h[0] and h[2] <= nr and nt <= h[1] and h[3] <= nb) for h in heads):
                 continue
             keep = (nr - nl) * (nb - nt)
             if best is None or keep > best[0]:
@@ -1434,8 +1478,15 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
     if dest.is_file():
         return str(dest)
     names = speaking_order(panel, panel_characters(panel, chars))
-    refs = [n for n in names if chars[n].get("image")][:4]
     snote = None
+    fig = unnamed_figure(panel.get("scene", ""), names, chars) if check_text else None
+    if fig:                           # "a black shape dives in" was the bat (round 17: it was drawn as the owl)
+        who, phrase, new_scene = fig
+        panel = dict(panel, scene=new_scene)
+        names = speaking_order(panel, panel_characters(panel, chars))
+        _PANEL_TEXT.setdefault(jid, []).append(f"panel {i + 1}: \"{phrase}\" in the scene was taken to be the {who}, "
+                                               f"so it is drawn as the {who}")
+    refs = [n for n in names if chars[n].get("image")][:4]
     twice = mentioned_twice(panel.get("scene", ""), names, chars) if check_text else []
     if twice:                         # "the bat dives ... the bat over the fire" draws two bats (round 8)
         new_scene = one_place_scene(panel["scene"], names, chars, twice)
@@ -1490,6 +1541,8 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
             new_scene = one_place_scene(scene, names, chars, list(dups))
             if new_scene:
                 rp = dict(panel, scene=new_scene)
+                names = speaking_order(rp, panel_characters(rp, chars))      # the figure named by the rewrite
+                refs = [n for n in names if chars[n].get("image")][:4]
                 snote = (f"panel {i + 1}: the scene was rewritten for the redraw so each character appears once "
                          f"(\"{_clip(new_scene)}\")")
         tmp = dest.with_name(f"{dest.stem}_d{dest.suffix}")
@@ -1576,6 +1629,9 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
             # extras stayed because every fill drew the character again)
             if _surplus(look) and not painted:
                 cut = crop_away_extras(best, look)
+                if not cut:
+                    S.log.info("job %s panel %d: no crop leaves the extra out without cutting into a main "
+                               "character (or it isn't at an edge)", jid, i + 1)
                 if cut:
                     look4 = look_cast(cut, names, chars, scene)
                     if (look4 is not None and _surplus(look4) < _surplus(look)
@@ -1602,7 +1658,10 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
                     chk3 = panel_check(got3)
                     got3, chk3, note3 = _clean_text(client, jid, i, got3, chk3, style, seed + 5100, shown_px)
                     look5 = look_cast(got3, names, chars, scene)
-                    if (look5 is not None and (_surplus(look5), _issues(chk3)) < (_surplus(look), _issues(best_chk) + 1)
+                    # strictly fewer extras (round 16: an equal count was taken as better, so the third drawing
+                    # replaced the panel with the same problem and no note said so)
+                    if (look5 is not None and _surplus(look5) < _surplus(look)
+                            and _issues(chk3) <= _issues(best_chk) + 1
                             and all(look5["counts"].get(n, 1) >= 1 for n in names)):
                         Path(best).unlink(missing_ok=True)
                         best, best_chk, note, look = got3, chk3, note3, look5
@@ -1612,8 +1671,12 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
                             why_left = None
                     else:
                         Path(got3).unlink(missing_ok=True)
+                        S.log.info("job %s panel %d: third drawing not kept (extras %s, words or balloons %d)", jid,
+                                   i + 1, _extras(look5) if look5 else "no answer", _issues(chk3))
                         why_left = (why_left or "") + ("; a third drawing had it too" if why_left else
                                                         "a third drawing had it too")
+                else:
+                    why_left = (why_left or "") + "; the third drawing failed"
         left, left_o = _extras(look), [o["what"] for o in _others(look)]
         gone = [n for n in before[0] if n not in left] + [w for w in before[1] if w not in left_o]
         bits = []
@@ -1626,15 +1689,17 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
         if bits:
             dnote = f"panel {i + 1}: " + "; ".join(bits)
         elif painted:
-            dnote = (f"panel {i + 1}: {gone_how}, as not in the cast or drawn twice: "
-                     + ", ".join(f"the extra {g}" if g in names else g for g in gone))
+            what_gone = ", ".join(f"the extra {g}" if g in names else g for g in gone)
+            dnote = (f"panel {i + 1}: {what_gone} cropped off at the panel's edge" if gone_how.startswith("cropped")
+                     else f"panel {i + 1}: drawn a third time to get rid of {what_gone}" if "third" in gone_how
+                     else f"panel {i + 1}: {gone_how}, as not in the cast or drawn twice: {what_gone}")
         elif kept:
             dnote = f"panel {i + 1}: {what}; the panel was drawn again and the new one is right"
     for n in (snote, note, dnote):
         if n:
             _PANEL_TEXT.setdefault(jid, []).append(n)
     if look_out is not None and look is not None:
-        look_out[i] = look
+        look_out[i] = dict(look, cast=list(names))
     Path(best).replace(dest)
     return str(dest)
 
@@ -2000,7 +2065,8 @@ def _panel_spec(p: dict, i: int, image: Optional[str], plan: Optional[dict] = No
             bb["t"] = plan["bubbles"][k]
         bubbles.append(bb)
     out = {"image": image, "caption": panel.get("caption"), "sfx": panel.get("sfx"), "sfx_at": panel.get("sfx_at"),
-           "bubbles": bubbles, "faces": list(heads.values())}
+           "bubbles": bubbles, "faces": list(heads.values()),
+           "hide": [e["box"] for e in (look or {}).get("extra") or [] if e.get("box")]}
     focus = speaker_focus(panel, heads, ar, box_ar)
     if focus:
         out["focus"] = focus
@@ -2023,8 +2089,51 @@ def speaker_notes(p: dict, looks: dict) -> list[str]:
             w = b.get("who")
             if w and w in p["characters"] and w not in (lk.get("heads") or {}) and w not in miss:
                 miss.append(w)
+        counts = lk.get("counts") or {}
         for w in miss:
-            out.append(f"panel {i + 1}: couldn't find the {w} in the picture; its bubble points to the panel's side")
+            out.append((f"panel {i + 1}: the {w} is missing from the picture" if counts.get(w, 0) < 1 else
+                        f"panel {i + 1}: couldn't find the {w} in the picture")
+                       + "; its bubble's tail points to an empty part of the picture, away from the other characters")
+        # in the panel's cast (named in the scene, or the scene's unnamed figure) but not drawn (round 17: the bat
+        # of "a black shape dives in" was drawn as a second owl, and no note said the bat was missing)
+        for w in lk.get("cast") or []:
+            if w not in miss and w in p["characters"] and w in counts and counts.get(w, 0) < 1:
+                out.append(f"panel {i + 1}: the {w} is missing from the picture")
+    return out
+
+
+def hidden_extras(looks: dict, bubbles: list) -> dict:
+    """{panel index: names} of the extra copies that the lettering covers (each extra box at least 90 % under the
+    bubbles), from the page's bubble boxes in picture fractions."""
+    out = {}
+    for rec in bubbles or []:
+        i = rec.get("panel", 0) - 1
+        lk = looks.get(str(i)) or {}
+        rects = rec.get("rects") or []
+        by = {}
+        for e in lk.get("extra") or []:
+            l, t, r, b = e["box"]
+            pts = [(l + (r - l) * (a + 0.5) / 10, t + (b - t) * (c + 0.5) / 10) for a in range(10) for c in range(10)]
+            inside = sum(any(R[0] <= x <= R[2] and R[1] <= y <= R[3] for R in rects) for x, y in pts) / len(pts)
+            by.setdefault(e.get("name"), []).append(inside >= 0.9)
+        hid = [n for n, v in by.items() if n and v and all(v)]
+        if hid:
+            out[i] = hid
+    return out
+
+
+def retell_hidden(notes: list, hidden: dict) -> list:
+    """A "drawn more than once" note whose extras the lettering covers says so instead (round 17: "Bat x2" for an
+    extra bat box fully under the "Same time tomorrow" bubble, with one bat on the page)."""
+    out = []
+    for n in notes:
+        m = re.match(r"panel (\d+): drawn more than once even after a redraw: (.+?)(?: \(not painted out: .*\))?(;.*)?$", n)
+        if m and int(m.group(1)) - 1 in hidden:
+            names = [x.split(" x")[0] for x in m.group(2).split(", ")]
+            if names and all(x in hidden[int(m.group(1)) - 1] for x in names):
+                n = (f"panel {m.group(1)}: the extra {' and the extra '.join(names)} the picture model drew is hidden "
+                     f"under a bubble" + (m.group(3) or ""))
+        out.append(n)
     return out
 
 
@@ -2087,6 +2196,7 @@ def assemble_comic(jid: str) -> None:
             png = dest / f"{base}.png"
             renderer.still(spec, work, png)
             notes += [n for n in getattr(renderer, "last_notes", []) if n not in notes]
+            notes = retell_hidden(notes, hidden_extras(looks, getattr(renderer, "last_bubbles", [])))
             tails = getattr(renderer, "last_tails", [])
             S.log.info("job %s tails (tip against the speaker's head box, gap as a share of the panel): %s", jid, tails)
             far = [t for t in tails if t.get("gap", 0) > 0.06]
@@ -2101,6 +2211,14 @@ def assemble_comic(jid: str) -> None:
             if face:
                 notes.append("tails that cross another character's face: " + ", ".join(
                     f"panel {t['panel']} bubble {t['bubble']}" for t in face))
+            near = [t for t in tails if t.get("no_speaker") and t.get("near_other")]
+            if near:
+                notes.append("tails of bubbles whose speaker wasn't found that couldn't be kept a head's width from the "
+                             "others: " + ", ".join(f"panel {t['panel']} bubble {t['bubble']}" for t in near))
+            other = [t for t in tails if t.get("reads_other")]
+            if other:
+                notes.append("bubbles left on another character's body (no free room beside their own speaker; they may "
+                             "read as that character's): " + ", ".join(f"panel {t['panel']} bubble {t['bubble']}" for t in other))
             files["png"] = S._url(png)
             jpg = png.with_suffix(".jpg")
             if S._ffmpeg("-y", "-loglevel", "error", "-i", str(png), "-q:v", "2", str(jpg)).returncode == 0:
@@ -2343,6 +2461,8 @@ def register(server) -> None:
             for k in ("duration", "sound_seconds", "sfx_time"):
                 if pn.get(k) is not None:
                     item[k] = float(S._check_range(f"panels[{i}].{k}", pn[k], 0, 60))
+            if isinstance(pn.get("characters"), str):          # "Fox, Owl" as one string
+                pn = dict(pn, characters=[x for x in re.split(r"\s*(?:,|\band\b)\s*", pn["characters"]) if x.strip()])
             if isinstance(pn.get("characters"), list):
                 item["characters"] = [str(x).strip() for x in pn["characters"]][:6]
             bl = pn.get("bubbles") or pn.get("dialogue") or pn.get("lines") or []   # models often say "dialogue"
@@ -2362,7 +2482,10 @@ def register(server) -> None:
                 kind = str(b.get("kind") or "speech").lower()
                 if kind not in ("speech", "thought", "shout", "whisper"):
                     kind = "speech"
-                bb = {"text": text, "kind": kind, "who": str(b.get("who") or b.get("speaker") or b.get("character") or "").strip()[:40] or None}
+                who = b.get("who") or b.get("speaker") or b.get("character") or ""
+                if isinstance(who, (list, tuple)):              # ["Fox"]: the first name (a tail goes to one speaker)
+                    who = next((str(x) for x in who if str(x).strip()), "")
+                bb = {"text": text, "kind": kind, "who": str(who).strip()[:40] or None}
                 at = str(b.get("at") or "").lower()
                 if at in ("left", "center", "right"):
                     bb["at"] = at

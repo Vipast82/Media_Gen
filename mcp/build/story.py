@@ -347,7 +347,10 @@ FILM_RULES = """Shot fields: "scene" (what the camera sees: setting, who, what t
 place's own sound and any action, e.g. "rain on leaves, a twig snaps"; every shot has one; never music, voices,
 laughs, chuckles or any sound a character makes with its voice: the score and the lines cover those).
 Rules: only the speaker talks in a dialogue shot and is clearly visible (medium or close-up); open with an
-establishing shot; vary shot sizes; keep every character's look the same; total close to the target length."""
+establishing shot; vary shot sizes; keep every character's look the same; total close to the target length.
+A speaker faces the camera with its mouth free while it says its line (nothing held in its mouth, not walking away
+or turning its back); a line takes about 2.5 words a second, so a dialogue shot is long enough for its line; a shot
+with only one character in it is never framed over someone's shoulder."""
 
 
 _SILENT = re.compile(r"\b(silent|wordless|no (dialogue|talking|words|lines|speech)|without (dialogue|words|speech))\b",
@@ -416,6 +419,105 @@ def parse_script(text: str) -> list[dict]:
     return shots
 
 
+_NARRATOR = re.compile(r"(?i)\b(narrator|narration|voice[- ]?over|storyteller|announcer|off[- ]?screen|unseen)\b")
+
+
+def off_screen(shot: dict) -> bool:
+    """A shot whose line is spoken by someone not in it: a narrator, or a character the shot doesn't show. Its clip
+    is made like a shot without a line (no lip-sync, mouths closed), and the line plays over it."""
+    who = str(shot.get("speaker") or "")
+    if not who or not shot.get("line"):
+        return False
+    if _NARRATOR.search(who):
+        return True
+    cast = [str(c).lower() for c in shot.get("characters") or []]
+    return bool(cast) and who.lower() not in cast
+
+
+_MOUTH_FULL = re.compile(r"(?i)\b(in|between|with)\s+(its|his|her|their)\s+(teeth|jaws|mouth|beak|muzzle)\b")
+_TURNS_AWAY = re.compile(r"(?i)\b(?:(?:walks|trots|pads|wanders|runs|scampers|heads|slinks|strolls|turns|hurries)\s+"
+                         r"(?:off|away)|turns (?:its|his|her|their) back|with (?:its|his|her|their) back to (?:the )?camera|"
+                         r"leaves the (?:frame|shot)|disappears into)\b[^,.;]*")
+_OVER_SHOULDER = re.compile(r"(?i)\bover[- ]?(?:the[- ])?shoulders?\b(?:\s+(?:close[- ]?up|shot|view|angle|wide|medium))?")
+_COMMON = set("""fox owl bat hedgehog badger raccoon rabbit hare cat dog bear mouse rat squirrel deer wolf otter mole frog toad
+duck goose hen crow raven robin sparrow bird pig cow horse goat sheep lamb lion tiger monkey robot dragon girl boy man woman
+child knight wizard narrator""".split())
+
+
+def _the(name: str, chars: dict) -> str:
+    """"the Fox" for a cast member named for what it is, "Mia" for a proper name."""
+    desc = str((chars.get(name) or {}).get("description") or "").lower()
+    return f"the {name}" if name.lower() in _COMMON or (name.lower() in desc.split()) else name
+_HUMAN = re.compile(r"(?i)\b(man|woman|girl|boy|person|child|kid|lady|gentleman|human|knight|wizard|king|queen|robot)\b")
+
+
+def visible_cast(shot: dict) -> list:
+    """The characters the shot shows: its cast without a narrator, and without an off-screen speaker."""
+    out = [c for c in shot.get("characters") or [] if not _NARRATOR.search(str(c))]
+    if off_screen(shot) and shot.get("speaker") in out and len(out) > 1:
+        out.remove(shot["speaker"])
+    return out
+
+
+def fix_framing(shot: dict, i: int, chars: dict) -> list:
+    """Fixes the shot in place and returns notes. An on-screen speaker keeps its mouth free and faces the camera for
+    its line (round 17: the fox said its last line with a map in its teeth while walking away), and a shot with one
+    character isn't framed over someone's shoulder (round 17: "over-shoulder close-up on the paws" of a lone fox drew
+    a second pair of paws from the camera side)."""
+    notes = []
+    sp = shot.get("speaker")
+    if sp and shot.get("line") and not off_screen(shot):
+        scene = shot.get("scene") or ""
+        hands = "hands" if _HUMAN.search(f"{sp} {(chars.get(sp) or {}).get('description') or ''}") else "paws"
+        new = _MOUTH_FULL.sub(lambda m: f"{m.group(1)} {m.group(2)} {hands}", scene)
+        new = _TURNS_AWAY.sub("faces the camera", new)
+        if new != scene:
+            shot["scene"] = new
+            notes.append(f"shot {i + 1}: {_the(sp, chars)} speaks here, so it keeps its mouth free and faces the camera for its "
+                         f"line (\"{new[:90]}{'...' if len(new) > 90 else ''}\")")
+    vis = visible_cast(shot)
+    if len(vis) <= 1:
+        talks = bool(vis and sp == vis[0] and shot.get("line") and not off_screen(shot))     # it faces the camera
+        who = "medium close-up" if talks else f"close-up from behind {_the(vis[0], chars)}" if vis else "close-up"
+        hit = False
+        for k in ("camera", "scene"):
+            v = shot.get(k) or ""
+            if _OVER_SHOULDER.search(v):
+                shot[k] = _OVER_SHOULDER.sub(who if k == "camera" else "close", v)
+                hit = True
+        if hit:
+            notes.append(f"shot {i + 1}: \"over-shoulder\" framing with "
+                         + (f"only {_the(vis[0], chars)} in the shot" if vis else "no character in the shot")
+                         + f" became \"{who}\", so no one else is drawn into it")
+    return notes
+
+
+WORDS_PER_S = 2.5            # about how fast a line is said, for fitting a written line to its shot
+
+
+def fit_lines(shots: list, want: float) -> Optional[str]:
+    """When media-gen writes the script: each dialogue shot long enough for its line, the other shots shortened to
+    keep the length asked for (round 17: lines of 4.4-6.9 s in 5 s shots made a 30 s film 40 s long)."""
+    longer = 0
+    for sh in shots:
+        if sh.get("line") and str(sh["line"]).strip():
+            need = round(len(str(sh["line"]).split()) / WORDS_PER_S + 0.8, 2)
+            if need > sh["duration"]:
+                sh["duration"] = min(8.0, need)
+                longer += 1
+    if not (longer and want):
+        return None
+    total = sum(sh["duration"] for sh in shots)
+    spare = [sh for sh in shots if not sh.get("line")]
+    over = total - want
+    room = sum(sh["duration"] - 2.0 for sh in spare)
+    if over > 0 and room > 0:
+        k = min(1.0, over / room)
+        for sh in spare:
+            sh["duration"] = round(sh["duration"] - (sh["duration"] - 2.0) * k, 2)
+    return f"{longer} dialogue shot(s) lengthened to fit their lines"
+
+
 def ambience_from_scene(scene: str) -> str:
     """A shot with no sound note gets the place's own sound (a gap filled, not silence): from the scene's first
     sentence, e.g. "natural ambience of an autumn forest clearing, leaves underfoot"."""
@@ -448,7 +550,10 @@ def clean_shot(s: dict, i: int, chars: dict) -> dict:
 def film_plan(p: dict) -> dict:
     notes = []
     if p.get("shots"):
-        return {"title": p.get("title") or "", "style": p.get("style") or "", "characters": {}, "shots": p["shots"], "notes": notes}
+        shots = [dict(sh) for sh in p["shots"]]
+        for i, sh in enumerate(shots):
+            notes += fix_framing(sh, i, p.get("characters") or {})
+        return {"title": p.get("title") or "", "style": p.get("style") or "", "characters": {}, "shots": shots, "notes": notes}
     raw = None
     if S._llm_ready():
         for attempt in range(2):
@@ -510,6 +615,11 @@ def film_plan(p: dict) -> dict:
                 sh["duration"] = round(max(2.0, min(8.0, sh["duration"] * k)), 2)
             got = sum(sh["duration"] for sh in shots[:30])
             S.log.info("film plan: shots %.1f s for %.0f s asked; scaled to %.1f s", have, want, got)
+        fitted = fit_lines(shots[:30], want)
+        if fitted:
+            S.log.info("film plan: %s; shots now %.1f s", fitted, sum(sh["duration"] for sh in shots[:30]))
+    for i, sh in enumerate(shots[:30]):
+        notes += fix_framing(sh, i, {**p["characters"], **chars_new})
     return {"title": p.get("title") or raw.get("title") or "", "style": p.get("style") or raw.get("style") or "",
             "characters": chars_new, "shots": shots[:30], "notes": notes}
 
@@ -548,9 +658,12 @@ def run_film(client, jid: str) -> None:
     try:
         # 1. character bible: a reference portrait for every character without a picture
         refs = prod.setdefault("refs", {})
+        seen_in = {str(c).lower() for sh in shots for c in (sh.get("characters") or [])}
         for n, c in chars.items():
             if c.get("image") or refs.get(n):
                 continue
+            if _NARRATOR.search(n) or (seen_in and n.lower() not in seen_in):
+                continue                            # never on screen (a narrator): only a voice, no picture
             prog(f"character reference: {n}")
             dest = parts / f"character_{character_key(n)}.png"
             prompt = (f"Character reference portrait of {n}: {c.get('description') or n}. Full body and face clearly "
@@ -601,7 +714,12 @@ def run_film(client, jid: str) -> None:
             kf = S._comfy_upload(client, steps[i]["keyframe"], f"mcp_{jid}_kf{i:02d}.png")
             names = {"image": kf}
             cam = s.get("camera") or "subtle cinematic camera movement"
-            if by_shot.get(i):
+            quiet = not by_shot.get(i) or off_screen(s)
+            if by_shot.get(i) and quiet:
+                prod.setdefault("off_screen", [])
+                if i + 1 not in prod["off_screen"]:
+                    prod["off_screen"].append(i + 1)
+            if by_shot.get(i) and not quiet:
                 line_wav = parts / f"shot{i + 1:02d}_line.wav"
                 S._ffmpeg_ok("-i", by_shot[i]["path"], "-af", f"adelay=250:all=1,apad=pad_dur={S.AUDIO_PAD_SECONDS}",
                              "-ar", "48000", "-ac", "2", str(line_wav), what="dialogue audio")
@@ -618,7 +736,7 @@ def run_film(client, jid: str) -> None:
                     cp["prompt"] = text
                 except Exception:  # noqa: BLE001
                     pass
-            if not by_shot.get(i):
+            if quiet:
                 # the video model makes its own sound; with a character on screen it babbles speech-like gibberish
                 # unless told not to (round 8). Only the scene's own sounds, and nobody's mouth moving (round 15:
                 # the badger talked without a line, and with its babble muted his lips moved in silence)
@@ -641,11 +759,13 @@ def run_film(client, jid: str) -> None:
                     if attempt == 1:
                         raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}. The finished shots are "
                                            "kept: send the same film request again (or Retry) to continue from here")
-            if not by_shot.get(i):
-                # voice-like sound in a shot with no line means the video model made someone talk: their mouth moves.
+            if quiet:
+                # voice-like sound in a shot with no line (or a line spoken off screen, round 16: an unseen narrator
+                # over Rusty the fox) means the video model made someone talk: their mouth moves.
                 # One more take on another seed with the closed-mouth wording first; the take with less of it is kept
                 v1 = round(_clip_voices(str(clip), studio._work(jid)), 2)
                 prod.setdefault("voices", {})[str(i)] = v1
+                vc = prod.setdefault("voice_checks", {})[str(i)] = {"first": v1}      # for sound.txt (round 17)
                 if v1 > VOICE_LIMIT_S:
                     prog(f"video clips: shot {i + 1} again (someone talked where the script has no line)")
                     S.log.info("job %s shot %d: %.2f s of voice-like sound with no line; making the clip again",
@@ -661,6 +781,7 @@ def run_film(client, jid: str) -> None:
                             S._take(vids[0], clip2)
                             v2 = round(_clip_voices(str(clip2), studio._work(jid)), 2)
                             S.log.info("job %s shot %d: the second take has %.2f s of voice-like sound", jid, i + 1, v2)
+                            vc.update(second=v2, kept="second" if v2 < v1 else "first")
                             if v2 < v1:
                                 clip2.replace(clip)
                                 prod["voices"][str(i)] = v2
@@ -671,6 +792,7 @@ def run_film(client, jid: str) -> None:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         S.log.warning("job %s shot %d: second take failed: %s", jid, i + 1, exc)
+                        vc.update(second_failed=True)
             _save(jid, prod)
         # 5. sound effects and the score
         sfx = prod.setdefault("sfx", {})
@@ -728,9 +850,19 @@ def _sound_sheet(parts: Path, shots: list, line_of: dict, prod: dict, muted: lis
         rows.append(f"  effect: {'made' if sfx.get(str(i)) else 'NOT MADE'}"
                     + (f", voice-like {r.get('voice_s')} s after {r.get('takes')} take(s)" if r else "")
                     + (", voice parts cut" if r.get("cut") else ""))
-        rows.append("  clip's own sound: " + ("off (the line plays)" if ln else
+        vc = (prod.get("voice_checks") or {}).get(str(i)) or {}
+        # the clip's own voice check, for an off-screen line's clip too (round 17: only "off (the line plays)" showed)
+        check = ""
+        if vc:
+            check = f"checked first: voice-like {vc.get('first', 0)} s"
+            if "second" in vc:
+                check += (f"; made again with mouths closed: voice-like {vc['second']} s, "
+                          + ("the second take kept" if vc.get("kept") == "second" else "the first take kept"))
+            elif vc.get("second_failed"):
+                check += "; the second take failed, the first kept"
+        rows.append("  clip's own sound: " + (("off (the line plays)" + (f"; {check}" if check else "")) if ln else
                                               f"{'muted (words heard there in the finished film)' if i in heard_in else 'muted' if i in muted else 'kept as ambience'}"
-                                              f", voice-like {voices.get(str(i), 0)} s"))
+                                              f", voice-like {voices.get(str(i), 0)} s" + (f" ({check})" if "second" in vc else "")))
     m = rep.get("music") or {}
     rows.append("score:")
     rows.append(f"  prompt sent: {m.get('prompt', '(none)' if not prod.get('music') else '?')}")
@@ -931,6 +1063,12 @@ def assemble_film(jid: str) -> None:
         notes = list(plan.get("notes") or [])
         notes.insert(0, f"{len(shots)} shots, {total:.0f} s, {len(items)} spoken line(s)"
                      + (f"; title: {plan['title']}" if plan.get("title") else ""))
+        want = float(p.get("length") or 0)
+        if want and total > want * 1.1:
+            planned = sum(float(s.get("duration") or 0) for s in shots)
+            notes.insert(1, f"{total:.0f} s, {total - want:.0f} s over the {want:.0f} s asked: " + (
+                "the spoken lines are longer than their shots" if planned <= want * 1.1 else
+                f"the shots add up to {planned:.0f} s"))
         notes += [n for n in prod.get("sfx_notes") or [] if n not in notes]
         ln = producer.lines_note(prod)
         if ln:
@@ -940,6 +1078,10 @@ def assemble_film(jid: str) -> None:
                          + ", ".join(map(str, prod["lines_lowered_under"])) + " so they stand out in the mix")
         notes.append(_sound_sheet(parts, shots, line_of, prod, muted, voices, p, heard_in))
         babble = [i for i in muted if i not in heard_in]
+        if prod.get("off_screen"):
+            notes.append("the line in shot(s) " + ", ".join(map(str, prod["off_screen"])) + " is spoken off screen "
+                         "(narrator or a character not in the shot): no lip-sync there, and the characters on screen "
+                         "were asked to keep their mouths closed")
         if prod.get("talk_retakes"):
             notes.append("the video model made a character talk where the script has no line in shot(s) "
                          + ", ".join(map(str, prod["talk_retakes"])) + "; the clip was made again with mouths closed")

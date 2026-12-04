@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.28.14"
+SERVER_VERSION = "5.28.18"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -795,6 +795,16 @@ def _check_duration(kind: str, seconds: float) -> float:
 
 
 def _check_text(name: str, value: str, max_len: int, required: bool = True) -> str:
+    # a list where text is expected is joined (round 17: create_comic failed with "'list' object has no attribute
+    # 'strip'"); anything else that isn't text is refused with the parameter's name
+    if isinstance(value, (list, tuple)):
+        if not all(isinstance(x, (str, int, float)) for x in value):
+            raise ValueError(f"{name} must be text (got a list holding {type(next(x for x in value if not isinstance(x, (str, int, float)))).__name__})")
+        value = ", ".join(str(x).strip() for x in value if str(x).strip())
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = str(value)
+    elif value is not None and not isinstance(value, str):
+        raise ValueError(f"{name} must be text (got {type(value).__name__})")
     value = (value or "").strip()
     if required and not value:
         raise ValueError(f"{name} must not be empty")
@@ -1400,14 +1410,138 @@ def _ext_for(kind: str, name: str, content_type: str = "") -> str:
     return {"image": ".png", "video": ".mp4", "audio": ".flac", "model": ".glb", "document": ".txt"}[kind]
 
 
+# ---------------------------------------------------------------- uploads: one identity per file, findable by name
+# An upload's reference starts with the first 8 hex digits of its SHA-256, so the same file always gets the same
+# reference, from the upload page, the console, a chat program's attachment, a script or curl. The index keeps the
+# name it was uploaded under (with its folder, for a folder upload) and the words printed on a picture, so
+# search_library finds "the King Coon boss sheet" later without the reference in the chat.
+UPLOAD_INDEX = STATE_DIR / "uploads.json"
+_upidx_lock = threading.Lock()
+
+
+def _upload_index() -> dict:
+    try:
+        return json.loads(UPLOAD_INDEX.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _upload_note(fname: str, **fields) -> None:
+    with _upidx_lock:
+        idx = _upload_index()
+        rec = idx.setdefault(fname, {})
+        rec.update({k: v for k, v in fields.items() if v not in (None, "")})
+        tmp = UPLOAD_INDEX.with_suffix(".tmp")
+        tmp.write_text(json.dumps(idx, ensure_ascii=False, indent=0))
+        tmp.replace(UPLOAD_INDEX)
+
+
+def _upload_text_later(path: Path) -> None:
+    """The words on an uploaded picture (a concept sheet's title and labels), read in the background."""
+    st = sys.modules.get("studio")
+    if st is None or not hasattr(st, "ocr_lines"):
+        return
+
+    def run():
+        try:
+            words = [ln["text"] for ln in st.ocr_lines(str(path)) if ln.get("score", 1) >= 0.6]
+            if words:
+                _upload_note(path.name, text=" | ".join(words)[:600])
+        except Exception as exc:  # noqa: BLE001
+            log.info("reading the text on upload %s skipped: %s", path.name, exc)
+
+    threading.Thread(target=run, name="upload-ocr", daemon=True).start()
+
+
+def _upload_stem(name: str, kind: str) -> str:
+    """The readable part of an upload's file name: the file's own name, after its folder when it came with one
+    ("bosses/BS-KING/concept-v2-production.png" -> "bs_king_concept_v2_production")."""
+    parts = [p for p in urlparse(name).path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return kind
+    stem = Path(parts[-1]).stem
+    if len(parts) >= 2 and parts[-2].lower() not in ("ref", "refs", "source", "src", "images", "img"):
+        stem = f"{parts[-2]}_{stem}"
+    elif len(parts) >= 3:
+        stem = f"{parts[-3]}_{stem}"
+    return slug(stem or kind, kind)[:48]
+
+
 def _store_upload(data: bytes, kind: str, name: str, content_type: str = "", prefix: Optional[str] = None) -> Path:
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
         raise ValueError(f"file is larger than {MAX_UPLOAD_MB} MB")
+    import hashlib
+    digest = hashlib.sha256(data).hexdigest()
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    stem = slug(Path(urlparse(name).path).stem or kind, kind)[:30]
-    path = UPLOAD_DIR / f"{prefix or uuid.uuid4().hex[:8]}_{stem}{_ext_for(kind, name, content_type)}"
+    known = next(UPLOAD_DIR.glob(f"{digest[:8]}_*"), None)
+    shown = name if not str(name).startswith(("http://", "https://")) else urlparse(name).path.rsplit("/", 1)[-1]
+    if known is not None:                       # the same file again: the same reference
+        rec = _upload_index().get(known.name) or {}
+        if "/" in shown.replace("\\", "/") and "/" not in str(rec.get("name", "")):
+            _upload_note(known.name, name=shown)    # a folder upload names it better than a loose one did
+        if kind == "image" and not rec.get("text"):
+            _upload_text_later(known)
+        return known
+    path = UPLOAD_DIR / f"{prefix or digest[:8]}_{_upload_stem(name, kind)}{_ext_for(kind, name, content_type)}"
     path.write_bytes(data)
+    _upload_note(path.name, name=shown.replace("\\", "/"), kind=kind, size=len(data), sha256=digest, uploaded=now())
+    if kind == "image":
+        _upload_text_later(path)
     return path
+
+
+def backfill_upload_text() -> None:
+    """Uploads from before the index (5.28.18): read the words on their pictures once, in the background."""
+    def run():
+        time.sleep(30)
+        idx = _upload_index()
+        for p in sorted(UPLOAD_DIR.glob("*_*"), key=lambda x: x.stat().st_mtime, reverse=True)[:500] if UPLOAD_DIR.is_dir() else []:
+            if p.is_file() and re.match(r"^[0-9a-f]{8}_", p.name) and _upload_kind(p.name, "") == "image" \
+                    and not (idx.get(p.name) or {}).get("text") and not (idx.get(p.name) or {}).get("text_done"):
+                st = sys.modules.get("studio")
+                if st is None:
+                    return
+                try:
+                    words = [ln["text"] for ln in st.ocr_lines(str(p)) if ln.get("score", 1) >= 0.6]
+                    _upload_note(p.name, text=" | ".join(words)[:600] if words else None, text_done=True)
+                except Exception:  # noqa: BLE001
+                    _upload_note(p.name, text_done=True)
+    threading.Thread(target=run, name="upload-ocr-backfill", daemon=True).start()
+
+
+def upload_records() -> list[dict]:
+    """Every upload with its name, kind, size, time and the text read on it, newest first."""
+    if not UPLOAD_DIR.is_dir():
+        return []
+    idx = _upload_index()
+    out = []
+    for p in UPLOAD_DIR.iterdir():
+        if not p.is_file() or p.name.startswith(("brand-", "mcp_", "wfcheck_")) or not re.match(r"^[0-9a-f]{8}_", p.name):
+            continue
+        rec = idx.get(p.name) or {}
+        st = p.stat()
+        out.append({"file": p.name, "ref": f"upload:{p.name}", "name": rec.get("name") or p.name[9:],
+                    "kind": rec.get("kind") or _upload_kind(p.name, "") or "file", "size": st.st_size,
+                    "uploaded": rec.get("uploaded") or datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+                    "mtime": st.st_mtime, "text": rec.get("text") or ""})
+    out.sort(key=lambda r: r["mtime"], reverse=True)
+    return out
+
+
+def find_uploads(query: str = "", kind: Optional[str] = None, limit: int = 10) -> list[dict]:
+    """Uploads whose name, folder or printed words contain every word of the query."""
+    terms = [t for t in re.findall(r"[a-z0-9']+", (query or "").lower()) if len(t) > 1]
+    hits = []
+    for r in upload_records():
+        if kind and r["kind"] != kind:
+            continue
+        hay = f"{r['name']} {r['file']} {r['text']}".lower()
+        hay_join = re.sub(r"[^a-z0-9]+", "", hay)
+        if all(t in hay or t in hay_join for t in terms):
+            hits.append(r)
+        if len(hits) >= limit:
+            break
+    return hits
 
 
 def _media(ref: Optional[str], kind: str, label: str) -> str:
@@ -3274,8 +3408,14 @@ mcp = FastMCP(
         "already carries a 'STATUS: done' report, present that result at once, and when it says the files are "
         "shown to the user, describe what was made instead of repeating the links. "
         "A finished job_id can be passed straight into another tool as its image/video/audio/3D model input. "
-        f"Files the user wants to use (a face, a song, a voice clip) are uploaded at {PUBLIC_BASE_URL}/upload, "
-        "which gives an 'upload:...' reference. Each library keeps its own files, voices and saved characters; "
+        f"Files the user wants to use (a face, a song, a voice clip, a concept sheet) are uploaded at {PUBLIC_BASE_URL}/upload "
+        "(people: that page or the console's Uploads page, whole folders too), which gives an 'upload:...' reference; "
+        "the same file always gets the same reference. Chat programs that pass attachments (Foundry Router) upload them "
+        "and give you the reference. If you have a file on your own machine and a shell, upload it yourself: "
+        f"curl -F file=@<path> {PUBLIC_BASE_URL}/upload (repeat -F for more files; "
+        "-F \"file=@<path>;filename=<folder>/<name>\" keeps a folder name) and use the upload:... reference in the JSON reply; "
+        "never paste a file's contents into a tool argument. Earlier uploads are found by name, folder or the words "
+        "printed on them with search_library (\"the King Coon concept sheet\"). Each library keeps its own files, voices and saved characters; "
         "commercial ones only use commercially licensed models. 'game' is for Animal Uprising assets, 'personal' "
         "for anything else; ask if the library isn't clear. When the user names a project, pass project=... (it files the "
         "result there and applies that project's brand kit). Parody: analyze_song, then media_check_job to read its numbered lines, then "
@@ -3330,8 +3470,9 @@ REMOTE_NOTE = (
 LIBRARY_NOTE = ("library: where the result is saved; each library has its own files and voices and they never mix. "
                 "Commercial libraries (game = Animal Uprising) only use commercially licensed models.")
 MEDIA_NOTE = ("Image/video/audio inputs accept: a finished job_id from this server (e.g. 'a1b2c3d4e5f6'; "
-              "'a1b2c3d4e5f6#1' for its 2nd file), an 'upload:...' reference (the user uploads files at "
-              f"{PUBLIC_BASE_URL}/upload), a download URL from this server, any http(s) URL, or a data: URI.")
+              "'a1b2c3d4e5f6#1' for its 2nd file), an 'upload:...' reference (uploaded at "
+              f"{PUBLIC_BASE_URL}/upload; search_library finds earlier uploads by name), a download URL from this "
+              "server, any http(s) URL, or a data: URI.")
 
 
 DOC_GENERATE_MUSIC = """Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed for use in the game.
@@ -4779,11 +4920,15 @@ body{{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:
 h1{{font-size:20px}} .box{{border:2px dashed #555;border-radius:10px;padding:28px;text-align:center}}
 button{{margin-top:14px;padding:8px 18px;border-radius:6px;border:0;background:#e07a2f;color:#fff;font-size:15px}}
 code{{background:#2a2a30;padding:3px 6px;border-radius:4px;user-select:all}} li{{margin:6px 0}} small{{color:#999}}
-</style></head><body><h1>Upload a picture, video or audio file</h1>
+</style></head><body><h1>Upload pictures, video, audio or 3D files</h1>
 <form class="box" method="post" enctype="multipart/form-data"><input type="file" name="file" multiple required><br>
-<button type="submit">Upload</button></form>{result}
+<button type="submit">Upload files</button></form>
+<form class="box" style="margin-top:12px" method="post" enctype="multipart/form-data">A whole folder (its sub-folders too;
+the folder names stay in each file's name, other files are skipped):<br><input type="file" name="file" webkitdirectory
+multiple required><br><button type="submit">Upload folder</button></form>{result}
 <p><small>Give the <code>upload:...</code> reference to your chat assistant, e.g. "use upload:1a2b3c4d_me.jpg as the
-singer". Files stay on the server (not in the game or personal library).</small></p></body></html>"""
+singer". The same file always gets the same reference, and chat assistants can find uploads by name (search_library).
+Files stay on the server (not in the game or personal library).</small></p></body></html>"""
 
 
 def _upload_kind(name: str, content_type: str) -> Optional[str]:
@@ -4803,21 +4948,26 @@ async def upload(request: Request):
     if request.headers.get("content-type", "").startswith("application/json"):
         return await _upload_json(request)
     try:
-        form = await request.form(max_files=20, max_part_size=MAX_UPLOAD_MB * 1024 * 1024)
+        form = await request.form(max_files=500, max_part_size=MAX_UPLOAD_MB * 1024 * 1024)
     except TypeError:  # older Starlette without max_part_size
         form = await request.form()
-    for item in form.getlist("file"):
-        if not hasattr(item, "read"):
-            continue
+    skipped = 0
+    items = [i for i in form.getlist("file") if hasattr(i, "read")]
+    for item in items:
         kind = _upload_kind(item.filename or "", item.content_type or "")
         if not kind:
-            errors.append(f"{item.filename}: not an image, video, audio, 3D model or document file")
+            if len(items) > 3 and "/" in (item.filename or ""):      # a folder: notes and the like are skipped
+                skipped += 1
+            else:
+                errors.append(f"{item.filename}: not an image, video, audio, 3D model or document file")
             continue
         try:
             path = _store_upload(await item.read(), kind, item.filename or kind, item.content_type or "")
             refs.append({"ref": f"upload:{path.name}", "kind": kind, "file": item.filename})
         except ValueError as exc:
             errors.append(f"{item.filename}: {exc}")
+    if skipped:
+        errors.append(f"{skipped} file(s) in the folder skipped: not pictures, video, audio, 3D models or documents")
     if wants_html:
         items = "".join(f"<li>{html.escape(r['file'] or '')}: <code>{html.escape(r['ref'])}</code></li>" for r in refs)
         items += "".join(f"<li>{html.escape(e)}</li>" for e in errors)
@@ -4870,9 +5020,8 @@ async def _upload_json(request: Request):
             continue
         import hashlib
         digest = hashlib.sha256(blob).hexdigest()
-        known = next(UPLOAD_DIR.glob(f"{digest[:8]}_*"), None) if UPLOAD_DIR.is_dir() else None
         try:
-            path = known or _store_upload(blob, kind, name, ctype, prefix=digest[:8])
+            path = _store_upload(blob, kind, name, ctype)
             refs.append({"ref": f"upload:{path.name}", "kind": kind, "file": name, "sha256": digest})
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
@@ -5090,6 +5239,7 @@ def main() -> None:
             requirements.init(sys.modules[__name__], model_manager)
         except ImportError as exc:
             log.warning("requirements.py not loaded (%s); tool forms won't show missing models", exc)
+    backfill_upload_text()
     threading.Thread(target=worker, name="job-worker", daemon=True).start()
     threading.Thread(target=worker, args=(_light_queue, "light"), name="light-worker", daemon=True).start()
     threading.Thread(target=idle_free_loop, name="comfy-idle-free", daemon=True).start()

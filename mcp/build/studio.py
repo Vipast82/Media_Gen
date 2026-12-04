@@ -174,8 +174,9 @@ class Renderer:
             try:                                        # layout notes the page left (e.g. a crowded comic panel)
                 self.last_notes = list(page.evaluate("window.__NOTES__ || []"))
                 self.last_tails = list(page.evaluate("window.__TAILS__ || []"))
+                self.last_bubbles = list(page.evaluate("window.__BUBBLES__ || []"))
             except Exception:  # noqa: BLE001
-                self.last_notes, self.last_tails = [], []
+                self.last_notes, self.last_tails, self.last_bubbles = [], [], []
         finally:
             page.close()
         return out
@@ -439,8 +440,21 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
                      if not any(o["s"] - 0.2 < (w["s"] + w["e"]) / 2 < o["e"] + 0.2 for o in words)]
             if extra:
                 S.log.info("transcription: %d word(s) found only without the voice filter", len(extra))
-                words = sorted(words + extra, key=lambda w: w["s"])
+                words = drop_echoes(sorted(words + extra, key=lambda w: w["s"]))
     return words
+
+
+def drop_echoes(words: list) -> list:
+    """A word that overlaps the next one in time and is the same word is dropped (round 17: the second listen added a
+    lowercase "the" spanning the pause before "The", so the transcript read "the The", "it It" and "there There")."""
+    norm = lambda t: re.sub(r"[^\w']", "", t).lower()
+    out = []
+    for k, w in enumerate(words):
+        nx = words[k + 1] if k + 1 < len(words) else None
+        if nx and norm(w["w"]) and norm(w["w"]) == norm(nx["w"]) and w["e"] > nx["s"] + 0.02:
+            continue
+        out.append(w)
+    return out
 
 
 def voice_segments(media: str) -> list:

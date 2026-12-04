@@ -83,6 +83,8 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "dino_v3_L_naf_fp32.safetensors": ("clip_vision", "Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors"),
     "pixal3d_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors"),
     "pixal3d_bf16.safetensors": ("diffusion_models", "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_bf16.safetensors"),
+    "pixal3d_multiview_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors"),
+    "pixal3d_multiview_bf16.safetensors": ("diffusion_models", "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_bf16.safetensors"),
     "moge_2_vitl_normal_fp16.safetensors": ("geometry_estimation", "Comfy-Org/MoGe", "geometry_estimation/moge_2_vitl_normal_fp16.safetensors"),
     "hi3d_v1.safetensors": ("checkpoints", "Aero-Ex/ComfyUI-Hi3D", "checkpoints/hi3d_v1.safetensors"),
     "hi3d_v1_int8.safetensors": ("checkpoints", "Aero-Ex/ComfyUI-Hi3D", "checkpoints/hi3d_v1_int8.safetensors"),
@@ -400,6 +402,8 @@ def _summary(req, opt, notes, labels, opt_labels, nodes=None, extra_notes=None) 
 def _status_3d(args: dict) -> dict:
     m3 = __import__("sys").modules["mesh3d"]
     model = args.get("model") if args.get("model") in ("trellis2", "pixal3d") else "trellis2"
+    if args.get("sheet") or args.get("views"):        # several views: Pixal3D's multi-view model
+        model = "pixal3d_mv"
     faces = args.get("game_faces")
     texture = (faces is None or str(faces) not in ("0", "")) and not (args.get("texture") is False or str(args.get("texture")).lower() == "false")
     chosen, missing = m3.pick_files(model, texture)
@@ -414,7 +418,7 @@ def _status_3d(args: dict) -> dict:
             {"file": name, "folder": folder, "installed": bool(have), "url": None, "size": None}
         e["role"] = role
         req.append(e)
-    nodes = [n for n in m3.missing_nodes()]
+    nodes = [n for n in m3.missing_nodes(tuple(m3.MV_NODES) if model == "pixal3d_mv" else ())]
     notes = []
     if any(n in m3.HI3D_NODES for n in nodes):
         notes.append(f"Install the Hi3D custom nodes ({m3.HI3D_NODES_REPO}) and restart ComfyUI.")

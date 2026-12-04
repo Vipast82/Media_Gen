@@ -114,6 +114,14 @@ def cases(m: dict) -> list[tuple[str, str, dict]]:
 def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
     """Graphs built inside pipelines: (label, builder, params, input names)."""
     out = [("speech transcript (Whisper)", "transcribe", {"inputs": {"audio": "x"}, "seed": 0}, {"audio": "wfcheck_audio.wav"})]
+    m3 = __import__("sys").modules.get("mesh3d")
+    if m3 is not None:                  # several views: framed in media-mcp, so the graph is built directly
+        chosen, _ = m3.pick_files("pixal3d_mv", True)
+        files = {r: chosen.get(r) or m3.FILES[r][1][0] for r in m3.roles("pixal3d_mv", True)}
+        out.append(("3D model from several views (Pixal3D multi-view + Hi3D)", "mesh3d",
+                    {"model": "pixal3d_mv", "files": files, "seed": 1, "detail": "1024", "game_faces": 20000,
+                     "texture": True, "texture_size": 1024, "keep_detail": True, "shape_resolution": 1024, "steps": 25},
+                    {"image": "wfcheck_image.png", "view_left": "wfcheck_image.png", "view_back": "wfcheck_image.png"}))
     ga = __import__("sys").modules.get("gameassets")
     if ga is not None:
         out += [("masked repaint (Klein: textures, paint_image)", "klein_inpaint", {"prompt": "stone", "seed": 1, "denoise": 0.55},

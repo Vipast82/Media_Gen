@@ -29,6 +29,8 @@ FILES = {
                  "Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_int8_convrot.safetensors", 5.25),
     "pixal3d": ("diffusion_models", ["pixal3d_bf16.safetensors", "pixal3d_int8_convrot.safetensors"],
                 "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_int8_convrot.safetensors", 5.58),
+    "pixal3d_mv": ("diffusion_models", ["pixal3d_multiview_bf16.safetensors", "pixal3d_multiview_int8_convrot.safetensors"],
+                   "Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors", 5.58),
     "dino3": ("clip_vision", ["dino_v3_L_naf_fp32.safetensors", "dino_v3_vit_l.safetensors"],
               "Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors", 1.22),
     "shape_vae": ("vae", ["trellis_2_shape_vae_bf16.safetensors"], "Comfy-Org/TRELLIS.2", "vae/trellis_2_shape_vae_bf16.safetensors", 1.10),
@@ -46,7 +48,10 @@ CORE_NODES = ["Trellis2Conditioning", "Trellis2UpsampleStage", "Trellis2TextureS
 HI3D_NODES_REPO = "https://github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D"
 PASSES = {"512": ["512"], "1024": ["512", "1024"], "1536": ["512", "1024", "1536"]}
 BAKE_SOURCE_FACES = 2_000_000       # the bakes read the detailed mesh; a 1536 one has 8-17M faces, so cap it first
-MODEL_LABELS = {"trellis2": "TRELLIS.2 + Hi3D 1.0", "pixal3d": "Pixal3D + Hi3D 1.0"}
+MODEL_LABELS = {"trellis2": "TRELLIS.2 + Hi3D 1.0", "pixal3d": "Pixal3D + Hi3D 1.0",
+                "pixal3d_mv": "Pixal3D multi-view + Hi3D 1.0"}
+MV_NODES = ["Pixal3DMultiViewConditioning", "ImageCompositeMasked"]
+MV_FOV = 20.0          # the rig's field of view for drawn or generated views (ComfyUI's default for this node)
 LICENSES = {
     "TRELLIS.2": "MIT", "Pixal3D": "MIT",
     "Hi3D": "Hi3D Open License v1.0 (outputs may be used and sold freely; the weights carry the Acceptable Use Policy)",
@@ -72,7 +77,7 @@ def pick_files(model: str, texture: bool) -> tuple[dict, list[dict]]:
     chosen, missing = {}, []
     for role in roles(model, texture):
         folder, accepted, repo, path, size = FILES[role]
-        if role == "dino3" and model == "pixal3d":
+        if role == "dino3" and model in ("pixal3d", "pixal3d_mv"):      # both need the NAF DINOv3 file
             accepted = accepted[:1]
         have = lists.setdefault(folder, {Path(f).name: f for f in _installed(folder)})
         found = next((have[a] for a in accepted if a in have), None)
@@ -86,11 +91,11 @@ def pick_files(model: str, texture: bool) -> tuple[dict, list[dict]]:
     return chosen, missing
 
 
-def missing_nodes() -> list[str]:
+def missing_nodes(extra: tuple = ()) -> list[str]:
     out = []
     try:
         with httpx.Client(base_url=S.COMFY_URL, timeout=8) as c:
-            for cls in HI3D_NODES + CORE_NODES:
+            for cls in HI3D_NODES + CORE_NODES + list(extra):
                 r = c.get(f"/object_info/{cls}")
                 if r.status_code != 200 or cls not in (r.json() or {}):
                     out.append(cls)
@@ -101,7 +106,7 @@ def missing_nodes() -> list[str]:
 
 def status(model: str = "trellis2", texture: bool = True) -> dict:
     _, missing = pick_files(model, texture)
-    nodes = missing_nodes()
+    nodes = missing_nodes(tuple(MV_NODES) if model == "pixal3d_mv" else ())
     hi3d_missing = [n for n in nodes if n in HI3D_NODES]
     core_missing = [n for n in nodes if n not in HI3D_NODES]
     notes = []
@@ -144,7 +149,22 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
     n("4", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.1, grow_mask=0, background="#000000")
     n("5", "CLIPVisionLoader", clip_name=f["dino3"])
     n("10", "UNETLoader", unet_name=f[p["model"]], weight_dtype="default")
-    if p["model"] == "pixal3d":
+    if p["model"] == "pixal3d_mv":
+        # every view is already framed alike (sheetviews.py): cut it out and put it on black without reframing
+        n("6", "EmptyImage", width=1024, height=1024, batch_size=1, color=0)
+        views = {"front": ["7", 0]}
+        n("7", "ImageCompositeMasked", destination=["6", 0], source=["1", 0], x=0, y=0, resize_source=True, mask=["3", 0])
+        for i, v in enumerate(("left", "back", "right")):
+            if f"view_{v}" not in names:
+                continue
+            b = 200 + 10 * i
+            n(str(b), "LoadImage", image=names[f"view_{v}"])
+            n(str(b + 1), "RemoveBackground", bg_removal_model=["2", 0], image=[str(b), 0])
+            n(str(b + 2), "ImageCompositeMasked", destination=["6", 0], source=[str(b), 0], x=0, y=0, resize_source=True,
+              mask=[str(b + 1), 0])
+            views[v] = [str(b + 2), 0]
+        n("14", "Pixal3DMultiViewConditioning", clip_vision_model=["5", 0], fov=MV_FOV, **views)
+    elif p["model"] == "pixal3d":
         n("11", "LoadMoGeModel", model_name=f["moge"])
         n("12", "MoGeInference", moge_model=["11", 0], image=["4", 0], resolution_level=9, fov_x_degrees=0.0, batch_size=4,
           force_projection=True, apply_mask=True, refine_steps=3)
@@ -282,8 +302,14 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         key = "glb" if role == main_role else f"glb_{role}"
         files[key] = S._url(out)
         sizes[key] = out.stat().st_size
-    ordered = files
     p = job["params"]
+    if p.get("views_png") and Path(p["views_png"]).is_file():          # the views the model was built from
+        import shutil
+        out = dest_dir / f"{base}_views.png"
+        shutil.copyfile(p["views_png"], out)
+        files["views_png"] = S._url(out)
+        sizes["views_png"] = out.stat().st_size
+    ordered = files
     for key, url in files.items():         # every file gets its record, so the Files page links each one to the job
         S._sidecar(S._url_to_path(url), job, part=key, faces_target=p.get("game_faces"), detail=p.get("detail"), sizes=sizes)
     warning = job.get("warning")
@@ -294,7 +320,8 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 "shaded_render=true (redraws the picture as a shaded 3D-style render first), or use a shaded "
                 "three-quarter picture.")
         warning = f"{warning}; {note}" if warning else note
-    S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat)
+    S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat,
+              **({"notes": list(p["view_notes"])} if p.get("view_notes") else {}))
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
         S._comfy_free(c)
     log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
@@ -369,10 +396,23 @@ def run_mesh3d_prep(client, jid: str) -> None:
 
 # ---------------------------------------------------------------- tool
 
-DOC = """Make a 3D model (GLB) from ONE picture of a single object or character: TRELLIS.2 (or Pixal3D) builds the shape,
+DOC = """Make a 3D model (GLB) from a picture of a single object or character, or from several views of it (a concept or
+turnaround sheet, or separate front / side / back pictures): TRELLIS.2 (or Pixal3D) builds the shape,
 Hi3D 1.0 refines it into a detailed mesh, and a game-ready version is decimated, UV-unwrapped and textured
 (colour, metal, roughness from TRELLIS.2, normal map and ambient occlusion from the Hi3D detail). All local.
 image: one image reference; a square picture with one subject works best, any background (it is cut out).
+sheet: instead of image, a concept or turnaround sheet with the character drawn from several sides on a plain
+background, labelled FRONT, SIDE (or LEFT / RIGHT) and BACK. The labelled drawings are cut out and framed alike, and
+Pixal3D's multi-view model builds one shape that matches all of them (the back and sides come from the drawings, not
+guessed); poses, expressions and other drawings on the sheet are left out. side_view: which way the SIDE drawing faces,
+"auto" (default), "faces_left" or "faces_right".
+object: for a sheet with several objects (a prop set, stations, a hero with accessory views): its number or the words
+of its title as the refusal lists them, "all" for one model (one job) each, or the label of a single drawing without
+views (a module such as "STONE WALL BLOCK"; built from that one picture). A character sheet whose main turnaround is
+much bigger than its accessory views uses the main one. Scene paintings and room layouts are not models: use their
+labelled modules.
+views: instead of image, separate pictures: {"front": ref, "left": ref, "back": ref, "right": ref} (front needed; left
+= the character's left side). The views used are saved as views_png. Not with change_picture or shaded_render.
 model: "trellis2" (default, all-rounder) or "pixal3d" (follows the picture's camera more closely; needs MoGe).
 detail: Hi3D refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow).
 game_faces: triangle budget of the textured game version (default 20000; 0 = no game version, detailed mesh only).
@@ -405,8 +445,12 @@ def register(server) -> None:
 
     @mcp.tool(description=doc)
     def generate_3d_model(
-        image: str,
         library: str,
+        image: Optional[str] = None,
+        sheet: Optional[str] = None,
+        views: Optional[dict] = None,
+        side_view: Literal["auto", "faces_left", "faces_right"] = "auto",
+        object: Optional[str] = None,
         model: Literal["trellis2", "pixal3d"] = "trellis2",
         detail: Literal["512", "1024", "1536"] = "1024",
         game_faces: int = 20000,
@@ -428,6 +472,24 @@ def register(server) -> None:
             raise ValueError("texture_size must be 1024, 2048 or 4096")
         if detail not in PASSES:
             raise ValueError("detail must be 512, 1024 or 1536")
+        given = [k for k, v in (("image", image), ("sheet", sheet), ("views", views)) if v]
+        if len(given) != 1:
+            raise ValueError("give one of image (one picture), sheet (a concept or turnaround sheet with labelled views) "
+                             "or views ({\"front\": ..., \"left\": ..., \"back\": ...})"
+                             + (f"; got {' and '.join(given)}" if given else ""))
+        multi = given[0] != "image"
+        if multi:
+            if change_picture or shaded_render:
+                raise ValueError("change_picture and shaded_render work on one picture; with sheet or views, change the "
+                                 "drawings themselves (or run edit_image on each view first)")
+            if isinstance(views, dict):
+                bad = [k for k in views if k not in ("front", "left", "back", "right")]
+                if bad or "front" not in views:
+                    raise ValueError("views takes front (needed), left, back and right: " + (f"unknown {', '.join(bad)}" if bad
+                                                                                         else "front is missing"))
+            elif views is not None:
+                raise ValueError("views must be an object like {\"front\": ref, \"left\": ref, \"back\": ref}")
+            model = "pixal3d_mv"
         st = status(model, bool(texture) and bool(game_faces))
         if not st["ready"] and not S.install_check_off():
             raise ValueError(_not_ready(st))
@@ -446,20 +508,68 @@ def register(server) -> None:
                                                                                 if not e["installed"])
                                      + ". Tell the user to install it in the media-gen console (the tool's form has a "
                                      "'Download the missing files' button, or Models). Nothing was queued.")
-        local = S._media(image, "image", "image")
-        params = {"inputs": {"image": local}, "model": model, "detail": detail, "game_faces": game_faces,
+        notes: list = []
+        if multi and sheet and str(object or "").strip().lower() == "all":
+            import sheetviews
+            studio = __import__("sys").modules.get("studio")
+            src = S._media(sheet, "image", "sheet")
+            objs = sheetviews.read_sheet(src, studio.ocr_lines if studio else None)["objects"]
+            if not objs:
+                raise ValueError("no objects with FRONT / SIDE / BACK views were found on the sheet")
+            replies = []
+            for i, o in enumerate(objs):
+                stem0 = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)
+                part = S.slug(f"{name or stem0}_{o['title'] or i + 1}", "model3d")[:60]
+                replies.append(f"object {i + 1} ({o['title'] or 'untitled'}):\n" + generate_3d_model(
+                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), model=model, detail=detail,
+                    game_faces=game_faces, texture=texture, texture_size=texture_size, keep_detail=keep_detail,
+                    seed=seed, name=part))
+            return f"{len(objs)} objects on the sheet, one job each:\n\n" + "\n\n".join(replies)
+        if multi:
+            import sheetviews
+            studio = __import__("sys").modules.get("studio")
+            stem = "mv_" + __import__("uuid").uuid4().hex[:8]
+            vdir = S.UPLOAD_DIR / "views"            # the framed views: inputs, not uploads to list
+            vdir.mkdir(parents=True, exist_ok=True)
+            if sheet:
+                src = S._media(sheet, "image", "sheet")
+                src_stem = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)     # not the upload's prefix
+                framed, notes = sheetviews.from_sheet(src, vdir, stem, side_view,
+                                                      ocr=studio.ocr_lines if studio else None, obj=object)
+            else:
+                pics = {v: S._media(ref, "image", f"views.{v}") for v, ref in views.items()}
+                framed, notes = sheetviews.from_pictures(pics, vdir, stem)
+            local = framed["front"]
+            inputs = {"image": local, **{f"view_{v}": framed[v] for v in ("left", "back", "right") if v in framed}}
+            if len(framed) == 1 and model == "pixal3d_mv":     # one drawing: the one-picture pipeline
+                model = "trellis2"
+                st = status(model, bool(texture) and bool(game_faces))
+                if not st["ready"] and not S.install_check_off():
+                    raise ValueError(_not_ready(st))
+                files, _ = pick_files(model, bool(texture) and bool(game_faces))
+            views_png = sheetviews.strip(framed, vdir / f"{stem}_views.png")
+            if len(framed) == 1:
+                notes.append("only the front view was found, so the model is built from one view")
+        else:
+            local = S._media(image, "image", "image")
+            inputs = {"image": local}
+            views_png = None
+        params = {"inputs": inputs, "model": model, "detail": detail, "game_faces": game_faces,
                   "texture": bool(texture) and bool(game_faces), "texture_size": int(texture_size),
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files}
-        nm = S.slug(name or Path(local).stem + "_3d", "model3d")
+        if multi:
+            params.update(views_png=views_png, view_notes=notes, sheet=sheet, views=views, side_view=side_view)
+        nm = S.slug(name or (src_stem if sheet else Path(local).stem.replace("_front", "")) + "_3d", "model3d")
         if prepare or shaded:
             # change_picture / shaded_render: "Edit and run again" refills them
             params.update(prepare=prepare, change_picture=prepare or None, shaded_render=shaded, image_ref=image)
             return S.submit(tool="generate_3d_model", workflow="mesh3d_prep", kind="model3d", library=lib, name=nm,
                             params=params, model_label="FLUX 3 Klein Edit + " + MODEL_LABELS[model],
                             eta="about 11-26 minutes in all (1 minute for the picture, then 10-25 for the model)")
-        return S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib, name=nm,
-                        params=params, model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
+        reply = S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib, name=nm,
+                         params=params, model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
+        return reply + ("\n" + "\n".join(notes) if notes else "")
 
 
 _HEALTH_CACHE: dict = {"at": 0.0, "st": None}
