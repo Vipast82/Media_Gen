@@ -122,6 +122,14 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
                     {"model": "pixal3d_mv", "files": files, "seed": 1, "detail": "1024", "game_faces": 20000,
                      "texture": True, "texture_size": 1024, "keep_detail": True, "shape_resolution": 1024, "steps": 25},
                     {"image": "wfcheck_image.png", "view_left": "wfcheck_image.png", "view_back": "wfcheck_image.png"}))
+        chosen, _ = m3.pick_files("pixal3d_mv", True, "direct3d")
+        files = {r: chosen.get(r) or m3.FILES[r][1][0] for r in m3.roles("pixal3d_mv", True, "direct3d")}
+        out.append(("3D model from several views (Pixal3D multi-view + Direct3D-V3)", "mesh3d_d3d",
+                    {"model": "pixal3d_mv", "refiner": "direct3d", "files": files, "seed": 1, "detail": "1024",
+                     "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": True,
+                     "shape_resolution": 1024, "steps": 25},
+                    {"image": "wfcheck_image.png", "view_left": "wfcheck_image.png", "view_back": "wfcheck_image.png",
+                     "view_right": "wfcheck_image.png"}))
     ga = __import__("sys").modules.get("gameassets")
     if ga is not None:
         out += [("masked repaint (Klein: textures, paint_image)", "klein_inpaint", {"prompt": "stone", "seed": 1, "denoise": 0.55},
@@ -136,6 +144,9 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
 
 
 # optional engines that need a newer ComfyUI than the one many installs keep: missing nodes there are not a breakage
+# optional engines that need add-on nodes media-gen installs separately (comfyui/addons/install.sh)
+ADDON_ONLY = {"mesh3d_d3d": "needs the Direct3D-V3 add-ons in ComfyUI (comfyui/addons/install.sh in the media-gen "
+                            "package); generate_3d_model refines with Hi3D until then"}
 NEWER_ONLY = {"relayvsr_video": "needs a newer ComfyUI (0.46 or later has the RelayVSR nodes); upscale_video uses "
                                 "SeedVR2 until then"}
 
@@ -321,8 +332,11 @@ def run(reason: str = "requested") -> dict:
             if (builder in NEWER_ONLY and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
                 r["status"] = "newer"                 # an optional engine whose nodes this ComfyUI doesn't have yet
                 r["why"] = NEWER_ONLY[builder]
+            if (builder in ADDON_ONLY and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
+                r["status"] = "addon"                 # an optional refiner whose add-on nodes aren't installed
+                r["why"] = ADDON_ONLY[builder]
             results.append(r)
-        count = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "warn", "error", "skipped", "newer")}
+        count = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "warn", "error", "skipped", "newer", "addon")}
         out = {"comfyui_version": ver, "checked": S.now(), "reason": reason, "results": results, "count": count,
                "nodes_known": len(oi)}
         # keep the last ComfyUI version change in view: a later check (a restart, the console button) would otherwise

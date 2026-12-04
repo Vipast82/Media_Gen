@@ -2049,9 +2049,13 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if m3 is None:
             raise ApiError("mesh3d.py isn't loaded in this build", 404)
         model = request.query_params.get("model") or "trellis2"
-        if model not in ("trellis2", "pixal3d"):
-            raise ApiError("model must be trellis2 or pixal3d")
-        return await _thread(lambda: m3.status(model, True))
+        if model not in ("trellis2", "pixal3d", "pixal3d_mv"):
+            raise ApiError("model must be trellis2, pixal3d or pixal3d_mv")
+        refiner = request.query_params.get("refiner") or "hi3d"
+        if refiner not in ("hi3d", "direct3d"):
+            raise ApiError("refiner must be hi3d or direct3d")
+        detail = request.query_params.get("detail") or "1024"
+        return await _thread(lambda: m3.status(model, True, refiner, detail if detail in m3.PASSES else "1024"))
 
     @api("/api/models/describe", methods=("POST",))
     async def models_describe(request: Request):

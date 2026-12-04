@@ -399,18 +399,41 @@ def _summary(req, opt, notes, labels, opt_labels, nodes=None, extra_notes=None) 
     }
 
 
+def _d3d_entries(m3, detail: str, dls: dict) -> list[dict]:
+    """The Direct3D-V3 model folder's files as requirement rows (they sit in subfolders, so they are queued by URL)."""
+    out = []
+    for f in m3.d3d_files(detail):
+        rel = f["path"][len(m3.D3D_DIR) + 1:]
+        repo, path, size_gb, _ = m3.D3D_FILES[rel]
+        try:
+            size = (remote_files(repo).get(path) or {}).get("size")
+        except RuntimeError:
+            size = None
+        e = {"file": f["file"], "folder": f["folder"], "installed": f["installed"], "url": f["url"], "repo": repo,
+             "size": size or (int(size_gb * 1e9) or None), "role": "direct3d", "gated": f["gated"]}
+        dl = dls.get(f["path"])
+        if dl and dl["status"] in ("queued", "downloading", "checking", "failed", "cancelled"):
+            e["download"] = {k: dl.get(k) for k in ("id", "status", "done", "size", "speed", "error")}
+        out.append(e)
+    return out
+
+
 def _status_3d(args: dict) -> dict:
     m3 = __import__("sys").modules["mesh3d"]
     model = args.get("model") if args.get("model") in ("trellis2", "pixal3d") else "trellis2"
-    if args.get("sheet") or args.get("views"):        # several views: Pixal3D's multi-view model
+    multi = bool(args.get("sheet") or args.get("views"))
+    if multi:                                         # several views: Pixal3D's multi-view model
         model = "pixal3d_mv"
     faces = args.get("game_faces")
     texture = (faces is None or str(faces) not in ("0", "")) and not (args.get("texture") is False or str(args.get("texture")).lower() == "false")
-    chosen, missing = m3.pick_files(model, texture)
+    detail = str(args.get("detail") or "1024")
+    asked = args.get("refiner") if args.get("refiner") in ("hi3d", "direct3d") else "auto"
+    refiner = asked if asked != "auto" else ("hi3d" if not multi else m3.pick_refiner("auto", True, detail)[0])
+    chosen, missing = m3.pick_files(model, texture, refiner)
     inst_names = set(chosen.values())
     dls = _downloads()
     req = []
-    for role in m3.roles(model, texture):
+    for role in m3.roles(model, texture, refiner):
         folder, accepted, *_ = m3.FILES[role]
         have = next((f for f in accepted if f in {Path(x).name for x in inst_names}), None)
         name = have or next(m["file"] for m in missing if m["role"] == role)
@@ -418,18 +441,32 @@ def _status_3d(args: dict) -> dict:
             {"file": name, "folder": folder, "installed": bool(have), "url": None, "size": None}
         e["role"] = role
         req.append(e)
-    nodes = [n for n in m3.missing_nodes(tuple(m3.MV_NODES) if model == "pixal3d_mv" else ())]
+    extra = tuple(m3.MV_NODES) if model == "pixal3d_mv" else ()
+    nodes = m3.missing_nodes(extra) if refiner != "direct3d" else m3.missing_nodes_only(m3.CORE_NODES + list(extra))
     notes = []
     if any(n in m3.HI3D_NODES for n in nodes):
         notes.append(f"Install the Hi3D custom nodes ({m3.HI3D_NODES_REPO}) and restart ComfyUI.")
     if any(n not in m3.HI3D_NODES for n in nodes):
         notes.append("Update ComfyUI: some core 3D nodes are missing.")
-    labels = [m3.MODEL_LABELS[model]]
+    labels = [m3._label(model, refiner)]
+    opt, opt_labels = [], []
+    d3d = None
+    if refiner == "direct3d" or multi:
+        d3d = m3.d3d_status(detail)
+        rows = _d3d_entries(m3, detail, dls)
+        if refiner == "direct3d":
+            req += rows
+            nodes += d3d["missing_nodes"]
+        elif not d3d["ready"]:              # auto with views: Direct3D-V3 is the better refiner, offered as optional
+            opt += rows
+            opt_labels.append("Direct3D-V3 (refines the back and sides from their own drawings)")
+        if not d3d["ready"]:
+            notes += [n[0].upper() + n[1:] + "." for n in d3d["notes"]]
     if str(args.get("change_picture") or "").strip() or _truthy(args.get("shaded_render")):   # optional Klein picture step
         inst = _installed({SOURCES[f][0] for f in SETS["klein"]})
         req = [_entry(f, inst, dls) for f in SETS["klein"]] + req
         labels.insert(0, SET_LABELS["klein"])
-    return _summary(req, [], [], labels, [], nodes=nodes, extra_notes=notes)
+    return _summary(req, opt, [], labels, opt_labels, nodes=nodes, extra_notes=notes)
 
 
 
@@ -805,6 +842,9 @@ def usage_report() -> dict:
             uses, cat = [], "unused"
             if f["partial"]:
                 cat = "downloading" if f["path"][:-5] in dls else "partial"
+            elif m3 and f["path"].startswith(m3.D3D_DIR + "/"):
+                cat = "used"
+                uses.append("built-in: 3D models (Direct3D-V3 refiner)")
             elif top not in STANDARD_FOLDERS:
                 cat = "node_pack"
                 uses.append(f"node pack data ({top})")

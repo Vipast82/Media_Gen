@@ -1,5 +1,33 @@
 # Changelog
 
+## 5.28.19 (2026-12-04)
+Direct3D-V3 refiner for 3D models: the back and sides of a sheet model are refined from their own drawings. Rebuild
+media-mcp, and install the ComfyUI add-ons once (comfyui/addons/README.md). New model files: about 6.2 GB
+(Direct3D-V3 INT8 stages 512 and 1024, 2.8 GB; Meta's DINOv3 ViT-H+ encoder, 3.4 GB, gated) plus 1.4 GB for detail 1536.
+- **generate_3d_model `refiner`**: `auto` (default), `hi3d` or `direct3d`. Hi3D 1.0 only sees the front picture.
+  Direct3D-V3 (DreamTech, MIT; MostAadTech's INT8 weights) takes the front drawing and the back and side drawings of
+  a sheet or views: each surface patch follows the view that faces it, so the back (cape, tail) and sides are
+  refined from the drawings instead of being guessed. `auto` uses it for sheets and views when it is installed;
+  otherwise Hi3D, with a note saying what Direct3D-V3 still needs. `direct3d` works on a single picture too.
+- The Direct3D-V3 graph: Pixal3D multi-view (or TRELLIS.2 / Pixal3D) coarse shape, two solid remeshes, then
+  Direct3D-V3 Refine Mesh (Multiview) at 512 then 1024 (or 1536), 15 steps, guidance 4, with the cut-out masks (no
+  second background removal), then media-gen's MediaGenFitMeshBounds puts the mesh back in the coarse mesh's frame
+  for the texture bake and the game version (unchanged).
+- **Hi3D fallback**: if a Direct3D-V3 run fails in ComfyUI (out of memory, a node error), the same job refines the
+  model again with Hi3D and the notes say why. An explicit `refiner="direct3d"` fails instead.
+- **ComfyUI add-ons** (`comfyui/addons/install.sh`, run once in the ComfyUI container): visualbruno's
+  ComfyUI-Direct3D-V3 at a tested commit; its two CUDA extensions built for this ComfyUI (Python 3.12, torch 2.14,
+  CUDA 13.0, on Debian bookworm); a flash-attn stand-in on PyTorch's own varlen attention (flash-attn has no build
+  for torch 2.14 / CUDA 13; checked against plain attention to 4e-7); the node pack's Python packages with torch and
+  numpy held; and ComfyUI-MediaGen (the fit node).
+- The 3D form lists the Direct3D-V3 files: as required with `refiner="direct3d"`, as optional for a sheet with
+  `auto`. They download into `models/direct3d_v3/Direct3D-V3-INT8/` like any other file; the DINOv3 encoder needs
+  Meta's licence accepted on Hugging Face and a token under Models > Tokens. /health has a `3d_refiner_direct3d`
+  line; the graph check lists the Direct3D-V3 graph as "optional, add-on nodes not installed" until the add-ons are in.
+- Tested: the graphs (sheet with 2 and 4 views, single pictures, Hi3D) pass ComfyUI 0.42.0's validator with the real
+  node packs loaded; the refine and fit nodes run with a stand-in pipeline; the bench covers auto with and without
+  Direct3D-V3, the refusal, the multi-view graph, the fallback and the forced failure. Not run on a GPU here.
+
 ## 5.28.18 (2026-12-04)
 Uploads without scripts: one identity per file, named and searchable, for people and MCP agents alike. Rebuild
 media-mcp only.

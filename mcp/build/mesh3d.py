@@ -8,6 +8,13 @@ Pipeline (after PixelArtistry's "Image to Hi3D" workflow and ComfyUI's own TRELL
 
 TRELLIS.2, Pixal3D, MoGe, remesh, decimate, unwrap and the bakes are core ComfyUI nodes (0.42+). Hi3D needs AeroX's
 custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D, no extra Python packages). Outputs are GLB files.
+
+Refiners (5.28.19): Hi3D 1.0 sees the front picture only. Direct3D-V3 (DreamTech, MIT; INT8 weights by MostAadTech)
+takes the front and, for a sheet or separate views, the back and side drawings too: each surface patch follows the
+view that faces it, so the back and sides are refined from the drawings instead of guessed. It needs
+visualbruno's ComfyUI-Direct3D-V3 nodes and media-gen's helper node (comfyui/addons/install.sh), its stage weights in
+models/direct3d_v3/Direct3D-V3-INT8/ and Meta's DINOv3 ViT-H+ encoder (a gated download) in its image_encoder folder.
+refiner="auto" uses it for sheets and views when it is installed; a Direct3D-V3 run that fails is redone with Hi3D.
 """
 from __future__ import annotations
 
@@ -50,16 +57,45 @@ PASSES = {"512": ["512"], "1024": ["512", "1024"], "1536": ["512", "1024", "1536
 BAKE_SOURCE_FACES = 2_000_000       # the bakes read the detailed mesh; a 1536 one has 8-17M faces, so cap it first
 MODEL_LABELS = {"trellis2": "TRELLIS.2 + Hi3D 1.0", "pixal3d": "Pixal3D + Hi3D 1.0",
                 "pixal3d_mv": "Pixal3D multi-view + Hi3D 1.0"}
+
+
+def _label(model: str, refiner: str) -> str:
+    return MODEL_LABELS[model].replace("Hi3D 1.0", "Direct3D-V3") if refiner == "direct3d" else MODEL_LABELS[model]
 MV_NODES = ["Pixal3DMultiViewConditioning", "ImageCompositeMasked"]
 MV_FOV = 20.0          # the rig's field of view for drawn or generated views (ComfyUI's default for this node)
 LICENSES = {
     "TRELLIS.2": "MIT", "Pixal3D": "MIT",
     "Hi3D": "Hi3D Open License v1.0 (outputs may be used and sold freely; the weights carry the Acceptable Use Policy)",
+    "Direct3D-V3": "MIT (code and geometry weights); its DINOv3 image encoder is under Meta's DINOv3 License",
 }
 
+# Direct3D-V3 refiner: a model folder laid out like the Hugging Face repository (the node pack reads it as is)
+D3D_MODEL = "Direct3D-V3-INT8"
+D3D_DIR = f"direct3d_v3/{D3D_MODEL}"
+D3D_REPO = "MostAadTech/Direct3D-V3-int8"
+DINOV3_REPO = "facebook/dinov3-vith16plus-pretrain-lvd1689m"
+D3D_STAGES = ("512", "1024", "1536")
+# path in the model folder -> (repo, path in the repo, size GB, stage it belongs to or None)
+D3D_FILES = {
+    "model_index.json": (D3D_REPO, "model_index.json", 0.0, None),
+    "config.json": (D3D_REPO, "config.json", 0.0, None),
+    **{f"shape_transformers_{s}/{f}": (D3D_REPO, f"shape_transformers_{s}/{f}", 1.40 if f.endswith("safetensors") else 0.0, s)
+       for s in D3D_STAGES for f in ("config.json", "model.safetensors")},
+    "image_encoder/config.json": (DINOV3_REPO, "config.json", 0.0, None),
+    "image_encoder/preprocessor_config.json": (DINOV3_REPO, "preprocessor_config.json", 0.0, None),
+    "image_encoder/model.safetensors": (DINOV3_REPO, "model.safetensors", 3.36, None),
+}
+D3D_NODES = ["Direct3DV3ModelLoader", "Direct3DV3RefineMesh", "Direct3DV3RefineMeshMultiview", "MediaGenFitMeshBounds"]
+D3D_STEPS = 15                 # the model's own default; 8 steps roughly doubles the surface error
+D3D_GUIDANCE = 4.0
+D3D_MAX_TOKENS = 150_000
+D3D_ADDONS_NOTE = ("install the Direct3D-V3 add-ons in ComfyUI (comfyui/addons/install.sh from the media-gen package, "
+                   "see its README) and restart ComfyUI")
+REFINER_LABELS = {"hi3d": "Hi3D 1.0", "direct3d": "Direct3D-V3"}
 
-def roles(model: str, texture: bool) -> list[str]:
-    need = ["birefnet", model, "dino3", "shape_vae", "hi3d", "dinov2", "clip_l"]
+
+def roles(model: str, texture: bool, refiner: str = "hi3d") -> list[str]:
+    need = ["birefnet", model, "dino3", "shape_vae"] + (["hi3d", "dinov2", "clip_l"] if refiner != "direct3d" else [])
     if model == "pixal3d":
         need.append("moge")
     if texture:
@@ -71,11 +107,11 @@ def _installed(folder: str) -> list[str]:
     return S._available_models(folder) if S else []
 
 
-def pick_files(model: str, texture: bool) -> tuple[dict, list[dict]]:
+def pick_files(model: str, texture: bool, refiner: str = "hi3d") -> tuple[dict, list[dict]]:
     """(role -> installed file, missing downloads). The Pixal3D model needs the NAF DINOv3 file."""
     lists: dict = {}
     chosen, missing = {}, []
-    for role in roles(model, texture):
+    for role in roles(model, texture, refiner):
         folder, accepted, repo, path, size = FILES[role]
         if role == "dino3" and model in ("pixal3d", "pixal3d_mv"):      # both need the NAF DINOv3 file
             accepted = accepted[:1]
@@ -104,9 +140,63 @@ def missing_nodes(extra: tuple = ()) -> list[str]:
     return out
 
 
-def status(model: str = "trellis2", texture: bool = True) -> dict:
-    _, missing = pick_files(model, texture)
-    nodes = missing_nodes(tuple(MV_NODES) if model == "pixal3d_mv" else ())
+def _models_dir() -> Optional[Path]:
+    m = __import__("sys").modules.get("models")
+    d = getattr(m, "MODELS_DIR", None) if m is not None else None
+    return d if d is not None and Path(d).is_dir() else None
+
+
+def d3d_files(detail: str = "1024") -> list[dict]:
+    """The Direct3D-V3 files a run at `detail` needs (stages 512 up to detail, the index, the DINOv3 encoder), each
+    with whether it is installed. The node pack reads the folder as is, so these are plain files on disk."""
+    root = _models_dir()
+    need = D3D_STAGES[:D3D_STAGES.index(detail) + 1] if detail in D3D_STAGES else D3D_STAGES[:2]
+    out = []
+    for rel, (repo, path, size, stage) in D3D_FILES.items():
+        if stage is not None and stage not in need:
+            continue
+        sub, _, name = rel.rpartition("/")
+        out.append({"role": "direct3d", "file": name, "folder": f"{D3D_DIR}/{sub}".rstrip("/"), "size_gb": size,
+                    "url": f"{HF}/{repo}/resolve/main/{path}", "path": f"{D3D_DIR}/{rel}", "gated": repo == DINOV3_REPO,
+                    "installed": bool(root and (root / D3D_DIR / rel).is_file())})
+    return out
+
+
+def d3d_status(detail: str = "1024", nodes: Optional[list] = None) -> dict:
+    """Whether the Direct3D-V3 refiner can run: its files and its ComfyUI nodes."""
+    files = d3d_files(detail)
+    if S is not None and S.install_check_off():
+        files = [dict(f, installed=True) for f in files]
+    missing = [f for f in files if not f["installed"]]
+    nodes = missing_nodes_only(D3D_NODES) if nodes is None else nodes
+    notes = []
+    if nodes:
+        notes.append(D3D_ADDONS_NOTE)
+    if any(f["gated"] for f in missing):
+        notes.append(f"the DINOv3 encoder is a gated download: accept Meta's licence on {HF}/{DINOV3_REPO} with your "
+                     "Hugging Face account (approval can take a while), add your token under Models > Tokens, then "
+                     "download the missing files")
+    return {"ready": not missing and not nodes, "missing_files": missing, "missing_nodes": nodes, "notes": notes,
+            "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2)}
+
+
+def missing_nodes_only(classes: list) -> list[str]:
+    out = []
+    try:
+        with httpx.Client(base_url=S.COMFY_URL, timeout=8) as c:
+            for cls in classes:
+                r = c.get(f"/object_info/{cls}")
+                if r.status_code != 200 or cls not in (r.json() or {}):
+                    out.append(cls)
+    except Exception as exc:  # noqa: BLE001
+        return [f"ComfyUI unreachable ({type(exc).__name__})"]
+    return out
+
+
+def status(model: str = "trellis2", texture: bool = True, refiner: str = "hi3d", detail: str = "1024") -> dict:
+    _, missing = pick_files(model, texture, refiner)
+    extra = tuple(MV_NODES) if model == "pixal3d_mv" else ()
+    nodes = missing_nodes(extra) if refiner != "direct3d" else missing_nodes_only(CORE_NODES + list(extra))
     hi3d_missing = [n for n in nodes if n in HI3D_NODES]
     core_missing = [n for n in nodes if n not in HI3D_NODES]
     notes = []
@@ -114,6 +204,11 @@ def status(model: str = "trellis2", texture: bool = True) -> dict:
         notes.append(f"install the Hi3D custom nodes ({HI3D_NODES_REPO}) and restart ComfyUI")
     if core_missing:
         notes.append("update ComfyUI (missing core 3D nodes: " + ", ".join(core_missing) + ")")
+    if refiner == "direct3d":
+        d = d3d_status(detail)
+        missing = missing + d["missing_files"]
+        nodes = nodes + d["missing_nodes"]
+        notes += d["notes"]
     return {"ready": not missing and not nodes, "missing_files": missing, "missing_nodes": nodes, "notes": notes,
             "download_gb": round(sum(m["size_gb"] for m in missing), 2)}
 
@@ -123,7 +218,7 @@ def _not_ready(st: dict) -> str:
     parts = []
     if st["missing_files"]:
         total = sum(m["size_gb"] for m in st["missing_files"])
-        parts.append("missing " + ", ".join(f"{m['folder']}/{m['file']}" for m in st["missing_files"])
+        parts.append("missing " + ", ".join(m.get("path") or f"{m['folder']}/{m['file']}" for m in st["missing_files"])
                      + (f" ({total:.1f} GB)" if total else ""))
     parts += st["notes"]
     return ("3D model from a picture is not installed on the media server: " + "; ".join(parts) +
@@ -203,20 +298,42 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
     n("35", "RemeshMesh", mesh=["33", 0], **remesh)
     n("36", "RemeshMesh", mesh=["35", 0], **remesh)
 
-    # Hi3D refinement chain
-    n("40", "Hi3DCheckpointLoader", ckpt_name=f["hi3d"])
-    n("41", "CLIPVisionLoader", clip_name=f["dinov2"])
-    n("42", "CLIPVisionLoader", clip_name=f["clip_l"])
-    n("43", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.2, grow_mask=0, background="#ffffff")
-    n("44", "Hi3DConditioning", dino_vision=["41", 0], clip_vision=["42", 0], image=["43", 0])
-    mesh = ["36", 0]
-    for i, res in enumerate(PASSES[p["detail"]]):
-        b = 100 + 10 * i
-        n(str(b), "Hi3DRefineStage", positive=["44", 0], negative=["44", 1], mesh=mesh, resolution=res)
-        n(str(b + 1), "Hi3DSampler", model=["40", 0], positive=[str(b), 0], negative=[str(b), 1], latent=[str(b), 2],
-          seed=seed, steps=int(p["steps"]))
-        n(str(b + 2), "VAEDecodeHi3D", samples=[str(b + 1), 0], vae=["40", 1])
-        mesh = [str(b + 2), 0]
+    if p.get("refiner") == "direct3d":
+        # Direct3D-V3: the cascade 512 -> detail, front picture plus every drawn view (the multiview node turns the
+        # voxel grid a quarter turn per view and blends the views per surface patch). The pictures go in with their
+        # cut-out masks (white = object), so the node never needs its own BiRefNet. Its mesh comes back in its own
+        # normalised frame and is fitted onto the coarse mesh's bounds, the frame the texture voxels and bakes use.
+        n("90", "Direct3DV3ModelLoader", model=D3D_MODEL, precision="auto", offload="model", image_encoder="auto")
+        refine = dict(direct3d_model=["90", 0], image=["1", 0], mask=["3", 0], coarse_mesh=["36", 0],
+                      resolution=str(p["detail"]), start_from="512", seed=seed, steps=int(p.get("d3d_steps") or D3D_STEPS),
+                      guidance_scale=D3D_GUIDANCE, target_faces=0, max_tokens=D3D_MAX_TOKENS, mc_threshold=-1.0)
+        extra = {}
+        for i, v in enumerate(("left", "back", "right")):
+            if f"view_{v}" in names:
+                b = 200 + 10 * i
+                extra[f"{v}_image"] = [str(b), 0]
+                extra[f"{v}_mask"] = [str(b + 1), 0]
+        if extra:
+            n("91", "Direct3DV3RefineMeshMultiview", view_sharpness=2.0, **refine, **extra)
+        else:
+            n("91", "Direct3DV3RefineMesh", **refine)
+        n("92", "MediaGenFitMeshBounds", mesh=["91", 0], reference=["36", 0])
+        mesh = ["92", 0]
+    else:
+        # Hi3D refinement chain
+        n("40", "Hi3DCheckpointLoader", ckpt_name=f["hi3d"])
+        n("41", "CLIPVisionLoader", clip_name=f["dinov2"])
+        n("42", "CLIPVisionLoader", clip_name=f["clip_l"])
+        n("43", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.2, grow_mask=0, background="#ffffff")
+        n("44", "Hi3DConditioning", dino_vision=["41", 0], clip_vision=["42", 0], image=["43", 0])
+        mesh = ["36", 0]
+        for i, res in enumerate(PASSES[p["detail"]]):
+            b = 100 + 10 * i
+            n(str(b), "Hi3DRefineStage", positive=["44", 0], negative=["44", 1], mesh=mesh, resolution=res)
+            n(str(b + 1), "Hi3DSampler", model=["40", 0], positive=[str(b), 0], negative=[str(b), 1], latent=[str(b), 2],
+              seed=seed, steps=int(p["steps"]))
+            n(str(b + 2), "VAEDecodeHi3D", samples=[str(b + 1), 0], vae=["40", 1])
+            mesh = [str(b + 2), 0]
     if p.get("keep_detail", True) or not p.get("game_faces"):
         n("50", "SaveGLB", mesh=mesh, filename_prefix=f"{prefix}_detail")
 
@@ -320,11 +437,49 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 "shaded_render=true (redraws the picture as a shaded 3D-style render first), or use a shaded "
                 "three-quarter picture.")
         warning = f"{warning}; {note}" if warning else note
+    notes = list(p.get("view_notes") or []) + list((S._get(jid) or {}).get("refiner_notes") or p.get("refiner_notes") or [])
     S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat,
-              **({"notes": list(p["view_notes"])} if p.get("view_notes") else {}))
+              **({"notes": notes} if notes else {}))
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
         S._comfy_free(c)
     log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
+
+
+# ---------------------------------------------------------------- Direct3D-V3 run with a Hi3D fallback
+
+def run_mesh3d_d3d(client, jid: str) -> None:
+    """A Direct3D-V3 job runs like any ComfyUI job. If ComfyUI fails it (out of memory, a node error, a missing
+    file), the same model is refined again with Hi3D when Hi3D is installed, and the notes say why."""
+    try:
+        return S.run_comfy_job(client, jid)
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        job = S._get(jid) or {}
+        if job.get("status") == "cancelled":
+            raise S.JobCancelled()
+        p = dict(job["params"])
+        if p.get("refiner_forced"):
+            raise
+        hst = status(p["model"], bool(p.get("texture")), "hi3d", p.get("detail", "1024"))
+        if not hst["ready"]:
+            raise RuntimeError(f"Direct3D-V3 failed ({str(exc)[:300]}), and Hi3D isn't installed to fall back on") from exc
+        log.warning("job %s: Direct3D-V3 failed (%s); refining with Hi3D", jid, exc)
+        files, _ = pick_files(p["model"], bool(p.get("texture")), "hi3d")
+        p.update(refiner="hi3d", files=files)
+        note = (f"Direct3D-V3 failed ({str(exc)[:200]}), so the shape was refined with Hi3D from the front view "
+                "instead; the back and sides follow Pixal3D's multi-view shape")
+        S._update(jid, params=p, pending=None, progress="Direct3D-V3 failed: refining with Hi3D instead",
+                  refiner_notes=[note], model=_label(p["model"], "hi3d"))
+        with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:
+            S._comfy_free(c)
+
+        def graph():
+            names = {k: S._comfy_upload(client, v, f"mcp_{jid}_{k}{Path(v).suffix.lower()}")
+                     for k, v in (p.get("inputs") or {}).items()}
+            return build_mesh3d(p, f"mcp/{jid}/model3d", names)
+        entry = S._comfy_exec(client, jid, "hi3d", graph)
+        finish_mesh3d(jid, entry)
 
 
 # ---------------------------------------------------------------- optional first step: change the picture
@@ -377,7 +532,8 @@ def run_mesh3d_prep(client, jid: str) -> None:
     if (S._get(jid) or {}).get("status") == "cancelled":
         raise S.JobCancelled()
     S._update(jid, progress="step 2 of 2: building the 3D model from the changed picture")
-    mesh = child("mesh", "generate_3d_model", image=pic, library=job["library"], model=p["model"], detail=p["detail"],
+    mesh = child("mesh", "generate_3d_model", image=pic, library=job["library"], model=p["model"],
+                 refiner=p.get("refiner_arg") or "auto", detail=p["detail"],
                  game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
                  keep_detail=p["keep_detail"], seed=p["seed"], name=job["name"])
     mjob = S.run_child(client, mesh, "the 3D step")
@@ -392,6 +548,26 @@ def run_mesh3d_prep(client, jid: str) -> None:
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
               warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"))
     log.info("job %s done: picture %s, 3D %s", jid, pic, mesh)
+
+
+def pick_refiner(refiner: str, multi: bool, detail: str) -> tuple[str, list[str]]:
+    """(refiner to use, notes). auto: Direct3D-V3 for several views when it is installed, else Hi3D (with a note
+    saying what Direct3D-V3 still needs). An explicit choice is used as given (status() refuses it if not installed)."""
+    if refiner in ("hi3d", "direct3d"):
+        return refiner, []
+    if not multi:
+        return "hi3d", []
+    d = d3d_status(detail)
+    if d["ready"]:
+        return "direct3d", []
+    what = []
+    if d["missing_files"]:
+        what.append(f"{len(d['missing_files'])} files, {d['download_gb']:.1f} GB")
+    if d["missing_nodes"]:
+        what.append("its ComfyUI add-on nodes")
+    return "hi3d", [("Direct3D-V3 isn't set up yet (missing " + " and ".join(what) + "), so Hi3D refined the shape from "
+                     "the front drawing; the back and sides follow Pixal3D's multi-view shape. With Direct3D-V3 "
+                     "installed, the back and sides are refined from their own drawings too")]
 
 
 # ---------------------------------------------------------------- tool
@@ -414,7 +590,11 @@ labelled modules.
 views: instead of image, separate pictures: {"front": ref, "left": ref, "back": ref, "right": ref} (front needed; left
 = the character's left side). The views used are saved as views_png. Not with change_picture or shaded_render.
 model: "trellis2" (default, all-rounder) or "pixal3d" (follows the picture's camera more closely; needs MoGe).
-detail: Hi3D refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow).
+refiner: what adds the fine detail. "auto" (default): Direct3D-V3 for a sheet or views when it is installed (it
+refines the back and sides from their own drawings; about 35-60 minutes for four views), Hi3D otherwise. "hi3d":
+Hi3D 1.0 from the front picture (10-25 minutes). "direct3d": Direct3D-V3 for any input (one picture: front only).
+If a Direct3D-V3 run fails, the model is refined with Hi3D instead and the notes say why.
+detail: refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow).
 game_faces: triangle budget of the textured game version (default 20000; 0 = no game version, detailed mesh only).
 texture: true (default) bakes colours from the picture; false gives a grey model with normal and AO maps.
 texture_size: 1024, 2048 or 4096 (default 1024 in the game library: Roblox uses PBR maps at up to 1024x1024; 2048
@@ -427,7 +607,8 @@ shaded_render: true redraws the picture first as a shaded 3D-style render (three
 same design and colours). Use it for flat cartoons, line art, logos and pixel art: from an unshaded picture the
 model comes out as a flat relief. Works alone or with change_picture. A finished model that came out flat says so in
 its warning.
-Takes about 10-25 minutes on a 16 GB card. Files: <name>.glb (game version), <name>_detail.glb.
+Takes about 10-25 minutes on a 16 GB card with Hi3D, 35-60 with Direct3D-V3 and four views. Files: <name>.glb
+(game version), <name>_detail.glb.
 """+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
 
 
@@ -438,6 +619,9 @@ def register(server) -> None:
     S.BUILDERS["mesh3d"] = build_mesh3d
     S.FINISHERS["model3d"] = finish_mesh3d
     S.RUN_TIMEOUTS["mesh3d"] = max(S.JOB_TIMEOUT, 5400)
+    S.BUILDERS["mesh3d_d3d"] = build_mesh3d
+    S.RUN_TIMEOUTS["mesh3d_d3d"] = max(S.JOB_TIMEOUT, 4 * 3600)     # four views at 1024: about 40-60 minutes
+    S.LOCAL_RUNNERS["mesh3d_d3d"] = run_mesh3d_d3d
     S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
     S.MODEL_LICENSES.update(LICENSES)
     S.HEALTH_EXTRA.append(health)
@@ -452,6 +636,7 @@ def register(server) -> None:
         side_view: Literal["auto", "faces_left", "faces_right"] = "auto",
         object: Optional[str] = None,
         model: Literal["trellis2", "pixal3d"] = "trellis2",
+        refiner: Literal["auto", "hi3d", "direct3d"] = "auto",
         detail: Literal["512", "1024", "1536"] = "1024",
         game_faces: int = 20000,
         texture: bool = True,
@@ -490,10 +675,14 @@ def register(server) -> None:
             elif views is not None:
                 raise ValueError("views must be an object like {\"front\": ref, \"left\": ref, \"back\": ref}")
             model = "pixal3d_mv"
-        st = status(model, bool(texture) and bool(game_faces))
+        if refiner not in ("auto", "hi3d", "direct3d"):
+            raise ValueError("refiner must be auto, hi3d or direct3d")
+        tex = bool(texture) and bool(game_faces)
+        used, refiner_notes = pick_refiner(refiner, multi, detail)
+        st = status(model, tex, used, detail)
         if not st["ready"] and not S.install_check_off():
             raise ValueError(_not_ready(st))
-        files, _ = pick_files(model, bool(texture) and bool(game_faces))
+        files, _ = pick_files(model, tex, used)
         prepare = (change_picture or "").strip()
         shaded = bool(shaded_render)
         if prepare:
@@ -521,7 +710,7 @@ def register(server) -> None:
                 stem0 = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)
                 part = S.slug(f"{name or stem0}_{o['title'] or i + 1}", "model3d")[:60]
                 replies.append(f"object {i + 1} ({o['title'] or 'untitled'}):\n" + generate_3d_model(
-                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), model=model, detail=detail,
+                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), model=model, refiner=refiner, detail=detail,
                     game_faces=game_faces, texture=texture, texture_size=texture_size, keep_detail=keep_detail,
                     seed=seed, name=part))
             return f"{len(objs)} objects on the sheet, one job each:\n\n" + "\n\n".join(replies)
@@ -543,10 +732,11 @@ def register(server) -> None:
             inputs = {"image": local, **{f"view_{v}": framed[v] for v in ("left", "back", "right") if v in framed}}
             if len(framed) == 1 and model == "pixal3d_mv":     # one drawing: the one-picture pipeline
                 model = "trellis2"
-                st = status(model, bool(texture) and bool(game_faces))
+                used, refiner_notes = pick_refiner(refiner, False, detail)
+                st = status(model, tex, used, detail)
                 if not st["ready"] and not S.install_check_off():
                     raise ValueError(_not_ready(st))
-                files, _ = pick_files(model, bool(texture) and bool(game_faces))
+                files, _ = pick_files(model, tex, used)
             views_png = sheetviews.strip(framed, vdir / f"{stem}_views.png")
             if len(framed) == 1:
                 notes.append("only the front view was found, so the model is built from one view")
@@ -557,7 +747,9 @@ def register(server) -> None:
         params = {"inputs": inputs, "model": model, "detail": detail, "game_faces": game_faces,
                   "texture": bool(texture) and bool(game_faces), "texture_size": int(texture_size),
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
-                  "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files}
+                  "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files,
+                  "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner == "direct3d",
+                  "refiner_notes": refiner_notes}
         if multi:
             params.update(views_png=views_png, view_notes=notes, sheet=sheet, views=views, side_view=side_view)
         nm = S.slug(name or (src_stem if sheet else Path(local).stem.replace("_front", "")) + "_3d", "model3d")
@@ -565,10 +757,17 @@ def register(server) -> None:
             # change_picture / shaded_render: "Edit and run again" refills them
             params.update(prepare=prepare, change_picture=prepare or None, shaded_render=shaded, image_ref=image)
             return S.submit(tool="generate_3d_model", workflow="mesh3d_prep", kind="model3d", library=lib, name=nm,
-                            params=params, model_label="FLUX 3 Klein Edit + " + MODEL_LABELS[model],
-                            eta="about 11-26 minutes in all (1 minute for the picture, then 10-25 for the model)")
-        reply = S.submit(tool="generate_3d_model", workflow="mesh3d", kind="model3d", library=lib, name=nm,
-                         params=params, model_label=MODEL_LABELS[model], eta="about 10-25 minutes")
+                            params=params, model_label="FLUX 3 Klein Edit + " + _label(model, used),
+                            eta="about 11-26 minutes in all (1 minute for the picture, then 10-25 for the model)"
+                            if used == "hi3d" else "about 20-35 minutes in all (1 minute for the picture, then the model)")
+        if used == "direct3d":
+            eta = (f"about 30-60 minutes (Direct3D-V3 refines {len(inputs)} views one after another)"
+                   if len(inputs) > 1 else "about 20-30 minutes")
+        else:
+            eta = "about 10-25 minutes"
+        reply = S.submit(tool="generate_3d_model", workflow="mesh3d_d3d" if used == "direct3d" else "mesh3d",
+                         kind="model3d", library=lib, name=nm, params=params, model_label=_label(model, used), eta=eta)
+        notes = notes + refiner_notes
         return reply + ("\n" + "\n".join(notes) if notes else "")
 
 
@@ -580,7 +779,7 @@ def health(info: dict) -> None:
     import time
     try:
         if _HEALTH_CACHE["st"] is None or time.time() - _HEALTH_CACHE["at"] > 60:
-            _HEALTH_CACHE.update(st=status(), at=time.time())
+            _HEALTH_CACHE.update(st=status(), d3d=d3d_status(), at=time.time())
         st = _HEALTH_CACHE["st"]
     except Exception as exc:  # noqa: BLE001
         info["3d_models"] = f"unknown ({type(exc).__name__})"
@@ -590,3 +789,8 @@ def health(info: dict) -> None:
     else:
         bits = [f"{m['folder']}/{m['file']}" for m in st["missing_files"]] + st["notes"]
         info["3d_models"] = "not set up: " + "; ".join(bits)
+    d = _HEALTH_CACHE.get("d3d")
+    if d is not None:
+        info["3d_refiner_direct3d"] = "ok" if d["ready"] else (
+            f"not set up: {len(d['missing_files'])} files ({d['download_gb']:.1f} GB)"
+            + ("; add-on nodes missing" if d["missing_nodes"] else ""))
