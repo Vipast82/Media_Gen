@@ -21,10 +21,11 @@ Models > Tokens.
 
 ## Run it (TrueNAS shell)
 
+From the folder the package was unpacked in (one line; the TrueNAS shell is zsh, so the compose command is written
+out each time instead of kept in a variable):
+
 ```
-cd /mnt/<pool>/media-gen
-C="docker compose -p ix-media-gen -f /mnt/.ix-apps/app_configs/media-gen/versions/1.0.0/templates/rendered/docker-compose.yaml"
-$C cp comfyui/addons/. comfyui:/data/media-gen-addons/ && $C exec -T comfyui bash /data/media-gen-addons/install.sh && $C restart comfyui
+docker compose -p ix-media-gen -f /mnt/.ix-apps/app_configs/media-gen/versions/1.0.0/templates/rendered/docker-compose.yaml cp comfyui/addons/. comfyui:/data/media-gen-addons/ && docker compose -p ix-media-gen -f /mnt/.ix-apps/app_configs/media-gen/versions/1.0.0/templates/rendered/docker-compose.yaml exec -T comfyui bash /data/media-gen-addons/install.sh && docker compose -p ix-media-gen -f /mnt/.ix-apps/app_configs/media-gen/versions/1.0.0/templates/rendered/docker-compose.yaml restart comfyui
 ```
 
 The last line of a good run starts with `[media-gen add-ons] check:` and names torch, transformers and the attention
