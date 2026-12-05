@@ -32,7 +32,7 @@ MODELS = ROOT / "models"
 PORT = int(os.environ.get("PORT", "8198"))
 UNIRIG_DIR = Path(os.environ.get("UNIRIG_DIR", "/opt/unirig"))
 HF_HOME = Path(os.environ.get("HF_HOME", "/rig/hf-cache"))
-KINDS = ("rig", "convert", "animate")
+KINDS = ("rig", "convert", "animate", "vehicle")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _lock = threading.Lock()
 _busy: dict = {"id": None, "proc": None}
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
                 j = spec["id"]
                 assert ID_RE.match(j) and spec.get("kind") in KINDS
             except Exception:  # noqa: BLE001
-                return self.send_json(400, {"error": "need id and kind (rig, convert or animate)"})
+                return self.send_json(400, {"error": "need id and kind (rig, convert, animate or vehicle)"})
             existing = read_status(j)
             if existing and existing.get("state") not in ("failed", "cancelled"):
                 return self.send_json(200, existing)

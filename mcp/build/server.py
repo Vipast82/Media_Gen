@@ -37,7 +37,7 @@ import threading
 from collections import deque
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import unquote, urlparse
@@ -50,7 +50,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.28.19"
+SERVER_VERSION = "5.29.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3389,7 +3389,8 @@ mcp = FastMCP(
         "or script, create_tutorial_video from screenshots or recordings), parody music videos in one call, voice "
         "conversion (convert_voice), comics (create_comic), talking presenters (create_presenter_video) and short films "
         "(create_short_film), 3D models from a picture (generate_3d_model, GLB) that can be checked, previewed, converted "
-        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model) or animated from a motion prompt or "
+        "and rigged (check_3d_model, preview_3d_model, convert_3d_model, rig_3d_model), turned into drivable Roblox cars "
+        "(build_vehicle) or animated from a motion prompt or "
         "video (animate_3d_model, personal libraries), game assets (generate_texture, "
         "generate_icon_set, generate_sprite_sheet, create_character_sheet), upscale_video, dubbing (dub_video), podcasts "
         "(create_podcast), vector art (image_to_svg) and inpainting/outpainting (paint_image), plus editing, captions and graphics. "
@@ -4786,7 +4787,8 @@ def _describe(job: dict) -> str:
             if mesh_tools is not None:
                 lines.append(f"Next (pass job_id '{job['id']}'): check_3d_model (Roblox and 3D-print checks), "
                              "preview_3d_model (turntable video), convert_3d_model (FBX, OBJ, STL)"
-                             + (", rig_3d_model (adds a skeleton for animation)" if mesh_tools.RIG_URL else "")
+                             + (", rig_3d_model (adds a skeleton for animation), build_vehicle (a car: separate "
+                                "wheels and a Roblox driving script)" if mesh_tools.RIG_URL else "")
                              + (", animate_3d_model (rigs and animates it from a motion prompt or a video; personal "
                                 "libraries)" if animate3d is not None and animate3d.PUPPET_URL else "") + ".")
         elif job.get("video"):
@@ -4825,8 +4827,12 @@ def _job_ref(job_id: Optional[str], allow_latest: bool) -> tuple[Optional[dict],
     return (None if job and _hidden(job.get("library")) else job), raw
 
 
+_LAST_CHECK: dict = {}          # job_id -> (time of the last media_check_job, status, progress)
+CHECK_REPEAT_S = 30            # a second check of an unchanged running job within this many seconds is a loop
+
+
 @mcp.tool()
-def media_check_job(job_id: str = "last") -> str:
+def media_check_job(job_id: str = "last", wait_seconds: int = 0) -> str:
     """Get the status and result of a media job (music, sound, speech, image, graphic, video, song, parody,
 analysis, 3D model):
     queued / running (with progress) / done (with download links) / failed (with the reason).
@@ -4836,12 +4842,38 @@ analysis, 3D model):
     running, tell the user and stop.
     The download links point at the GPU server: give them to the user as they are (agents with a shell can download
     them with curl), unless the reply says the files are already shown to the user. Never try to read, view or play
-    the files yourself. A file that was deleted from the library is listed as deleted, without a link."""
+    the files yourself. A file that was deleted from the library is listed as deleted, without a link.
+    wait_seconds: 0-60 (default 0). With a number, the server waits up to that long for the job to finish before it
+    answers (one call instead of several): use it when a job should be about done."""
     job, ref = _job_ref(job_id, allow_latest=True)
     if not job:
+        if ref != "latest" and not JOB_ID_RE.search((job_id or "").lower()):
+            return (f"'{job_id}' is not a job id from this server (a job id is 12 letters and digits a generate tool "
+                    "returned). Call media_list_jobs to find it; never make one up.")
         return (f"No job with id {ref}. Call media_list_jobs to see the job ids." if ref != "latest"
                 else "No jobs yet.")
-    return _describe(job)
+    wait = max(0, min(int(wait_seconds or 0), 60))
+    if wait and job["status"] in ("queued", "running"):
+        end = time.time() + wait
+        while time.time() < end:
+            time.sleep(2)
+            job = _get(job["id"]) or job
+            if job["status"] not in ("queued", "running"):
+                break
+    text = _describe(job)
+    now = time.time()
+    prev = _LAST_CHECK.get(job["id"])
+    state = (job["status"], job.get("progress"))
+    _LAST_CHECK[job["id"]] = (now, *state)
+    if len(_LAST_CHECK) > 500:
+        for k in sorted(_LAST_CHECK, key=lambda k: _LAST_CHECK[k][0])[:250]:
+            _LAST_CHECK.pop(k, None)
+    if job["status"] in ("queued", "running") and prev and now - prev[0] < CHECK_REPEAT_S and prev[1:] == state:
+        later = datetime.now().astimezone() + timedelta(minutes=5)
+        text = (f"STOP: this job was checked {int(now - prev[0])} s ago and nothing has changed. Tell the user it is "
+                f"still {job['status']} and end your turn; check again after {later.strftime('%H:%M')} or when the "
+                "user asks.\n" + text)
+    return text
 
 
 @mcp.tool()
@@ -5088,14 +5120,111 @@ async def health_info() -> tuple[dict, bool]:
     return info, healthy
 
 
+STRUCTURED_FROM = "2025-06-18"      # the first MCP revision with structuredContent
+
+
+def _job_struct(job: dict) -> dict:
+    """A job as structured data (MCP structuredContent): what a client program needs without reading the text."""
+    out = {"job_id": job["id"], "status": job["status"], "tool": job.get("tool"), "library": job.get("library"),
+           "name": job.get("name")}
+    if job["status"] == "queued":
+        out["queue_position"] = _position(job["id"])
+    if job.get("progress") and job["status"] == "running":
+        out["progress"] = job["progress"]
+    if job.get("eta"):
+        out["eta"] = job["eta"]
+    if job["status"] == "done":
+        files = []
+        for key, url in (job.get("files") or {}).items():
+            if not isinstance(url, str):
+                continue
+            ext = url.rsplit(".", 1)[-1].lower() if "." in url.rsplit("/", 1)[-1] else ""
+            files.append({"key": key, "url": url, "mime": mimetypes.guess_type("x." + ext)[0] or "application/octet-stream"})
+        out["files"] = files
+    if job.get("error"):
+        out["error"] = str(job["error"])[:1000]
+    if job.get("warning"):
+        out["warning"] = str(job["warning"])[:1000]
+    if job.get("notes"):
+        out["notes"] = [str(n)[:500] for n in job["notes"]][:30]
+    return out
+
+
+def _install_structured() -> None:
+    """Tool results that name job ids also carry them as structuredContent ({"job_id", "status", "files": [...]},
+    or {"jobs": [...]} for several), for clients on MCP 2025-06-18 or later. Older clients (the SDK 1.9 line speaks
+    2025-03-26) get the text only, exactly as before. No outputSchema: chat clients would show the JSON instead of the
+    text, and the tool listings would grow."""
+    import mcp.types as mt
+    srv = mcp._mcp_server
+    orig = srv.request_handlers.get(mt.CallToolRequest)
+    if orig is None:
+        return
+
+    def client_version() -> str:
+        try:
+            req = srv.request_context.request
+            return (req.headers.get("mcp-protocol-version") or "") if req is not None else ""
+        except (LookupError, AttributeError):
+            return ""
+
+    async def handler(req):
+        res = await orig(req)
+        try:
+            r = res.root
+            if (isinstance(r, mt.CallToolResult) and not r.isError and r.structuredContent is None
+                    and client_version() >= STRUCTURED_FROM):
+                text = "\n".join(c.text for c in r.content if getattr(c, "type", "") == "text")
+                ids = list(dict.fromkeys(m.group(1) for m in re.finditer(r"job_id:\s*'?([0-9a-f]{12})", text)))
+                jobs = [_job_struct(j) for j in (_get(i) for i in ids[:50]) if j and not _hidden(j.get("library"))]
+                if len(jobs) == 1:
+                    r.structuredContent = jobs[0]
+                elif jobs:
+                    r.structuredContent = {"jobs": jobs}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("structured result skipped: %s", exc)
+        return res
+    srv.request_handlers[mt.CallToolRequest] = handler
+
+
+class _TokenGate:
+    """Optional bearer token for the MCP endpoints (/mcp, /sse, /messages/): set MCP_TOKEN and send
+    'Authorization: Bearer <token>' (Foundry Router: the server's token field). Unset = open, as before. The console,
+    /files, /upload and /health keep their own rules."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.token = token.encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and (scope.get("path") or "").rstrip("/") in ("/mcp", "/sse") \
+                or (scope.get("path") or "").startswith("/messages"):
+            import hmac
+            hdr = dict(scope.get("headers") or [])
+            auth = hdr.get(b"authorization", b"")
+            given = auth[7:].strip() if auth[:7].lower() == b"bearer " else hdr.get(b"x-api-key", b"")
+            if not given or not hmac.compare_digest(given, self.token):
+                body = b'{"error": "unauthorized: this media server needs its MCP token (Authorization: Bearer ...)"}'
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
 def build_app():
-    """One app serving both transports: streamable HTTP at /mcp (recommended) and legacy SSE at /sse."""
+    """One app serving both transports: streamable HTTP at /mcp (recommended) and legacy SSE at /sse
+    (SERVE_SSE=0 turns the legacy one off)."""
     app = mcp.streamable_http_app()          # /mcp + custom routes + the session manager lifespan
-    have = {getattr(r, "path", None) for r in app.router.routes}
-    for route in mcp.sse_app().routes:       # adds /sse and /messages/
-        if getattr(route, "path", None) not in have:
-            app.router.routes.append(route)
-    return mcp_compat.McpPathFix(app) if mcp_compat else app
+    if os.environ.get("SERVE_SSE", "1").strip().lower() not in ("0", "false", "no", "off"):
+        have = {getattr(r, "path", None) for r in app.router.routes}
+        for route in mcp.sse_app().routes:       # adds /sse and /messages/
+            if getattr(route, "path", None) not in have:
+                app.router.routes.append(route)
+    _install_structured()
+    app = mcp_compat.McpPathFix(app) if mcp_compat else app
+    token = os.environ.get("MCP_TOKEN", "").strip()
+    return _TokenGate(app, token) if token else app
 
 
 # ---------------------------------------------------------------- studio: editing, captions, graphics (studio.py)

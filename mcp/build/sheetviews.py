@@ -23,6 +23,10 @@ DIFF = 30                      # a pixel this far (max over R, G, B) from the ba
 ORDER = ("front", "left", "back", "right")
 
 
+import logging
+_log = logging.getLogger("sheetviews")
+
+
 def _background(a: np.ndarray) -> np.ndarray:
     border = np.concatenate([a[:6].reshape(-1, 3), a[-6:].reshape(-1, 3), a[:, :6].reshape(-1, 3), a[:, -6:].reshape(-1, 3)])
     return np.median(border, axis=0)
@@ -114,7 +118,7 @@ def _drawing_at(a: np.ndarray, text_mask: np.ndarray, lab: dict, reach: float, t
         k = max(3, int(reach / 18))
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
         labels, comps = _components(m, max(40, int(reach * reach * 0.02)))
-        wide = [c["id"] for c in comps if (c["x1"] - c["x0"]) > reach * 5]
+        wide = [c["id"] for c in comps if (c["x1"] - c["x0"]) > reach * 3.2]
         if wide:        # drawings touching across the row (a strip of wall tiers): cut at the label's column
             col = np.zeros(m.shape, dtype=bool)
             col[:, max(0, int(lcx - reach * 1.05) - x0):max(0, int(lcx + reach * 1.05) - x0)] = True
@@ -185,6 +189,13 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
     a = np.asarray(Image.open(path).convert("RGB"))
     h, w = a.shape[:2]
     lines = ocr(path) if ocr else []
+    # OCR also "reads" drawings: a door's Z braces came back as 'IZSI' in a box over the whole gate (round 19), which
+    # then masked the gate out. Only confident lines of ordinary text height count as text.
+    if lines:
+        hs = sorted(ln["h"] for ln in lines)
+        med = hs[len(hs) // 2]
+        lines = [ln for ln in lines if ln.get("score", 1.0) >= 0.8 or (ln["h"] <= 1.6 * med and len(ln["text"]) >= 6)]
+        lines = [ln for ln in lines if ln["h"] <= max(3.0 * med, 40) or ln.get("score", 1.0) >= 0.9]
     text_mask = np.zeros((h, w), dtype=bool)
     for ln in lines:
         g = int(ln["h"] * 0.25) + 2
@@ -213,7 +224,7 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
             gaps = [abs(xs[i] - xs[j]) for j in (i - 1, i + 1) if 0 <= j < len(items)]
             lb["reach"] = max(lb["w"] * 0.9, min(gaps) / 2 if gaps else w * 0.16)
             if lb["view"] == "front":
-                cur = {"labels": [lb], "name": lb["name"]}
+                cur = {"labels": [lb], "name": lb["name"], "row": rows.index(row) + 1}
                 sets.append(cur)
             elif cur is not None and lb["view"] not in [x["view"] for x in cur["labels"] if x["view"] != "side"]:
                 cur["labels"].append(lb)
@@ -229,16 +240,28 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
                     gaps[sd] = got[2]
             if gaps:
                 votes[min(gaps, key=gaps.get)] += 1
-        pref = "below" if votes["below"] > votes["above"] else "above"
+        row["vote"] = votes
+        row["pref"] = "below" if votes["below"] > votes["above"] else "above"
+        _log.debug("row at y=%d: %s -> %s", row["cy"], votes, row["pref"])
+    # one sheet captions its rows the same way: a row that disagrees with all the others (2 or more) is read like them
+    # (round 19: the walls sheet's third tier, whose labels sit just above the modular-parts row, took those drawings)
+    prefs = [r["pref"] for r in rows if sum(r["vote"].values())]
+    for row in rows:
+        others = [p for r, p in zip([r for r in rows if sum(r["vote"].values())], prefs) if r is not row]
+        if len(others) >= 2 and len(set(others)) == 1 and row["pref"] != others[0]:
+            row["pref"] = others[0]
+        pref = row["pref"]
+        strong = row["vote"][pref] >= 3 and row["vote"]["below" if pref == "above" else "above"] * 3 <= row["vote"][pref]
         for lb in row["items"]:
-            lb["sides"] = (pref, "below" if pref == "above" else "above")
+            # a clear caption side: never take a drawing from the other side (that is the next row's drawing)
+            lb["sides"] = (pref,) if strong else (pref, "below" if pref == "above" else "above")
     taken: list = []
     objects = []
     for st in sets:
         views: dict = {}
         for lb in st["labels"]:
             got = _drawing_at(a, text_mask, lb, lb["reach"], taken, lb["sides"][:1]) \
-                or _drawing_at(a, text_mask, lb, lb["reach"], taken, lb["sides"][1:])
+                or (_drawing_at(a, text_mask, lb, lb["reach"], taken, lb["sides"][1:]) if lb["sides"][1:] else None)
             if not got:
                 continue
             m, box = got[0], got[1]
@@ -258,7 +281,7 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
             if heads:
                 title = max(heads, key=lambda ln: ln["y"])["text"]
         area = sum(int(v["mask"].sum()) for vs in views.values() for v in vs)
-        objects.append({"title": (title or "").strip(), "views": views, "area": area})
+        objects.append({"title": (title or "").strip(), "views": views, "area": area, "row": st.get("row")})
     singles = []
     for ln in lines:                              # any other label names one drawing (a module, an accessory)
         if _label_of(ln["text"]) or len(re.findall(r"[A-Za-z]", ln["text"])) < 3:
@@ -302,13 +325,17 @@ def _match(text: str, query: str) -> float:
     return difflib.SequenceMatcher(a=a, b=b).ratio() * 0.8
 
 
-def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = None, obj: Optional[str] = None):
+def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = None, obj: Optional[str] = None,
+               skip: tuple = ()):
     """(views {front/left/back/right: {"mask", "box"}}, notes, the object list) for one object on the sheet:
     the only one, the biggest when it clearly dominates (a character beside small accessory views), or the one
     `obj` names (its number, or words of its title or of a single drawing's label)."""
     sh = read_sheet(path, ocr)
     objects = sh["objects"]
-    listing = [f"{i + 1}: {o['title'] or 'untitled'} ({', '.join(v for v in ('front', 'side', 'left', 'right', 'back') if v in o['views'])})"
+    many_rows = len({o.get("row") for o in objects}) > 1
+    listing = [f"{i + 1}: {o['title'] or 'untitled'} ("
+               + (f"row {o['row']}; " if many_rows and o.get("row") else "")
+               + f"{', '.join(v for v in ('front', 'side', 'left', 'right', 'back') if v in o['views'])})"
                for i, o in enumerate(objects)]
     notes: list = []
     pick = None
@@ -319,13 +346,24 @@ def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = Non
         else:
             scored = sorted(((_match(o["title"], q), i) for i, o in enumerate(objects)), reverse=True)
             if scored and scored[0][0] >= 0.6:
+                same = [i for sc, i in scored if sc >= scored[0][0] - 0.02]
+                if len(same) > 1:                # e.g. "gate closed" on every tier of a walls sheet
+                    raise ValueError(f"{len(same)} objects on the sheet match {q!r}: "
+                                     + "; ".join(listing[i] for i in sorted(same))
+                                     + ". Pass object= with the number of the one you want")
                 pick = objects[scored[0][1]]
             else:                                # a single labelled drawing: a module, an accessory
                 cands = sorted(((_match(ln["text"], q), k) for k, ln in enumerate(sh["singles"])), reverse=True)
                 if cands and cands[0][0] >= 0.6:
                     ln = sh["singles"][cands[0][1]]
                     lb = dict(ln, reach=max(ln["w"] * 0.9, a_w(sh) * 0.08))
-                    got = _drawing_at(sh["image"], sh["text_mask"], lb, lb["reach"], [])
+                    # the drawing nearest the label: a caption sits just under its drawing, a section title just
+                    # over it (round 19: "FULL TANK WARHAMMER" took the big body drawing above it, not the hammer)
+                    found = [g for g in (_drawing_at(sh["image"], sh["text_mask"], lb, lb["reach"], [], (sd,))
+                                         for sd in ("above", "below")) if g]
+                    got = min(found, key=lambda g: g[2]) if found else None
+                    if len(found) == 2 and abs(found[0][2] - found[1][2]) <= ln["h"]:
+                        got = max(found, key=lambda g: int(g[0].sum()))
                     if got:
                         got = got[:2]
                         notes.append(f"one drawing used: the one labelled {ln['text'].strip()!r} (no views, so the "
@@ -349,8 +387,12 @@ def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = Non
             raise ValueError("this sheet shows several objects with views; pass object= with a number or name, or "
                              "object=\"all\" for one model each: " + "; ".join(listing))
     views = _views_of(pick, side_view, notes)
+    dropped = [v for v in list(views) if v != "front" and (v in skip or ("side" in skip and v in ("left", "right")))]
+    for v in dropped:
+        views.pop(v)
     notes.insert(0, f"views read from the sheet for {pick['title'] or 'the object'}: "
-                    + ", ".join(v for v in ORDER if v in views))
+                    + ", ".join(v for v in ORDER if v in views)
+                    + (f" (left out as asked: {', '.join(dropped)})" if dropped else ""))
     return views, notes, listing
 
 
@@ -391,9 +433,9 @@ def frame_views(images: dict, dest: Path, stem: str) -> dict:
 
 
 def from_sheet(path: str, dest: Path, stem: str, side_view: str = "auto", ocr: Optional[Callable] = None,
-               obj: Optional[str] = None):
+               obj: Optional[str] = None, skip: tuple = ()):
     a = np.asarray(Image.open(path).convert("RGB"))
-    views, notes, _ = find_views(path, side_view, ocr, obj)
+    views, notes, _ = find_views(path, side_view, ocr, obj, skip)
     return frame_views({v: (a, d["mask"], d["box"]) for v, d in views.items()}, dest, stem), notes
 
 

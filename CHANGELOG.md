@@ -1,5 +1,116 @@
 # Changelog
 
+## 5.29.0 (2026-12-04)
+Everything from the December research review that can be built without new models or a ComfyUI upgrade, plus
+vehicles for the racing game. Includes 5.28.22. Rebuild media-mcp **and** the rig image (media-rig). No new models.
+- **`build_vehicle` (new tool)**: a generated car (or kart, truck, buggy) becomes a Roblox-ready vehicle in the rig
+  service's Blender (about a minute, no GPU):
+  - The body is lined up (front = the drawing's front view), scaled to `length` studs and stood on the ground.
+  - The axles come from the side profile of the outer side panels, sampled over every triangle. Two cases are
+    covered: the wheels' ground contacts (a body generated with wheels; the radius comes from a circle fit on the
+    wheel's lower outline) and the raised wheel arches (a body generated without wheels, e.g. after
+    `fix_views={"all": "remove the four wheels; leave empty wheel arches"}`). `front_axle`, `rear_axle`,
+    `wheel_radius` and `wheel_width` override; when nothing is found, the wheels are guessed and the notes say so.
+  - A clean arch is cut for each wheel (Blender exact boolean; this also removes fused wheels). The new faces take
+    the darkest colour of the body's own texture, so the body keeps one material.
+  - Four procedural wheels are added (tyre, sidewall, rim with `spokes`, hub; a 4-colour atlas; `rim_color`,
+    `tyre_color`): Body, Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR, each wheel with its pivot at the hub and its axle
+    across the car.
+  - Options: `symmetrize` ("left" / "right") copies one half of the body onto the other side; `flip` turns the car
+    end for end.
+  - Gives .glb + .fbx, **CarSetup.lua** and a JSON report. CarSetup.lua is a Roblox Script for the imported Model.
+    It builds a prismatic + spring suspension, servo steering on the front knuckles, hinge motors on physical
+    cylinder wheels (the meshes welded on as visuals, no collision with the body) and a VehicleSeat if none, and
+    drives the car from the seat. It is tuned by Model attributes: MaxSpeed, Torque, SteerAngle, Drive
+    AWD/RWD/FWD, SuspensionTravel, SpringStiffness, Friction, InvertDrive, InvertSteer.
+  - Checked in Blender on two test cars, one with fused wheels and one with empty arches: axles within 1 % and
+    radius within 3 % of the true values. The Luau script has **not been run in Studio yet**.
+- **Stray pieces removed (`drop_strays`, default on)**: small pieces floating apart from the game model (under 3 %
+  of the surface and more than 2 % of its size away) are deleted from the game .glb's triangle list. The notes say
+  how many; the detailed .glb keeps them.
+- **MCP**:
+  - `media_check_job(wait_seconds=0-60)`: the server waits for the job instead of the client polling.
+  - A second check of an unchanged running job within 30 s gets a "STOP: ... check again after HH:MM" line.
+  - A job id that isn't one is answered with "not a job id from this server; never make one up".
+  - Results that name job ids carry `structuredContent` (job_id, status, progress, files with URL and MIME type,
+    error, warning, notes; `{"jobs": [...]}` for several) for clients on protocol 2025-06-18 or later. Older clients
+    (Foundry Router's SDK 1.9) get the same text as before.
+  - Optional `MCP_TOKEN` (bearer, or X-API-Key) on /mcp, /sse and /messages; unset = open as before. `SERVE_SSE=0`
+    turns off the legacy SSE transport.
+- **Webhook**: `X-MediaGen-Timestamp` and `X-MediaGen-Signature-V2` (HMAC-SHA256 of "<timestamp>.<body>") for
+  replay-safe receivers; the original `X-MediaGen-Signature` is unchanged.
+- Hi3D licence line corrected: its outputs are free to use and sell. The scale licence and the "Powered by Hi3D 1.0"
+  notice apply to products that ship Hi3D itself.
+
+## 5.28.22 (2026-12-04)
+Fixes from the second Animal Uprising comparison (Gus's second face, the oil cauldron's hollow wall) and the
+quad-remesh request. Rebuild media-mcp **and** the rig image (media-rig). No new models; no ComfyUI change.
+- **Colours painted from the drawings (`paint_views`, default on for sheets and views)**: the texture model blends
+  every view into every surface (Pixal3D's multi-view conditioning averages the views without a visibility test), so
+  Gus got a faint second face on the back of his head, his face frowned where the sheet smiles, and the mirror's
+  wooden back came out grey. After the game model is baked, each framed drawing is now projected onto the surfaces
+  it can see: the model's silhouette from that side is fitted to the drawing's outline (scale and offset), a drawing
+  whose outline doesn't match (under 0.80 overlap: a mirrored or wrong view) is left out, a texel takes a drawing's
+  colour only when that view sees it (depth test, facing, away from the outline's edge), the most head-on drawing
+  wins (cos^4 weights), and surfaces no drawing sees (top of the head, underside, the undrawn side) keep the model's
+  own colours with a soft border. CPU only, about 5-10 s per model; every other map (normal, AO, metal/rough) is
+  kept. The notes give each view's outline match and how much of the surface was painted.
+  `paint_views=false` turns it off. New module texproject.py.
+- **`fix_views={"all": "..."}`**: one change for every view (e.g. "remove the stone wall around it; keep only the
+  cauldron on its stand" for a device drawn built into a wall, which otherwise comes out as a hollow shell).
+  fix_views (per view) is new in this release too: FLUX 3 Klein redraws the named views so they agree, then the
+  model is built from all of them; the redrawn views are kept as <view>_fixed_png.
+- **Quad remesh (`convert_3d_model(remesh="quad")`)**: Blender QuadriFlow rebuilds the model as an all-quad mesh
+  with even edge flow (after fusing it into one closed surface and fitting the result back onto the original's
+  surface), new UVs, and the original's colours and surface detail baked on as a colour map and a normal map
+  (Cycles, selected-to-active). `remesh_triangles` (default 10000, about 5000 quads), `bake_size` (512-4096, default
+  1024). The remeshed GLB is always returned, plus any FBX / OBJ / STL asked for. A skeleton is removed (rig the
+  remeshed model again). About 30 s for a 20k-triangle model on the rig service's CPU.
+- rig service: the convert kind takes `remesh`, `target_faces`, `bake_size`; baked maps are saved and packed so the
+  FBX embeds them too.
+
+## 5.28.21 (2026-12-04)
+Fixes from the first Animal Uprising comparison (King, wolf, mirror, Gus, warhammer, oil cauldron, gate). Rebuild
+media-mcp only.
+- **Gate (walls sheet)**: OCR had "read" the tier-2 gate's Z braces as text ('IZSI', a box over the whole gate), which
+  masked the gate out, so the label took the next row's drawing. Only confident lines of ordinary text height now
+  count as text. A sheet's rows caption their drawings on the same side, so a clearly captioned row never takes a
+  drawing from the other side (the next row's), and drawings that touch across a row are cut at the label's column
+  sooner. All three tiers now read right (wall panel / gate closed / gate open each).
+- **A name that matches several objects** ("gate closed" on every tier) is refused with the numbered matches and
+  their rows instead of quietly taking one; listings show the row when a sheet has several.
+- **Warhammer**: a single drawing named by a section title ("FULL TANK WARHAMMER") takes the drawing nearest the label
+  (the hammer under the title), not the biggest one nearby (the Barbarian's back view above it).
+- **`skip_views=["back"]` / `["side"]`** for sheets: leave a drawing out when the drawings disagree (the wolf's back
+  view sweeps the tail to one side while the side view has it straight back, which gave two tails; the cauldron's
+  side view is drawn tipped, which broke the shape into shards).
+- **Loose pieces**: the notes count small pieces floating apart from the model (the stray chunk by the wolf's paw),
+  and a model that comes out in many large loose pieces gets a warning that suggests skip_views.
+- Checked on the 16 sample sheets (no other reading changed) and the five sheets from the comparison.
+
+## 5.28.20 (2026-12-04)
+R15 skeleton option for rig_3d_model. Rebuild media-mcp and the rig image (media-rig).
+- **`rig_3d_model(skeleton="r15")`**: for humanoids, when the user or the chat asks for R15 / Roblox's standard
+  animations. UniRig still finds the skeleton; Blender then reads it as a humanoid (the lowest leaf bone on each side
+  and where their paths meet are the legs, the path from there to the highest leaf is the spine and head, the
+  spine's side branches that reach furthest out are the arms; knee, ankle, elbow and wrist picked along each limb by
+  length, a collarbone recognised) and builds Roblox's standard R15 skeleton in its place: Root > HumanoidRootNode >
+  LowerTorso > UpperTorso > Head, upper/lower arms and hands, upper/lower legs and feet, with the hips (LowerTorso and
+  Root) at the origin and the Head bone up to the top of the model.
+- **Weights that follow the surface**: each body-part bone claims the ring of surface around it, and every vertex
+  takes the parts nearest along the mesh (welded, so UV seams don't cut it), blended over a short distance at each
+  joint, at most 4 per vertex. A limb only reaches as far as its own thickness, so a tail lying against a thigh or a
+  big cheek next to a shoulder goes to the torso or head it grows from; hands keep what they hold (a staff, a fan).
+  If that can't reach every body part, UniRig's own weights summed per body part are used, and the notes say which.
+- **15 body-part meshes**: the model is cut into LowerTorso_Geo, UpperTorso_Geo, Head_Geo, ... each face to the part
+  that moves most of it; every part keeps the shared weights, so the seams bend together. FBX and GLB as before.
+- A skeleton that isn't a humanoid is refused with the reason (no pair of legs, an "arm" that reaches the ground like
+  a four-legged animal's front leg, shoulders not above the hips); the rig job now passes Blender's own reason on
+  instead of "exit 2". `skeleton="auto"` (default) is the UniRig rig as before.
+- Tested on the three UniRig rigs from the server (BS-KING, the Baroness, the fox mascot): all mapped, every body part
+  weighted, tails, hats, ears and a held fan on the right parts (checked on plots of the parts and of a posed rig),
+  re-imported from the FBX and GLB with 17 bones and 15 skinned meshes; a four-legged skeleton is refused.
+
 ## 5.28.19 (2026-12-04)
 Direct3D-V3 refiner for 3D models: the back and sides of a sheet model are refined from their own drawings. Rebuild
 media-mcp, and install the ComfyUI add-ons once (comfyui/addons/README.md). New model files: about 6.2 GB

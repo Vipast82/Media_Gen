@@ -2,11 +2,15 @@
 
 spec.json kinds:
   rig      {"input": file name in the work folder, "base": output name, "seed": int, "formats": ["glb", "fbx"],
-            "faces_target": 50000, "keep_animations": false}
+            "faces_target": 50000, "keep_animations": false, "skeleton": "auto" | "r15", "split": true}
            UniRig (MIT, VAST-AI-Research/UniRig): mesh extract -> skeleton prediction -> extract -> skin weights ->
            merge onto the original textured model; then rig_blender.py "finish" (<= 4 influences per vertex,
            frozen transforms, root at the origin) writes <base>_rigged.glb / .fbx and a report.
-  convert  {"input", "base", "formats": ["fbx", "glb", "obj", "stl"]}   Blender only (no GPU).
+  convert  {"input", "base", "formats": ["fbx", "glb", "obj", "stl"], "remesh": "none" | "quad", "target_faces": 10000,
+            "bake_size": 1024}   Blender only (no GPU); "quad" = QuadriFlow all-quad remesh with a texture rebake.
+  vehicle  {"input", "base", "formats": ["glb", "fbx"], "length", "front_axle", "rear_axle", "wheel_radius",
+            "wheel_width", "cut_arches", "symmetrize", "rim_color", "tyre_color", "spokes", "flip"}   Blender only:
+           separate wheels + arches + a Roblox CarSetup.lua (rig_vehicle.py)
   animate  {"input": a .zip from the puppet service (mesh.obj + material + texture, rig.txt, motion.npz), "base",
             "formats": ["glb", "fbx"]}   Blender only: an armature keyed with Puppeteer's motion, <base>_animated.*
 status.json: {"state": queued|running|done|failed|cancelled, "progress", "error", "result": {"files": {...}, ...}}"""
@@ -56,11 +60,11 @@ def on_term(signum, frame):  # noqa: ARG001
     os._exit(1)
 
 
-def step(label: str, args: list[str], cwd: Path = UNIRIG, timeout: int = 3600) -> None:
+def step(label: str, args: list[str], cwd: Path = UNIRIG, timeout: int = 3600, env: dict = None) -> None:
     """Run one command (its own process group, so a cancel stops everything it started)."""
     status(state="running", progress=label)
     log("step:", label, "|", " ".join(args))
-    p = subprocess.Popen(args, cwd=str(cwd), start_new_session=True)
+    p = subprocess.Popen(args, cwd=str(cwd), start_new_session=True, env={**os.environ, **(env or {})})
     _child["p"] = p
     try:
         rc = p.wait(timeout=timeout)
@@ -74,10 +78,18 @@ def step(label: str, args: list[str], cwd: Path = UNIRIG, timeout: int = 3600) -
 
 
 def blender(mode: str, src: Path, out: Path, base: str, opts: dict) -> dict:
-    step({"finish": "Blender: game clean-up and export", "convert": "Blender: converting",
-          "animate": "Blender: building the animated model"}[mode],
-         [sys.executable, str(APP / "rig_blender.py"), mode, str(src), str(out), base, json.dumps(opts)], cwd=WORK,
-         timeout=1800)
+    err = WORK / "blender_error.txt"
+    err.unlink(missing_ok=True)
+    label = {"finish": "Blender: game clean-up and export" + (" (R15 skeleton)" if opts.get("skeleton") == "r15" else ""),
+             "convert": "Blender: quad remesh and texture bake" if opts.get("remesh") == "quad" else "Blender: converting", "animate": "Blender: building the animated model",
+             "vehicle": "Blender: building the vehicle (wheels, arches, Roblox setup)"}[mode]
+    try:
+        step(label, [sys.executable, str(APP / "rig_blender.py"), mode, str(src), str(out), base, json.dumps(opts)],
+             cwd=WORK, timeout=1800, env={"RIG_ERROR_FILE": str(err)})
+    except RuntimeError:
+        if err.is_file() and err.read_text().strip():          # Blender's own reason (e.g. not a humanoid for R15)
+            raise RuntimeError(err.read_text().strip()[:800]) from None
+        raise
     rep = out / f"{base}_blender.json"
     if not rep.is_file():
         raise RuntimeError("Blender wrote no result (see the rig service log)")
@@ -139,17 +151,36 @@ def do_rig(spec: dict) -> dict:
           f"--source={skin}", f"--target={src}", f"--output={merged}"], timeout=1800)
     if not merged.is_file():
         raise RuntimeError("the merge step wrote no rigged model")
+    skeleton = spec.get("skeleton") or "auto"
     rep = blender("finish", merged, out, base, {"formats": spec.get("formats") or ["glb", "fbx"],
-                                                "keep_animations": bool(spec.get("keep_animations"))})
+                                                "keep_animations": bool(spec.get("keep_animations")),
+                                                "skeleton": skeleton, "split": spec.get("split", True)})
     return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after"),
-            "notes": notes + (rep.get("notes") or []), "seed": seed, "skeleton_fit": rep.get("skeleton_fit")}
+            "notes": notes + (rep.get("notes") or []), "seed": seed, "skeleton_fit": rep.get("skeleton_fit"),
+            "skeleton": skeleton, "r15": rep.get("r15")}
 
 
 def do_convert(spec: dict) -> dict:
     out = WORK / "out"
-    rep = blender("convert", WORK / spec["input"], out, spec.get("base") or "model",
-                  {"formats": spec.get("formats") or ["fbx"]})
-    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after")}
+    opts = {"formats": spec.get("formats") or ["fbx"]}
+    if spec.get("remesh") == "quad":
+        opts.update(remesh="quad", target_faces=int(spec.get("target_faces") or 10000),
+                    bake_size=int(spec.get("bake_size") or 1024))
+    rep = blender("convert", WORK / spec["input"], out, spec.get("base") or "model", opts)
+    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after"),
+            "notes": rep.get("notes") or []}
+
+
+VEHICLE_OPTS = ("length", "front_axle", "rear_axle", "wheel_radius", "wheel_width", "cut_arches", "symmetrize",
+                "rim_color", "tyre_color", "hub_color", "spokes", "flip")
+
+
+def do_vehicle(spec: dict) -> dict:
+    out = WORK / "out"
+    opts = {"formats": spec.get("formats") or ["glb", "fbx"], **{k: spec[k] for k in VEHICLE_OPTS if k in spec}}
+    rep = blender("vehicle", WORK / spec["input"], out, spec.get("base") or "model", opts)
+    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after"),
+            "notes": rep.get("notes") or [], "vehicle": rep.get("vehicle")}
 
 
 def do_animate(spec: dict) -> dict:
@@ -174,7 +205,8 @@ def main() -> None:
     spec = json.loads((WORK / "spec.json").read_text())
     status(state="running", progress="starting", started=time.time())
     try:
-        result = {"rig": do_rig, "convert": do_convert, "animate": do_animate}[spec["kind"]](spec)
+        result = {"rig": do_rig, "convert": do_convert, "animate": do_animate,
+                  "vehicle": do_vehicle}[spec["kind"]](spec)
     except Exception as exc:  # noqa: BLE001
         log("failed:", exc)
         status(state="failed", error=str(exc)[:1000], progress=None)

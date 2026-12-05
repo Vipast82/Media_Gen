@@ -495,7 +495,25 @@ def run_convert(client, jid: str) -> None:
     try:
         fmts = list(p["formats"])
         src_ext = src.suffix.lower()
-        if src_ext == ".fbx" or "fbx" in fmts:
+        if p.get("remesh") == "quad":
+            # Blender (rig service): QuadriFlow all-quad remesh + new UVs + colour/normal bake; its GLB is then the
+            # source for any OBJ/STL
+            want = ["glb"] + (["fbx"] if "fbx" in fmts else [])
+            S._update(jid, progress="quad remesh and texture bake with Blender (rig service)")
+            try:
+                res = rig_run(None, jid, {"kind": "convert", "base": base, "formats": want, "remesh": "quad",
+                                          "target_faces": max(100, int(p.get("remesh_triangles") or 10000) // 2),
+                                          "bake_size": int(p.get("bake_size") or 1024)}, src)
+                for fmt, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "glb"):
+                    out = folder / Path(path).name
+                    shutil.copyfile(path, out)
+                    files[fmt] = S._url(out)
+                    if fmt == "glb":
+                        src = out
+                notes += res.get("notes") or []
+            finally:
+                rig_cleanup(jid)
+        elif src_ext == ".fbx" or "fbx" in fmts:
             # Blender (rig service): FBX out, and an FBX in becomes a GLB that trimesh then reads for OBJ/STL
             want = [f for f in fmts if f == "fbx"] + (["glb"] if src_ext == ".fbx" else [])
             S._update(jid, progress="converting with Blender (rig service)")
@@ -560,6 +578,50 @@ def run_convert(client, jid: str) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def run_vehicle(client, jid: str) -> None:
+    """build_vehicle: the rig service's Blender separates the wheels (procedural ones in cut arches), names the parts
+    for Roblox and writes CarSetup.lua."""
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now(), progress="sending the model to the rig service")
+    src = Path(p["inputs"]["model"])
+    base = _base(job, jid)
+    spec = {"kind": "vehicle", "base": base, "formats": p["formats"], **(p.get("vehicle") or {})}
+    res = rig_run(None, jid, spec, src)
+    folder = S._dest(job["library"], "3d")
+    files = {}
+    for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "vehicle_glb"):    # the .glb first
+        out = folder / Path(path).name
+        shutil.copyfile(path, out)
+        files[{"vehicle_glb": "glb", "vehicle_fbx": "fbx", "car_setup_lua": "lua"}.get(key, key)] = S._url(out)
+    report = folder / f"{base}_vehicle_report.json"
+    report.write_text(json.dumps({k: v for k, v in res.items() if k != "local"}, indent=1, default=str))
+    files["vehicle_json"] = S._url(report)
+    st = _studio()
+    work = st._work(jid)
+    try:
+        glb = res["local"].get("vehicle_glb")
+        if glb:
+            S._update(jid, progress="drawing a thumbnail")
+            th = thumbnail(Path(glb), work, folder / f"{base}_vehicle.png")
+            if th:
+                files["preview_png"] = S._url(th)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    rig_cleanup(jid)
+    notes = list(res.get("notes") or [])
+    notes.append("Parts: Body, Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR (front-left etc.; each wheel's pivot is its hub, "
+                 "its axle across the car). For Roblox: import the .glb (or .fbx) with the 3D Importer in studs, keep "
+                 "it as one Model, put the .lua file in it as a Script, and press Play: the script builds the "
+                 "suspension, steering and drive with constraints, adds a VehicleSeat if there is none, and drives "
+                 "the car from the seat. Tune it with the Model's attributes (MaxSpeed, Torque, SteerAngle, Drive, "
+                 "SuspensionTravel, SpringStiffness, Friction; InvertDrive / InvertSteer if it goes the wrong way). "
+                 "Set the Body's CollisionFidelity to Box or Hull in Studio. First version: check it on a test drive.")
+    _records(job, files)
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes)
+
+
 def run_rig(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -567,8 +629,9 @@ def run_rig(client, jid: str) -> None:
         S._update(jid, status="running", started=S.now(), progress="sending the model to the rig service")
     src = Path(p["inputs"]["model"])
     base = _base(job, jid)
+    r15 = p.get("skeleton") == "r15"
     res = rig_run(client, jid, {"kind": "rig", "base": base, "seed": p["seed"], "formats": p["formats"],
-                                "faces_target": 50000}, src)
+                                "faces_target": 50000, "skeleton": p.get("skeleton") or "auto"}, src)
     folder = S._dest(job["library"], "3d")
     files = {}
     for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "rigged_glb"):   # the .glb first: tools
@@ -593,12 +656,25 @@ def run_rig(client, jid: str) -> None:
     rig_cleanup(jid)
     bones = rep.get("bones", 0)
     infl = max((m.get("max_influences", 0) for m in rep.get("meshes", [])), default=0)
-    notes = [f"skeleton: {bones} bones (UniRig, seed {res.get('seed')}); at most {infl} bone influence"
-             f"{'' if infl == 1 else 's'} per vertex; {rep.get('triangles', 0):,} triangles"] + list(res.get("notes") or [])
-    notes.append("For Roblox: import the rigged .fbx with the 3D Importer (it arrives as a single-mesh custom rig with "
-                 "Bone instances; animate it in the Animation Editor). If a limb or the tail has no bone, run again "
-                 "with another seed. The .glb is the same rig for Blender, Unity or the web; preview_3d_model or check_3d_model "
-                 f"with job_id '{jid}' reads it.")
+    if r15:
+        parts = (res.get("r15") or {}).get("parts") or {}
+        notes = [f"skeleton: Roblox R15 ({bones} bones: Root, HumanoidRootNode and the 15 body parts), read from "
+                 f"UniRig's skeleton (seed {res.get('seed')}); the model is cut into {len(parts)} body-part meshes "
+                 f"(<Part>_Geo), {rep.get('triangles', 0):,} triangles in all; at most {infl} bone influence"
+                 f"{'' if infl == 1 else 's'} per vertex; hips at the origin"] + list(res.get("notes") or [])
+        notes.append("For Roblox: import the rigged .fbx with the 3D Importer as an R15 rig (Rig Type R15 / "
+                     "Rig General if it asks); Roblox's R15 animations and the Animation Editor's R15 tools then "
+                     "work on it. Check that the body-part names and the facing direction came through, and scale it "
+                     "in the importer if needed (it is about one unit tall). If a limb went to the wrong body part, run "
+                     f"again with another seed. preview_3d_model or check_3d_model with job_id '{jid}' reads the .glb.")
+    else:
+        notes = [f"skeleton: {bones} bones (UniRig, seed {res.get('seed')}); at most {infl} bone influence"
+                 f"{'' if infl == 1 else 's'} per vertex; {rep.get('triangles', 0):,} triangles"] + list(res.get("notes") or [])
+        notes.append("For Roblox: import the rigged .fbx with the 3D Importer (it arrives as a single-mesh custom rig with "
+                     "Bone instances; animate it in the Animation Editor). If a limb or the tail has no bone, run again "
+                     "with another seed. For a humanoid that should play Roblox's own R15 animations, run again with "
+                     "skeleton=\"r15\". The .glb is the same rig for Blender, Unity or the web; preview_3d_model or "
+                     f"check_3d_model with job_id '{jid}' reads it.")
     _records(job, files, rig=rep)
     S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes, rig=rep)
 
@@ -621,7 +697,36 @@ DOC_CONVERT = """Convert a 3D model to other formats: "fbx" (Roblox Studio, Unit
 "obj" (zipped with its material and textures), "stl" (3D printing; colours and textures are dropped) and "glb".
 model: a .glb, .fbx, .obj or .stl: a job_id, an upload:, a /files/ link or a URL.
 formats: one or more of "fbx", "obj", "stl", "glb". stl_scale: multiply the STL's size (for example 1000 turns metres
-into millimetres for a slicer)."""
+into millimetres for a slicer).
+remesh: "none" (default) or "quad": rebuild the model as a clean all-quad mesh with even edge flow (Blender
+  QuadriFlow, in the rig service), new UVs, and the original's colours and surface detail baked onto it as a colour map
+  and a normal map. For models that will be edited, sculpted or animated by hand in Blender/Maya, or that deform badly
+  because generated meshes are uneven triangle soup. The silhouette stays; very thin parts (whiskers, straps thinner
+  than about 1/200 of the model's size) can merge or vanish, and a skeleton is removed (rig the remeshed model again).
+  Takes about 1-3 minutes; the remeshed .glb is always returned.
+remesh_triangles: the remeshed model's size in triangles (default 10000, i.e. about 5000 quads; Roblox's MeshPart limit
+  is 20000). bake_size: the baked maps' size in pixels, 512-4096 (default 1024)."""
+
+DOC_VEHICLE = """Turn a 3D model of a car (or kart, truck, buggy) into a Roblox-ready vehicle with separate wheels (Blender
+in the rig service, about a minute, no GPU). The 3D models build one fused mesh, so this step:
+- scales the car to `length` studs and stands it on the ground (front = the drawing's front view);
+- finds the axles from the side profile: the wheels' ground contacts on a model built with wheels, or the empty
+  wheel arches on a body built without them (best: generate_3d_model with fix_views={"all": "remove the four wheels;
+  leave empty, dark wheel arches"} first);
+- cuts a clean arch for each wheel (this also removes wheels fused into the body);
+- adds four procedural wheels (tyre, rim with spokes, hub), each its own part with its pivot at the hub:
+  Body, Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR;
+- writes CarSetup.lua: a Roblox Script that, placed in the imported Model, builds springs, steering and drive with
+  constraints and drives the car from a VehicleSeat (tunable with Model attributes).
+Gives the vehicle .glb and .fbx, the .lua, a thumbnail and a JSON report (wheel positions and sizes).
+model: the car (a generate_3d_model job_id, an upload:, a /files/ link or a URL; .glb, .fbx, .obj).
+length: the car's length in studs (default 16; a Roblox character is about 5 studs tall).
+front_axle, rear_axle: where the axles are, as a fraction of the length from the front (0) to the back (1), when the
+  notes say the wheels were guessed or a wheel is in the wrong place. wheel_radius: as a fraction of the length
+  (about 0.06-0.12). wheel_width: as a fraction of the length (default from the radius).
+cut_arches: true (default). symmetrize: "off" (default), "left" or "right": copy that half of the body onto the
+  other side (lettering on the other side comes out mirrored). flip: true when the front came out at the back.
+rim_color, tyre_color: "#rrggbb". spokes: 0-12 (default 5)."""
 
 DOC_RIG = """Add a skeleton and skin weights to a 3D model so it can be animated (UniRig, MIT licence, on the GPU), then
 make it game-ready with Blender: at most 4 bone influences per vertex, frozen transforms and the root at the origin
@@ -630,7 +735,14 @@ Works on characters, animals and objects with parts (best on a single character 
 model: the model to rig: a generate_3d_model job_id (uses its game .glb), an upload:, a /files/ link or a URL
   (.glb, .fbx, .obj or .stl).
 seed: a different seed gives a different skeleton; try another when a limb or tail has no bone.
-formats: "fbx" and/or "glb" (default both)."""
+formats: "fbx" and/or "glb" (default both).
+skeleton: "auto" (default): UniRig's own skeleton, any shape (animals, objects, tails), a custom rig in Roblox.
+  "r15": Roblox's standard R15 humanoid skeleton (Root, HumanoidRootNode, LowerTorso, UpperTorso, Head, upper/lower
+  arms, hands, upper/lower legs, feet), so Roblox's own R15 animations and the Animation Editor's R15 tools work on it.
+  Only when the user or the chat asks for R15 or Roblox's standard animations, and only for humanoids (two legs, two
+  arms, a head; a tail, cape, ears or a held staff are fine and move with the body part they grow from). The model is
+  also cut into the 15 R15 body-part meshes (<Part>_Geo) with the hips at the origin, as Studio's 3D Importer expects
+  for an R15 rig. A model UniRig doesn't see as a humanoid is refused with the reason (try another seed)."""
 
 
 def register(server) -> None:
@@ -638,10 +750,12 @@ def register(server) -> None:
     S = server
     S.LIGHT_WORKFLOWS.update({"model_check", "model_preview", "model_convert"})
     S.LOCAL_RUNNERS.update({"model_check": run_check, "model_preview": run_preview, "model_convert": run_convert,
-                            "rig3d": run_rig})
+                            "rig3d": run_rig, "vehicle3d": run_vehicle})
     S.MODEL_LICENSES.update({"UniRig": "MIT (code and weights)", "Blender": "GPL (used as a tool; outputs are yours)",
                              "model-viewer": "Apache-2.0", "trimesh": "MIT"})
     S.RUN_TIMEOUTS["rig3d"] = 3 * 3600
+    S.RUN_TIMEOUTS["vehicle3d"] = 3600
+    S.LIGHT_WORKFLOWS.add("vehicle3d")
     mcp = S.mcp
 
     def model_ref(model: str) -> str:
@@ -682,14 +796,29 @@ def register(server) -> None:
                         model_label="model-viewer (Chromium, software WebGL)", eta=f"about {secs} seconds on the CPU")
 
     @mcp.tool(description=DOC_CONVERT + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
-    def convert_3d_model(model: str, library: str, formats: list[Literal["fbx", "obj", "stl", "glb"]],
-                         stl_scale: float = 1.0, name: Optional[str] = None) -> str:
+    def convert_3d_model(model: str, library: str, formats: Optional[list[Literal["fbx", "obj", "stl", "glb"]]] = None,
+                         stl_scale: float = 1.0, remesh: Literal["none", "quad"] = "none",
+                         remesh_triangles: int = 10000, bake_size: int = 1024, name: Optional[str] = None) -> str:
         path = model_ref(model)
-        fmts = list(dict.fromkeys(str(f).lower().lstrip(".") for f in (formats or [])))
+        if remesh not in ("none", "quad"):
+            raise ValueError('remesh must be "none" or "quad"')
+        quad = remesh == "quad"
+        fmts = list(dict.fromkeys(str(f).lower().lstrip(".") for f in (formats or (["glb"] if quad else []))))
         if not fmts or any(f not in ("fbx", "obj", "stl", "glb") for f in fmts):
             raise ValueError('formats must list one or more of "fbx", "obj", "stl", "glb"')
         src_ext = Path(path).suffix.lower().lstrip(".")
-        fmts = [f for f in fmts if f != src_ext] or fmts
+        if quad:
+            fmts = list(dict.fromkeys(["glb"] + fmts))
+            S._check_range("remesh_triangles", remesh_triangles, 500, 200000)
+            S._check_range("bake_size", bake_size, 512, 4096)
+            if not RIG_URL or not (rig_health() or {}).get("ok"):
+                _HEALTH["at"] = 0.0
+                raise ValueError("The quad remesh uses Blender in the rig service, which is not "
+                                 + ("installed on the media server (add the rig container and RIG_URL)" if not RIG_URL
+                                    else "answering right now; check that the media-rig container is running")
+                                 + ". Nothing was queued.")
+        else:
+            fmts = [f for f in fmts if f != src_ext] or fmts
         if ("fbx" in fmts or src_ext == "fbx") and not RIG_URL:
             raise ValueError("FBX conversion uses Blender in the rig service, which is not installed on the media server "
                              "(add the rig container and RIG_URL). OBJ, STL and GLB work without it. Nothing was queued.")
@@ -698,15 +827,66 @@ def register(server) -> None:
             raise ValueError("FBX conversion uses Blender in the rig service, which is not answering right now; check that "
                              "the media-rig container is running. OBJ, STL and GLB work without it. Nothing was queued.")
         return S.submit(tool="convert_3d_model", workflow="model_convert", kind="model3d_files",
-                        library=S._check_library(library), name=S.slug(name or _stem(path), "model"),
+                        library=S._check_library(library),
+                        name=S.slug(name or _stem(path) + ("_quad" if quad else ""), "model"),
                         params={"inputs": {"model": path}, "formats": fmts,
-                                "stl_scale": float(S._check_range("stl_scale", stl_scale, 0.001, 10000)), "seed": 0},
-                        model_label="trimesh" + (" + Blender" if "fbx" in fmts or src_ext == "fbx" else ""),
-                        eta="about 10-60 seconds")
+                                "stl_scale": float(S._check_range("stl_scale", stl_scale, 0.001, 10000)), "seed": 0,
+                                "remesh": remesh, "remesh_triangles": int(remesh_triangles), "bake_size": int(bake_size)},
+                        model_label=("Blender QuadriFlow + bake" if quad else "trimesh"
+                                     + (" + Blender" if "fbx" in fmts or src_ext == "fbx" else "")),
+                        eta="about 1-3 minutes" if quad else "about 10-60 seconds")
+
+    @mcp.tool(description=DOC_VEHICLE + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
+    def build_vehicle(model: str, library: str, length: float = 16.0, front_axle: Optional[float] = None,
+                      rear_axle: Optional[float] = None, wheel_radius: Optional[float] = None,
+                      wheel_width: Optional[float] = None, cut_arches: bool = True,
+                      symmetrize: Literal["off", "left", "right"] = "off", flip: bool = False,
+                      rim_color: str = "#c8c8c8", tyre_color: str = "#1e1e1e", spokes: int = 5,
+                      formats: Optional[list[Literal["glb", "fbx"]]] = None, name: Optional[str] = None) -> str:
+        if not RIG_URL:
+            raise ValueError("build_vehicle uses Blender in the rig service, which is not installed on the media server "
+                             "(no RIG_URL). Nothing was queued.")
+        if not (rig_health() or {}).get("ok"):
+            _HEALTH["at"] = 0.0
+            raise ValueError("The rig service (Blender) is not answering right now; check that the media-rig container "
+                             "is running. Nothing was queued.")
+        path = model_ref(model)
+        fmts = list(dict.fromkeys(str(f).lower() for f in (formats or ["glb", "fbx"])))
+        if any(f not in ("glb", "fbx") for f in fmts):
+            raise ValueError('formats must be "glb" and/or "fbx"')
+        if "glb" not in fmts:
+            fmts.insert(0, "glb")
+        for k, v in (("front_axle", front_axle), ("rear_axle", rear_axle)):
+            if v is not None:
+                S._check_range(k, v, 0.0, 1.0)
+        if front_axle is not None and rear_axle is not None and front_axle >= rear_axle:
+            raise ValueError("front_axle must be smaller than rear_axle (fractions of the length from the front)")
+        if wheel_radius is not None:
+            S._check_range("wheel_radius", wheel_radius, 0.02, 0.3)
+        if wheel_width is not None:
+            S._check_range("wheel_width", wheel_width, 0.01, 0.3)
+        S._check_range("length", length, 2, 400)
+        S._check_range("spokes", spokes, 0, 12)
+        if symmetrize not in ("off", "left", "right"):
+            raise ValueError('symmetrize must be "off", "left" or "right"')
+        for k, c in (("rim_color", rim_color), ("tyre_color", tyre_color)):
+            if not re.fullmatch(r"#?[0-9a-fA-F]{6}", str(c or "")):
+                raise ValueError(f'{k} must be a colour like "#c8c8c8"')
+        veh = {"length": float(length), "cut_arches": bool(cut_arches), "symmetrize": symmetrize, "flip": bool(flip),
+               "rim_color": rim_color, "tyre_color": tyre_color, "spokes": int(spokes)}
+        for k, v in (("front_axle", front_axle), ("rear_axle", rear_axle), ("wheel_radius", wheel_radius),
+                     ("wheel_width", wheel_width)):
+            if v is not None:
+                veh[k] = float(v)
+        return S.submit(tool="build_vehicle", workflow="vehicle3d", kind="model3d_files",
+                        library=S._check_library(library), name=S.slug(name or _stem(path), "vehicle"),
+                        params={"inputs": {"model": path}, "formats": fmts, "vehicle": veh, "seed": 0},
+                        model_label="Blender (rig service)", eta="about 1-2 minutes")
 
     @mcp.tool(description=DOC_RIG + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
     def rig_3d_model(model: str, library: str, seed: Optional[int] = None,
-                     formats: Optional[list[Literal["fbx", "glb"]]] = None, name: Optional[str] = None) -> str:
+                     formats: Optional[list[Literal["fbx", "glb"]]] = None,
+                     skeleton: Literal["auto", "r15"] = "auto", name: Optional[str] = None) -> str:
         if not RIG_URL:
             raise ValueError("Rigging is not installed on the media server: the rig service (UniRig + Blender) is not set "
                              "up (no RIG_URL). Tell the user to add the media-rig container from the media-gen install "
@@ -720,9 +900,11 @@ def register(server) -> None:
         fmts = list(dict.fromkeys(str(f).lower() for f in (formats or ["fbx", "glb"])))
         if any(f not in ("fbx", "glb") for f in fmts):
             raise ValueError('formats must be "fbx" and/or "glb"')
-        params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts}
+        if skeleton not in ("auto", "r15"):
+            raise ValueError('skeleton must be "auto" or "r15"')
+        params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts, "skeleton": skeleton}
         return S.submit(tool="rig_3d_model", workflow="rig3d", kind="model3d_rig", library=S._check_library(library),
-                        name=S.slug(name or _stem(path) + "_rig", "rig"), params=params,
-                        model_label="UniRig + Blender",
+                        name=S.slug(name or _stem(path) + ("_r15" if skeleton == "r15" else "_rig"), "rig"), params=params,
+                        model_label="UniRig + Blender" + (" (R15)" if skeleton == "r15" else ""),
                         eta="about 2-6 minutes" + ("" if all(((h or {}).get("models") or {"x": False}).values())
                                                    else " (this first job also downloads the rigging models, about 2 GB)"))

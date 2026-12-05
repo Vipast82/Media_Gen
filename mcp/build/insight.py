@@ -400,7 +400,8 @@ VARIANTS = [  # (tool, args, what the option is called in chat)
 # answer at once or only read: never listed as "ready"
 NO_STATUS = {"media_check_job", "media_list_jobs", "media_cancel_job", "media_status", "list_voices", "search_library",
              "list_assets"}
-SERVICE_TOOLS = {"check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "animate_3d_model"}
+SERVICE_TOOLS = {"check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle",
+                 "animate_3d_model"}
 
 
 def _typical(tool: str) -> Optional[dict]:
@@ -534,7 +535,8 @@ def status_text(tool: Optional[str] = None) -> str:
                 lines.append(f"optional, not installed: {', '.join(opt)}")
             for n in st.get("notes") or []:
                 lines.append(n)
-        elif tool in ("check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model") and S.mesh_tools:
+        elif tool in ("check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model",
+                      "build_vehicle") and S.mesh_tools:
             lines.append(S.mesh_tools.status_line())
         elif tool == "animate_3d_model" and getattr(S, "animate3d", None):
             lines.append(S.animate3d.status_line())
@@ -681,7 +683,13 @@ def _send(cfg: dict, title: str, body: str, payload: dict, ok: bool, event: str)
                            "server": "media-gen", "version": S.SERVER_VERSION}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if cfg.get("webhook_secret"):
-            headers["X-MediaGen-Signature"] = "sha256=" + hmac.new(cfg["webhook_secret"].encode(), data, hashlib.sha256).hexdigest()
+            key = cfg["webhook_secret"].encode()
+            headers["X-MediaGen-Signature"] = "sha256=" + hmac.new(key, data, hashlib.sha256).hexdigest()
+            # v2 signs "<unix time>.<body>", so a receiver can refuse old (replayed) deliveries
+            ts = str(int(time.time()))
+            headers["X-MediaGen-Timestamp"] = ts
+            headers["X-MediaGen-Signature-V2"] = "sha256=" + hmac.new(key, ts.encode() + b"." + data,
+                                                                     hashlib.sha256).hexdigest()
         try:
             r = httpx.post(cfg["webhook_url"], content=data, headers=headers, timeout=15)
             if r.status_code >= 300:

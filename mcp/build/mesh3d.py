@@ -65,7 +65,9 @@ MV_NODES = ["Pixal3DMultiViewConditioning", "ImageCompositeMasked"]
 MV_FOV = 20.0          # the rig's field of view for drawn or generated views (ComfyUI's default for this node)
 LICENSES = {
     "TRELLIS.2": "MIT", "Pixal3D": "MIT",
-    "Hi3D": "Hi3D Open License v1.0 (outputs may be used and sold freely; the weights carry the Acceptable Use Policy)",
+    "Hi3D": ("Hi3D Open License v1.0 (outputs may be used and sold freely; the 200k-monthly-user / US$1M scale licence "
+             "and the 'Powered by Hi3D 1.0' notice apply to products that ship Hi3D itself; the weights carry the "
+             "Acceptable Use Policy)"),
     "Direct3D-V3": "MIT (code and geometry weights); its DINOv3 image encoder is under Meta's DINOv3 License",
 }
 
@@ -400,6 +402,41 @@ def _flatness(path) -> Optional[float]:
         return None
 
 
+def _pieces(path) -> Optional[dict]:
+    """How the model's surface splits into loose pieces: {"pieces": pieces with >= 1 % of the area, "largest": the
+    biggest piece's share, "stray": small pieces (< 3 %) standing apart from the rest (> 2 % of the size away)}. None
+    when it can't be read.
+    A model whose drawings disagree breaks into shards (round 19's tipped cauldron); a stray chunk floats near a paw."""
+    try:
+        import numpy as np
+        import trimesh
+        sc = trimesh.load(str(path), force="scene")
+        geoms = [g for g in sc.dump() if isinstance(g, trimesh.Trimesh) and len(g.faces)]
+        if not geoms:
+            return None
+        m = trimesh.util.concatenate(geoms)
+        m = trimesh.Trimesh(vertices=m.vertices, faces=m.faces, process=True)      # welds UV seams
+        comps = m.split(only_watertight=False)
+        if not comps:
+            return None
+        areas = np.array([c.area for c in comps])
+        total = float(areas.sum()) or 1.0
+        share = areas / total
+        size = float(np.ptp(m.vertices, axis=0).max()) or 1.0
+        from scipy.spatial import cKDTree
+        tree = cKDTree(comps[int(areas.argmax())].vertices)
+        stray = 0
+        for c, sh in zip(comps, share):
+            if sh < 0.03:
+                d, _ = tree.query(c.vertices[:: max(1, len(c.vertices) // 40)])
+                if float(np.min(d)) > 0.02 * size:
+                    stray += 1
+        return {"pieces": int((share >= 0.01).sum()), "largest": round(float(share.max()), 3), "stray": stray}
+    except Exception as exc:  # noqa: BLE001
+        log.debug("pieces check failed for %s: %s", path, exc)
+        return None
+
+
 def finish_mesh3d(jid: str, entry: dict) -> None:
     job = S._get(jid)
     items = S._outputs(entry, "3d")
@@ -420,6 +457,32 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         files[key] = S._url(out)
         sizes[key] = out.stat().st_size
     p = job["params"]
+    paint_note = None
+    strays_note = None
+    if main_role == "game" and p.get("drop_strays", True):
+        try:
+            import texproject
+            n = texproject.drop_loose_pieces(S._url_to_path(files["glb"]))
+            if n:
+                strays_note = (f"removed {n} small loose piece{'s' if n > 1 else ''} floating apart from the game model "
+                               "(the detailed .glb keeps them)")
+                sizes["glb"] = Path(S._url_to_path(files["glb"])).stat().st_size
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: loose-piece removal failed: %s", jid, exc)
+    if main_role == "game" and p.get("model") == "pixal3d_mv" and p.get("texture") and p.get("paint_views", True):
+        ins = p.get("inputs") or {}
+        drawn = {"front": ins.get("image"), **{v: ins.get(f"view_{v}") for v in ("left", "back", "right")}}
+        try:
+            import texproject
+            S._update(jid, progress="painting the colours from the drawings")
+            glb_path = S._url_to_path(files["glb"])
+            res = texproject.paint_from_views(glb_path, {k: v for k, v in drawn.items() if v})
+            paint_note = res["note"]
+            sizes["glb"] = Path(glb_path).stat().st_size
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: painting from the drawings failed: %s", jid, exc)
+            paint_note = (f"the colours could not be painted from the drawings ({type(exc).__name__}: "
+                          f"{str(exc)[:160]}); the model keeps the texture model's colours")
     if p.get("views_png") and Path(p["views_png"]).is_file():          # the views the model was built from
         import shutil
         out = dest_dir / f"{base}_views.png"
@@ -437,7 +500,23 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 "shaded_render=true (redraws the picture as a shaded 3D-style render first), or use a shaded "
                 "three-quarter picture.")
         warning = f"{warning}; {note}" if warning else note
-    notes = list(p.get("view_notes") or []) + list((S._get(jid) or {}).get("refiner_notes") or p.get("refiner_notes") or [])
+    pc = _pieces(S._url_to_path(next(iter(files.values()))))
+    if pc and pc["largest"] < 0.6 and pc["pieces"] >= 6:
+        note = (f"the model came out in pieces: {pc['pieces']} large loose parts, the biggest only "
+                f"{pc['largest'] * 100:.0f}% of the surface. The drawings probably disagree (a side view drawn tipped, "
+                "opened or in another pose than the front): build it again with skip_views=[\"side\"] (or "
+                "[\"back\"]), or from fewer views.")
+        warning = f"{warning}; {note}" if warning else note
+    view_extra = []
+    if pc and pc["stray"]:
+        view_extra.append(f"{pc['stray']} small loose piece{'s' if pc['stray'] > 1 else ''} float"
+                          f"{'' if pc['stray'] > 1 else 's'} apart from the model; delete "
+                          f"{'them' if pc['stray'] > 1 else 'it'} in Blender or Studio if unwanted")
+    notes = list(p.get("view_notes") or []) + list((S._get(jid) or {}).get("refiner_notes") or p.get("refiner_notes") or []) + view_extra
+    if strays_note:
+        notes.append(strays_note)
+    if paint_note:
+        notes.append(paint_note)
     S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat,
               **({"notes": notes} if notes else {}))
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
@@ -550,6 +629,94 @@ def run_mesh3d_prep(client, jid: str) -> None:
     log.info("job %s done: picture %s, 3D %s", jid, pic, mesh)
 
 
+FIX_PROMPT = ("{change}. Keep everything else exactly the same: the same character or object seen from the same side "
+              "({view} view), the same size and position in the frame, the same colours, materials and art style, and the "
+              "same plain background. Change nothing else.")
+
+
+def _submit_fix_views(framed: dict, notes: list, fixes: dict, *, lib, name, refiner, detail, game_faces, texture,
+                      texture_size, keep_detail, seed, paint_views=True, drop_strays=True) -> str:
+    """Queue a job that redraws the asked views (FLUX 3 Klein edit) and then builds the model from all views."""
+    import shutil
+    want = {}
+    if "all" in fixes:
+        fixes = {v: fixes["all"] for v in framed}
+    for k, text in fixes.items():
+        v = k
+        if k == "side":
+            v = next((x for x in ("left", "right") if x in framed), None)
+        if v not in framed:
+            raise ValueError(f"fix_views: the {k} view isn't among the views read ({', '.join(framed)})")
+        want[v] = text.strip()
+    refs = {}
+    for v, path in framed.items():               # the framed views as upload references (the mv_ prefix keeps them
+        dst = S.UPLOAD_DIR / Path(path).name     # out of the Uploads list)
+        if not dst.exists():
+            shutil.copyfile(path, dst)
+        refs[v] = f"upload:{dst.name}"
+    rq = __import__("sys").modules.get("requirements")
+    if rq is not None and getattr(rq, "M", None) is not None:
+        kst = rq.status("edit_image", {})
+        if kst.get("known") and not kst.get("ready"):
+            raise ValueError("fix_views needs FLUX 3 Klein (edit_image), which isn't installed on the media server. "
+                             "Nothing was queued.")
+    nm = S.slug(name or "model3d", "model3d")
+    params = {"view_refs": refs, "fixes": want, "view_notes": list(notes), "refiner_arg": refiner, "detail": detail,
+              "game_faces": game_faces, "texture": texture, "texture_size": texture_size, "keep_detail": keep_detail,
+              "seed": S._seed(seed), "paint_views": bool(paint_views), "drop_strays": bool(drop_strays)}
+    return S.submit(tool="generate_3d_model", workflow="mesh3d_fix", kind="model3d", library=lib, name=nm,
+                    params=params, model_label="FLUX 3 Klein Edit + Pixal3D multi-view",
+                    eta=f"about {len(want)} minute{'s' if len(want) > 1 else ''} for the redrawn view"
+                        f"{'s' if len(want) > 1 else ''}, then the model (10-60 minutes)")
+
+
+def run_mesh3d_fix(client, jid: str) -> None:
+    """fix_views: each asked view is redrawn by FLUX 3 Klein Edit (a child edit_image job), then the model is built from
+    all views (a child generate_3d_model job with views=). Child jobs resume after a restart."""
+    job = S._get(jid)
+    p = job["params"]
+    prod = dict(job.get("prod") or {})
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+
+    def child(key: str, tool: str, **kwargs) -> str:
+        if not prod.get(key):
+            prod[key] = S.create_child(jid, S.capture_job(tool, **kwargs))
+            kids = list((S._get(jid) or {}).get("children") or [])
+            S._update(jid, prod=prod, children=kids + [prod[key]])
+        return prod[key]
+
+    views = dict(p["view_refs"])
+    fixed_files = {}
+    steps = len(p["fixes"]) + 1
+    for i, (v, change) in enumerate(p["fixes"].items(), start=1):
+        S._update(jid, progress=f"step {i} of {steps}: redrawing the {v} view (FLUX 3 Klein)")
+        cj = child(f"fix_{v}", "edit_image", prompt=FIX_PROMPT.format(change=change.rstrip(". "), view=v),
+                   images=[views[v]], library=job["library"], aspect_ratio="1:1", megapixels=1.0, seed=p["seed"],
+                   name=f"{job['name']}_{v}_fixed")
+        cjob = S.run_child(client, cj, f"redrawing the {v} view")
+        if (S._get(jid) or {}).get("status") == "cancelled":
+            raise S.JobCancelled()
+        views[v] = cj
+        png = (cjob.get("files") or {}).get("png")
+        if png:
+            fixed_files[f"{v}_fixed_png"] = png
+    S._update(jid, progress=f"step {steps} of {steps}: building the 3D model from the views")
+    mesh = child("mesh", "generate_3d_model", views=views, library=job["library"], refiner=p.get("refiner_arg") or "auto",
+                 detail=p["detail"], game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
+                 keep_detail=p["keep_detail"], seed=p["seed"], name=job["name"], paint_views=p.get("paint_views", True),
+                 drop_strays=p.get("drop_strays", True))
+    mjob = S.run_child(client, mesh, "the 3D step")
+    files = dict(mjob.get("files") or {})
+    files.update(fixed_files)
+    notes = list(p.get("view_notes") or []) + [
+        f"the {v} view was redrawn first: \"{c[:160]}\" (see {v}_fixed_png)" for v, c in p["fixes"].items()]
+    notes += [n for n in (mjob.get("notes") or []) if not n.startswith("views given")]
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
+              warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"), model=mjob.get("model"))
+    log.info("job %s done: fixed %s, 3D %s", jid, ", ".join(p["fixes"]), mesh)
+
+
 def pick_refiner(refiner: str, multi: bool, detail: str) -> tuple[str, list[str]]:
     """(refiner to use, notes). auto: Direct3D-V3 for several views when it is installed, else Hi3D (with a note
     saying what Direct3D-V3 still needs). An explicit choice is used as given (status() refuses it if not installed)."""
@@ -582,6 +749,22 @@ background, labelled FRONT, SIDE (or LEFT / RIGHT) and BACK. The labelled drawin
 Pixal3D's multi-view model builds one shape that matches all of them (the back and sides come from the drawings, not
 guessed); poses, expressions and other drawings on the sheet are left out. side_view: which way the SIDE drawing faces,
 "auto" (default), "faces_left" or "faces_right".
+skip_views: leave drawings of the sheet out: ["back"] or ["side"] (or both). When the drawings disagree, e.g. a tail
+swept to one side in the back view but straight back in the side view, or a side view drawn tipped or opened, the
+model can come out with doubled parts (two tails, a second face) or in pieces; build it again without that view.
+fix_views: with a sheet or views, redraw one or more views first so they agree with the others, then build from all of
+them (better than skip_views, which leaves the view out): {"back": "the tail points straight back, as in the side
+view"}, {"side": "the cauldron stands upright, not tipped"}. Keys: front, back, side (or left / right). FLUX 3 Klein
+edits the framed view (about a minute each); the edited views are kept as <view>_fixed_png. {"all": "..."} makes the
+same change to every view, e.g. {"all": "remove the stone wall around it; keep only the cauldron on its stand"} for a
+device drawn built into a wall (a wall around an object comes out as a hollow shell).
+paint_views: with a sheet or views (default true), the game model's colours are painted straight from the drawings:
+each drawing colours only the surfaces it sees (so a face can't show on the back of a head, a wooden back stays
+wood), after its outline is matched to the model; a drawing whose outline doesn't match is left out, and surfaces no
+drawing sees keep the model's own colours. The notes give each view's outline match. false keeps the texture model's
+colours only.
+drop_strays: (default true) small pieces floating apart from the game model (under 3 % of its surface, away from it)
+are deleted and the notes say how many; the detailed .glb keeps them. false keeps everything.
 object: for a sheet with several objects (a prop set, stations, a hero with accessory views): its number or the words
 of its title as the refusal lists them, "all" for one model (one job) each, or the label of a single drawing without
 views (a module such as "STONE WALL BLOCK"; built from that one picture). A character sheet whose main turnaround is
@@ -623,6 +806,8 @@ def register(server) -> None:
     S.RUN_TIMEOUTS["mesh3d_d3d"] = max(S.JOB_TIMEOUT, 4 * 3600)     # four views at 1024: about 40-60 minutes
     S.LOCAL_RUNNERS["mesh3d_d3d"] = run_mesh3d_d3d
     S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
+    S.LOCAL_RUNNERS["mesh3d_fix"] = run_mesh3d_fix
+    S.RUN_TIMEOUTS["mesh3d_fix"] = max(S.JOB_TIMEOUT, 5 * 3600)
     S.MODEL_LICENSES.update(LICENSES)
     S.HEALTH_EXTRA.append(health)
     doc = DOC.replace("{LIBRARY_NOTE}", S.LIBRARY_NOTE).replace("{MEDIA_NOTE}", S.MEDIA_NOTE).replace("{REMOTE_NOTE}", S.REMOTE_NOTE)
@@ -635,6 +820,10 @@ def register(server) -> None:
         views: Optional[dict] = None,
         side_view: Literal["auto", "faces_left", "faces_right"] = "auto",
         object: Optional[str] = None,
+        skip_views: Optional[list[Literal["back", "side"]]] = None,
+        fix_views: Optional[dict[str, str]] = None,
+        paint_views: bool = True,
+        drop_strays: bool = True,
         model: Literal["trellis2", "pixal3d"] = "trellis2",
         refiner: Literal["auto", "hi3d", "direct3d"] = "auto",
         detail: Literal["512", "1024", "1536"] = "1024",
@@ -675,6 +864,18 @@ def register(server) -> None:
             elif views is not None:
                 raise ValueError("views must be an object like {\"front\": ref, \"left\": ref, \"back\": ref}")
             model = "pixal3d_mv"
+        if fix_views:
+            if not multi:
+                raise ValueError("fix_views needs a sheet or views (for one picture use change_picture)")
+            if not isinstance(fix_views, dict):
+                raise ValueError('fix_views must be an object like {"back": "what to change in that view"}')
+            bad = [k for k in fix_views if k not in ("front", "back", "side", "left", "right", "all")]
+            if bad:
+                raise ValueError(f"fix_views: unknown view(s) {bad}; use front, back, side, left, right or all")
+            if "all" in fix_views and len(fix_views) > 1:
+                raise ValueError('fix_views: "all" redraws every view with one change; give it alone')
+            for k, v in fix_views.items():
+                S._check_text(f"fix_views.{k}", v, 800)
         if refiner not in ("auto", "hi3d", "direct3d"):
             raise ValueError("refiner must be auto, hi3d or direct3d")
         tex = bool(texture) and bool(game_faces)
@@ -710,9 +911,10 @@ def register(server) -> None:
                 stem0 = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)
                 part = S.slug(f"{name or stem0}_{o['title'] or i + 1}", "model3d")[:60]
                 replies.append(f"object {i + 1} ({o['title'] or 'untitled'}):\n" + generate_3d_model(
-                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), model=model, refiner=refiner, detail=detail,
+                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), skip_views=skip_views, model=model,
+                    refiner=refiner, detail=detail,
                     game_faces=game_faces, texture=texture, texture_size=texture_size, keep_detail=keep_detail,
-                    seed=seed, name=part))
+                    paint_views=paint_views, drop_strays=drop_strays, seed=seed, name=part))
             return f"{len(objs)} objects on the sheet, one job each:\n\n" + "\n\n".join(replies)
         if multi:
             import sheetviews
@@ -723,11 +925,17 @@ def register(server) -> None:
             if sheet:
                 src = S._media(sheet, "image", "sheet")
                 src_stem = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)     # not the upload's prefix
+                skip = tuple(v for v in (skip_views or []) if v in ("back", "side", "left", "right"))
                 framed, notes = sheetviews.from_sheet(src, vdir, stem, side_view,
-                                                      ocr=studio.ocr_lines if studio else None, obj=object)
+                                                      ocr=studio.ocr_lines if studio else None, obj=object, skip=skip)
             else:
                 pics = {v: S._media(ref, "image", f"views.{v}") for v, ref in views.items()}
                 framed, notes = sheetviews.from_pictures(pics, vdir, stem)
+            if fix_views:
+                return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),
+                                         refiner=refiner, detail=detail, game_faces=game_faces, texture=texture,
+                                         texture_size=texture_size, keep_detail=keep_detail, seed=seed,
+                                         paint_views=paint_views, drop_strays=drop_strays)
             local = framed["front"]
             inputs = {"image": local, **{f"view_{v}": framed[v] for v in ("left", "back", "right") if v in framed}}
             if len(framed) == 1 and model == "pixal3d_mv":     # one drawing: the one-picture pipeline
@@ -749,9 +957,10 @@ def register(server) -> None:
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files,
                   "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner == "direct3d",
-                  "refiner_notes": refiner_notes}
+                  "refiner_notes": refiner_notes, "drop_strays": bool(drop_strays)}
         if multi:
-            params.update(views_png=views_png, view_notes=notes, sheet=sheet, views=views, side_view=side_view)
+            params.update(views_png=views_png, view_notes=notes, sheet=sheet, views=views, side_view=side_view,
+                          paint_views=bool(paint_views))
         nm = S.slug(name or (src_stem if sheet else Path(local).stem.replace("_front", "")) + "_3d", "model3d")
         if prepare or shaded:
             # change_picture / shaded_render: "Edit and run again" refills them
