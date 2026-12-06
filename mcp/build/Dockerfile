@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 # follow in reformat_video's smart fit): remove it and keep only opencv-python-headless 4.x
 RUN pip install --no-cache-dir "mcp>=1.29,<2" "httpx>=0.27" "python-multipart>=0.0.9" \
         "playwright==1.56.0" "faster-whisper>=1.2,<2" "rapidocr-onnxruntime>=1.3,<2" "opencv-python-headless>=4.10,<5" \
-        "numpy>=1.26,<3" "trimesh>=4.5,<5" "scipy>=1.13,<2" "pillow>=10" \
+        "numpy>=1.26,<3" "trimesh>=4.5,<5" "scipy>=1.13,<2" "pillow>=10" "shapely>=2.0,<3" "mapbox_earcut>=1.0,<3" \
         "vtracer==0.6.15" "pypdf>=6,<7" "python-docx>=1.1,<2" \
     && pip uninstall -y opencv-python opencv-contrib-python \
     && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10,<5" \
@@ -20,7 +20,7 @@ COPY fonts/ /usr/local/share/fonts/media-gen/
 RUN fc-cache -f >/dev/null
 ENV PYTHONUNBUFFERED=1 FONT_DIR=/usr/local/share/fonts/media-gen HF_HOME=/state/models/hf
 WORKDIR /app
-COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py mesh3d.py sheetviews.py texproject.py mesh_tools.py gameassets.py texture_ops.py reuse.py wfcheck.py animate3d.py requirements.py insight.py graphics.html /app/
+COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py mesh3d.py sheetviews.py texproject.py flatprop.py lathe.py legs.py qa3d.py partcheck.py geomcheck.py mesh_tools.py gameassets.py texture_ops.py reuse.py wfcheck.py animate3d.py requirements.py insight.py playthrough.py pt_ingest.py pt_issues.py pt_evidence.py pt_report.py freevram.py ultratex.py graphics.html /app/
 # model-viewer 4.0.0 (Apache-2.0, Google): draws 3D models for preview_3d_model
 COPY vendor/ /app/vendor/
 COPY ui/ /app/ui/

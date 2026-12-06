@@ -319,12 +319,12 @@ def panel_characters(panel: dict, chars: dict) -> list[str]:
 # The lettering is added afterwards, so the art must hold no writing at all. The words "comic panel" and "speech
 # bubbles" in a picture prompt make the model draw its own bubbles and captions (round-4 chat test), so they are never
 # used; the prompt describes a wordless picture, and the prompt enhancer is off for panels (it added dialogue).
-PANEL_NO_TEXT = (" The picture is wordless: no lettering, no writing, no word balloons, no caption panels. Any papers, "
+PANEL_NO_TEXT = (" The picture is wordless: no lettering, no writing, no speech bubbles or word balloons (not even empty ones), no caption panels. Any papers, "
                  "letters, envelopes, parcels, books, signs, labels, cards and screens are blank and unmarked (cards "
                  "show only simple symbols). Leave the upper part of the picture as calm open background (sky, wall "
                  "or shadow).")
 PANEL_NO_TEXT_STRONG = (" Strictly wordless art: absolutely no text, letters, numbers, scribbles that look like writing, "
-                        "word balloons, caption panels or labels anywhere. Every sign, letter, envelope, parcel and "
+                        "speech bubbles or word balloons (not even empty ones), caption panels or labels anywhere. Every sign, letter, envelope, parcel and "
                         "paper is completely blank. Plain open background in the upper third.")
 
 
@@ -347,45 +347,239 @@ SPOTS = {1: ["in the centre"], 2: ["on the left", "on the right"], 3: ["on the l
          4: ["at the far left", "left of centre", "right of centre", "at the far right"]}
 
 
-def cast_clause(names: list[str], chars: dict) -> str:
+def cast_clause(names: list[str], chars: dict, actions: Optional[dict] = None) -> str:
     """The cast in a form the picture model keeps: a count, one place each, and each look in its own clause (round 6:
-    "appears exactly once" still gave two hedgehogs, and a bat's wings ended up on a fox)."""
+    "appears exactly once" still gave two hedgehogs, and a bat's wings ended up on a fox). A character with a big
+    action gets that action instead of a place (round 18: "the Bat in the middle" plus "the bat dives" drew a sitting
+    bat in the middle and a diving one)."""
     if not names:
         return ""
+    actions = actions or {}
     spots = SPOTS.get(len(names)) or []
     parts = []
     for k, n in enumerate(names):
         d = (chars.get(n) or {}).get("description") or ""
-        parts.append(f"{n}" + (f" ({d})" if d else "") + (f" {spots[k]}" if k < len(spots) else ""))
+        spot = f" {spots[k]}" if k < len(spots) else ""
+        act = actions.get(n) or None
+        # in the air: the action is its place; on the ground: its place and the action, tied together
+        where = (f" ({act}, only there)" if act and act.split()[0] in _AERIAL
+                 else f"{spot}, {act} there and nowhere else" if act else spot)
+        parts.append(f"{n}" + (f" ({d})" if d else "") + where)
     count = {1: "one character", 2: "two characters", 3: "three characters", 4: "four characters"}.get(
         len(names), f"{len(names)} characters")
     return (f"Exactly {count}, one of each and never twice: " + "; ".join(parts) + ". Each keeps only its own look "
             "(no features swapped between them). No other characters apart from any the scene itself names. ")
 
 
+_LETTERING_WORDS = re.compile(r"(?i)\b(?:speech|thought)?\s*(?:bubbles?|balloons?)\b|\bletter(?:ed|ing)\b|\bcaptions?\b|"
+                             r"\btypograph\w*|\bfonts?\b|\bonomatopoei\w*|\bsound effects?\b|\bsfx\b|\btext\b|"
+                             r"\bwords?\b|\bdialogue\b")
+
+
+def art_style(style: str) -> tuple:
+    """The style without the parts about lettering ("clearly lettered speech bubbles"), which the page adds itself:
+    in the picture prompt they make the picture model draw balloons (round 18: two empty balloons in
+    f02da5dd360f panel 3, whose style ended "clearly lettered speech bubbles"). -> (style, [the parts left out])."""
+    parts = [x.strip() for x in re.split(r"[,;]", style or "")]
+    keep = [x for x in parts if x and not _LETTERING_WORDS.search(x)]
+    gone = [x for x in parts if x and _LETTERING_WORDS.search(x)]
+    return ", ".join(keep), gone
+
+
+# a character's big action in a scene: drawn once doing it and once in its usual pose (round 18: a diving bat and a
+# sitting bat on 5 of 8 panels, a lunging fox and a lying fox, a flying owl and a sitting owl)
+_ACTIONS = {"dive": "diving", "dive-bomb": "dive-bombing", "swoop": "swooping", "fly": "flying", "flies": "flying",
+            "flew": "flying", "loop": "looping", "glide": "gliding", "soar": "soaring", "flutter": "fluttering",
+            "flap": "flapping", "hang": "hanging", "hung": "hanging", "lunge": "lunging", "leap": "leaping",
+            "jump": "jumping", "pounce": "pouncing", "tumble": "tumbling", "fall": "falling", "fell": "falling",
+            "run": "running", "ran": "running", "chase": "chasing", "race": "racing", "dash": "dashing",
+            "spring": "springing", "sprang": "springing", "climb": "climbing", "swing": "swinging",
+            "snatch": "snatching", "grab": "grabbing", "flee": "fleeing", "fled": "fleeing", "charge": "charging",
+            "crash": "crashing", "spin": "spinning", "roll": "rolling", "skid": "skidding", "slide": "sliding",
+            "walk away": "walking away", "walks away": "walking away", "walk": "walking", "trot": "trotting", "flare": "flaring its wings",
+            "perch": "perched", "perched": "perched", "sit": "sitting", "sat": "sitting", "stand": "standing",
+            "stood": "standing", "lie": "lying", "lay": "lying", "crouch": "crouching"}
+_BIG = {"diving", "dive-bombing", "swooping", "flying", "looping", "gliding", "soaring", "fluttering", "flapping",
+        "hanging", "lunging", "leaping", "jumping", "pouncing", "tumbling", "falling", "running", "chasing", "racing",
+        "dashing", "springing", "climbing", "swinging", "snatching", "grabbing", "fleeing", "charging", "crashing",
+        "spinning", "rolling", "skidding", "sliding", "walking away", "running off", "flaring its wings"}
+
+
+_AERIAL = {"diving", "dive-bombing", "swooping", "flying", "looping", "gliding", "soaring", "fluttering", "flapping",
+           "hanging", "falling"}
+
+
+def _gerund(word: str) -> Optional[str]:
+    w = word.lower()
+    if w in _ACTIONS:
+        return _ACTIONS[w]
+    for stem in (w[:-1] if w.endswith("s") else None,
+                 w[:-2] if w.endswith(("shes", "ches", "sses", "xes", "zes")) else None,
+                 w[:-3] if w.endswith("ing") else None, (w[:-3] + "e") if w.endswith("ing") else None,
+                 w[:-4] if w.endswith("ing") and len(w) > 5 and w[-4] == w[-5] else None,
+                 w[:-2] if w.endswith("ed") else None, w[:-1] if w.endswith("ed") else None,
+                 w[:-3] if w.endswith("ies") else None):
+        if stem and stem in _ACTIONS:
+            return _ACTIONS[stem]
+    if w.endswith("ies") and (w[:-3] + "y") in _ACTIONS:
+        return _ACTIONS[w[:-3] + "y"]
+    return None
+
+
+def scene_actions(scene: str, names: list[str], chars: dict) -> dict:
+    """{name: what it does} for cast members the scene gives a big action (diving, flying, lunging, hanging): the verb
+    in the same clause, a few words after the character's name ("the bat dive-bombs", "the owl glides low over them",
+    "the bat hangs upside down"). Only big actions count; a plain pose (sits, stands) doesn't."""
+    out = {}
+    clauses = re.split(r"[.;!?]|,\s*(?:and|while|as|then)\b|\band\s+(?=the\s)", scene or "")
+    for n in names:
+        al = sorted(_aliases(n, (chars.get(n) or {}).get("description", "")), key=len, reverse=True)
+        if not al:
+            continue
+        rx = re.compile(rf"(?i)\b(?:{'|'.join(re.escape(a) for a in al)})(?:'s|s)?\b((?:\s+[\w-]+){{1,6}})")
+        for cl in clauses:
+            m = rx.search(cl)
+            if not m:
+                continue
+            words = re.findall(r"[\w-]+", m.group(1))
+            for k, w in enumerate(words):
+                if w.lower() in ("away",) or w.lower() in ("and",):
+                    continue
+                g = _gerund(w)
+                if g == "walking" or (w.lower() in ("walks", "walk", "walking") and k + 1 < len(words)
+                                      and words[k + 1].lower() == "away"):
+                    g = "walking away"
+                if g in _BIG:
+                    extra = ""
+                    rest = [x.lower() for x in words[k + 1:k + 3]]
+                    if rest[:2] == ["upside", "down"]:
+                        extra = " upside down"
+                    out.setdefault(n, g + extra)
+                    break
+                if g:                                      # its verb is a plain pose: not a big action
+                    break
+            if n in out:
+                break
+        if n in out:
+            continue
+        # a verb with no subject of its own later in the sentence: "The fox looks at the camera, blinks once, and
+        # walks away" (round 18 shot 7: the second fox came with "walks away")
+        others = [re.escape(a) for m in names if m != n for a in _aliases(m, (chars.get(m) or {}).get("description", ""))]
+        for sent in re.split(r"[.;!?]", scene or ""):
+            m = rx.search(sent)
+            if not m:
+                continue
+            tail = sent[m.start():]
+            if others:
+                cut = re.search(rf"(?i)\b(?:{'|'.join(others)})\b", tail)
+                tail = tail[:cut.start()] if cut else tail
+            for v in re.finditer(r"(?i)(?:,\s*(?:and\s+)?|\band\s+)(?:then\s+)?([a-z-]+)(\s+(?:away|off))?\b", tail):
+                g = _gerund(v.group(1))
+                if g in ("walking", "running") and v.group(2):
+                    g = "walking away" if g == "walking" else "running off"
+                if g in _BIG or g == "running off":
+                    out[n] = g
+                    break
+            if n in out:
+                break
+    return out
+
+
+def action_clause(actions: dict) -> str:
+    """'The Bat appears only once, diving: no other bat anywhere in the picture, not sitting, standing or watching.'
+    An action of None gives the count alone."""
+    return "".join((f"The {n} appears only once, {a}: " if a else f"The {n} appears only once: ")
+                   + f"no other {n.lower()} anywhere in the picture, not sitting, standing, perched or watching "
+                   "somewhere else. " for n, a in actions.items())
+
+
 PROP_HINTS = ((r"\bcards?\b", "The cards are playing cards with suit symbols (hearts, spades), not envelopes or "
                                 "letters."),)
 
 
+PROMPT_MAX = 1800            # the picture prompt's length limit (_draw_panel cuts there)
+
+
+def _short_desc(d: str, words: int = 6) -> str:
+    head = re.split(r",|;|\bwith\b|\bwearing\b|\bwho\b", d or "")[0].split()
+    return " ".join(head[:words])
+
+
+def action_clause_short(actions: dict) -> str:
+    """The count and the actions in one sentence, for a long prompt."""
+    if not actions:
+        return ""
+    each = ", ".join(f"one {n}" + (f" ({a})" if a else "") for n, a in actions.items())
+    kinds = " or ".join(n.lower() for n in actions)
+    return f"Only {each}: no second {kinds} anywhere, sitting, standing, perched or watching. "
+
+
 def panel_prompt(panel: dict, chars: dict, names: list[str], style: str, with_refs: list[str],
                  strong: bool = False, recount: Optional[dict] = None, no_others: bool = False) -> str:
-    desc = [f"{n}: {chars[n]['description']}" for n in names if chars[n].get("description")]
+    """The picture prompt. Kept under PROMPT_MAX by shortening the least needed parts first, so the count and the
+    no-text wording at its end are never cut off (round 18: every prompt ran 1900-2600 characters, and the cut at 1800
+    took "no word balloons" and the no-text line off all of them; two empty balloons were drawn)."""
     ref_txt = ""
     if with_refs:
         ref_txt = ("Keep each character exactly as in the reference pictures (" +
                    ", ".join(f"picture {k + 1} is {n}" for k, n in enumerate(with_refs)) + "). ")
-    return (f"{ref_txt}A single illustration in this style: {style}. {panel['scene']}. "
-            + cast_clause(names, chars)
-            + ("" if not recount else
-               "Draw " + " and ".join(f"the {n}" for n in recount) + " only once each: no second, smaller or "
-               "background copy, none in a fire, a reflection, a picture or a crowd, and no look-alike animals. ")
-            + ("" if not no_others else "Nobody else is in the picture: no other person, animal or figure anywhere. ")
-            + "".join(h + " " for rx, h in PROP_HINTS if re.search(rx, panel.get("scene") or "", re.I)
-                      and "card" not in " ".join(names).lower())
-            + "Clear, readable composition with expressive faces. The scene fills the whole picture edge to edge "
-              "(full bleed): no border, no frame, no margin, no blank paper around it."
-            + (PANEL_NO_TEXT_STRONG if strong else PANEL_NO_TEXT)
-            + NO_TEXT)
+    acts = scene_actions(panel.get("scene") or "", names, chars)
+    if panel.get("keyframe"):
+        # a film shot's first frame shows its first moment; the action comes in the clip (round 18 shot 7: "opens
+        # the tin ... and walks away" drew the fox twice, holding the tin and walking off)
+        acts = {n: None for n in acts}
+        if len(names) <= 1:
+            acts = {n: None for n in names}
+    scene = (panel.get("scene") or "").strip().rstrip(".")
+    key = ("This is the opening frame of a film shot: show only the first moment of the action, each character "
+           "once; what happens next comes later in the clip. " if panel.get("keyframe") else "")
+    rec = ("" if not recount else
+           "Draw " + " and ".join(f"the {n}" for n in recount) + " only once each: no second, smaller or "
+           "background copy, none in a fire, a reflection, a picture or a crowd, and no look-alike animals. ")
+    oth = "" if not no_others else "Nobody else is in the picture: no other person, animal or figure anywhere. "
+    hints = "".join(h + " " for rx, h in PROP_HINTS if re.search(rx, scene, re.I) and "card" not in " ".join(names).lower())
+    comp = ("Clear, readable composition with expressive faces. The scene fills the whole picture edge to edge "
+            "(full bleed): no border, no frame, no margin, no blank paper around it.")
+    tail = (PANEL_NO_TEXT_STRONG if strong else PANEL_NO_TEXT) + NO_TEXT
+    cchars = chars
+    act_txt = action_clause(acts)
+
+    def build():
+        return (f"{ref_txt}A single illustration in this style: {style}. {scene}. " + key
+                + cast_clause(names, cchars, acts) + act_txt + rec + oth + hints + comp + tail)
+    out = build()
+    # shorten, least needed first: the composition line, the action wording, the looks of characters with a
+    # reference picture (the picture carries the look), the prop hints, the style, the looks of the rest, the scene
+    steps = [
+        lambda: ("comp", "Full bleed: no border or frame."),
+        lambda: ("act_txt", action_clause_short(acts)),
+        lambda: ("cchars", {n: dict(c, description=_short_desc(c.get("description") or "")) if n in with_refs else c
+                            for n, c in cchars.items()}),
+        lambda: ("hints", ""),
+        lambda: ("style", style[:140].rsplit(",", 1)[0] if len(style) > 140 else style),
+        lambda: ("cchars", {n: dict(c, description=_short_desc(c.get("description") or "", 4)) for n, c in cchars.items()}),
+    ]
+    for st in steps:
+        if len(out) <= PROMPT_MAX:
+            break
+        k, v = st()
+        if k == "comp":
+            comp = v
+        elif k == "act_txt":
+            act_txt = v
+        elif k == "cchars":
+            cchars = v
+        elif k == "hints":
+            hints = v
+        elif k == "style":
+            style = v
+        out = build()
+    if len(out) > PROMPT_MAX:                      # the scene, cut at a sentence (or a word) to fit
+        room = len(scene) - (len(out) - PROMPT_MAX) - 4
+        cut = scene[:max(80, room)]
+        scene = (cut.rsplit(". ", 1)[0] if ". " in cut[40:] else cut.rsplit(" ", 1)[0]).rstrip(".,;")
+        out = build()
+    return out
 
 
 def ocr_multi(path: str) -> list[dict]:
@@ -534,11 +728,74 @@ def panel_check(path: str) -> dict:
                 continue
             out["balloons"] += 1
             mask |= region
+        # empty balloons the strict test above misses: small, tinted by the watercolour wash (round 18: two blank
+        # balloons in f02da5dd360f panel 3, 0.3-0.4 % of the picture, inside 205-219 bright)
+        for bm, bb in blank_balloons(path):
+            if (bm & mask).sum() > 0.3 * bm.sum():
+                continue
+            out["balloons"] += 1
+            out["blank"] = out.get("blank", 0) + 1
+            mask |= ndimage.binary_dilation(bm, iterations=max(4, int(0.012 * max(H, W))))
         if mask.any():
             mask = ndimage.binary_dilation(mask, iterations=max(2, int(0.006 * max(H, W))))
             out["mask"] = mask
     except Exception as exc:  # noqa: BLE001
         S.log.warning("panel balloon check skipped: %s", exc)
+    return out
+
+
+def blank_balloons(path: str) -> list:
+    """Empty speech balloons the picture model drew: a flat pale shape with no marks inside (a card has its pips, a
+    note its lines), close to an ellipse, with a dark inked outline (a moon or a cloud has none), not touching the
+    picture's edge and not low in it. Tuned on the round 15-18 fox panels and film keyframes: it finds the two in
+    f02da5dd360f panel 3 and nothing in the other 17. -> [(mask, box as fractions)]."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    rgb = np.asarray(Image.open(path).convert("RGB"))
+    H, W = rgb.shape[:2]
+    sm = cv2.medianBlur(rgb, 7).astype(np.float32)
+    L = sm.mean(2)
+    sat = (sm.max(2) - sm.min(2)) / np.maximum(sm.max(2), 1)
+    pale = cv2.morphologyEx(((L > 190) & (sat < 0.25)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(pale, 8)
+    out = []
+    for k in range(1, n):
+        x, y, bw, bh, a = (int(v) for v in st[k])
+        if a < 0.0015 * H * W or a > 0.06 * H * W:
+            continue
+        if x <= 1 or y <= 1 or x + bw >= W - 1 or y + bh >= H - 1 or not 0.4 <= bw / bh <= 3.0:
+            continue
+        region = (lab == k).astype(np.uint8)
+        cnts, hier = cv2.findContours(region, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        outer_c = [c for c, h in zip(cnts, hier[0]) if h[3] < 0]
+        if not outer_c:
+            continue
+        oc = max(outer_c, key=cv2.contourArea)
+        if len(oc) < 5:
+            continue
+        filled = np.zeros_like(region)
+        cv2.drawContours(filled, [oc], -1, 1, -1)
+        fa = int(filled.sum())
+        if not 0.002 * H * W <= fa <= 0.06 * H * W:
+            continue
+        ys = np.nonzero(filled)[0]
+        if ys.mean() > 0.8 * H:
+            continue
+        if (filled.astype(bool) & ~region.astype(bool)).sum() > 0.02 * fa:      # marks inside: a card, a note
+            continue
+        em = np.zeros_like(region)
+        cv2.ellipse(em, cv2.fitEllipse(oc), 1, -1)
+        if (em & filled).sum() / max(1, int((em | filled).sum())) < 0.78:
+            continue
+        ins = L[region > 0]
+        if ins.std() > 6:
+            continue
+        near = cv2.dilate(filled, np.ones((9, 9), np.uint8))
+        ring = (near > 0) & (filled == 0)
+        if not ring.any() or L[ring].mean() > 110 or L[ring].mean() > ins.mean() - 90:
+            continue
+        out.append((filled.astype(bool), (x / W, y / H, (x + bw) / W, (y + bh) / H)))
     return out
 
 
@@ -899,8 +1156,11 @@ separate things (for example diving, and then over the fire), keep its single mo
 setting, the props and the mood; don't add characters; don't mention any character twice. A figure the scene doesn't
 name ("a black shape", "a shadow", "something") is never one of the named cast: name it as the member of "Other cast"
 it fits, or leave it unnamed. Never give a named character a second action that is really another figure's (round 17:
-"a black shape dives from above" became the owl diving, so the owl was drawn twice and the bat not at all). One or two
-sentences. Answer only with JSON: {"scene": "..."}"""
+"a black shape dives from above" became the owl diving, so the owl was drawn twice and the bat not at all). When a
+character does something big (dives, flies, swoops, lunges, hangs, runs), say plainly that it appears only doing that,
+for example "the bat appears once, diving; no other bat in the picture", and don't give it a place among the others
+(not "beside the fox", not "on the stump"): a character given an action and a place is drawn twice (round 18). One to
+three sentences. Never ask for speech bubbles, captions or lettering. Answer only with JSON: {"scene": "..."}"""
 
 # a figure a scene doesn't name: "a black shape dives in", "a shadow sweeps over", "something swoops"
 _UNNAMED = re.compile(r"(?i)\b(?:a|an|the|some)\s+(?:[a-z-]+\s+){0,3}?(?:shape|shadow|figure|silhouette|form|creature|"
@@ -1010,6 +1270,9 @@ def comic_title(p: dict) -> Optional[str]:
         return None
 
 
+REDRAW_MIN = 5.0              # minutes a redrawn panel adds (redraw, paint-outs, a third drawing)
+
+
 def comic_eta(panels: list, chars: dict) -> str:
     """The queued estimate: 1-2 minutes a panel, up to about 5 for a panel that is likely to be drawn again or
     repainted (props that invite drawn words, three or more characters). Round 8: 13.7 min for a 3-panel bookshop."""
@@ -1021,10 +1284,15 @@ def comic_eta(panels: list, chars: dict) -> str:
         typ += 6.0 if busy else 2.5
     nref = len([n for n in chars if not chars[n].get("image") and any(n in panel_characters(pn, chars) for pn in panels)])
     typ += 1.0 * nref                                  # a reference picture for each character without one
+    # round 18: 48.5 and 46.5 min against "about 10-36" for 4 panels whose cast dives, flies and lunges: those
+    # panels went through the redraw, the paint-outs and a third drawing (about 5 min more each)
+    act = sum(1 for pn in panels if scene_actions(pn.get("scene") or "", panel_characters(pn, chars), chars))
+    typ += REDRAW_MIN * act
     lo, hi = max(2, round(typ * 0.35)), max(4, round(typ * 1.3))
     return (f"about {lo}-{hi} minutes for {len(panels)} panel(s)" + (f" and {nref} character reference(s)" if nref else "")
-            + " (a panel with signs, papers or several characters may be drawn again or repainted, which takes longer; "
-            "the job's progress says when)")
+            + (f", {act} of them with a character flying, diving or doing something big" if act else "")
+            + f" (longer if panels are redrawn: about {REDRAW_MIN:.0f} more minutes for each panel drawn again or "
+            "repainted, which signs, papers, several characters and big moves make likely; the job's progress says when)")
 
 
 def _clip(text: str, n: int = 90) -> str:
@@ -1142,39 +1410,63 @@ def paint_out_extras(client, jid: str, i: int, path: str, look: dict, style: str
         grow=max(4, int(0.012 * max(mask.shape))))
 
 
+_STYLE_NOTED: set = set()     # jobs whose style note was given
+_CROP_WHY: dict = {}          # picture path -> why no crop could leave the extra out
+EDGE = 0.15                   # an extra whose box reaches within this of a side is "at the edge"
+HEAD_SLACK = 0.12             # a crop may shave this much of a kept head's box (the boxes are loose: ears, a hat)
+
+
+def _extra_at_edge(look: dict) -> bool:
+    return any(e.get("box") and (e["box"][0] < EDGE or e["box"][1] < EDGE or e["box"][2] > 1 - EDGE
+                                 or e["box"][3] > 1 - EDGE)
+               for e in (look.get("extra") or []) + (look.get("others") or []))
+
+
 def crop_away_extras(path: str, look: dict) -> Optional[str]:
     """Crop a panel picture so the extra copies at its edges fall outside it, when no main character's head would go
     and at least 65 % of the width and height stays (round 15: a second owl on a branch at the top right). The page
-    fills the panel box from what is left. None when no extra can go that way."""
+    fills the panel box from what is left. None when no extra can go that way; why goes to _CROP_WHY[path]
+    (round 18: take 1 panel 4's extra bat touched the top edge, and no note said whether a crop was tried)."""
     from PIL import Image
-    heads = list((look.get("heads") or {}).values())
-    extras = [e["box"] for e in (look.get("extra") or []) + (look.get("others") or []) if e.get("box")]
+    heads = {n: h for n, h in (look.get("heads") or {}).items() if h}
+    extras = [(e.get("name") or e.get("what") or "extra", e["box"])
+              for e in (look.get("extra") or []) + (look.get("others") or []) if e.get("box")]
     if not extras:
+        _CROP_WHY[path] = "the cast check gave no box for it"
         return None
     l, t, r, b = 0.0, 0.0, 1.0, 1.0
-    for x0, y0, x1, y1 in extras:
+    for who, (x0, y0, x1, y1) in extras:
         options = []
-        if x1 > 0.85:
+        if x1 > 1 - EDGE:
             options.append(("r", x0 - 0.01))
-        if x0 < 0.15:
+        if x0 < EDGE:
             options.append(("l", x1 + 0.01))
-        if y1 > 0.85:
+        if y1 > 1 - EDGE:
             options.append(("b", y0 - 0.01))
-        if y0 < 0.15:
+        if y0 < EDGE:
             options.append(("t", y1 + 0.01))
-        best = None
+        if not options:
+            _CROP_WHY[path] = f"the extra {who} isn't at an edge"
+            return None
+        best, why = None, None
         for side, v in options:
             nl, nt, nr, nb = (v if side == "l" else l, v if side == "t" else t, v if side == "r" else r,
                               v if side == "b" else b)
             if nr - nl < 0.65 or nb - nt < 0.65:
+                why = why or "cropping it off would leave less than 65 % of the picture"
                 continue
-            # every kept head stays whole (round 16: a crop line would have run through the kept bat's head)
-            if any(not (nl <= h[0] and h[2] <= nr and nt <= h[1] and h[3] <= nb) for h in heads):
+            # every kept head stays (nearly) whole (round 16: a crop line would have run through the kept bat's head)
+            cut = [n for n, h in heads.items()
+                   if not (nl <= h[0] + HEAD_SLACK * (h[2] - h[0]) and h[2] - HEAD_SLACK * (h[2] - h[0]) <= nr
+                           and nt <= h[1] + HEAD_SLACK * (h[3] - h[1]) and h[3] - HEAD_SLACK * (h[3] - h[1]) <= nb)]
+            if cut:
+                why = f"cropping it off would cut into the {' and the '.join(cut)}'s head"
                 continue
             keep = (nr - nl) * (nb - nt)
             if best is None or keep > best[0]:
                 best = (keep, nl, nt, nr, nb)
         if best is None:
+            _CROP_WHY[path] = why or "no crop leaves it out"
             return None
         _k, l, t, r, b = best
     im = Image.open(path)
@@ -1376,6 +1668,7 @@ def _clean_text(client, jid: str, i: int, best: str, chk: dict, style: str, seed
     if not _issues(chk):
         return best, chk, None
     start = _issues(chk)
+    first_blank = chk.get("blank") or 0
     first_mask = chk.get("mask")
     first_boxes = list(chk.get("boxes") or [])
     how = "painted over"
@@ -1458,6 +1751,8 @@ def _clean_text(client, jid: str, i: int, best: str, chk: dict, style: str, seed
             S.log.info("job %s panel %d: pale patch(es) still there: %s", jid, i + 1,
                        [tuple(round(v, 2) for v in b) for _m, b, _c in blobs])
             how += f"; {len(blobs)} pale patch(es) where words were may still show"
+    if first_blank:
+        how += f" ({first_blank} of them empty speech balloon{'s' if first_blank > 1 else ''})"
     if _issues(chk) < start:
         note = (f"panel {i + 1}: the picture model drew words or balloons in it; those areas were {how}"
                 + ("" if not _issues(chk) else f", some remain ({', '.join(chk['words'][:3]) or 'a drawn balloon'})"))
@@ -1477,6 +1772,12 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
     fewer extra characters is kept. look_out[i] gets the check (counts and where each head is) for the lettering."""
     if dest.is_file():
         return str(dest)
+    style, gone = art_style(style)
+    if gone and jid not in _STYLE_NOTED:
+        _STYLE_NOTED.add(jid)
+        _PANEL_TEXT.setdefault(jid, []).append(
+            "the style's \"" + ", ".join(gone) + "\" was left out of the picture prompts: the bubbles are lettered on "
+            "the page, and asked for in the picture the model draws empty balloons")
     names = speaking_order(panel, panel_characters(panel, chars))
     snote = None
     fig = unnamed_figure(panel.get("scene", ""), names, chars) if check_text else None
@@ -1567,7 +1868,10 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
         before = (_extras(look), [o["what"] for o in _others(look)])
         painted = False
         why_left = None
+        tried: list = []              # what was tried after the redraw and why it didn't do it, for the note
         gone_how = "painted out after the redraw"
+        if _surplus(look) and not ((look or {}).get("extra") or (look or {}).get("others")):
+            tried.append("not painted out: the cast check gave no box for the extra copy")
         if _surplus(look) and ((look or {}).get("extra") or (look or {}).get("others")):
             # still there: paint the extra copies and the uncast figures out where the check boxed them, look again.
             # A second try grows the extra's box and keeps more room around the main heads (round 13: two tries'
@@ -1623,69 +1927,85 @@ def gen_panel(client, jid: str, i: int, panel: dict, chars: dict, style: str, as
                 S.log.info("job %s panel %d: paint-out %d not kept: %s", jid, i + 1, attempt + 1, why_left)
                 if not _surplus(look) or attempt == 1:
                     break
-            if painted and _surplus(look):
-                why_left = None
-            # still there: crop it off when it sits at an edge, else draw the panel a third time (round 15: three
-            # extras stayed because every fill drew the character again)
-            if _surplus(look) and not painted:
-                cut = crop_away_extras(best, look)
-                if not cut:
-                    S.log.info("job %s panel %d: no crop leaves the extra out without cutting into a main "
-                               "character (or it isn't at an edge)", jid, i + 1)
-                if cut:
-                    look4 = look_cast(cut, names, chars, scene)
-                    if (look4 is not None and _surplus(look4) < _surplus(look)
-                            and all(look4["counts"].get(n, 1) >= 1 for n in names)):
-                        Path(best).unlink(missing_ok=True)
-                        best, best_chk, look, painted = cut, panel_check(cut), look4, True
-                        why_left = None
-                        gone_how = "cropped off at the panel's edge"
-                    else:
-                        Path(cut).unlink(missing_ok=True)
-                        S.log.info("job %s panel %d: cropping the extra off didn't fix the count", jid, i + 1)
-            if _surplus(look) and not painted:
-                S._update(jid, progress=f"panel {i + 1}: drawing it a third time with one of each character")
-                tmp3 = dest.with_name(f"{dest.stem}_t{dest.suffix}")
-                got3 = _draw_panel(client, jid, i, panel_prompt(rp, chars, names, style, refs, strong=True,
-                                                                recount=_extras(look) or None,
-                                                                no_others=bool(_others(look))),
-                                   refs, chars, aspect, seed + 5000, tmp3, enhance)
-                if got3:
-                    tg = trim_bands(got3)
-                    if tg:
-                        Path(got3).unlink(missing_ok=True)
-                        got3 = tg
-                    chk3 = panel_check(got3)
-                    got3, chk3, note3 = _clean_text(client, jid, i, got3, chk3, style, seed + 5100, shown_px)
-                    look5 = look_cast(got3, names, chars, scene)
-                    # strictly fewer extras (round 16: an equal count was taken as better, so the third drawing
-                    # replaced the panel with the same problem and no note said so)
-                    if (look5 is not None and _surplus(look5) < _surplus(look)
-                            and _issues(chk3) <= _issues(best_chk) + 1
-                            and all(look5["counts"].get(n, 1) >= 1 for n in names)):
-                        Path(best).unlink(missing_ok=True)
-                        best, best_chk, note, look = got3, chk3, note3, look5
-                        painted = not _surplus(look5)
-                        gone_how = "the panel was drawn a third time"
-                        if painted:
-                            why_left = None
-                    else:
-                        Path(got3).unlink(missing_ok=True)
-                        S.log.info("job %s panel %d: third drawing not kept (extras %s, words or balloons %d)", jid,
-                                   i + 1, _extras(look5) if look5 else "no answer", _issues(chk3))
-                        why_left = (why_left or "") + ("; a third drawing had it too" if why_left else
-                                                        "a third drawing had it too")
+            if not painted:
+                tried.append(f"not painted out: {why_left or 'the paint-out did not remove it'}")
+            elif _surplus(look):
+                tried.append("painted out in part: " + ", ".join(f"{n} x{c}" for n, c in _extras(look).items())
+                             + " still counted")
+        # still there (refused paint-out, a paint-out that removed only some, or no box at all): crop it off when it
+        # sits at an edge, then draw the panel a third time. Every panel gets both steps (round 18: f02da5dd360f
+        # panel 2 kept its second owl after a refused paint-out with no third drawing and no word about one)
+        if _surplus(look):
+            at_edge = _extra_at_edge(look)
+            cut = crop_away_extras(best, look)
+            if not cut:
+                why_c = _CROP_WHY.pop(best, None) or "no crop leaves it out"
+                S.log.info("job %s panel %d: not cropped: %s", jid, i + 1, why_c)
+                if at_edge:
+                    tried.append(f"not cropped: {why_c}")
+            else:
+                look4 = look_cast(cut, names, chars, scene)
+                if (look4 is not None and _surplus(look4) < _surplus(look)
+                        and all(look4["counts"].get(n, 1) >= 1 for n in names)):
+                    Path(best).unlink(missing_ok=True)
+                    best, best_chk, look = cut, panel_check(cut), look4
+                    painted = not _surplus(look4)
+                    gone_how = "cropped off at the panel's edge"
+                    tried.append("cropped off at the edge" + ("" if painted else ", but more copies are left"))
                 else:
-                    why_left = (why_left or "") + "; the third drawing failed"
+                    Path(cut).unlink(missing_ok=True)
+                    S.log.info("job %s panel %d: cropping the extra off didn't fix the count", jid, i + 1)
+                    tried.append("not cropped: the cast check still counted the extra after the crop")
+        if _surplus(look):
+            S._update(jid, progress=f"panel {i + 1}: drawing it a third time with one of each character")
+            tmp3 = dest.with_name(f"{dest.stem}_t{dest.suffix}")
+            got3 = _draw_panel(client, jid, i, panel_prompt(rp, chars, names, style, refs, strong=True,
+                                                            recount=_extras(look) or None,
+                                                            no_others=bool(_others(look))),
+                               refs, chars, aspect, seed + 5000, tmp3, enhance)
+            if got3:
+                tg = trim_bands(got3)
+                if tg:
+                    Path(got3).unlink(missing_ok=True)
+                    got3 = tg
+                chk3 = panel_check(got3)
+                got3, chk3, note3 = _clean_text(client, jid, i, got3, chk3, style, seed + 5100, shown_px)
+                look5 = look_cast(got3, names, chars, scene)
+                # strictly fewer extras (round 16: an equal count was taken as better, so the third drawing
+                # replaced the panel with the same problem and no note said so)
+                if (look5 is not None and _surplus(look5) < _surplus(look)
+                        and _issues(chk3) <= _issues(best_chk) + 1
+                        and all(look5["counts"].get(n, 1) >= 1 for n in names)):
+                    Path(best).unlink(missing_ok=True)
+                    best, best_chk, note, look = got3, chk3, note3, look5
+                    painted = not _surplus(look5)
+                    gone_how = "the panel was drawn a third time"
+                    if not painted:
+                        tried.append("a third drawing was kept with fewer copies, "
+                                     + ", ".join(f"{n} x{c}" for n, c in _extras(look5).items()) + " still counted")
+                else:
+                    Path(got3).unlink(missing_ok=True)
+                    S.log.info("job %s panel %d: third drawing not kept (extras %s, words or balloons %d)", jid,
+                               i + 1, _extras(look5) if look5 else "no answer", _issues(chk3))
+                    tried.append("a third drawing had it too" if look5 is not None and _surplus(look5) >= _surplus(look)
+                                 else "a third drawing wasn't kept (" + ("the cast check didn't answer" if look5 is None
+                                 else "it lost a character" if not all(look5["counts"].get(n, 1) >= 1 for n in names)
+                                 else "it had more drawn words or balloons") + ")")
+            else:
+                tried.append("the third drawing failed")
+        if painted:
+            tried = []
+        if tried:
+            S.log.info("job %s panel %d: extras left after every step: %s", jid, i + 1, "; ".join(tried))
         left, left_o = _extras(look), [o["what"] for o in _others(look)]
         gone = [n for n in before[0] if n not in left] + [w for w in before[1] if w not in left_o]
         bits = []
         if left:
-            why = _PAINT_SKIP.pop(best, None) or why_left
             bits.append("drawn more than once even after a redraw: " + ", ".join(f"{n} x{c}" for n, c in left.items())
-                        + (f" (not painted out: {why})" if why else ""))
+                        + (f" ({'; '.join(tried)})" if tried else ""))
         if left_o:
-            bits.append("a figure that isn't in the cast is still in the picture after a redraw: " + ", ".join(left_o))
+            bits.append("a figure that isn't in the cast is still in the picture after a redraw: " + ", ".join(left_o)
+                        + (f" ({'; '.join(tried)})" if tried and not left else ""))
         if bits:
             dnote = f"panel {i + 1}: " + "; ".join(bits)
         elif painted:
@@ -1900,7 +2220,7 @@ def run_comic(client, jid: str) -> None:
                 dest = parts / f"character_{story.character_key(n)}.png"
                 prompt = (f"Character reference portrait of {n}: {c.get('description') or n}. One character only, full "
                           f"body and face clearly visible, neutral pose, plain light grey background, in this style: "
-                          f"{p['style']}" + producer.NO_TEXT)
+                          f"{art_style(p['style'])[0]}" + producer.NO_TEXT)
                 refs[n] = producer.gen_image(client, jid, f"ref_{story.character_key(n)}", prompt, "3:4",
                                              p["seed"] + 900 + k, dest, megapixels=1.0) or ""
                 _save_prod(jid, prod)
@@ -2127,7 +2447,7 @@ def retell_hidden(notes: list, hidden: dict) -> list:
     extra bat box fully under the "Same time tomorrow" bubble, with one bat on the page)."""
     out = []
     for n in notes:
-        m = re.match(r"panel (\d+): drawn more than once even after a redraw: (.+?)(?: \(not painted out: .*\))?(;.*)?$", n)
+        m = re.match(r"panel (\d+): drawn more than once even after a redraw: ([^(;]+?)(?: \(.*\))?(;[^()]*)?$", n)
         if m and int(m.group(1)) - 1 in hidden:
             names = [x.split(" x")[0] for x in m.group(2).split(", ")]
             if names and all(x in hidden[int(m.group(1)) - 1] for x in names):
@@ -2207,6 +2527,18 @@ def assemble_comic(jid: str) -> None:
             if hid:
                 notes.append("tails mostly hidden behind other bubbles (under half showing, or the tip covered): "
                              + ", ".join(f"panel {t['panel']} bubble {t['bubble']}" for t in hid))
+            for t in getattr(renderer, "last_taillog", []):
+                S.log.info("job %s tail re-check: panel %s bubble %s (%s, pass %s) failed on %s; %s; after: %s", jid,
+                           t.get("panel"), t.get("bubble"), t.get("kind"), t.get("pass"), t.get("failed"),
+                           "moved" if t.get("moved") else "not moved", t.get("after"))
+            ext = [t for t in tails if t.get("crosses_extra")]
+            if ext:
+                notes.append("tails that end on or run across an extra copy of a character (no free place for the "
+                             "bubble that avoids it): " + ", ".join(f"panel {t['panel']} bubble {t['bubble']}" for t in ext))
+            body = [t for t in tails if t.get("crosses_body") and not t.get("crosses_extra")]
+            if body:
+                notes.append("tails that run across another character's body (no free place for the bubble that "
+                             "avoids it): " + ", ".join(f"panel {t['panel']} bubble {t['bubble']}" for t in body))
             face = [t for t in tails if t.get("crosses_face")]
             if face:
                 notes.append("tails that cross another character's face: " + ", ".join(

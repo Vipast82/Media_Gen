@@ -597,7 +597,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     def _delete_job(jid: str, with_files: bool) -> dict:
         j = _job_or_404(jid)
-        if j["status"] in ("queued", "running") or j["id"] in (S.CURRENT_JOB.get("id"), S.CURRENT_JOB.get("light")):
+        if j["status"] in ("queued", "running") or j["id"] in (S.CURRENT_JOB.get("id"), S.CURRENT_JOB.get("light"), S.CURRENT_JOB.get("long")):
             raise ApiError("the job is still queued or running (a cancelled job stops at its next step); try again shortly")
         removed = 0
         if with_files:
@@ -1007,6 +1007,88 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             return {"ok": True, "removed": removed, "freed_bytes": freed}
         return await _thread(clean)
 
+    # ------------------------------------------------------------ playthrough review page
+    # review_playthrough writes its outputs into one folder (issues.json, the report, the frames and clips); the page
+    # reads issues.json, saves the user's edits (the report, tasks and bundle are written again) and re-analyses with
+    # changed settings (reuse_job: the transcript and the probe are kept, only the later stages run again)
+    PT_SETTINGS = ("glossary", "markers", "notes", "game", "build", "language", "mic_track", "game_track", "audio_offset",
+                   "lookback_seconds", "after_seconds", "clip_seconds", "frames_per_issue", "max_burst_frames",
+                   "burst_mode", "slowmo", "vision", "read_text", "whisper_model", "name", "project")
+
+    def _pt_job(jid: str) -> dict:
+        j = _job_or_404(jid)
+        if j.get("tool") != "review_playthrough":
+            raise ApiError("not a playthrough review", 404)
+        return j
+
+    def _pt_dir(j: dict) -> Path:
+        u = (j.get("files") or {}).get("issues_json")
+        p = S._url_to_path(u) if isinstance(u, str) else None
+        if not p or not Path(p).is_file():
+            raise ApiError("this review has no issues.json (it isn't finished, or its files were deleted)", 404)
+        return Path(p).parent
+
+    @api("/api/playthrough/{jid}")
+    async def playthrough_get(request: Request):
+        j = _pt_job(request.path_params["jid"])
+        files = {k: _rel(v) for k, v in (j.get("files") or {}).items()}
+        out = {"job": _summary(j), "status": j["status"], "files": files, "params": j.get("params") or {},
+               "notes": j.get("notes") or [], "warning": j.get("warning"), "llm": bool(S._llm_ready()),
+               "vision": str(S.vision_status() if hasattr(S, "vision_status") else "")}
+        if j["status"] == "done" and files.get("issues_json"):
+            import pt_report
+            d = _pt_dir(j)
+            out["data"] = await _thread(pt_report.load, d)
+            out["base"] = files["issues_json"].rsplit("/", 1)[0] + "/"
+        return out
+
+    @api("/api/playthrough/{jid}/save", methods=("POST",))
+    async def playthrough_save(request: Request):
+        import pt_report
+        j = _pt_job(request.path_params["jid"])
+        if j["status"] != "done":
+            raise ApiError("the review isn't finished")
+        body = await _json(request)
+        edits = {k: body.get(k) or [] for k in ("issues", "deleted", "merged", "split", "accepted_auto")}
+        if len(json.dumps(edits)) > 2_000_000:
+            raise ApiError("the edits are too large")
+        d = _pt_dir(j)
+        names = await _thread(pt_report.save_edits, d, edits)
+        doc = await _thread(pt_report.load, d)
+        base = (j.get("files") or {}).get("issues_json", "").rsplit("/", 1)[0]
+        urls = dict(j.get("files") or {})
+        urls.update({k: f"{base}/{v}" for k, v in names.items()})
+        meta = dict(doc.get("meta") or {}, reviewed_by_user=True)
+        notes = pt_report.summary_notes(meta, doc.get("issues") or [], doc.get("auto") or [], (), urls)
+        S._update(j["id"], files=urls, notes=notes, reviewed_by_user=True)
+        S.log.info("playthrough %s: edits saved", j["id"])
+        return {"ok": True, "files": {k: _rel(v) for k, v in urls.items()}, "data": doc,
+                "base": _rel(base) + "/"}
+
+    @api("/api/playthrough/{jid}/reanalyse", methods=("POST",))
+    async def playthrough_reanalyse(request: Request):
+        j = _pt_job(request.path_params["jid"])
+        body = await _json(request)
+        given = body.get("args") or {}
+        if not isinstance(given, dict):
+            raise ApiError("args must be an object")
+        p = j.get("params") or {}
+        args = {k: v for k, v in p.items() if k in PT_SETTINGS and v not in (None, "")}
+        args.update({k: v for k, v in given.items() if k in PT_SETTINGS})
+        args = {k: v for k, v in args.items() if v not in (None, "")}
+        args["media"] = p.get("media_ref") or (p.get("inputs") or {}).get("media") or j["id"]
+        args["library"] = j.get("library")
+        args["reuse_job"] = j["id"]
+        try:
+            res = await mcp.call_tool("review_playthrough", args)
+        except Exception as exc:  # noqa: BLE001  (ToolError: validation or the tool's own ValueError)
+            raise ApiError(_clean_error(str(exc)))
+        text = _content_text(res)
+        if text.startswith("Error executing tool"):
+            raise ApiError(_clean_error(text))
+        S.log.info("web console re-analysed playthrough %s", j["id"])
+        return {"ok": True, "text": text, "job_ids": list(dict.fromkeys(re.findall(r"job_id: ([0-9a-f]{12})", text)))}
+
     # ------------------------------------------------------------ parody studio
     drafts_dir = S.STATE_DIR / "parody_drafts"
 
@@ -1135,7 +1217,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def libraries_list(request: Request):
         libs = _libs_for_view()
         stats = await _thread(lambda: {l["name"]: _lib_stats(l["name"]) for l in libs if not l.get("locked")})
-        return {"libraries": [dict(l, **stats.get(l["name"], {})) for l in libs]}
+        return {"libraries": [dict(l, **stats.get(l["name"], {})) for l in libs],
+                "commercial_limits": bool(getattr(S, "COMMERCIAL_LIMITS", True))}
 
     @api("/api/libraries", methods=("POST",))
     async def libraries_create(request: Request):

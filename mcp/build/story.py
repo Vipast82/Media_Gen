@@ -691,10 +691,22 @@ def run_film(client, jid: str) -> None:
             if steps[i].get("keyframe") and Path(steps[i]["keyframe"]).is_file():
                 continue
             prog(f"keyframes: {i + 1} of {len(shots)}")
-            panel = {"scene": f"{s['scene']}. Framing: {s.get('camera') or 'cinematic'}", "characters": s["characters"]}
+            # only who is on screen (round 18 shot 7: the cast had the Narrator, so the cast check expected him and
+            # turned down every fix for the second fox)
+            panel = {"scene": f"{s['scene']}. Framing: {s.get('camera') or 'cinematic'}",
+                     "characters": visible_cast(s), "keyframe": True}
             kp = {k: {"description": v.get("description") or k, "image": v.get("image")} for k, v in chars.items()}
+            kl: dict = {}
             steps[i]["keyframe"] = kit.gen_panel(client, jid, i, panel, kp, style + ", " + FILM_LOOK, aspect, p["seed"],
-                                                 parts / f"shot{i + 1:02d}_keyframe.png", enhance=True) or ""
+                                                 parts / f"shot{i + 1:02d}_keyframe.png", enhance=True,
+                                                 look_out=kl) or ""
+            if kl.get(i):
+                steps[i]["look"] = {k: kl[i].get(k) for k in ("counts", "extra", "others", "cast")}
+            for n in kit._PANEL_TEXT.pop(jid, []):
+                n = re.sub(rf"^panel {i + 1}:", f"shot {i + 1} keyframe:", n)
+                if n not in prod.setdefault("frame_notes", []):
+                    prod["frame_notes"].append(n)
+            kit._VISION_MISS.pop(jid, None)
             if not steps[i]["keyframe"]:
                 why = kit._PANEL_ERR.pop(jid, "")
                 raise RuntimeError(f"the keyframe for shot {i + 1} failed" + (f" ({why})" if why else "")
@@ -736,6 +748,9 @@ def run_film(client, jid: str) -> None:
                     cp["prompt"] = text
                 except Exception:  # noqa: BLE001
                     pass
+            vis = visible_cast(s)
+            if len(vis) == 1:
+                cp["prompt"] = cp["prompt"].rstrip() + " " + one_subject(vis[0], chars)
             if quiet:
                 # the video model makes its own sound; with a character on screen it babbles speech-like gibberish
                 # unless told not to (round 8). Only the scene's own sounds, and nobody's mouth moving (round 15:
@@ -793,6 +808,11 @@ def run_film(client, jid: str) -> None:
                     except Exception as exc:  # noqa: BLE001
                         S.log.warning("job %s shot %d: second take failed: %s", jid, i + 1, exc)
                         vc.update(second_failed=True)
+            # someone drawn twice in the clip itself (round 18 shot 7: a second fox stood in the background for the
+            # whole shot): count the cast in a late frame, remake the clip once, keep the take with fewer
+            cnote = check_clip_cast(client, jid, i, s, chars, clip, cp, names, prod)
+            if cnote:
+                prod.setdefault("frame_notes", []).append(cnote)
             _save(jid, prod)
         # 5. sound effects and the score
         sfx = prod.setdefault("sfx", {})
@@ -824,6 +844,96 @@ def run_film(client, jid: str) -> None:
     finally:
         S._comfy_free(client)
     producer._hand_to_cpu(jid)
+
+
+def one_subject(name: str, chars: dict) -> str:
+    """For a shot with one character on screen: the same one the whole time (round 18 shot 7: "walks away" from a
+    close shot brought a second fox in)."""
+    words = [w.lower() for w in re.findall(r"[A-Za-z]+", name)]
+    k = next((w for w in reversed(words) if w in kit.COMMON_KINDS), None)
+    if not k:
+        head = re.split(r"\b(?:in|with|wearing|holding|who|that|on|at)\b|,", str((chars.get(name) or {}).get("description")
+                                                                                 or "").lower())[0]
+        hw = re.findall(r"[a-z]+", head)
+        k = hw[-1] if hw else (words[-1] if words else "character")
+    return (f"Only one {k} in the whole shot: the same {name} from start to end; no second {k} appears, also not in "
+            f"the background or at the edge of the frame.")
+
+
+def script_text(plan: dict, shots: list, steps: Optional[list] = None) -> str:
+    """script.txt from the final plan: one block per shot, its scene, then its line under it (round 18: dialogue
+    shots had only their line, so the scene descriptions were 7 for 8 shots and a line sat under the wrong shot)."""
+    out = [plan.get("title") or "", ""]
+    for k, sh in enumerate(shots):
+        dur = (steps[k].get("duration") if steps and k < len(steps) else None) or sh.get("duration")
+        cam = f" ({sh['camera']})" if sh.get("camera") else ""
+        out.append(f"Shot {k + 1}" + (f", {float(dur):.1f} s" if dur else "") + f"{cam}")
+        out.append(f"  [{sh.get('scene') or ''}]")
+        if sh.get("line"):
+            out.append(f"  {sh.get('speaker') or '?'}: {sh['line']}" + (f"  ({sh['delivery']})" if sh.get("delivery") else ""))
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+CLIP_CHECK_AT = 0.8          # how far into a clip the cast is counted (late: a figure walks in, or one is left behind)
+
+
+def check_clip_cast(client, jid: str, i: int, s: dict, chars: dict, clip: Path, cp: dict, names: dict,
+                    prod: dict) -> Optional[str]:
+    """Counts the on-screen cast in a late frame of the clip (vision LLM, the comics' cast check); a character drawn
+    twice or a figure outside the cast gets one remake on a new seed with the one-of-each wording, and the take with
+    fewer extras is kept. Returns a note, or None when the clip is right or couldn't be checked."""
+    vis = visible_cast(s)
+    if not vis or not clip.is_file():
+        return None
+    work = studio._work(jid)
+
+    def count(path: Path) -> Optional[dict]:
+        try:
+            dur = float(S._probe(str(path)).get("duration") or 0)
+            fr = work / f"castcheck_{i:02d}.png"
+            S._ffmpeg_ok("-ss", f"{max(0.0, dur * CLIP_CHECK_AT):.2f}", "-i", str(path), "-frames:v", "1", str(fr),
+                         what="clip frame")
+            return kit.look_cast(str(fr), vis, chars, s.get("scene") or "")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            S.log.warning("job %s shot %d: clip cast check skipped: %s", jid, i + 1, exc)
+            return None
+    look = count(clip)
+    rec = prod.setdefault("clip_checks", {})
+    if look is None:
+        return None
+    rec[str(i)] = {"first": {k: look.get(k) for k in ("counts", "others")}}
+    if not kit._surplus(look):
+        return None
+    what = ", ".join([f"{n} x{c}" for n, c in kit._extras(look).items()] + [o["what"] for o in kit._others(look)])
+    S.log.info("job %s shot %d: the clip has %s; making it again", jid, i + 1, what)
+    producer._progress(jid)(f"video clips: shot {i + 1} again (someone was drawn twice)")
+    clip2 = clip.with_name(clip.stem + "_c.mp4")
+    try:
+        extra = ("Exactly " + ", ".join(f"one {n}" for n in vis) + " on screen for the whole shot, never two; nobody "
+                 "else appears. ")
+        cpc = dict(cp, seed=cp["seed"] + 3000, prompt=extra + cp["prompt"])
+        entry = S._comfy_exec(client, jid, f"clip{i}_cast", lambda cpc=cpc: S.build_ltx(cpc, f"mcp/{jid}/clip{i:02d}c", names))
+        vids = S._outputs(entry, "images")
+        if not vids:
+            raise RuntimeError("no video returned")
+        S._take(vids[0], clip2)
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        S.log.warning("job %s shot %d: the remake failed: %s", jid, i + 1, exc)
+        return f"shot {i + 1}: the clip has {what}; the remake failed, so it was kept"
+    look2 = count(clip2)
+    rec[str(i)]["second"] = {k: look2.get(k) for k in ("counts", "others")} if look2 else None
+    if look2 is not None and kit._surplus(look2) < kit._surplus(look):
+        clip2.replace(clip)
+        if kit._surplus(look2):
+            return f"shot {i + 1}: the clip had {what}; it was made again and the new one has fewer, but not none"
+        return f"shot {i + 1}: the clip had {what}; it was made again and the new one is right"
+    clip2.unlink(missing_ok=True)
+    return f"shot {i + 1}: the clip has {what}, and a remake had it too (or couldn't be checked); the first take was kept"
 
 
 SILENT_SHOT_SOUND = ("Sound: only the natural ambient sound of the scene (wind, leaves, footsteps, water); nobody "
@@ -1057,8 +1167,7 @@ def assemble_film(jid: str) -> None:
                 files.update(srt=S._url(srt), vtt=S._url(vtt))
         parts = producer._parts_dir(job)
         script = parts / "script.txt"
-        script.write_text((plan.get("title") or "") + "\n\n" + "\n".join(
-            (f"{s['speaker']}: {s['line']}" if s.get("line") else f"[{s['scene']}]") for s in shots) + "\n")
+        script.write_text(script_text(plan, shots, steps))
         files["script_txt"] = S._url(script)
         notes = list(plan.get("notes") or [])
         notes.insert(0, f"{len(shots)} shots, {total:.0f} s, {len(items)} spoken line(s)"
@@ -1070,6 +1179,7 @@ def assemble_film(jid: str) -> None:
                 "the spoken lines are longer than their shots" if planned <= want * 1.1 else
                 f"the shots add up to {planned:.0f} s"))
         notes += [n for n in prod.get("sfx_notes") or [] if n not in notes]
+        notes += [n for n in prod.get("frame_notes") or [] if n not in notes]
         ln = producer.lines_note(prod)
         if ln:
             notes.append(ln)

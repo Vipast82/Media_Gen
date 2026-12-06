@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -182,6 +183,35 @@ def d3d_status(detail: str = "1024", nodes: Optional[list] = None) -> dict:
             "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2)}
 
 
+def _tm_kw(p: dict) -> dict:
+    """The texture-model choice a child or retry build inherits (already resolved, so no second auto pick)."""
+    return {"texture_model": p.get("texture_model") or "hi3d", "ultratex_variant": p.get("ultratex_variant") or "int8"}
+
+
+def pick_texture_model(choice: str, variant: str, textured: bool) -> tuple:
+    """("ultratex" | "hi3d", note or None). auto: UltraTex when it is installed and ComfyUI has its nodes, else the Hi3D
+    paint with a note saying why. Untextured builds (texture=false or game_faces=0) have nothing to paint."""
+    choice = str(choice or "auto").lower()
+    if choice not in ("auto", "hi3d", "ultratex"):
+        raise ValueError('texture_model must be "auto", "hi3d" or "ultratex"')
+    if str(variant or "int8") not in ("int8", "bf16"):
+        raise ValueError('ultratex_variant must be "int8" or "bf16"')
+    if not textured or choice == "hi3d":
+        return "hi3d", None
+    ut = __import__("sys").modules.get("ultratex")
+    if ut is None:
+        if choice == "ultratex":
+            raise ValueError("UltraTex is not loaded on this server (ultratex.py)")
+        return "hi3d", None
+    if choice == "ultratex":
+        return "ultratex", None              # requirements.check_job refuses with the missing files / nodes
+    ok, why = ut.ready(variant)
+    if ok:
+        return "ultratex", None
+    return "hi3d", (f"painted with Hi3D's texture: UltraTex (the better texture model) is not ready ({why}); "
+                    "install it from the console's Models page")
+
+
 def missing_nodes_only(classes: list) -> list[str]:
     out = []
     try:
@@ -260,7 +290,8 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             n(str(b + 2), "ImageCompositeMasked", destination=["6", 0], source=[str(b), 0], x=0, y=0, resize_source=True,
               mask=[str(b + 1), 0])
             views[v] = [str(b + 2), 0]
-        n("14", "Pixal3DMultiViewConditioning", clip_vision_model=["5", 0], fov=MV_FOV, **views)
+        n("14", "Pixal3DMultiViewConditioning", clip_vision_model=["5", 0], fov=float(p.get("mv_fov") or MV_FOV),
+          **views)
     elif p["model"] == "pixal3d":
         n("11", "LoadMoGeModel", model_name=f["moge"])
         n("12", "MoGeInference", moge_model=["11", 0], image=["4", 0], resolution_level=9, fov_x_degrees=0.0, batch_size=4,
@@ -457,7 +488,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         files[key] = S._url(out)
         sizes[key] = out.stat().st_size
     p = job["params"]
-    paint_note = None
+    paint_note, outline_warn = None, None
     strays_note = None
     if main_role == "game" and p.get("drop_strays", True):
         try:
@@ -469,7 +500,11 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 sizes["glb"] = Path(S._url_to_path(files["glb"])).stat().st_size
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: loose-piece removal failed: %s", jid, exc)
-    if main_role == "game" and p.get("model") == "pixal3d_mv" and p.get("texture") and p.get("paint_views", True):
+    ut_note, ut_warn, ut_done = None, None, False
+    if main_role == "game" and p.get("texture") and p.get("texture_model") == "ultratex":
+        ut_done, ut_note, ut_warn = _ultratex_paint(jid, p, files, sizes, dest_dir, base)
+    if main_role == "game" and p.get("model") == "pixal3d_mv" and p.get("texture") and p.get("paint_views", True) \
+            and not ut_done:
         ins = p.get("inputs") or {}
         drawn = {"front": ins.get("image"), **{v: ins.get(f"view_{v}") for v in ("left", "back", "right")}}
         try:
@@ -478,6 +513,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
             glb_path = S._url_to_path(files["glb"])
             res = texproject.paint_from_views(glb_path, {k: v for k, v in drawn.items() if v})
             paint_note = res["note"]
+            outline_warn = outline_warning(res)
             sizes["glb"] = Path(glb_path).stat().st_size
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: painting from the drawings failed: %s", jid, exc)
@@ -489,6 +525,50 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         shutil.copyfile(p["views_png"], out)
         files["views_png"] = S._url(out)
         sizes["views_png"] = out.stat().st_size
+    qa_note, qa_warn = None, None
+    contacts_note, contacts_warn = None, None
+    reviewed: dict = {}                        # glb path -> (note, warning, result) of the close review
+    if main_role == "game":
+        try:
+            chk = build_checks(job, S._url_to_path(files["glb"]))
+            contacts_note = chk["note"]
+            if chk["problems"] and p.get("leg_retry", True):
+                retry = _retry_build(jid, job, p, chk, files, sizes, reviewed, dest_dir, base)
+                if retry:
+                    if retry.get("files"):
+                        files, sizes = retry["files"], retry["sizes"]
+                    contacts_note = retry["note"]
+                    contacts_warn = retry.get("warning")
+            elif chk["problems"]:
+                contacts_warn = "; ".join(chk["problems"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: leg and surface checks failed: %s", jid, exc)
+    if main_role == "game" and S.mesh_tools is not None:
+        work = dest_dir / f".angles_{jid}"
+        try:
+            S._update(jid, progress="drawing the 10-angle sheet")
+            ang = S.mesh_tools.angles_sheet(S._url_to_path(files["glb"]), work, dest_dir / f"{base}_angles.png")
+            if ang:
+                files["angles_png"] = S._url(ang)
+                sizes["angles_png"] = ang.stat().st_size
+                if p.get("qa", True):
+                    ref = p.get("views_png") if p.get("views_png") and Path(p["views_png"]).is_file() else \
+                        (p.get("inputs") or {}).get("image")
+                    kept = str(S._url_to_path(files["glb"]))
+                    if kept in reviewed:
+                        qa_note, qa_warn, qa_res = reviewed[kept]
+                        if reviewed.get("_sheet_" + kept):
+                            files["review_png"] = reviewed["_sheet_" + kept]
+                    else:
+                        qa_note, qa_warn, qa_res = review_model(jid, p, S._url_to_path(files["glb"]), ref, work,
+                                                                dest_dir, base, files, sizes)
+                    if qa_res is not None:
+                        S._update(jid, qa=qa_res)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: 10-angle sheet / check failed: %s", jid, exc)
+        finally:
+            import shutil as _sh
+            _sh.rmtree(work, ignore_errors=True)
     ordered = files
     for key, url in files.items():         # every file gets its record, so the Files page links each one to the job
         S._sidecar(S._url_to_path(url), job, part=key, faces_target=p.get("game_faces"), detail=p.get("detail"), sizes=sizes)
@@ -507,6 +587,9 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 "opened or in another pose than the front): build it again with skip_views=[\"side\"] (or "
                 "[\"back\"]), or from fewer views.")
         warning = f"{warning}; {note}" if warning else note
+    for extra in (outline_warn, ut_warn, contacts_warn, qa_warn):
+        if extra:
+            warning = f"{warning}; {extra}" if warning else extra
     view_extra = []
     if pc and pc["stray"]:
         view_extra.append(f"{pc['stray']} small loose piece{'s' if pc['stray'] > 1 else ''} float"
@@ -515,8 +598,21 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     notes = list(p.get("view_notes") or []) + list((S._get(jid) or {}).get("refiner_notes") or p.get("refiner_notes") or []) + view_extra
     if strays_note:
         notes.append(strays_note)
+    if p.get("texture_model_note"):
+        notes.append(p["texture_model_note"])
+    if ut_note:
+        notes.append(ut_note)
     if paint_note:
         notes.append(paint_note)
+    if contacts_note:
+        notes.append(contacts_note)
+    if qa_note:
+        notes.append(qa_note)
+    notes.append("review_png shows the game model from 16 close views (8 turns, 4 low under-belly, top, bottom, 2 at "
+                 "ground level) and angles_png from 10: look at every view before judging it") \
+        if files.get("review_png") else (notes.append("angles_png shows the game model from 10 angles (8 turns every 45 "
+                                                      "degrees, top, bottom): look at every angle before judging it")
+                                         if files.get("angles_png") else None)
     S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat,
               **({"notes": notes} if notes else {}))
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
@@ -524,11 +620,423 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
 
 
+def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path, base: str) -> tuple:
+    """Repaint the game model with UltraTex from the front drawing (texture_model="ultratex"). The Hi3D-painted model
+    is kept as glb_hi3d to compare. On any failure the Hi3D paint stays (and the drawings paint it as before).
+    Returns (done, note, warning)."""
+    import shutil
+    front = (p.get("inputs") or {}).get("image")
+    if not front or not Path(front).is_file():
+        return False, "UltraTex was asked for but there is no front picture to paint from; Hi3D's paint is kept", None
+    glb_path = Path(S._url_to_path(files["glb"]))
+    hi3d = dest_dir / f"{base}_hi3d.glb"
+    try:
+        import ultratex
+        shutil.copyfile(glb_path, hi3d)
+        with httpx.Client(base_url=S.COMFY_URL, timeout=120) as c:
+            S._comfy_free(c)                 # TRELLIS.2 / Hi3D out of VRAM before Klein 9B goes in
+            res = ultratex.paint(c, jid, hi3d, front, glb_path, variant=p.get("ultratex_variant") or "int8",
+                                 texture_size=p.get("texture_size"), seed=int(p.get("seed") or 0))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: UltraTex paint failed: %s", jid, exc)
+        hi3d.unlink(missing_ok=True)
+        return False, (f"UltraTex could not paint the model ({type(exc).__name__}: {str(exc)[:200]}); it keeps "
+                       "Hi3D's texture"), None
+    files["glb_hi3d"] = S._url(hi3d)
+    sizes["glb_hi3d"] = hi3d.stat().st_size
+    sizes["glb"] = glb_path.stat().st_size
+    fit = res.get("fit") or {}
+    note = (f"painted with {res.get('model', 'UltraTex')} from the front drawing (albedo, metal and roughness maps); "
+            f"the Hi3D-painted version is glb_hi3d to compare (front outline match {fit.get('iou', 0):.2f})")
+    warn = fit.get("note") if fit.get("iou") is not None and fit["iou"] < ultratex.MIN_FIT_IOU else None
+    if fit.get("note") and not warn:
+        note += "; " + fit["note"]
+    return True, note, warn
+
+
+def _expected_legs(job: dict) -> tuple:
+    """(real legs expected, where that comes from): expected_legs as given, then the description, then what the
+    drawings showed (a mid-stride side drawing shows each leg apart), here or on the parent job. (None, None).
+    Wing tips, a tail tip or a cape hem on the ground are other_ground_contacts, never legs (MG-05)."""
+    p = job.get("params") or {}
+    par = S._get(job["parent"]) if job.get("parent") else None
+    pp = (par.get("params") or {}) if par else {}
+    if p.get("expected_legs") is not None and not p.get("expected_legs_from_drawings"):
+        return int(p["expected_legs"]), "expected_legs"
+    try:
+        import legs
+        n = legs.expected_counts(p.get("description") or pp.get("description")).get("legs")
+    except Exception:  # noqa: BLE001
+        n = None
+    if n is not None:
+        return int(n), "the description"
+    if p.get("expected_legs") is not None:
+        return int(p["expected_legs"]), "the drawings"
+    if pp.get("drawn_legs") is not None:
+        return int(pp["drawn_legs"]), "the drawings"
+    return None, None
+
+
+def build_checks(job: dict, glb: Path) -> dict:
+    """The geometric checks of a built game model: legs counted from below (each leg traced from the ground up to the
+    belly; feet pieces in thin slabs above the ground; stubs that stop in mid-air; tails, hems and wing tips counted
+    apart) against the expected legs, both more AND fewer (MG-02), and the surface (crumpled shards, thin sheets:
+    MG-08). -> {"problems", "note", "lc", "sq", "want", "src", "score"}."""
+    p = job.get("params") or {}
+    want, src = _expected_legs(job)
+    other = p.get("other_ground_contacts")
+    probs, notes, lc, sq = [], [], None, None
+    try:
+        import legs
+        lc = legs.count_legs(glb, want, other)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("leg count failed: %s", exc)
+    try:
+        import geomcheck
+        sq = geomcheck.surface_quality(glb)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("surface check failed: %s", exc)
+    if lc:
+        notes.append(lc.get("note") or "")
+        if want is not None:
+            probs += [f"{x} ({want} expected from {src})" for x in lc.get("problems") or []]
+    if sq:
+        notes.append(sq.get("note") or "")
+        probs += list(sq.get("problems") or [])
+    legs_off = 0
+    if lc and want is not None:
+        st = lc.get("stubs") or 0
+        legs_off = abs(int(lc.get("reaching") or 0) - want) + (len(st) if isinstance(st, list) else int(st))
+    return {"problems": probs, "note": "; ".join(n for n in notes if n), "lc": lc, "sq": sq, "want": want,
+            "src": src, "score": (len(probs), legs_off, float((sq or {}).get("roughness") or 0))}
+
+
+def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: dict, reviewed: dict,
+                 dest_dir: Path, base: str) -> Optional[dict]:
+    """One more build when a check fails (MG-02, MG-08), and every check run again on both builds (MG-03: the King's
+    leg retry fixed his feet and grew a second tail, and only the feet were checked):
+      * legs wrong (more, fewer, a stub): the side drawing redrawn in a neutral pose; when it was redrawn already,
+        redrawn once more if it is the user's real drawing, else left out; one picture: another seed;
+      * a crumpled surface: the other refiner (Direct3D-V3 <-> Hi3D) when installed, else another seed.
+    Both builds get the leg and surface checks and, when the vision model is ready, the 16-view review; the build with
+    fewer problems is kept and the other stays as glb_first_try / glb_retry; the note gives both results.
+    Returns {"files", "sizes", "note", "warning"} or {"note", "warning"} or None."""
+    import shutil
+    ins = p.get("inputs") or {}
+    if not ins.get("image"):
+        return None
+    lc = chk.get("lc") or {}
+    want = chk.get("want")
+    legs_bad = bool(lc) and want is not None and bool(lc.get("problems"))
+    reason = "legs" if legs_bad else "surface"
+    side_v = next((v for v in ("left", "right") if ins.get(f"view_{v}")), None)
+    par = S._get(job["parent"]) if job.get("parent") else None
+    pp = (par.get("params") or {}) if par else {}
+    pose_fixed = bool(p.get("pose_fixed") or pp.get("pose_fixed"))
+    real_side = side_v in (pp.get("keep_views") or []) or side_v in (p.get("keep_views") or [])
+    refs = {}
+    for k, path in (("front", ins["image"]), *((v, ins.get(f"view_{v}")) for v in ("left", "back", "right"))):
+        if path and Path(path).is_file():
+            dst = S.UPLOAD_DIR / ("mv_retry_" + Path(path).name)
+            if not dst.exists():
+                shutil.copyfile(path, dst)
+            refs[k] = f"upload:{dst.name}"
+    used = p.get("refiner") or "hi3d"
+    kw = dict(library=job["library"], refiner=p.get("refiner_arg") or "auto", detail=p.get("detail") or "1024",
+              game_faces=p.get("game_faces") or 20000, texture=bool(p.get("texture", True)),
+              texture_size=p.get("texture_size") or 1024, keep_detail=bool(p.get("keep_detail", True)),
+              seed=int(p.get("seed") or 0) + 1, name=f"{job['name']}_retry", paint_views=p.get("paint_views", True),
+              drop_strays=p.get("drop_strays", True), description=p.get("description"), qa=False,
+              mv_fov=p.get("mv_fov") or MV_FOV, leg_retry=False, fix_pose=False, part_check=False,
+              expected_legs=want, other_ground_contacts=p.get("other_ground_contacts"),
+              expected_parts=p.get("expected_parts"), **_tm_kw(p))
+    multi = len(refs) > 1
+    if multi:
+        kw["views"] = refs
+    else:
+        kw["image"] = refs["front"]
+    if reason == "legs" and multi and side_v and p.get("model") == "pixal3d_mv":
+        if not pose_fixed:
+            kw.update(fix_views={side_v: POSE_FIX})
+            how = f"with the {side_v} drawing redrawn in a neutral pose"
+        elif real_side:                  # the side is the one real drawing: never left out, redrawn once more instead
+            kw.update(fix_views={side_v: POSE_FIX + f". Exactly {want} legs, the near and far leg of each pair "
+                                                    "overlapping"}, check_views=False)
+            how = f"with your {side_v} drawing redrawn once more in a neutral pose (it is the real drawing, so it is kept)"
+        else:
+            kw.update(views={k: r for k, r in refs.items() if k != side_v}, check_views=False)
+            how = f"without the {side_v} drawing (it was already redrawn in a neutral pose)"
+    elif reason == "surface":
+        other = "hi3d" if used == "direct3d" else "direct3d"
+        try:
+            ok_other = status(p.get("model") or "trellis2", bool(p.get("texture", True)), other,
+                              p.get("detail") or "1024")["ready"]
+        except Exception:  # noqa: BLE001
+            ok_other = False
+        if ok_other:
+            kw["refiner"] = other
+            how = f"with the other refiner ({'Direct3D-V3' if other == 'direct3d' else 'Hi3D'})"
+        else:
+            how = "on another seed"
+    else:
+        how = "on another seed"
+    first_probs = chk["problems"]
+    S._update(jid, progress=f"the checks found {first_probs[0][:80]}: building it once more, {how}")
+    log.info("job %s: retry %s because %s", jid, how, first_probs)
+    try:
+        cj = S.create_child(jid, S.capture_job("generate_3d_model", **kw))
+        kids = list((S._get(jid) or {}).get("children") or [])
+        S._update(jid, children=kids + [cj])
+        with httpx.Client(base_url=S.COMFY_URL, timeout=120) as c:
+            cjob = S.run_child(c, cj, "the second build")
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: retry failed: %s", jid, exc)
+        return {"note": f"{chk['note']}; a second build {how} failed ({str(exc)[:160]})",
+                "warning": "; ".join(first_probs)}
+    cf = dict(cjob.get("files") or {})
+    if not cf.get("glb"):
+        return {"note": f"{chk['note']}; a second build {how} gave no model", "warning": "; ".join(first_probs)}
+    g1, g2 = S._url_to_path(files["glb"]), S._url_to_path(cf["glb"])
+    chk2 = build_checks(cjob, g2) if cjob.get("params") else build_checks(job, g2)
+    # every check on both builds, the close review too when the vision model is ready (MG-03)
+    s1, s2 = list(chk["score"]), list(chk2["score"])
+    vision = str(S.vision_status() if hasattr(S, "vision_status") else "").startswith("ok")
+    ref = p.get("views_png") if p.get("views_png") and Path(p["views_png"]).is_file() else ins.get("image")
+    if vision and S.mesh_tools is not None and ref:
+        for g, sc, tag in ((g1, s1, "first"), (g2, s2, "second")):
+            w = dest_dir / f".review_{jid}_{tag}"
+            ff, ss = {}, {}
+            try:
+                r = review_model(jid, p, g, ref, w, dest_dir, f"{base}_{tag}", ff, ss)
+                reviewed[str(g)] = r
+                if ff.get("review_png"):
+                    reviewed["_sheet_" + str(g)] = ff["review_png"]
+                res = r[2] or {}
+                bad = len(res.get("problems") or []) + (1 if res.get("verdict") == "bad" else 0)
+                sc[0] += bad
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: review of the %s build failed: %s", jid, tag, exc)
+            finally:
+                shutil.rmtree(w, ignore_errors=True)
+    def says(c, r):
+        bits = [c["note"]] if c.get("note") else []
+        res = (reviewed.get(str(r)) or (None, None, None))[2]
+        if res and res.get("verdict"):
+            bits.append(f"vision review {res['verdict']}")
+        return "; ".join(bits) or "no problems found"
+    if tuple(s2) < tuple(s1):
+        out = dict(cf)
+        out["glb_first_try"] = files.get("glb")
+        new_sizes = {k: Path(S._url_to_path(v)).stat().st_size for k, v in out.items() if v and S._url_to_path(v)}
+        note = (f"the first build had problems ({'; '.join(first_probs)}), so it was built once more {how}. "
+                f"First build: {says(chk, g1)}. Second build: {says(chk2, g2)}. The second has fewer problems and is "
+                "the one kept (the first is glb_first_try)")
+        return {"files": out, "sizes": new_sizes, "note": note,
+                "warning": ("; ".join(chk2["problems"]) + " (after the second build)") if chk2["problems"] else None}
+    files["glb_retry"] = cf.get("glb")
+    note = (f"the first build had problems ({'; '.join(first_probs)}), so it was built once more {how}. First build: "
+            f"{says(chk, g1)}. Second build: {says(chk2, g2)}. The second was no better, so the first is kept (the "
+            "second is glb_retry)")
+    return {"note": note, "warning": "; ".join(first_probs)}
+
+
+# ---------------------------------------------------------------- vision check of the finished model
+
+QA_PARTS = ("heads", "tails", "legs", "arms", "wings")
+QA_SYSTEM = ("You check 3D game models against the concept drawings they were made from. You look carefully and count "
+             "body parts one by one. Answer only with JSON.")
+QA_ASK = ("Image 1 shows the drawings of one {what} (front, side and back, or one picture). Image 2 shows ten renders of "
+          "the 3D model made from them: 8 turns around it, then from the top and from below. Count each part in the "
+          "drawings and in the 3D model: heads, tails, legs, arms, wings (0 when there are none; a quadruped's four "
+          "legs are legs, not arms). Then list what is wrong with the 3D model compared with the drawings: a part "
+          "doubled or missing, extra legs, a lump, a hole or torn area, crumpled surfaces, floating pieces, wrong "
+          "colours. Compare each side of the model with the drawing of that side: the back of the model with the "
+          "BACK drawing, not with the front (a back that looks different from the front is right when the back "
+          "drawing shows it so, e.g. a wooden back behind a mirror). The flat end of a handle, a base or the "
+          "underside of a part seen from below is not a hole; report a hole only where you can see through the "
+          "model or into an opening the drawings don't have. Answer: {{\"drawing\": {{\"heads\": 0, \"tails\": 0, \"legs\": 0, \"arms\": 0, \"wings\": 0}}, "
+          "\"model\": {{\"heads\": 0, \"tails\": 0, \"legs\": 0, \"arms\": 0, \"wings\": 0}}, "
+          "\"problems\": [\"short description\"], \"verdict\": \"good\" or \"check\" or \"bad\"}}")
+
+
+def _img_part(path: Path, max_side: int = 1280) -> dict:
+    import base64
+    import io
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    im.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=88)
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}}
+
+
+_HOLE_WORDS = re.compile(r"(?i)\b(hole|holes|opening|gap|torn|tear|missing surface|see[- ]through|hollow)\b")
+
+
+def open_edges(glb) -> Optional[float]:
+    """How open the model is: the length of its boundary edges (edges used by one triangle only) as a share of its
+    bounding box diagonal. About 0 for a closed model; None when it can't be read."""
+    try:
+        import numpy as np
+        import trimesh
+        sc = trimesh.load(str(glb), force="scene")
+        total, diag = 0.0, 0.0
+        for g in sc.dump() if hasattr(sc, "dump") else [sc]:
+            m = trimesh.Trimesh(vertices=g.vertices, faces=g.faces, process=True)       # welded: UV seams aren't edges
+            if not len(m.faces):
+                continue
+            e = m.edges_sorted
+            uniq, counts = np.unique(e, axis=0, return_counts=True)
+            b = uniq[counts == 1]
+            total += float(np.linalg.norm(m.vertices[b[:, 0]] - m.vertices[b[:, 1]], axis=1).sum()) if len(b) else 0.0
+            diag = max(diag, float(np.linalg.norm(m.bounds[1] - m.bounds[0])))
+        return total / diag if diag else None
+    except Exception as exc:  # noqa: BLE001
+        log.info("open-edge check skipped: %s", exc)
+        return None
+
+
+OPEN_EDGE_HOLE = 0.5         # boundary length under half the model's diagonal: no hole worth the name
+
+
+def qa_check(ref: Path, angles: Path, description: Optional[str] = None, glb=None) -> tuple:
+    """Ask the vision model to count heads, tails, legs, arms and wings in the drawings and in the 10 renders, and to
+    list visible problems. Returns (note, warning or None). Advisory: a small vision model can miscount, so it never
+    changes the model; only the vision model being ready ("ok" in media_status) makes it run."""
+    state = S.vision_status() if hasattr(S, "vision_status") else ""
+    if not str(state).startswith("ok"):
+        return None, None
+    import producer as _producer
+    what = (description or "").strip()[:200] or "character or object"
+    try:
+        data = _producer._llm_json(QA_SYSTEM, [_img_part(ref), _img_part(angles),
+                                               {"type": "text", "text": QA_ASK.format(what=what)}], 900, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("3D check: the vision model gave no answer (%s)", exc)
+        return "the vision check of the 10 renders got no answer from the vision model", None
+    d, m = data.get("drawing") or {}, data.get("model") or {}
+    diffs = []
+    for part in QA_PARTS:
+        try:
+            a, b = int(d.get(part, 0) or 0), int(m.get(part, 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if a != b:
+            diffs.append(f"{b} {part} where the drawings have {a}")
+    probs = [str(x)[:140] for x in (data.get("problems") or []) if str(x).strip()][:4]
+    verdict = str(data.get("verdict") or "").lower()
+    # a "hole" the geometry doesn't have (round 5: the warhammer's handle end seen from below) is left out
+    dropped = []
+    if glb is not None and any(_HOLE_WORDS.search(x) for x in probs):
+        oe = open_edges(glb)
+        if oe is not None and oe < OPEN_EDGE_HOLE:
+            dropped = [x for x in probs if _HOLE_WORDS.search(x)]
+            probs = [x for x in probs if not _HOLE_WORDS.search(x)]
+            if not probs and not diffs and verdict == "check":
+                verdict = "good"
+    if dropped:
+        log.info("3D check: left out %d hole report(s): the model is closed (open edges %.2f of its size): %s",
+                 len(dropped), oe, dropped)
+    note = ("vision check of the 10 renders: " + (verdict or "no verdict")
+            + (f"; counts differ: {', '.join(diffs)}" if diffs else "; part counts match the drawings")
+            + (f"; problems seen: {'; '.join(probs)}" if probs else "")
+            + ("; a reported hole was left out: the model is closed there (likely the end of a part seen from "
+               "below)" if dropped else ""))
+    warn = None
+    if diffs or verdict == "bad":
+        warn = ("the vision check thinks the model differs from the drawings ("
+                + (", ".join(diffs) if diffs else "; ".join(probs[:2])) + "); look at angles_png. A small vision "
+                "model can miscount, so judge from the picture")
+    return note, warn
+
+
+def review_model(jid: str, p: dict, glb: Path, ref, work: Path, dest_dir: Path, base: str, files: dict,
+                 sizes: dict) -> tuple:
+    """The close review (batch 1: the 10-angle check said "good" on 6 broken models): 16 renders at 768 px framed
+    tight (8 turns, 4 low under-belly, top, bottom, 2 at ground level) -> review_png; then, when the vision model is
+    ready, per-part counting questions on groups of 4 tiles and on the drawing (qa3d), compared with expected_parts /
+    the description. Falls back to the 10-angle qa_check if the renders fail. -> (note, warning, result or None)."""
+    import shutil
+    try:
+        S._update(jid, progress="drawing the 16 review views")
+        rv = S.mesh_tools.review_renders(glb, work / "review", work / "review_tiles")
+        rsheet = dest_dir / f"{base}_review.png"
+        shutil.copyfile(rv["sheet"], rsheet)
+        files["review_png"] = S._url(rsheet)
+        sizes["review_png"] = rsheet.stat().st_size
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: review renders failed (%s); using the 10-angle check", jid, exc)
+        ang = S._url_to_path(files["angles_png"]) if files.get("angles_png") else None
+        if ref and ang:
+            n, w = qa_check(Path(ref), ang, p.get("description"), glb=glb)
+            return n, w, None
+        return None, None, None
+    if not ref or not str(S.vision_status() if hasattr(S, "vision_status") else "").startswith("ok"):
+        return None, None, None
+    import qa3d
+    S._update(jid, progress="checking the model from 16 views against the drawings (vision model)")
+    res = qa3d.review(rv["tiles"], Path(ref), expected_parts=p.get("expected_parts"),
+                      description=p.get("description"), expected_legs=p.get("expected_legs"),
+                      other_ground_contacts=p.get("other_ground_contacts") or 0,
+                      votes=2 if p.get("qa_votes") else 1, glb=glb, open_edges=open_edges)
+    return res.get("note"), res.get("warning"), res
+
+
+# ---------------------------------------------------------------- out of GPU memory: free and try once more
+
+def _is_oom(exc) -> bool:
+    t = str(exc)
+    return "OutOfMemory" in t or "out of memory" in t.lower() or "CUDA error: out of memory" in t
+
+
+def run_mesh3d_safe(client, jid: str) -> None:
+    """A 3D job starts with the card cleared (models other jobs left loaded are unloaded first, and it waits until
+    their memory is free), and a job that runs out of GPU memory is run once more after a full free (batch 1:
+    BS-MATRIARCH failed in VaeDecodeShapeTrellis with 10.06 GiB allocated + 5.76 GiB requested)."""
+    try:
+        S._update(jid, progress="clearing the GPU for the 3D model")
+        S._wait_vram(client, timeout=90, slack_gb=2.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: GPU clear before the 3D job skipped: %s", jid, exc)
+    try:
+        return S.run_comfy_job(client, jid)
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if not _is_oom(exc):
+            raise
+        job = S._get(jid) or {}
+        if job.get("status") == "cancelled":
+            raise S.JobCancelled()
+        log.warning("job %s: out of GPU memory (%s); freeing everything and running it once more", jid, str(exc)[:200])
+        S._update(jid, progress="out of GPU memory: freeing it and running the model once more", pending=None)
+        S._comfy_free(client)
+        S._wait_vram(client, timeout=180, slack_gb=1.0)
+        try:
+            S.run_comfy_job(client, jid)
+        except S.JobCancelled:
+            raise
+        except Exception as exc2:  # noqa: BLE001
+            if _is_oom(exc2):
+                raise RuntimeError("the GPU ran out of memory twice, also after freeing everything (the shape is very "
+                                   "detailed); try detail=\"512\" or another seed. " + str(exc2)[:300]) from exc2
+            raise
+        done = S._get(jid) or {}
+        S._update(jid, notes=list(done.get("notes") or []) + [
+            "the first try ran out of GPU memory; the GPU was freed and the model was made on the second try"])
+
+
 # ---------------------------------------------------------------- Direct3D-V3 run with a Hi3D fallback
 
 def run_mesh3d_d3d(client, jid: str) -> None:
     """A Direct3D-V3 job runs like any ComfyUI job. If ComfyUI fails it (out of memory, a node error, a missing
     file), the same model is refined again with Hi3D when Hi3D is installed, and the notes say why."""
+    try:
+        S._wait_vram(client, timeout=90, slack_gb=2.0)       # what other jobs left loaded goes first
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: GPU clear before the 3D job skipped: %s", jid, exc)
     try:
         return S.run_comfy_job(client, jid)
     except S.JobCancelled:
@@ -614,7 +1122,7 @@ def run_mesh3d_prep(client, jid: str) -> None:
     mesh = child("mesh", "generate_3d_model", image=pic, library=job["library"], model=p["model"],
                  refiner=p.get("refiner_arg") or "auto", detail=p["detail"],
                  game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
-                 keep_detail=p["keep_detail"], seed=p["seed"], name=job["name"])
+                 keep_detail=p["keep_detail"], seed=p["seed"], name=job["name"], **_tm_kw(p))
     mjob = S.run_child(client, mesh, "the 3D step")
     files = dict(mjob.get("files") or {})
     picture = (pjob.get("files") or {}).get("png")
@@ -629,18 +1137,42 @@ def run_mesh3d_prep(client, jid: str) -> None:
     log.info("job %s done: picture %s, 3D %s", jid, pic, mesh)
 
 
+FIX_PROMPT_ABOUT = " It is {description}."
+
+
+def gen_text(description: Optional[str]) -> str:
+    """The description as the picture models get it: counts and ground-contact wording taken out (batch 1: "the wing
+    tips rest on the ground, so four ground contacts" made the bat grow a clawed foot on each wing tip). The counts
+    stay for the checks only (MG-05)."""
+    if not description:
+        return ""
+    try:
+        import legs
+        return legs.strip_counts(description)[0].strip()
+    except Exception as exc:  # noqa: BLE001
+        log.info("count wording kept in the prompt: %s", exc)
+        return description
 FIX_PROMPT = ("{change}. Keep everything else exactly the same: the same character or object seen from the same side "
               "({view} view), the same size and position in the frame, the same colours, materials and art style, and the "
               "same plain background. Change nothing else.")
 
 
 def _submit_fix_views(framed: dict, notes: list, fixes: dict, *, lib, name, refiner, detail, game_faces, texture,
-                      texture_size, keep_detail, seed, paint_views=True, drop_strays=True) -> str:
+                      texture_size, keep_detail, seed, paint_views=True, drop_strays=True, description=None, qa=True,
+                      draws=None, source_refs=None, mv_fov=MV_FOV, extra: Optional[dict] = None) -> str:
     """Queue a job that redraws the asked views (FLUX 3 Klein edit) and then builds the model from all views."""
     import shutil
     want = {}
-    if "all" in fixes:
-        fixes = {v: fixes["all"] for v in framed}
+    if "all" in fixes:                           # one change for every view, plus any view's own extra change
+        base_text = fixes["all"].strip().rstrip(".")
+        own = {k: t for k, t in fixes.items() if k != "all"}
+        fixes = {}
+        for v in framed:
+            also = own.get(v) or (own.get("side") if v in ("left", "right") else None)
+            fixes[v] = base_text + (f". Also: {also.strip()}" if also else "")
+        for k in own:
+            if k not in framed and not (k == "side" and any(x in framed for x in ("left", "right"))):
+                raise ValueError(f"fix_views: the {k} view isn't among the views read ({', '.join(framed)})")
     for k, text in fixes.items():
         v = k
         if k == "side":
@@ -663,11 +1195,302 @@ def _submit_fix_views(framed: dict, notes: list, fixes: dict, *, lib, name, refi
     nm = S.slug(name or "model3d", "model3d")
     params = {"view_refs": refs, "fixes": want, "view_notes": list(notes), "refiner_arg": refiner, "detail": detail,
               "game_faces": game_faces, "texture": texture, "texture_size": texture_size, "keep_detail": keep_detail,
-              "seed": S._seed(seed), "paint_views": bool(paint_views), "drop_strays": bool(drop_strays)}
+              "seed": S._seed(seed), "paint_views": bool(paint_views), "drop_strays": bool(drop_strays),
+              "description": description, "qa": bool(qa), "draws": dict(draws or {}), "mv_fov": mv_fov,
+              "source_refs": [refs[v] for v in ("front", "left", "right", "back") if v in refs] if draws else None,
+              "check_views": True}
+    if draws:                                    # turnaround from the sheet: the drawn views replace those framed ones;
+        params["view_refs"] = {v: r for v, r in refs.items() if v not in draws}     # the real front stays
+    params.update(extra or {})
     return S.submit(tool="generate_3d_model", workflow="mesh3d_fix", kind="model3d", library=lib, name=nm,
                     params=params, model_label="FLUX 3 Klein Edit + Pixal3D multi-view",
-                    eta=f"about {len(want)} minute{'s' if len(want) > 1 else ''} for the redrawn view"
-                        f"{'s' if len(want) > 1 else ''}, then the model (10-60 minutes)")
+                    eta=f"about {len(want) + len(draws or {})} minute{'s' if len(want) + len(draws or {}) > 1 else ''} for the "
+                        "redrawn views, then the model (10-60 minutes)" + LEG_RETRY_ETA)
+
+
+def recent_minutes(workflow: str, multi: bool, n: int = 10) -> Optional[str]:
+    """The estimate from the last finished jobs of the same kind on this server (batch 1: the fixed "30-60 minutes"
+    against 6-18 measured): "about A-B minutes (measured on the last N jobs like this)", or None with under 3."""
+    try:
+        from datetime import datetime
+        with S._lock:
+            jobs = [j for j in S._jobs.values() if j.get("workflow") == workflow and j.get("status") == "done"
+                    and j.get("started") and j.get("finished")
+                    and (len((j.get("params") or {}).get("inputs") or {}) > 1) == multi]
+        jobs.sort(key=lambda j: j["finished"], reverse=True)
+        mins = []
+        for j in jobs[:n]:
+            t = (datetime.fromisoformat(j["finished"]) - datetime.fromisoformat(j["started"])).total_seconds() / 60
+            if 0.5 < t < 600:
+                mins.append(t)
+        if len(mins) < 3:
+            return None
+        mins.sort()
+        lo = max(1, int(mins[len(mins) // 4]))
+        hi = max(lo + 2, int(mins[-1] + 0.999))
+        return f"about {lo}-{hi} minutes (measured on the last {len(mins)} jobs like this on this server)"
+    except Exception as exc:  # noqa: BLE001
+        log.info("measured estimate skipped: %s", exc)
+        return None
+
+
+EXPECTED_PART_KEYS = ("heads", "faces", "tails", "horns", "wings", "ears", "arms", "legs", "held_props", "worn")
+LEG_RETRY_ETA = "; a creature that comes out with extra legs is built once more, which doubles the time"
+
+
+TURN_PROMPT = ("Show the same character or object as in the first image, seen from the {desc} (camera turned around it, "
+               "eye level, no perspective tilt), with exactly the same design, face, colours, outfit, proportions and "
+               "art style. Keep the same number of tails, ears, horns, wings, arms and legs as in the first image: a "
+               "single tail stays one single tail.{about} Whole subject in view, neutral standing pose, plain light "
+               "grey background, even studio light, nothing else in the picture.")
+TURN_DESC = {"front": "front, facing the camera straight on", "left": "its left side, a straight side profile",
+             "back": "directly behind"}
+TURN_SHEET_PROMPT = ("The images show one {kind} from several sides; the first image is its front. Draw it seen from "
+                     "{desc}, as a flat, straight-on view with no perspective, {pose}. Keep exactly the same design, "
+                     "face, colours, materials and proportions as in the images, and the same number of tails, ears, "
+                     "horns, wings, arms and legs: a single tail stays one single tail.{about} Whole subject in view, "
+                     "plain light grey background, even studio light, nothing else in the picture.")
+TURN_POSE = {"character": "standing in a neutral pose: legs straight under the body and evenly spaced, the tail "
+                          "pointing straight back, arms relaxed at the sides",
+             "object": "upright, level and at rest (not tipped, opened or swinging)"}
+
+
+POSE_FIX = ("Change only the pose: it stands in a neutral pose matching the front view, legs straight under the body, "
+            "the two front legs side by side and the two hind legs side by side (seen from the side each pair is one "
+            "leg in front of the other, overlapping), all feet flat on the ground, the tail pointing straight back")
+
+
+def texproject_expected(description: Optional[str], part: str) -> Optional[int]:
+    import texproject
+    return texproject.expected_count(description, part)
+
+
+VIEW_SYSTEM = ("You look at one picture of a character, creature or object for a 3D model. Say from which side it is "
+               "seen: front (it faces the camera), back (we see its back), left (a side profile with its nose or front "
+               "pointing to the LEFT edge of the picture: we see its left side), right (a side profile pointing to the "
+               "RIGHT edge: its right side), or three-quarter. Answer only with JSON: {\"view\": \"front\" | "
+               "\"left\" | \"right\" | \"back\" | \"three-quarter\"}")
+
+
+def guess_view(path) -> tuple:
+    """Which side a single picture shows, for a one-picture turnaround: the vision model when it is ready (a profile
+    pointing to the picture's left edge is its left side, as in the sheets), else front. -> (view, note)."""
+    state = S.vision_status() if hasattr(S, "vision_status") else ""
+    if not str(state).startswith("ok"):
+        return "front", "taken as the front: say image_view to give its side"
+    try:
+        import producer as _producer
+        data = _producer._llm_json(VIEW_SYSTEM, [_img_part(Path(path), 768), {"type": "text", "text": "Which side?"}],
+                                   80, 0.0)
+        v = str(data.get("view") or "").strip().lower()
+    except Exception as exc:  # noqa: BLE001
+        log.info("view guess skipped: %s", exc)
+        return "front", "taken as the front: say image_view to give its side"
+    if v in ("front", "left", "right", "back"):
+        return v, "the vision model's reading of the picture; say image_view if it is wrong"
+    return "front", "taken as the front (the vision model read it as a three-quarter view)"
+
+
+def run_mesh3d_flat(client, jid: str) -> None:
+    """method="extrude": the prop is built from its drawings (flatprop.py) on the CPU, then gets the same 10-angle
+    sheet and records as a generated model."""
+    import flatprop
+    job = S._get(jid)
+    p = job["params"]
+    S._update(jid, status="running", started=S.now(), progress="building the prop from its drawings")
+    dest_dir = S._dest(job["library"], "3d")
+    base = f"{job['name']}_{jid[:8]}"
+    glb = dest_dir / f"{base}.glb"
+    if p.get("lathe"):
+        import lathe
+        res = lathe.build_lathe(Path(p["front"]), Path(p["side"]) if p.get("side") else None,
+                                Path(p["back"]) if p.get("back") else None, glb)
+    else:
+        res = flatprop.build_flat(Path(p["front"]), Path(p["side"]) if p.get("side") else None,
+                                  Path(p["back"]) if p.get("back") else None, glb, p.get("depth_frac"))
+    files = {"glb": S._url(glb)}
+    if p.get("views_png") and Path(p["views_png"]).is_file():
+        import shutil
+        out = dest_dir / f"{base}_views.png"
+        shutil.copyfile(p["views_png"], out)
+        files["views_png"] = S._url(out)
+    if S.mesh_tools is not None:
+        work = dest_dir / f".angles_{jid}"
+        try:
+            S._update(jid, progress="drawing the 10-angle sheet")
+            ang = S.mesh_tools.angles_sheet(glb, work, dest_dir / f"{base}_angles.png")
+            if ang:
+                files["angles_png"] = S._url(ang)
+        finally:
+            import shutil as _sh
+            _sh.rmtree(work, ignore_errors=True)
+    for key, url in files.items():
+        S._sidecar(S._url_to_path(url), job, part=key)
+    notes = list(p.get("view_notes") or []) + list(res["notes"]) + [
+        "angles_png shows the model from 10 angles: look at every angle before judging it"]
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes)
+
+
+def _unflip(jid: str, v: str, before_ref: Optional[str], after_url: str, views: dict) -> Optional[str]:
+    """A redrawn side view that came back turned round (its head at the other end) is mirrored back before building:
+    a side used the wrong way round builds a head at both ends (brief MG-15). -> a note, or None."""
+    if not before_ref:
+        return None
+    try:
+        import sheetviews
+        from PIL import Image, ImageOps
+        before = S._media(before_ref, "image", f"views.{v}")
+        after = S._url_to_path(after_url)
+        if not after or not Path(after).is_file():
+            return None
+        r = sheetviews.mirrored(before, after)
+        if not r or not r["flipped"]:
+            return None
+        dst = S.UPLOAD_DIR / f"mv_{jid[:8]}_{v}_fixed_unflipped.png"
+        ImageOps.mirror(Image.open(after).convert("RGB")).save(dst)
+        views[v] = f"upload:{dst.name}"
+        log.info("job %s: the redrawn %s view faces the other way (outline %.2f vs mirrored %.2f): mirrored back",
+                 jid, v, r["same"], r["mirror"])
+        return (f"the redrawn {v} view came back facing the other way (its outline matches the drawing mirrored, "
+                f"{r['mirror']:.0%} against {r['same']:.0%}), so it was mirrored back before building: a side view "
+                "turned round builds a head at both ends")
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: facing check of the redrawn %s view skipped: %s", jid, v, exc)
+        return None
+
+
+FACING_SYSTEM = ("You look at one side view (a profile) of a character or creature drawn for a 3D model. Say which "
+                 "edge of the picture its HEAD points to: find the eyes and the nose, snout, beak or mouth. A tail is "
+                 "never the head, even a big upright tail that rises higher than the head. Answer only with JSON: "
+                 "{\"head\": \"left\" | \"right\" | \"unsure\"}")
+
+
+OBJ_PROFILE_SYSTEM = ("You compare drawings of one object drawn for a 3D model. Picture 1 is its FRONT view: what you "
+                      "see when the object's front faces you. Picture 2 is a side view of it (a profile). Say which "
+                      "edge of picture 2 the object's FRONT points to: the end you see facing you in picture 1 (a "
+                      "muzzle, nozzle, bolt, blade tip, lens, face or lid). Answer only with JSON: "
+                      "{\"front\": \"left\" | \"right\" | \"unsure\"}")
+OBJ_END_SYSTEM = ("You compare drawings of one object drawn for a 3D model. Picture 1 is its FRONT view. Picture 2 "
+                  "looks straight at one END of it. Say which end of picture 1 picture 2 shows: the end at picture 1's "
+                  "LEFT edge or the end at its RIGHT edge. Find the part you see face-on in picture 2 (a wheel, a cap, "
+                  "a valve, a lens) and look where it sits in picture 1. Answer only with JSON: "
+                  "{\"end\": \"left\" | \"right\" | \"unsure\"}")
+_CREATURE = re.compile(r"(?i)\b(legs?|arms?|paws?|hooves|eyes?|tail|wings?|beak|snout|character|creature|"
+                       r"animal|person|man|woman|boy|girl|npc|hero|villain|boss|standing|walking|wearing|fur|feathers)\b")
+
+
+def is_character(description: Optional[str], expected_legs=None) -> bool:
+    """A character or creature (its side view has a head end) rather than a prop (a front end or an end-on view)."""
+    if expected_legs is not None or not (description or "").strip():
+        return True                          # no description: read as before (a character's head end)
+    return bool(_CREATURE.search(description))
+
+
+def _end_on(framed: dict, side: str) -> bool:
+    """The side drawing looks straight at one end of the object (much narrower for its height than the front, e.g.
+    a warhammer's head seen from its wheel end), so it has no front or back end to point with."""
+    try:
+        import numpy as np
+        from PIL import Image as _I
+        from texproject import _drawing_mask
+
+        def ratio(p):
+            m = _drawing_mask(np.asarray(_I.open(p).convert("RGB").resize((512, 512))))
+            ys, xs = np.nonzero(m)
+            return (xs.max() - xs.min() + 1) / max(1, ys.max() - ys.min() + 1)
+        return ratio(framed[side]) < 0.6 * ratio(framed["front"])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ask_twice(system: str, content: list, key: str) -> Optional[str]:
+    import producer as _producer
+    got = []
+    for t in (0.0, 0.4):
+        data = _producer._llm_json(system, content, 60, t)
+        got.append(str((data or {}).get(key) or "").strip().lower())
+    return got[0] if got[0] == got[1] and got[0] in ("left", "right") else None
+
+
+OUTLINE_WARN = 0.70   # a drawing whose outline matches the built model worse than this: something is doubled, mirrored,
+                      # merged or missing (batch 1 props: crossbow 0.63, Regulator's Reach 0.37, Arcane Focus 0.55;
+                      # the props that passed 0.91-0.97)
+
+
+def outline_warning(paint: dict) -> Optional[str]:
+    """MG-17: the paint step fits each drawing's outline to the model; a poor fit is a warning of its own."""
+    low = {v: float(i) for v, i in (paint.get("views") or {}).items() if float(i) < OUTLINE_WARN}
+    for v, why in (paint.get("skipped") or {}).items():
+        m = re.search(r"\(([0-9.]+)\)", str(why))
+        if m and float(m.group(1)) < OUTLINE_WARN:
+            low[v] = float(m.group(1))
+    if not low:
+        return None
+    return ("the model's outline doesn't match the " + ", ".join(f"{v} drawing ({i:.2f})" for v, i in low.items())
+            + ": parts may be doubled, mirrored, merged or missing; compare review_png with the drawings")
+
+
+def check_facing(framed: dict, notes: list, side_view: str = "auto", character: bool = True) -> None:
+    """Which way the side drawing faces decides whether it is used as the left or right side; the other way round
+    builds the front at both ends (brief MG-15: the skunk's tall upright tail was read as its head end and the model
+    got a face at both ends; MG-17: the crossbow got a bolt at each end, the launcher its nozzle mouth on the tank,
+    the warhammer a second wheel). The outline guess (sheetviews.facing) is wrong on shells, tall tails and props,
+    so it is always checked with the vision model, asked twice; when both answers agree and differ from the guess,
+    the side is used the other way round. A character is asked where its head points; a prop where its front end
+    points (picture 1 is the front drawing), or, for a side drawing that looks straight at one end, which end of the
+    front drawing it shows. Without the vision model an unsure guess stays, with a note. Changes framed and notes."""
+    sides = [v for v in ("left", "right") if v in framed]
+    unsure = [n for n in notes if str(n).startswith("FACING UNSURE")]
+    for n in unsure:
+        notes.remove(n)
+    if side_view != "auto" or len(sides) != 1:
+        return
+    cur = sides[0]                            # "left": the drawing points to the picture's left edge
+    other = "right" if cur == "left" else "left"
+    state = S.vision_status() if hasattr(S, "vision_status") else ""
+    want, how = None, ""
+    if str(state).startswith("ok"):
+        try:
+            side_img = _img_part(Path(framed[cur]), 768)
+            if character:
+                head = _ask_twice(FACING_SYSTEM, [side_img, {"type": "text", "text": "Which edge does the head point "
+                                                                                  "to?"}], "head")
+                want, how = head, f"the side drawing's head at the picture's {head} edge"
+            elif "front" in framed and _end_on(framed, cur):
+                end = _ask_twice(OBJ_END_SYSTEM, [_img_part(Path(framed["front"]), 768), side_img,
+                                                  {"type": "text", "text": "Which end of picture 1 does picture 2 "
+                                                                           "show?"}], "end")
+                # the end at the front drawing's right edge is the object's left end, seen from its left
+                want = {"right": "left", "left": "right"}.get(end or "")
+                how = f"the side drawing showing the end at the front drawing's {end} edge (an end-on view)"
+            elif "front" in framed:
+                front = _ask_twice(OBJ_PROFILE_SYSTEM, [_img_part(Path(framed["front"]), 768), side_img,
+                                                        {"type": "text", "text": "Which edge of picture 2 does the "
+                                                                                 "front point to?"}], "front")
+                want, how = front, f"the object's front end at the side drawing's {front} edge"
+        except Exception as exc:  # noqa: BLE001
+            log.info("facing check skipped: %s", exc)
+    what = "character" if character else "object"
+    if want == other:
+        framed[other] = framed.pop(cur)
+        notes[:] = [n for n in notes if not ("faces the picture's" in str(n) and f"character's {cur} side" in str(n))]
+        for i, n in enumerate(notes):
+            if str(n).startswith("views read from the sheet"):
+                notes[i] = re.sub(rf"\b{cur}\b", other, str(n))
+        notes.append(f"the vision model sees {how} (the outline guess said {cur}"
+                     f"{', a tall tail can look like the head end' if unsure and character else ''}), so it is used "
+                     f"as the {what}'s {other} side: used the other way round, the build would get its "
+                     f"{'head' if character else 'front'} at both ends; pass side_view=\"faces_{cur}\" if the "
+                     f"drawing really faces {cur}")
+    elif want == cur:
+        if unsure or not character:
+            notes.append(f"the vision model confirms the side drawing is the {what}'s {cur} side")
+    elif unsure or not character:
+        notes.append(f"which way the side drawing faces is a guess"
+                     + (f" ({unsure[0].split(': ', 1)[-1]})" if unsure else "")
+                     + f" and the vision model {'is not available' if not str(state).startswith('ok') else 'gave no clear answer'}"
+                     f" to check it: if the model has its {'head' if character else 'front end'} at both ends or a "
+                     f"part doubled at the far end, build again with side_view=\"faces_{other}\"")
 
 
 def run_mesh3d_fix(client, jid: str) -> None:
@@ -688,12 +1511,27 @@ def run_mesh3d_fix(client, jid: str) -> None:
 
     views = dict(p["view_refs"])
     fixed_files = {}
-    steps = len(p["fixes"]) + 1
-    for i, (v, change) in enumerate(p["fixes"].items(), start=1):
+    unflipped: list = []
+    draws = dict(p.get("draws") or {})        # turnaround: views drawn from one picture first
+    steps = len(draws) + len(p["fixes"]) + 1
+    for i, (v, prompt) in enumerate(draws.items(), start=1):
+        S._update(jid, progress=f"step {i} of {steps}: drawing the {v} view from the picture (FLUX 3 Klein)")
+        cj = child(f"draw_{v}", "edit_image", prompt=prompt, images=list(p.get("source_refs") or [p["source_ref"]])[:4],
+                   library=job["library"], aspect_ratio="1:1", megapixels=1.0, seed=p["seed"], enhance_prompt=False,
+                   name=f"{job['name']}_{v}_view")
+        cjob = S.run_child(client, cj, f"drawing the {v} view")
+        if (S._get(jid) or {}).get("status") == "cancelled":
+            raise S.JobCancelled()
+        views[v] = cj
+        png = (cjob.get("files") or {}).get("png")
+        if png:
+            fixed_files[f"{v}_view_png"] = png
+    for i, (v, change) in enumerate(p["fixes"].items(), start=len(draws) + 1):
         S._update(jid, progress=f"step {i} of {steps}: redrawing the {v} view (FLUX 3 Klein)")
-        cj = child(f"fix_{v}", "edit_image", prompt=FIX_PROMPT.format(change=change.rstrip(". "), view=v),
+        about = FIX_PROMPT_ABOUT.format(description=gen_text(p["description"]).rstrip(". ")) if gen_text(p.get("description")) else ""
+        cj = child(f"fix_{v}", "edit_image", prompt=FIX_PROMPT.format(change=change.rstrip(". "), view=v) + about,
                    images=[views[v]], library=job["library"], aspect_ratio="1:1", megapixels=1.0, seed=p["seed"],
-                   name=f"{job['name']}_{v}_fixed")
+                   enhance_prompt=False, name=f"{job['name']}_{v}_fixed")
         cjob = S.run_child(client, cj, f"redrawing the {v} view")
         if (S._get(jid) or {}).get("status") == "cancelled":
             raise S.JobCancelled()
@@ -701,20 +1539,92 @@ def run_mesh3d_fix(client, jid: str) -> None:
         png = (cjob.get("files") or {}).get("png")
         if png:
             fixed_files[f"{v}_fixed_png"] = png
+            if v in ("left", "right"):
+                flip_note = _unflip(jid, v, p["view_refs"].get(v), png, views)
+                if flip_note:
+                    unflipped.append(flip_note)
+    redraw_notes = unflipped + _recheck_drawn(client, jid, job, p, views, draws, fixed_files, child)
     S._update(jid, progress=f"step {steps} of {steps}: building the 3D model from the views")
     mesh = child("mesh", "generate_3d_model", views=views, library=job["library"], refiner=p.get("refiner_arg") or "auto",
                  detail=p["detail"], game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
                  keep_detail=p["keep_detail"], seed=p["seed"], name=job["name"], paint_views=p.get("paint_views", True),
-                 drop_strays=p.get("drop_strays", True))
+                 drop_strays=p.get("drop_strays", True), description=p.get("description"), qa=p.get("qa", True),
+                 check_views=p.get("check_views", True), mv_fov=p.get("mv_fov") or MV_FOV,
+                 keep_views=[v for v in (p.get("keep_views") or []) if v in views], fix_pose=False,
+                 leg_retry=p.get("leg_retry", True), expected_legs=p.get("expected_legs"),
+                 other_ground_contacts=p.get("other_ground_contacts"), expected_parts=p.get("expected_parts"),
+                 qa_votes=bool(p.get("qa_votes")), part_check=False, **_tm_kw(p),
+                 **({"method": p["method"]} if p.get("method") in ("extrude", "lathe") else {}))
     mjob = S.run_child(client, mesh, "the 3D step")
     files = dict(mjob.get("files") or {})
     files.update(fixed_files)
     notes = list(p.get("view_notes") or []) + [
         f"the {v} view was redrawn first: \"{c[:160]}\" (see {v}_fixed_png)" for v, c in p["fixes"].items()]
+    if draws and not any(str(n).startswith("turnaround:") for n in notes):
+        real = [v for v in p.get("view_refs") or {} if v not in draws]
+        notes.append(f"turnaround: FLUX 3 Klein drew the {', '.join(draws)} views first (keeping the same number of "
+                     f"tails, ears and limbs), and the model was built from them"
+                     + (f" and your {', '.join(real)} drawing" if real else "") + f"; see "
+                     f"{', '.join(v + '_view_png' for v in draws)}")
+    notes += redraw_notes
     notes += [n for n in (mjob.get("notes") or []) if not n.startswith("views given")]
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
               warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"), model=mjob.get("model"))
-    log.info("job %s done: fixed %s, 3D %s", jid, ", ".join(p["fixes"]), mesh)
+    log.info("job %s done: drew %s, fixed %s, 3D %s", jid, ", ".join(draws), ", ".join(p["fixes"]), mesh)
+
+
+MATCH_REAL = (" Draw it at exactly the same size, height and proportions as in the first image, in the same pose "
+              "family (same number of feet on the ground).")
+
+
+def _recheck_drawn(client, jid: str, job: dict, p: dict, views: dict, draws: dict, fixed_files: dict, child) -> list:
+    """Drawn views next to a real drawing, checked against each other before building (the same tests as
+    check_views): a drawn view that disagrees is drawn once more, told to match the real drawing's size and
+    proportions; the real drawing is never the one left out (round 4: the side picture was replaced by a drawn copy
+    22 % shorter than the drawn front, the check left the side out, and the model came from two drawn views).
+    Returns notes."""
+    keep = [v for v in (p.get("keep_views") or []) if v in views]
+    if not (draws and keep and p.get("check_views", True)):
+        return []
+    import sheetviews
+    try:
+        pics = {v: S._media(ref, "image", f"views.{v}") for v, ref in views.items()}
+        vdir = S.UPLOAD_DIR / "views"
+        vdir.mkdir(parents=True, exist_ok=True)
+        framed, _n = sheetviews.from_pictures(pics, vdir, f"mv_chk{jid[:8]}")
+        drop, why = sheetviews.check_views(framed, rigid=False, same_scale=False)
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: drawn-view check skipped: %s", jid, exc)
+        return []
+    notes = []
+    for v, reason in zip(drop, why):
+        culprit = v if v in draws else ("front" if "front" in draws else None)
+        if culprit is None:
+            notes.append(reason.split(", so the model")[0] + "; both drawings are real, so both are kept")
+            continue
+        S._update(jid, progress=f"the drawn {culprit} view disagrees with your drawing; drawing it once more")
+        log.info("job %s: drawn %s view disagrees (%s); drawing it again", jid, culprit, reason[:120])
+        try:
+            cj = child(f"redraw_{culprit}", "edit_image", prompt=draws[culprit] + MATCH_REAL,
+                       images=list(p.get("source_refs") or [p["source_ref"]])[:4], library=job["library"],
+                       aspect_ratio="1:1", megapixels=1.0, seed=int(p["seed"]) + 101, enhance_prompt=False,
+                       name=f"{job['name']}_{culprit}_view2")
+            cjob = S.run_child(client, cj, f"drawing the {culprit} view again")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"the drawn {culprit} view disagreed with your drawing and drawing it again failed ({exc}); "
+                         "the build's own check decides")
+            continue
+        views[culprit] = cj
+        png = (cjob.get("files") or {}).get("png")
+        if png:
+            fixed_files[f"{culprit}_view_png"] = png
+        notes.append(f"the drawn {culprit} view disagreed with your {', '.join(keep)} drawing ("
+                     + reason.split(": something")[0].split(" (drawn")[0].split(", so")[0] + "), so it was drawn once more to match "
+                     "it; your "
+                     "drawing is always kept")
+    return notes
 
 
 def pick_refiner(refiner: str, multi: bool, detail: str) -> tuple[str, list[str]]:
@@ -748,7 +1658,68 @@ sheet: instead of image, a concept or turnaround sheet with the character drawn 
 background, labelled FRONT, SIDE (or LEFT / RIGHT) and BACK. The labelled drawings are cut out and framed alike, and
 Pixal3D's multi-view model builds one shape that matches all of them (the back and sides come from the drawings, not
 guessed); poses, expressions and other drawings on the sheet are left out. side_view: which way the SIDE drawing faces,
-"auto" (default), "faces_left" or "faces_right".
+"auto" (default), "faces_left" or "faces_right". With "auto" the vision model checks which way the head points,
+since an outline guess fails on tall tails and shells; a side used the wrong way round builds a head at both ends.
+description: optional, one line saying what the subject is and how many of each part it has, e.g. "a stylised
+wolf standing on four legs, one bushy tail, blue bandana". The 3D models read pictures only, so this guides the
+redraws (turnaround, fix_views) and the checks of the finished model. Counts and ground-contact wording are taken
+out before it reaches the picture models (they only feed the checks).
+qa: (default true) the finished game model is rendered from 16 close views at 768 px (review_png: 8 turns, 4 low
+under-belly, top, bottom, 2 at ground level); when the vision model is ready it counts heads, tails, legs reaching
+the ground, stubs, horns, wings, ears and held items in groups of 4 views and in the drawing, and the verdict is
+good / unsure / bad with the views that show each problem. qa_votes=true asks twice with other groupings and keeps
+only problems seen both times (slower).
+expected_parts: what the finished model must have, e.g. {"tails": 1, "horns": 2, "heads": 1, "wings": 0,
+"arms": 0, "held_props": ["magnifying glass"], "worn": ["monocle", "goggles"]}; filled in from description and the
+drawing when not given (a creature: 1 head, 1 face, and on four legs no paws held up; "arms" counts paws or hands
+held off the ground). Checked on the drawings before
+building (part_check) and on the model after (qa).
+part_check: (default true) before building, named parts are placed in each drawing by the vision model and checked
+in code: a part seen past the body (horns beside a hump from behind, a tail beside the body in front) or on the
+wrong side leaves that drawing out or redraws it first.
+other_ground_contacts: parts that touch the ground but aren't legs (wing tips, a tail tip, a cape hem); never
+counted as legs. expected_legs counts real legs only.
+turnaround: with a sheet or views, FLUX 3 Klein redraws front, left and back as one consistent set from all the
+drawings (characters in a neutral standing pose, legs straight and the tail straight back; props upright and at
+rest) to match the real front drawing, which is kept as it is, and the model is built from those; use it when the sheet's drawings disagree (a mid-stride side view, a tail
+at different angles, a tipped side view). With one picture (image=), FLUX 3 Klein first draws the subject from the front, its left side and
+behind, keeping the same number of tails, ears, horns, wings and limbs, and the model is built from those three
+views (Pixal3D multi-view) instead of guessing the back from one picture, which is where second tails and faces
+come from. About 3 minutes more; the drawn views come back as front_view_png, left_view_png, back_view_png: look at
+them. Best for creatures and characters drawn from one side only.
+method: "generate" (default: the 3D models) or "extrude": for a FLAT prop drawn as one slab (a gate, wall, door,
+fence, sign or panel) with a sheet or views, the front drawing's outline is extruded to the thickness the side drawing
+shows and the front, back (straightened when drawn in perspective) and side drawings are projected onto its faces:
+the outline matches the drawing exactly, no crumpled thin parts, a few hundred triangles, about 30 seconds, no GPU.
+Props whose parts stand apart (a mirror with planters beside it) get each part its own depth: the main part the
+side drawing's thickness, compact parts boxes, a stand drawn behind it a strut.
+"lathe": a ROUND prop (pot, cauldron, barrel, vase, column) with its stand or frame, from front + back (+ side): the
+round body is turned from the front outline (closed, with a lid where the contents show), the stand extruded, both
+coloured from the drawings; about 30 seconds, no GPU. With fix_views (e.g. {"all": "remove the stone pillars and the
+wall behind it"}) the views are redrawn first and the prop is built from the redrawn ones in the same job.
+mv_fov: the multi-view camera's field of view in degrees (default 20, the rig Pixal3D was trained with). Drawings are
+flat (orthographic), while the rig's cameras are perspective: at 20 degrees the near and far parts project about
+15 % bigger or smaller than drawn. A lower value (about 8) makes the cameras nearly flat like the drawings; an
+experiment, compare it with the default on the same sheet.
+check_views: (default true) before building, a back drawing that is much wider than the front (a tail or cape swung
+to one side), a side drawing whose height differs from the front's (drawn tipped or opened), or, for one object of a
+sheet of several props, a back whose outline doesn't mirror the front's (drawn at an angle) is left out, with a note
+saying why: disagreeing drawings make doubled tails and shards. false uses every drawing found.
+fix_pose: (default true) for characters and creatures, the ground contacts of the side and front drawings are
+counted first: a side drawn mid-stride (round 4: the wolf's four paws apart) with a square front builds a leg at every
+crossing (8 legs), so that side is redrawn in a neutral standing pose (FLUX 3 Klein, about a minute) before the model
+is built, with a note. false builds from the drawings as they are.
+leg_retry: (default true) after building, the legs are traced from the ground up (each one reaching the ground or
+a stub stopping in mid-air) and the surface is measured for crumpled shards; when the legs differ from those
+expected (more OR fewer, or a stub) or the surface is crumpled, the model is built once more (side redrawn in a
+neutral pose / left out, or the other refiner for a crumpled surface), every check runs again on both builds (the
+16-view review too when the vision model is ready), and the build with fewer problems is kept; the other is kept as
+glb_first_try / glb_retry and the note gives both results. expected_legs: the real leg count, instead of in
+description.
+image_view: with one picture and turnaround=true, which side the picture shows: front, left (a profile pointing to
+the picture's left edge), right or back; "auto" (default) asks the vision model when it is ready, else front. The
+picture itself goes into the set as that view and only the others are drawn; it is never left out.
+keep_views: views check_views never leaves out (set by turnaround for the real drawings).
 skip_views: leave drawings of the sheet out: ["back"] or ["side"] (or both). When the drawings disagree, e.g. a tail
 swept to one side in the back view but straight back in the side view, or a side view drawn tipped or opened, the
 model can come out with doubled parts (two tails, a second face) or in pieces; build it again without that view.
@@ -783,6 +1754,11 @@ texture: true (default) bakes colours from the picture; false gives a grey model
 texture_size: 1024, 2048 or 4096 (default 1024 in the game library: Roblox uses PBR maps at up to 1024x1024; 2048
 elsewhere). For Roblox, keep game_faces at or under 20000 (the MeshPart limit; 2000-10000 is comfortable for props);
 import the .glb with Roblox Studio's 3D Importer. keep_detail: also save the detailed (untextured) mesh (default true).
+texture_model: what paints the game model. "auto" (default): UltraTex when it is installed (needs ComfyUI 0.46 or
+later and its 13 GB of FLUX.2 Klein 9B files), else Hi3D's paint corrected from the drawings. "ultratex": UltraTex
+(six views painted by FLUX.2 Klein 9B from the front drawing, then baked: albedo plus metal/roughness maps; adds about
+3-5 minutes); the Hi3D-painted model is kept as glb_hi3d. "hi3d": the older paint only. ultratex_variant: "int8"
+(default, 9.4 GB) or "bf16" (larger, slower, slightly finer).
 change_picture: optional instruction to change the picture first (FLUX 3 Klein edits it, then the model is built from
 the edited picture), e.g. "exactly one tail, standing straight, arms slightly away from the body". The 3D models only
 see the picture, so this is how to fix extra limbs, crossed legs or a busy background. The changed picture is kept.
@@ -807,6 +1783,9 @@ def register(server) -> None:
     S.LOCAL_RUNNERS["mesh3d_d3d"] = run_mesh3d_d3d
     S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
     S.LOCAL_RUNNERS["mesh3d_fix"] = run_mesh3d_fix
+    S.LOCAL_RUNNERS["mesh3d_flat"] = run_mesh3d_flat
+    S.LOCAL_RUNNERS["mesh3d"] = run_mesh3d_safe
+    S.LIGHT_WORKFLOWS.add("mesh3d_flat")
     S.RUN_TIMEOUTS["mesh3d_fix"] = max(S.JOB_TIMEOUT, 5 * 3600)
     S.MODEL_LICENSES.update(LICENSES)
     S.HEALTH_EXTRA.append(health)
@@ -821,6 +1800,21 @@ def register(server) -> None:
         side_view: Literal["auto", "faces_left", "faces_right"] = "auto",
         object: Optional[str] = None,
         skip_views: Optional[list[Literal["back", "side"]]] = None,
+        check_views: bool = True,
+        keep_views: Optional[list[Literal["front", "left", "right", "back"]]] = None,
+        turnaround: bool = False,
+        image_view: Literal["auto", "front", "left", "right", "back"] = "auto",
+        fix_pose: bool = True,
+        leg_retry: bool = True,
+        expected_legs: Optional[int] = None,
+        other_ground_contacts: Optional[int] = None,
+        expected_parts: Optional[dict] = None,
+        part_check: bool = True,
+        description: Optional[str] = None,
+        qa: bool = True,
+        qa_votes: bool = False,
+        mv_fov: float = MV_FOV,
+        method: Literal["generate", "extrude", "lathe"] = "generate",
         fix_views: Optional[dict[str, str]] = None,
         paint_views: bool = True,
         drop_strays: bool = True,
@@ -830,6 +1824,8 @@ def register(server) -> None:
         game_faces: int = 20000,
         texture: bool = True,
         texture_size: Optional[Literal[1024, 2048, 4096]] = None,
+        texture_model: Literal["auto", "hi3d", "ultratex"] = "auto",
+        ultratex_variant: Literal["int8", "bf16"] = "int8",
         keep_detail: bool = True,
         change_picture: Optional[str] = None,
         shaded_render: bool = False,
@@ -872,12 +1868,88 @@ def register(server) -> None:
             bad = [k for k in fix_views if k not in ("front", "back", "side", "left", "right", "all")]
             if bad:
                 raise ValueError(f"fix_views: unknown view(s) {bad}; use front, back, side, left, right or all")
-            if "all" in fix_views and len(fix_views) > 1:
-                raise ValueError('fix_views: "all" redraws every view with one change; give it alone')
             for k, v in fix_views.items():
                 S._check_text(f"fix_views.{k}", v, 800)
         if refiner not in ("auto", "hi3d", "direct3d"):
             raise ValueError("refiner must be auto, hi3d or direct3d")
+        description = S._check_text("description", description or "", 300, required=False) or None
+        mv_fov = float(S._check_range("mv_fov", mv_fov, 2, 40))
+        if image_view not in ("auto", "front", "left", "right", "back"):
+            raise ValueError("image_view must be auto, front, left, right or back")
+        keep_views = [v for v in (keep_views or []) if v in ("front", "left", "right", "back")]
+        if expected_legs is not None:
+            expected_legs = int(S._check_range("expected_legs", expected_legs, 0, 12))
+        if other_ground_contacts is not None:
+            other_ground_contacts = int(S._check_range("other_ground_contacts", other_ground_contacts, 0, 12))
+        if expected_parts is not None:
+            if not isinstance(expected_parts, dict):
+                raise ValueError('expected_parts must be an object, e.g. {"tails": 1, "horns": 2, "heads": 1, '
+                                 '"wings": 0, "held_props": ["magnifying glass"]}')
+            bad = [k for k in expected_parts if k not in EXPECTED_PART_KEYS]
+            if bad:
+                raise ValueError(f"expected_parts: unknown part(s) {', '.join(map(str, bad))}; use "
+                                 + ", ".join(EXPECTED_PART_KEYS))
+        tm, tm_note = pick_texture_model(texture_model, ultratex_variant, bool(texture) and bool(game_faces))
+        CHK = {"expected_parts": expected_parts, "other_ground_contacts": other_ground_contacts,
+               "qa_votes": bool(qa_votes), "expected_legs": expected_legs, "texture_model": tm,
+               "ultratex_variant": ultratex_variant, **({"texture_model_note": tm_note} if tm_note else {})}
+        if method not in ("generate", "extrude", "lathe"):
+            raise ValueError('method must be "generate", "extrude" or "lathe"')
+        if method in ("extrude", "lathe") and not multi:
+            raise ValueError(f'method="{method}" builds a prop from a sheet or views (front, and a side or back '
+                             "drawing); one picture has no depth to read")
+        if method in ("extrude", "lathe") and turnaround:
+            raise ValueError(f'method="{method}" builds from the drawings as drawn; leave out turnaround (fix_views '
+                             "can redraw them first, e.g. without a wall)")
+        if turnaround and fix_views:
+            raise ValueError("turnaround redraws every view already; give the change in description instead of "
+                             "fix_views")
+        if turnaround and not multi:
+            if change_picture or shaded_render:
+                raise ValueError("turnaround can't be combined with change_picture or shaded_render")
+            S._media(image, "image", "image")               # the picture must exist before anything is queued
+            st_mv = status("pixal3d_mv", bool(texture) and bool(game_faces), pick_refiner(refiner, True, detail)[0],
+                           detail)
+            if not st_mv["ready"] and not S.install_check_off():
+                raise ValueError(_not_ready(st_mv))
+            rq = __import__("sys").modules.get("requirements")
+            if rq is not None and getattr(rq, "M", None) is not None:
+                kst = rq.status("edit_image", {})
+                if kst.get("known") and not kst.get("ready"):
+                    raise ValueError("turnaround needs FLUX 3 Klein (edit_image), which isn't installed on the media "
+                                     "server. Nothing was queued.")
+            about = f" It is {gen_text(description).rstrip('. ')}." if gen_text(description) else ""
+            # the picture goes into the set as the view it shows; only the others are drawn (round 4: a side picture
+            # was only a reference, the drawn side was left out by the check, and the model came from two drawn
+            # views with a second head)
+            iv, iv_note = image_view, None
+            if iv == "auto":
+                iv, iv_note = guess_view(S._media(image, "image", "image"))
+            draw_set = [v for v in ("front", "left", "back") if v != iv and not (iv == "right" and v == "left")]
+            draws = {v: TURN_PROMPT.format(desc=TURN_DESC[v], about=about) for v in draw_set}
+            fixes0: dict = {}
+            tnotes = [f"turnaround: your picture is used as the {iv} view" + (f" ({iv_note})" if iv_note else "")
+                      + f"; FLUX 3 Klein draws the {', '.join(draw_set)} view(s) from it"]
+            stance = None
+            if fix_pose and iv in ("left", "right"):
+                import legs as _legs
+                stance = _legs.stance_check({iv: S._media(image, "image", "image")},
+                                            texproject_expected(description, "leg"))
+                if stance:
+                    fixes0[iv] = POSE_FIX
+                    tnotes.append(_legs.describe(stance))
+            params = {"view_refs": {iv: image}, "fixes": fixes0, "draws": draws, "source_ref": image,
+                      "view_notes": tnotes, "keep_views": [iv], "pose_fixed": bool(fixes0),
+                      "drawn_legs": (expected_legs if expected_legs is not None else
+                                     (stance["side"] if stance else None)), "leg_retry": bool(leg_retry),
+                      "refiner_arg": refiner, "detail": detail, "game_faces": game_faces, "texture": texture,
+                      "texture_size": int(texture_size or 1024), "keep_detail": keep_detail, "seed": S._seed(seed),
+                      "paint_views": bool(paint_views), "drop_strays": bool(drop_strays), "description": description,
+                      "qa": bool(qa), "check_views": bool(check_views), "mv_fov": mv_fov, **CHK}
+            return S.submit(tool="generate_3d_model", workflow="mesh3d_fix", kind="model3d", library=lib,
+                            name=S.slug(name or "model3d", "model3d"), params=params,
+                            model_label="FLUX 3 Klein Edit (turnaround) + Pixal3D multi-view",
+                            eta="about 3 minutes for the three views, then the model (10-60 minutes)")
         tex = bool(texture) and bool(game_faces)
         used, refiner_notes = pick_refiner(refiner, multi, detail)
         st = status(model, tex, used, detail)
@@ -911,9 +1983,14 @@ def register(server) -> None:
                 stem0 = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)
                 part = S.slug(f"{name or stem0}_{o['title'] or i + 1}", "model3d")[:60]
                 replies.append(f"object {i + 1} ({o['title'] or 'untitled'}):\n" + generate_3d_model(
-                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), skip_views=skip_views, model=model,
+                    library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), skip_views=skip_views,
+                    check_views=check_views, turnaround=turnaround, description=description, qa=qa, mv_fov=mv_fov,
+                    model=model, expected_legs=expected_legs, other_ground_contacts=other_ground_contacts,
+                    expected_parts=expected_parts, part_check=part_check, qa_votes=qa_votes, fix_pose=fix_pose,
+                    leg_retry=leg_retry,
                     refiner=refiner, detail=detail,
                     game_faces=game_faces, texture=texture, texture_size=texture_size, keep_detail=keep_detail,
+                    texture_model=texture_model, ultratex_variant=ultratex_variant,
                     paint_views=paint_views, drop_strays=drop_strays, seed=seed, name=part))
             return f"{len(objs)} objects on the sheet, one job each:\n\n" + "\n\n".join(replies)
         if multi:
@@ -927,15 +2004,108 @@ def register(server) -> None:
                 src_stem = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)     # not the upload's prefix
                 skip = tuple(v for v in (skip_views or []) if v in ("back", "side", "left", "right"))
                 framed, notes = sheetviews.from_sheet(src, vdir, stem, side_view,
-                                                      ocr=studio.ocr_lines if studio else None, obj=object, skip=skip)
+                                                      ocr=studio.ocr_lines if studio else None, obj=object, skip=skip,
+                                                      hint=" ".join(x for x in (name, src_stem) if x))
+                # which way the side faces, checked by the vision model (MG-15 characters, MG-17 props)
+                check_facing(framed, notes, side_view,
+                             character=not (sheet and object) and is_character(description, expected_legs))
             else:
                 pics = {v: S._media(ref, "image", f"views.{v}") for v, ref in views.items()}
                 framed, notes = sheetviews.from_pictures(pics, vdir, stem)
+            if method in ("extrude", "lathe") and fix_views:     # redraw first (a wall out), then build from those
+                notes.append(f"the views are redrawn first as asked, then the prop is built from them ({method})")
+                return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),
+                                         refiner=refiner, detail=detail, game_faces=game_faces, texture=texture,
+                                         texture_size=texture_size, keep_detail=keep_detail, seed=seed,
+                                         paint_views=paint_views, drop_strays=drop_strays, description=description,
+                                         qa=qa, mv_fov=mv_fov, extra={**CHK, "method": method})
+            if method in ("extrude", "lathe"):   # built from the drawings (extruded / turned), no GPU
+                nm = S.slug(name or (src_stem if sheet else None) or "flat_prop", "flat_prop")
+                side_v = next((v for v in ("left", "right") if v in framed), None)
+                vdir_f = Path(framed["front"]).parent
+                vp = sheetviews.strip(framed, vdir_f / f"{Path(framed['front']).stem}_flat_views.png")
+                params = {"front": framed["front"], "side": framed.get(side_v) if side_v else None,
+                          "back": framed.get("back"), "views_png": vp, "view_notes": list(notes),
+                          "depth_frac": None, "seed": 0, "lathe": method == "lathe"}
+                return S.submit(tool="generate_3d_model", workflow="mesh3d_flat", kind="model3d", library=lib,
+                                name=nm, params=params,
+                                model_label=("turned and extruded from the drawings (no GPU)" if method == "lathe"
+                                             else "extruded from the drawings (no GPU)"),
+                                eta="about 30 seconds")
+            if turnaround:                       # redraw a consistent set from all the drawings, then build from it
+                kind = "object" if (sheet and object) else "character"
+                about = f" It is {gen_text(description).rstrip('. ')}." if gen_text(description) else ""
+                # the real front drawing stays in the set: a model is never built from drawn views alone (round 4)
+                draws = {v: TURN_SHEET_PROMPT.format(kind="object" if kind == "object" else "character or creature",
+                                                     desc=TURN_DESC[v].replace("its ", "its "), pose=TURN_POSE[kind],
+                                                     about=about) for v in ("left", "back")}
+                notes.append("turnaround: the side and back are redrawn (" +
+                             ("upright and at rest" if kind == "object" else "a neutral standing pose") +
+                             ") from all the drawings to match the front drawing, which is used as it is")
+                return _submit_fix_views(framed, notes, {}, lib=lib, name=name or (src_stem if sheet else None),
+                                         refiner=refiner, detail=detail, game_faces=game_faces, texture=texture,
+                                         texture_size=texture_size, keep_detail=keep_detail, seed=seed,
+                                         paint_views=paint_views, drop_strays=drop_strays, description=description,
+                                         qa=qa, draws=draws, mv_fov=mv_fov,
+                                         extra={**CHK, "keep_views": ["front"], "leg_retry": bool(leg_retry),
+                                                "pose_fixed": kind == "character", "drawn_legs": expected_legs})
+            stance = None
+            rigid = bool(sheet and object)
+            if fix_pose and not rigid and len(framed) > 1:
+                # a mid-stride side with a square front makes extra legs (round 4: 8 on every wolf): redraw the side
+                # in a neutral pose first
+                import legs as _legs
+                stance = _legs.stance_check(framed, texproject_expected(description, "leg"))
+                if stance:
+                    fix_views = dict(fix_views or {})
+                    sk = "side" if "side" in fix_views else stance["view"]
+                    fix_views[sk] = (fix_views[sk].rstrip(". ") + ". Also: " + POSE_FIX) if fix_views.get(sk) else POSE_FIX
+                    notes.append(_legs.describe(stance))
+            if check_views and len(framed) > 1:
+                drop, why = sheetviews.check_views(framed, rigid=rigid, same_scale=bool(sheet))
+                reason = dict(zip(drop, why))          # one note per view left out, in the same order
+                fixing = fix_views or {}
+                for v in drop:
+                    if v in fixing or "all" in fixing or (v in ("left", "right") and "side" in fixing):
+                        continue                       # being redrawn: the redraw decides
+                    if v in keep_views:                # a real drawing among drawn ones is never left out (round 4)
+                        notes.append(reason[v].split(", so the model")[0].split(": something")[0]
+                                     + f"; the {v} drawing is kept anyway (it is a real drawing, the others were drawn)")
+                        continue
+                    framed.pop(v, None)
+                    notes.append(reason[v])
+            if part_check and len(framed) > 1 and not rigid:
+                # named parts placed in each drawing (vision) and checked against the outlines in code: a part seen
+                # past the body (the bison's horns beside the hump from behind, a tail beside the body in front) or
+                # on the wrong side (the crow's glass) is left out or redrawn before building (MG-04)
+                try:
+                    import partcheck
+                    import producer as _pr
+                    vis_ok = str(S.vision_status() if hasattr(S, "vision_status") else "").startswith("ok")
+                    pc = partcheck.check_parts(framed, description, expected_parts,
+                                               llm=_pr._llm_json if vis_ok else None)
+                    for v in pc.get("drop") or []:
+                        if v != "front" and v not in keep_views and v not in (fix_views or {}):
+                            framed.pop(v, None)
+                    if pc.get("redraw"):
+                        fix_views = dict(fix_views or {})
+                        for v, text in pc["redraw"].items():
+                            if v not in framed:
+                                continue
+                            k = "side" if v in ("left", "right") and "side" in fix_views else v
+                            fix_views[k] = (fix_views[k].rstrip(". ") + ". Also: " + text) if fix_views.get(k) else text
+                    notes += list(pc.get("notes") or [])
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("part check skipped: %s", exc)
             if fix_views:
                 return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),
                                          refiner=refiner, detail=detail, game_faces=game_faces, texture=texture,
                                          texture_size=texture_size, keep_detail=keep_detail, seed=seed,
-                                         paint_views=paint_views, drop_strays=drop_strays)
+                                         paint_views=paint_views, drop_strays=drop_strays, description=description,
+                                         qa=qa, mv_fov=mv_fov,
+                                         extra={**CHK, "leg_retry": bool(leg_retry), "pose_fixed": bool(stance),
+                                                "drawn_legs": expected_legs if expected_legs is not None else
+                                                (stance["side"] if stance else None), "keep_views": keep_views})
             local = framed["front"]
             inputs = {"image": local, **{f"view_{v}": framed[v] for v in ("left", "back", "right") if v in framed}}
             if len(framed) == 1 and model == "pixal3d_mv":     # one drawing: the one-picture pipeline
@@ -957,7 +2127,9 @@ def register(server) -> None:
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": 1024, "steps": 25, "seed": S._seed(seed), "files": files,
                   "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner == "direct3d",
-                  "refiner_notes": refiner_notes, "drop_strays": bool(drop_strays)}
+                  "refiner_notes": refiner_notes, "drop_strays": bool(drop_strays), "description": description,
+                  "qa": bool(qa), "mv_fov": mv_fov, "leg_retry": bool(leg_retry), "expected_legs": expected_legs,
+                  **CHK}
         if multi:
             params.update(views_png=views_png, view_notes=notes, sheet=sheet, views=views, side_view=side_view,
                           paint_views=bool(paint_views))
@@ -969,11 +2141,15 @@ def register(server) -> None:
                             params=params, model_label="FLUX 3 Klein Edit + " + _label(model, used),
                             eta="about 11-26 minutes in all (1 minute for the picture, then 10-25 for the model)"
                             if used == "hi3d" else "about 20-35 minutes in all (1 minute for the picture, then the model)")
-        if used == "direct3d":
+        wf = "mesh3d_d3d" if used == "direct3d" else "mesh3d"
+        measured = recent_minutes(wf, len(inputs) > 1)
+        if measured:
+            eta = measured + (LEG_RETRY_ETA if len(inputs) > 1 and leg_retry else "")
+        elif used == "direct3d":
             eta = (f"about 30-60 minutes (Direct3D-V3 refines {len(inputs)} views one after another)"
                    if len(inputs) > 1 else "about 20-30 minutes")
         else:
-            eta = "about 10-25 minutes"
+            eta = "about 10-25 minutes" + (LEG_RETRY_ETA if len(inputs) > 1 and leg_retry else "")
         reply = S.submit(tool="generate_3d_model", workflow="mesh3d_d3d" if used == "direct3d" else "mesh3d",
                          kind="model3d", library=lib, name=nm, params=params, model_label=_label(model, used), eta=eta)
         notes = notes + refiner_notes

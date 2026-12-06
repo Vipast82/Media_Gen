@@ -172,7 +172,7 @@ def verdicts(a: dict, print_size_mm: Optional[float]) -> tuple[list[str], list[s
 # ================================================================== preview (headless Chromium + model-viewer)
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><script type="module" src="model-viewer.min.js"></script>
 <style>html,body{margin:0;background:%(bg)s}model-viewer{width:%(w)dpx;height:%(h)dpx;background:%(bg)s;--poster-color:transparent}</style>
-</head><body><model-viewer id="mv" src="%(src)s" camera-orbit="0deg 72deg auto" interaction-prompt="none" shadow-intensity="1"
+</head><body><model-viewer id="mv" src="%(src)s" camera-orbit="0deg 72deg auto" min-camera-orbit="auto 0deg auto" max-camera-orbit="auto 180deg auto" interaction-prompt="none" shadow-intensity="1"
 exposure="1" environment-image="neutral" disable-zoom></model-viewer>
 <script>document.getElementById("mv").addEventListener("error", e => { window.__mvError = ((e.detail && e.detail.type) || "error")
   + ": " + String((e.detail && e.detail.sourceError) || ""); });</script></body></html>"""
@@ -217,8 +217,10 @@ def _as_glb(path: Path, work: Path) -> Path:
 
 
 def render(model: Path, work: Path, frames: int, size: int, bg: str, elevation: float = 72.0,
-           progress=None) -> list[Path]:
-    """PNG frames of one turntable turn (frames=1: a single three-quarter view)."""
+           progress=None, orbits: Optional[list] = None, shadow: float = 1.0, bare: bool = False) -> list[Path]:
+    """PNG frames of one turntable turn (frames=1: a single three-quarter view), or one frame per (azimuth, polar)
+    pair in `orbits` (degrees; polar 0 = straight down from above, 90 = level, 180 = from below). An orbit may carry a
+    third item, the camera target ("x y z" in metres, model-viewer's camera-target; None = the model's centre)."""
     from playwright.sync_api import sync_playwright
     if not VIEWER_JS.is_file():
         raise RuntimeError(f"model-viewer is missing ({VIEWER_JS})")
@@ -227,7 +229,11 @@ def render(model: Path, work: Path, frames: int, size: int, bg: str, elevation: 
     src = work / ("model" + model.suffix.lower())
     if model.resolve() != src.resolve():
         shutil.copyfile(model, src)
-    (work / "view.html").write_text(PAGE % {"bg": bg, "w": size, "h": size, "src": src.name})
+    html = (PAGE % {"bg": bg, "w": size, "h": size, "src": src.name}).replace('shadow-intensity="1"',
+                                                                             f'shadow-intensity="{shadow:g}"')
+    if bare:                                     # no loading bar line across the first frames (review crops)
+        html = html.replace("disable-zoom></model-viewer>", 'disable-zoom><div slot="progress-bar"></div></model-viewer>')
+    (work / "view.html").write_text(html)
     out: list[Path] = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader",
@@ -254,11 +260,15 @@ def render(model: Path, work: Path, frames: int, size: int, bg: str, elevation: 
                 raise RuntimeError(f"the 3D viewer could not load the model ({failed[:200]})"
                                    + (f"; page error: {errors[0]}" if errors else ""))
             start = 30.0 if frames == 1 else 0.0
-            for i in range(frames):
-                deg = start + 360.0 * i / frames
-                page.evaluate("""async ([d, e]) => { const m = document.getElementById('mv');
-                    m.cameraOrbit = `${d}deg ${e}deg auto`; m.jumpCameraToGoal();
-                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }""", [deg, elevation])
+            shots = orbits or [(start + 360.0 * i / frames, elevation) for i in range(frames)]
+            frames = len(shots)
+            for i, shot in enumerate(shots):
+                deg, elev = shot[0], shot[1]
+                target = shot[2] if len(shot) > 2 and shot[2] else "auto auto auto"
+                page.evaluate("""async ([d, e, t]) => { const m = document.getElementById('mv');
+                    m.cameraTarget = t; m.cameraOrbit = `${d}deg ${e}deg auto`; m.jumpCameraToGoal();
+                    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }""",
+                              [deg, elev, target])
                 f = work / f"frame{i:04d}.png"
                 page.screenshot(path=str(f))
                 out.append(f)
@@ -267,6 +277,117 @@ def render(model: Path, work: Path, frames: int, size: int, bg: str, elevation: 
         finally:
             browser.close()
     return out
+
+
+ANGLES = [("front", 0, 80), ("front-left", 45, 80), ("left", 90, 80), ("back-left", 135, 80), ("back", 180, 80),
+          ("back-right", 225, 80), ("right", 270, 80), ("front-right", 315, 80), ("top", 0, 0.5), ("bottom", 0, 179.5)]
+
+
+def angles_sheet(model: Path, work: Path, dest: Path, cell: int = 320, bg: str = "#c0c2c6") -> Optional[Path]:
+    """One labelled picture of the model from 10 angles: 8 turns every 45 degrees (the model's front faces the first
+    camera; its left side the third), straight down and straight up. Never fails the job."""
+    try:
+        from PIL import Image, ImageDraw
+        shots = render(_as_glb(model, work), work / "angles", 0, cell, bg,
+                       orbits=[(a, e) for _, a, e in ANGLES])
+        label_h = max(18, cell // 14)
+        sheet = Image.new("RGB", (cell * 5, (cell + label_h) * 2), "white")
+        d = ImageDraw.Draw(sheet)
+        for i, ((name, _, _), f) in enumerate(zip(ANGLES, shots)):
+            x, y = (i % 5) * cell, (i // 5) * (cell + label_h)
+            d.text((x + 6, y + 3), name, fill=(40, 40, 40))
+            sheet.paste(Image.open(f).convert("RGB").resize((cell, cell)), (x, y + label_h))
+        sheet.save(dest)
+        return dest
+    except Exception as exc:  # noqa: BLE001
+        log.warning("10-angle sheet of %s failed: %s", model.name, exc)
+        return None
+
+
+# review views for the model check (brief MG-06): 8 level turns, 4 low views looking up at the belly and legs, top,
+# bottom, and 2 views from ground level along the sides. (name, azimuth, polar, aim): aim "ground" puts the camera
+# target at the model's feet, so a level camera looks along the ground under the body.
+REVIEW_VIEWS = [("front", 0, 85, None), ("front-left", 45, 85, None), ("left", 90, 85, None),
+                ("back-left", 135, 85, None), ("back", 180, 85, None), ("back-right", 225, 85, None),
+                ("right", 270, 85, None), ("front-right", 315, 85, None),
+                ("low-front-left", 45, 112, None), ("low-front-right", 315, 112, None),
+                ("low-back-left", 135, 112, None), ("low-back-right", 225, 112, None),
+                ("top", 0, 0.5, None), ("bottom", 0, 179.5, None),
+                ("ground-left", 90, 90, "ground"), ("ground-right", 270, 90, "ground")]
+REVIEW_BG = "#c0c2c6"
+
+
+def _bounds(model: Path) -> Optional[tuple]:
+    try:
+        import trimesh
+        b = trimesh.load(str(model), force="scene").bounds
+        return [float(v) for v in b[0]], [float(v) for v in b[1]]
+    except Exception as exc:  # noqa: BLE001
+        log.info("model bounds unread (%s): ground views aim at the centre", exc)
+        return None
+
+
+def _tight(img, bg: str, size: int, margin: float = 0.06):
+    """The model cut out of a render with a small margin (the background colour decides what is model), squared and
+    scaled to size x size: the model fills about 85-90 % of the tile whatever the view."""
+    import numpy as np
+    from PIL import Image
+    rgb = img.convert("RGB")
+    a = np.asarray(rgb).astype(np.int16)
+    H, W = a.shape[:2]
+    c = np.array([int(bg[i:i + 2], 16) for i in (1, 3, 5)], np.int16)
+    m = np.abs(a - c).sum(2) > 24
+    m[:3, :] = m[-3:, :] = False                     # the viewer's focus outline on the first frames
+    m[:, :3] = m[:, -3:] = False
+    cols, rows = np.nonzero(m.sum(0) > 2)[0], np.nonzero(m.sum(1) > 2)[0]      # stray pixels don't widen the box
+    if len(cols) < 4 or len(rows) < 4:
+        return rgb.resize((size, size), Image.LANCZOS)
+    x0, x1, y0, y1 = int(cols.min()), int(cols.max()) + 1, int(rows.min()), int(rows.max()) + 1
+    side = int(max(x1 - x0, y1 - y0) * (1 + 2 * margin))
+    left, top = (x0 + x1) // 2 - side // 2, (y0 + y1) // 2 - side // 2
+    canvas = Image.new("RGB", (side, side), bg)
+    box = (max(0, left), max(0, top), min(W, left + side), min(H, top + side))
+    canvas.paste(rgb.crop(box), (box[0] - left, box[1] - top))
+    return canvas.resize((size, size), Image.LANCZOS)
+
+
+def review_renders(model: Path, work: Path, dest_dir: Path, size: int = 768, render_size: int = 1280,
+                   bg: str = REVIEW_BG, views: Optional[list] = None) -> dict:
+    """The model from 16 views (REVIEW_VIEWS) for the model check: each tile size x size px (default 768), framed
+    tight on the model, no ground shadow. Returns {"tiles": [(name, path)], "sheet": path, "seconds": s}; the sheet
+    is a labelled 4 x 4 contact sheet at half size. Raises on a render failure (the caller decides)."""
+    from PIL import Image, ImageDraw
+    t0 = time.time()
+    views = views or REVIEW_VIEWS
+    glb = _as_glb(model, work)
+    bd = _bounds(glb)
+    orbits = []
+    for _name, az, pol, aim in views:
+        tgt = None
+        if aim == "ground" and bd:
+            lo, hi = bd
+            cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
+            tgt = f"{cx:.4f}m {lo[1] + 0.06 * (hi[1] - lo[1]):.4f}m {cz:.4f}m"
+        orbits.append((az, pol, tgt))
+    frames = render(glb, work / "review", 0, render_size, bg, orbits=orbits, shadow=0.0, bare=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tiles = []
+    for (name, *_), f in zip(views, frames):
+        out = dest_dir / f"{name}.png"
+        _tight(Image.open(f), bg, size).save(out)
+        tiles.append((name, out))
+    cell, label = size // 2, 22
+    cols = 4
+    rows = (len(tiles) + cols - 1) // cols
+    sheet = Image.new("RGB", (cell * cols, (cell + label) * rows), "white")
+    d = ImageDraw.Draw(sheet)
+    for i, (name, f) in enumerate(tiles):
+        x, y = (i % cols) * cell, (i // cols) * (cell + label)
+        d.text((x + 6, y + 4), name, fill=(30, 30, 30))
+        sheet.paste(Image.open(f).resize((cell, cell)), (x, y + label))
+    sheet_path = dest_dir / "review_sheet.png"
+    sheet.save(sheet_path)
+    return {"tiles": tiles, "sheet": sheet_path, "seconds": round(time.time() - t0, 1)}
 
 
 def thumbnail(model: Path, work: Path, dest: Path, size: int = 768, bg: str = "#2b3038") -> Optional[Path]:
@@ -445,10 +566,49 @@ def run_check(client, jid: str) -> None:
         files["report_json"] = S._url(rep)
         notes = ([f"{a['file']}: {a['triangles']:,} triangles, {a['vertices']:,} vertices, {a['parts']} part(s)"] +
                  ["Game / Roblox: " + "; ".join(game)] + ["3D printing: " + "; ".join(prn)])
+        extra = {}
+        if p.get("review") and src.suffix.lower() == ".glb":
+            extra = _review_existing(jid, job, p["review"], src, work, folder, base, files, notes)
         _records(job, files)
-        st._done(jid, job, files, png, notes=notes, model_check=a)
+        st._done(jid, job, files, png, notes=notes, model_check=a, **extra)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _review_existing(jid: str, job: dict, rv: dict, glb: Path, work: Path, folder: Path, base: str, files: dict,
+                     notes: list) -> dict:
+    """check_3d_model(review=true): generate_3d_model's after-build checks on a model as it is - legs, surface, and the
+    16-view vision review against the drawing. Adds notes and files; -> extra job fields (qa, warning)."""
+    import mesh3d
+    out: dict = {}
+    if rv.get("of_job"):
+        notes.append(f"re-checked job {rv['of_job']} (built on Media_Gen {rv.get('of_version') or 'before 5.33.0'}) "
+                     f"with the {S.SERVER_VERSION} checks; nothing was rebuilt")
+    fake = {"params": {"description": rv.get("description"), "expected_legs": rv.get("expected_legs"),
+                       "other_ground_contacts": rv.get("other_ground_contacts")}}
+    S._update(jid, progress="tracing the legs and measuring the surface")
+    chk = mesh3d.build_checks(fake, glb)
+    if chk.get("note"):
+        notes.append(chk["note"])
+    warn = list(chk.get("problems") or [])
+    rp = {"description": rv.get("description"), "expected_legs": chk.get("want"),
+          "expected_parts": rv.get("expected_parts"), "other_ground_contacts": rv.get("other_ground_contacts"),
+          "qa_votes": rv.get("qa_votes")}
+    note, qwarn, res = mesh3d.review_model(jid, rp, glb, rv.get("drawing"), work, folder, base, files, {})
+    if note:
+        notes.append(note)
+    elif not rv.get("drawing"):
+        notes.append("no drawing to compare with (pass drawing=): the vision review was skipped; review_png has the "
+                     "16 views")
+    elif not str(S.vision_status() if hasattr(S, "vision_status") else "").startswith("ok"):
+        notes.append("the vision model is not available: the vision review was skipped; review_png has the 16 views")
+    if qwarn:
+        warn.append(qwarn)
+    if res is not None:
+        out["qa"] = res
+    if warn:
+        out["warning"] = "; ".join(warn)
+    return out
 
 
 def run_preview(client, jid: str) -> None:
@@ -476,8 +636,14 @@ def run_preview(client, jid: str) -> None:
         png = folder / f"{base}_preview.png"
         shutil.copyfile(shots[len(shots) // 12], png)          # a three-quarter view (30 degrees round)
         files = {"mp4": S._url(mp4), "preview_png": S._url(png)}
+        S._update(jid, progress="drawing the 10-angle sheet")
+        ang = angles_sheet(model, work, folder / f"{base}_angles.png")
+        if ang:
+            files["angles_png"] = S._url(ang)
         _records(job, files)
-        st._done(jid, job, files, mp4, notes=[f"one turn in {p['seconds']:g} s at {p['size']}x{p['size']}, {fps} fps"])
+        st._done(jid, job, files, mp4, notes=[f"one turn in {p['seconds']:g} s at {p['size']}x{p['size']}, {fps} fps",
+                                              "angles_png: the model from 10 angles (8 turns every 45 degrees, top, "
+                                              "bottom); look at every angle before judging it"])
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -685,7 +851,13 @@ edges) and non-manifold edges, size, textures, skeleton and bone influences, wit
 per mesh, maps up to 1024 px, at most 4 bone influences) and for 3D printing (closed, consistent and manifold), plus a
 thumbnail. Runs on the CPU.
 model: a .glb (best), .fbx, .obj or .stl: a generate_3d_model job_id, an upload:, a /files/ link or a URL.
-print_size_mm: optional height to print at; the report gives the printed size and volume."""
+print_size_mm: optional height to print at; the report gives the printed size and volume.
+review: true also runs the checks generate_3d_model runs after a build, on this model as it is (no rebuild): legs
+traced from the ground, the surface, and the 16-view review by the vision model against the drawing (heads, faces,
+tails, legs, raised paws, horns, wings, ears, worn and held items, what came out different). With a generate_3d_model
+job_id as model, its description, counts and drawings are used unless given here. drawing: the concept sheet or views
+picture to compare with (an image ref). description, expected_legs, expected_parts, other_ground_contacts, qa_votes:
+as in generate_3d_model."""
 
 DOC_PREVIEW = """Turntable video and thumbnail of a 3D model, drawn on the CPU (the GPU stays free). Use it to show a model
 in chat, in a video (edit_video) or on a page.
@@ -765,8 +937,44 @@ def register(server) -> None:
         return re.sub(r"_[0-9a-f]{8}(?:_[a-z]+)*$", "", Path(path).stem) or "model"
 
     @mcp.tool(description=DOC_CHECK + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
-    def check_3d_model(model: str, library: str, print_size_mm: Optional[float] = None, name: Optional[str] = None) -> str:
+    def check_3d_model(model: str, library: str, print_size_mm: Optional[float] = None, name: Optional[str] = None,
+                       review: bool = False, drawing: Optional[str] = None, description: Optional[str] = None,
+                       expected_legs: Optional[int] = None, expected_parts: Optional[dict] = None,
+                       other_ground_contacts: Optional[int] = None, qa_votes: bool = False) -> str:
         path = model_ref(model)
+        rv = None
+        if review:
+            src = S._get(model.strip()[:12]) if re.fullmatch(r"[0-9a-f]{12}(#\d+)?", model.strip()) else None
+            sp = dict((src or {}).get("params") or {})
+            par = S._get(src["parent"]) if src and src.get("parent") else None
+            pp = dict((par or {}).get("params") or {})
+            draw = None
+            if drawing:
+                draw = S._media(drawing, "image", "drawing")
+            else:
+                for j in (src, par):
+                    u = ((j or {}).get("files") or {}).get("views_png")
+                    if isinstance(u, str) and S._url_to_path(u) and Path(S._url_to_path(u)).is_file():
+                        draw = str(S._url_to_path(u))
+                        break
+                if not draw:
+                    for q in (sp, pp):
+                        if q.get("views_png") and Path(q["views_png"]).is_file():
+                            draw = q["views_png"]
+                            break
+            if expected_parts is not None and not isinstance(expected_parts, dict):
+                raise ValueError('expected_parts must be an object, e.g. {"tails": 1, "horns": 2}')
+            rv = {"drawing": draw,
+                  "description": description if description is not None else (sp.get("description") or pp.get("description")),
+                  "expected_legs": expected_legs if expected_legs is not None else
+                  (sp.get("expected_legs") if sp.get("expected_legs") is not None else pp.get("expected_legs")),
+                  "expected_parts": expected_parts if expected_parts is not None else
+                  (sp.get("expected_parts") or pp.get("expected_parts")),
+                  "other_ground_contacts": other_ground_contacts if other_ground_contacts is not None else
+                  (sp.get("other_ground_contacts") if sp.get("other_ground_contacts") is not None
+                   else pp.get("other_ground_contacts")),
+                  "qa_votes": bool(qa_votes), "of_job": src["id"] if src else None,
+                  "of_version": (src or {}).get("version")}
         if Path(path).suffix.lower() == ".fbx" and not RIG_URL:
             raise ValueError("model: reading an FBX needs the rig service (Blender), which is not installed on the media "
                              "server. Use the .glb, .obj or .stl. Nothing was queued.")
@@ -774,8 +982,11 @@ def register(server) -> None:
             print_size_mm = float(S._check_range("print_size_mm", print_size_mm, 5, 2000))
         return S.submit(tool="check_3d_model", workflow="model_check", kind="model3d_check",
                         library=S._check_library(library), name=S.slug(name or _stem(path) + "_check", "check"),
-                        params={"inputs": {"model": path}, "print_size_mm": print_size_mm, "seed": 0},
-                        model_label="trimesh + model-viewer", eta="about 10-40 seconds on the CPU")
+                        params={"inputs": {"model": path}, "print_size_mm": print_size_mm, "seed": 0,
+                                **({"review": rv} if rv else {})},
+                        model_label="trimesh + model-viewer" + (" + the 3D checks and vision review" if rv else ""),
+                        eta="about 2-4 minutes on the CPU and the vision model" if rv else
+                        "about 10-40 seconds on the CPU")
 
     @mcp.tool(description=DOC_PREVIEW + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
     def preview_3d_model(model: str, library: str, seconds: float = 6, size: int = 720, elevation: float = 72,

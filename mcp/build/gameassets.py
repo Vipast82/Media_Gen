@@ -625,7 +625,8 @@ def run_sprite_sheet(client, jid: str) -> None:
 
 # ================================================================== character sheets
 KLEIN_VIEW = ("Show the same character as in the first image, seen from the {desc} (camera turned around the "
-              "character, eye level), with exactly the same design, face, colours, outfit, proportions and art style. "
+              "character, eye level), with exactly the same design, face, colours, outfit, proportions and art style, "
+              "and the same number of tails, ears, horns, wings, arms and legs (a single tail stays one tail). "
               "Full body from head to feet, neutral standing pose with the arms slightly away from the body, plain "
               "white background, even studio light, nothing else in the picture.")
 KLEIN_DESC = {"front": "front, facing the camera", "front-right": "front right, a three-quarter view",

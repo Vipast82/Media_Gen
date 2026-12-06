@@ -175,8 +175,9 @@ class Renderer:
                 self.last_notes = list(page.evaluate("window.__NOTES__ || []"))
                 self.last_tails = list(page.evaluate("window.__TAILS__ || []"))
                 self.last_bubbles = list(page.evaluate("window.__BUBBLES__ || []"))
+                self.last_taillog = list(page.evaluate("window.__TAILLOG__ || []"))
             except Exception:  # noqa: BLE001
-                self.last_notes, self.last_tails, self.last_bubbles = [], [], []
+                self.last_notes, self.last_tails, self.last_bubbles, self.last_taillog = [], [], [], []
         finally:
             page.close()
         return out
@@ -368,6 +369,7 @@ def run_animate(client, jid: str) -> None:
 
 # ------------------------------------------------------------------ captions
 _whisper = {"model": None, "name": None}
+_whisper_models: dict = {}
 _whisper_lock = threading.Lock()
 CAPTION_FONTS = {"bold": "Anton", "modern": "Archivo Black", "condensed": "Bebas Neue", "comic": "Bangers", "clean": "Inter"}
 
@@ -388,23 +390,35 @@ def _syl(word: str) -> int:
 GAP_PASS_MAX_S = 20 * 60      # files up to this long get a second listen without the voice filter
 
 
-def transcribe_words(media: str, work: Path, language: str = "auto", progress=None, vad: bool = True,
-                     speech_only: bool = False) -> list[dict]:
-    """[{w, s, e}] with word timings, from the audio of a video or audio file (faster-whisper on the CPU).
-    speech_only drops segments Whisper itself rates as probably not speech (it invents words over knocks, music and
-    noise): a high no-speech probability with a weak decode, or words it is mostly unsure of."""
-    wav = work / "speech16k.wav"
-    S._ffmpeg_ok("-i", media, "-vn", "-ac", "1", "-ar", "16000", str(wav), what="audio for captions")
+def _whisper_model(name: str, progress=None):
+    """One faster-whisper model per size, loaded on first use and kept (call with _whisper_lock held)."""
     from faster_whisper import WhisperModel
-    with _whisper_lock:
-        if _whisper["model"] is None or _whisper["name"] != CAPTION_MODEL:
-            if progress:
-                progress(f"loading the speech model ({CAPTION_MODEL}; downloads on first use)")
-            _whisper["model"] = WhisperModel(CAPTION_MODEL, device="cpu", compute_type="int8",
+    if name not in _whisper_models:
+        if progress:
+            progress(f"loading the speech model ({name}; downloads on first use)")
+        _whisper_models[name] = WhisperModel(name, device="cpu", compute_type="int8",
                                              download_root=str(S.STATE_DIR / "models" / "whisper"),
                                              cpu_threads=CAPTION_THREADS)
-            _whisper["name"] = CAPTION_MODEL
-        model = _whisper["model"]
+    _whisper["model"], _whisper["name"] = _whisper_models[name], name
+    return _whisper_models[name]
+
+
+def transcribe_words(media: str, work: Path, language: str = "auto", progress=None, vad: bool = True,
+                     speech_only: bool = False, *, initial_prompt: Optional[str] = None,
+                     hotwords: Optional[str] = None, model: Optional[str] = None, keep_prob: bool = False,
+                     audio_stream: Optional[int] = None) -> list[dict]:
+    """[{w, s, e}] with word timings, from the audio of a video or audio file (faster-whisper on the CPU).
+    speech_only drops segments Whisper itself rates as probably not speech (it invents words over knocks, music and
+    noise): a high no-speech probability with a weak decode, or words it is mostly unsure of.
+    initial_prompt / hotwords steer it toward names it would mishear (a game's glossary); model picks the size
+    (default CAPTION_MODEL); keep_prob adds each word's probability as "p"; audio_stream picks one audio track
+    (0-based among the file's audio streams) instead of the default one."""
+    name = model or CAPTION_MODEL
+    wav = work / ("speech16k.wav" if audio_stream is None else f"speech16k_a{int(audio_stream)}.wav")
+    pick = [] if audio_stream is None else ["-map", f"0:a:{int(audio_stream)}"]
+    S._ffmpeg_ok("-i", media, *pick, "-vn", "-ac", "1", "-ar", "16000", str(wav), what="audio for captions")
+    with _whisper_lock:
+        model = _whisper_model(name, progress)
         if progress:
             progress("listening")
         import numpy as np
@@ -413,9 +427,14 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
                               "-ar", "16000", "-"], capture_output=True, check=True).stdout
         audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
         def run(use_vad: bool) -> list:
+            extra = {}
+            if initial_prompt:
+                extra["initial_prompt"] = initial_prompt
+            if hotwords:
+                extra["hotwords"] = hotwords
             segments, _info = model.transcribe(audio, language=None if language in ("", "auto") else language,
                                                word_timestamps=True, vad_filter=use_vad, beam_size=5,
-                                               condition_on_previous_text=False)
+                                               condition_on_previous_text=False, **extra)
             got = []
             for seg in segments:
                 if speech_only:
@@ -428,6 +447,8 @@ def transcribe_words(media: str, work: Path, language: str = "auto", progress=No
                     text = w.word.strip()
                     if text:
                         got.append({"w": text, "s": float(w.start), "e": float(w.end)})
+                        if keep_prob:
+                            got[-1]["p"] = round(float(getattr(w, "probability", 0.0) or 0.0), 3)
             return got
         words = run(vad)
         if vad and speech_only and len(audio) <= 16000 * GAP_PASS_MAX_S:

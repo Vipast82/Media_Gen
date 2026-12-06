@@ -371,6 +371,16 @@ a.toast{color:inherit}
 .steps{list-style:none;margin:0;padding:0}
 .steps li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:14px}
 .steps li .st{width:70px;flex:none}
+/* playthrough review */
+.ptissue{margin-bottom:14px}
+.ptissue.retracted{opacity:.55}
+.ptissue .pthead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.ptissue .ptframes{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.ptissue .ptframes img{height:120px;border-radius:6px;border:1px solid var(--line);cursor:zoom-in}
+.ptissue .ptgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.ptissue textarea{min-height:54px}
+.ptissue pre{white-space:pre-wrap;margin:6px 0;font-size:13px}
+.ptsel{transform:scale(1.2);margin-right:4px}
 /* parody studio */
 .plines td{vertical-align:top}
 .plines td.t{white-space:nowrap}
@@ -461,7 +471,7 @@ const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const state = {session: null, tools: null, voices: null, libs: [], timer: null, route: "", navId: 0,
                lib: (() => { try { return localStorage.getItem("mg_lib") || ""; } catch { return ""; } })()};
 async function loadLibs() {
-  try { state.libs = (await api("/api/libraries")).libraries; } catch { state.libs = state.libs || []; }
+  try { const r = await api("/api/libraries"); state.libs = r.libraries; state.commercialLimits = r.commercial_limits !== false; } catch { state.libs = state.libs || []; }
   if (state.lib && !state.libs.some(l => l.name === state.lib && !l.locked)) setLib("");
   state.priv = null;
   if (state.libs.some(l => l.type === "private")) { try { state.priv = await api("/api/private"); } catch {} }
@@ -584,6 +594,7 @@ const TOOL_LABEL = {
   preview_3d_model:"Turntable preview", convert_3d_model:"Convert a 3D model (FBX, OBJ, STL)",
   rig_3d_model:"Rig a 3D model (add a skeleton)", build_vehicle:"Build a vehicle (wheels + Roblox setup)", animate_3d_model:"Animate a 3D model (Puppeteer)",
   transcribe_media:"Transcribe audio or video", media_info:"Scenes, key frames and file details",
+  review_playthrough:"Review a playthrough (bug report)",
   search_library:"Search the library", list_assets:"List library files", media_status:"Server status",
 };
 const toolName = t => TOOL_LABEL[t] || t;
@@ -596,7 +607,7 @@ const GROUPS = [
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
   ["3D", ["generate_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model","build_vehicle","animate_3d_model"]],
-  ["Read and find", ["transcribe_media","media_info","search_library","list_assets","media_status"]],
+  ["Read and find", ["transcribe_media","media_info","review_playthrough","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
 const PRIVATE_TOOLS = new Set(["create_private_image", "create_private_video", "private_image", "private_video"]);
@@ -679,7 +690,7 @@ function lightbox(item) {
 
 /* ------------------------------------------------------------------ shell */
 const NAV = [
-  ["dashboard","Dashboard"],["create","Create"],["parody","Parody studio"],["jobs","Jobs"],
+  ["dashboard","Dashboard"],["create","Create"],["parody","Parody studio"],["playthrough","Playthroughs"],["jobs","Jobs"],
   "Library",["projects","Projects"],["files","Files"],["characters","Characters"],["brands","Brand kits"],["voices","Voices"],["uploads","Uploads"],["libraries","Libraries"],["private","Private"],
   "System",["models","Models"],["stats","Stats"],["health","Health"],["logs","Logs"],["connect","Connect"],
 ];
@@ -820,7 +831,7 @@ async function route() {
   main.id = "main";
   old.replaceWith(main);
   main.innerHTML = `<p class="muted">Loading…</p>`;
-  const pages = {dashboard: pgDashboard, create: pgCreate, parody: pgParody, jobs: pgJobs, job: pgJob, files: pgFiles, uploads: pgUploads,
+  const pages = {dashboard: pgDashboard, create: pgCreate, parody: pgParody, playthrough: pgPlaythrough, jobs: pgJobs, job: pgJob, files: pgFiles, uploads: pgUploads,
                  voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, private: pgPrivate, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, stats: pgStats, health: pgHealth,
                  logs: pgLogs, connect: pgConnect};
   try { await (pages[page] || pgDashboard)(main, rest.map(decodeURIComponent)); }
@@ -1149,7 +1160,7 @@ function makeControl(k, s, preVal, tool) {
   if (k === "library") {
     let val = preVal ?? (state.lib || (hasDefault ? s.default : null));
     const libs = state.libs.length ? state.libs.filter(l => !l.locked) : [{name: "game", type: "commercial"}, {name: "personal", type: "personal"}];
-    const note = n => { const l = libs.find(x => x.name === n); return l ? (l.type === "commercial" ? "Commercial: only commercially licensed models." : l.type === "private" ? "Private: every model, console only." : l.type === "household" ? "Household: every model, the family's shelf." : "Personal: every model.") + (l.description ? " " + l.description : "") : ""; };
+    const note = n => { const l = libs.find(x => x.name === n); return l ? (l.type === "commercial" ? (state.commercialLimits === false ? "Game: every model (proof-of-concept work)." : "Commercial: only commercially licensed models.") : l.type === "private" ? "Private: every model, console only." : l.type === "household" ? "Household: every model, the family's shelf." : "Personal: every model.") + (l.description ? " " + l.description : "") : ""; };
     const ctrl = {el: box, get: () => val ?? undefined};
     ctrl.set = v => { val = v; $$("button", box).forEach(x => { x.classList.toggle("on", x.dataset.v === v); x.setAttribute("aria-checked", x.dataset.v === v); }); const sel = $("select", box); if (sel) sel.value = v; const nt = $("[data-note]", box); if (nt) nt.textContent = note(v); };
     if (libs.length <= 5) {
@@ -1708,6 +1719,136 @@ async function parodyList(main) {
   every(6000, () => load().catch(() => {}));
 }
 
+/* ------------------------------------------------------------------ playthrough review */
+const PT_TYPES = ["bug", "expectation", "suggestion", "note"], PT_SEV = ["blocker", "major", "minor", "nit"];
+const ptT = t => { t = Math.max(0, +t || 0); const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = Math.floor(t % 60); return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0"); };
+async function pgPlaythrough(main, [jid]) {
+  if (!jid) return playthroughList(main);
+  const d = await api("/api/playthrough/" + jid);
+  const head = `<p class="sub" style="margin:0 0 6px"><a href="#/playthrough" class="muted">Playthroughs</a> / <a class="mono muted" href="#/job/${esc(jid)}">${esc(jid)}</a></p><h1>${esc(d.job.name)}</h1>`;
+  if (d.status !== "done" || !d.data) {
+    main.innerHTML = `<div class="head"><div>${head}</div></div>
+      <section class="pour ${d.status === "running" ? "" : "idle"}"><div class="what">${esc(d.status)}</div><div class="title" style="font-size:26px">Reviewing the recording</div>
+      <div class="progress-line">${esc(d.job.progress || (d.status === "queued" ? "Waiting in the queue" : d.job.error || ""))}</div>${d.status === "running" ? '<div class="meter"><i></i></div>' : ""}</section>
+      <p class="muted">Transcribing the commentary, finding the issues, then cutting frames and clips for each one. The transcript is kept, so a re-analyse later only redoes the later steps.</p>`;
+    if (["queued", "running"].includes(d.status)) every(4000, async () => { const x = await api("/api/playthrough/" + jid); if (x.status !== d.status || x.job.progress !== d.job.progress) pgPlaythrough(main, [jid]); });
+    return;
+  }
+  const base = d.base, doc = d.data, f = d.files || {};
+  const edits = {deleted: new Set(), merged: [], split: [], accepted: new Set(), changed: new Set()};
+  const issues = (doc.issues || []).map(i => ({...i}));
+  const auto = doc.auto || [];
+  const furl = p => base + String(p || "").replace(/^\/+/, "");
+  const link = (k, label) => f[k] ? `<a class="btn sm" href="${esc(f[k])}" target="_blank" rel="noopener">${label}</a>` : "";
+  const opt = (list, v) => list.map(x => `<option ${x === v ? "selected" : ""}>${x}</option>`).join("");
+  const issueCard = i => {
+    const ev = i.evidence || {};
+    const fr = (ev.frames || []).map((x, n) => `<img loading="lazy" src="${esc(thumbUrl(furl(x.path)))}" data-full="${esc(furl(x.path))}" title="frame ${n + 1} at ${ptT(x.t)}${x.why ? " (" + esc(x.why) + ")" : ""}" alt="">`).join("");
+    const st = (ev.screen_text || []).filter(x => x.text).map(x => `[${ptT(x.t)}] ${x.text}`).join("\n");
+    const ta = (k, lab) => `<label class="f"><span class="l">${lab}</span><textarea data-k="${k}">${esc(i[k] || "")}</textarea></label>`;
+    return `<section class="panel ptissue ${i.retracted ? "retracted" : ""}" data-id="${esc(i.id)}">
+      <div class="pthead"><input type="checkbox" class="ptsel" title="select to merge"><b class="mono">${esc(i.id)}</b>
+        <span class="muted">${ptT(i.start)}–${ptT(i.end)} · found by ${esc(i.detected_by || "spoken")}${(i.repeats || []).length ? " · said " + ((i.repeats || []).length + 1) + " times" : ""}${i.confidence != null ? " · confidence " + (+i.confidence).toFixed(2) : ""}</span>
+        <span class="grow"></span>
+        <label class="toggle"><input type="checkbox" data-k="retracted" ${i.retracted ? "checked" : ""}><span class="muted">retracted</span></label>
+        <input type="number" step="0.1" class="ptsplit" placeholder="split at s" style="width:110px">
+        <button class="btn sm" data-split>Split</button><button class="btn sm danger" data-del>Delete</button></div>
+      <div class="ptgrid">
+        <label class="f"><span class="l">Type</span><select data-k="type">${opt(PT_TYPES, i.type)}</select></label>
+        <label class="f"><span class="l">Severity ${i.severity_source === "spoken" ? "(said)" : "(guessed)"}</span><select data-k="severity">${opt(PT_SEV, i.severity)}</select></label>
+        <label class="f"><span class="l">Title</span><input type="text" data-k="title" value="${esc(i.title || "")}"></label>
+        <label class="f"><span class="l">Area ${i.area_source ? "(" + esc(i.area_source) + ")" : ""}</span><input type="text" data-k="area" value="${esc(i.area || "")}"></label>
+      </div>
+      <div class="ptgrid">${ta("said", "Said")}${ta("expected", "Expected")}${ta("observed", "Observed")}${ta("suggestion", "Suggestion")}</div>
+      ${fr ? `<div class="ptframes">${fr}</div>` : ""}
+      ${ev.filmstrip ? `<p style="margin:4px 0"><a href="${esc(furl(ev.filmstrip))}" target="_blank" rel="noopener">filmstrip</a>${ev.diffstrip ? ` · <a href="${esc(furl(ev.diffstrip))}" target="_blank" rel="noopener">differences</a>` : ""}${ev.burst && ev.burst.note ? ` · <span class="muted">${esc(ev.burst.note)}</span>` : ""}</p>` : ""}
+      ${ev.clip ? `<video controls preload="none" style="max-width:100%;max-height:300px;border-radius:6px" src="${esc(furl(ev.clip))}"></video>` : ""}
+      ${ev.slowmo ? `<p style="margin:4px 0"><a href="${esc(furl(ev.slowmo))}" target="_blank" rel="noopener">slow motion</a></p>` : ""}
+      ${st ? `<div class="help">On-screen text (OCR)</div><pre class="json">${esc(st)}</pre>` : ""}
+      ${ev.scene_description ? `<div class="help">Model description, unverified</div><p style="margin:4px 0">${esc(ev.scene_description)}</p>` : ""}
+      ${(i.low_confidence || []).length ? `<div class="warn" style="margin-top:6px">Check the audio at ${esc(i.low_confidence.join(", "))}</div>` : ""}
+      ${i.context_before ? `<details><summary class="muted" style="cursor:pointer">Said before it</summary><p class="muted">${esc(i.context_before)}</p></details>` : ""}
+    </section>`;
+  };
+  main.innerHTML = `<div class="head"><div>${head}<p class="sub">${doc.reviewed_by_user ? `<b>Reviewed by you</b> ${esc(doc.reviewed_at || "")}` : "Automatic review, not checked yet: fix what speech recognition mis-heard, then save."} · ${issues.filter(i => !i.retracted).length} issue(s), ${auto.length} not mentioned</p></div>
+      <div class="row">${link("report_md", "Report")}${link("tasks_md", "Tasks")}${link("issues_json", "issues.json")}${link("bundle_zip", "Bundle (zip)")}
+        <button class="btn" id="ptmerge">Merge selected</button><button class="btn" id="ptre">Re-analyse…</button><button class="btn primary" id="ptsave">Save</button></div></div>
+    ${d.warning ? `<div class="warn" style="margin-bottom:18px">${esc(d.warning)}</div>` : ""}
+    ${(doc.meta && doc.meta.mode_notes || []).length ? `<section class="panel" style="margin-bottom:18px"><ul style="margin:0;padding-left:20px">${doc.meta.mode_notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></section>` : ""}
+    <div id="ptlist">${issues.length ? issues.map(issueCard).join("") : `<div class="empty">No issues were found in the commentary.</div>`}</div>
+    ${auto.length ? `<section class="panel" style="margin-top:18px"><h2>Not mentioned in the commentary</h2><p class="help">Found by scanning the recording. Tick the ones to add as issues, then save.</p>
+      <div class="tw"><table><tbody>${auto.map(a => { const fr = ((a.evidence || {}).frames || [])[0]; const st = ((a.evidence || {}).screen_text || []).map(x => x.text).join(" / ");
+        return `<tr><td><input type="checkbox" class="ptacc" data-id="${esc(a.id)}"></td><td class="mono">${esc(a.id)}</td><td>${esc(a.kind || "")}</td><td class="num">${ptT(a.start)}</td><td>${esc(a.title || a.observed || "")}${st ? `<div class="muted" style="font-size:13px">${esc(st)}</div>` : ""}</td><td>${fr ? `<img loading="lazy" style="height:60px;border-radius:4px" src="${esc(thumbUrl(furl(fr.path)))}" alt="">` : ""}</td></tr>`; }).join("")}</tbody></table></div></section>` : ""}
+    <p class="muted" id="ptstate" style="margin-top:14px"></p>`;
+  const setState = () => { const n = edits.changed.size + edits.deleted.size + edits.merged.length + edits.split.length + edits.accepted.size; $("#ptstate").textContent = n ? n + " unsaved change(s)" : ""; };
+  $$("#ptlist .ptissue").forEach(card => {
+    const id = card.dataset.id, i = issues.find(x => x.id === id);
+    card.querySelectorAll("[data-k]").forEach(el => el.addEventListener("change", () => {
+      i[el.dataset.k] = el.type === "checkbox" ? el.checked : el.value; edits.changed.add(id);
+      if (el.dataset.k === "retracted") card.classList.toggle("retracted", el.checked); setState(); }));
+    card.querySelector("[data-del]").onclick = () => { edits.deleted.add(id); card.style.display = "none"; setState(); toast(id + " will be deleted when you save"); };
+    card.querySelector("[data-split]").onclick = () => {
+      const at = parseFloat(card.querySelector(".ptsplit").value);
+      if (!(at > i.start && at < i.end)) { toast(`Split time must be between ${(+i.start).toFixed(1)} and ${(+i.end).toFixed(1)} s`, true); return; }
+      edits.split.push({id, at}); setState(); toast(`${id} will be split at ${at} s when you save`); };
+    card.querySelectorAll(".ptframes img").forEach(im => im.onclick = () => modal({title: im.title, body: `<div class="lightbox"><img src="${esc(im.dataset.full)}" alt=""></div>`}));
+  });
+  $$(".ptacc").forEach(c => c.onchange = () => { c.checked ? edits.accepted.add(c.dataset.id) : edits.accepted.delete(c.dataset.id); setState(); });
+  $("#ptmerge").onclick = () => {
+    const ids = $$("#ptlist .ptissue").filter(c => c.querySelector(".ptsel").checked && c.style.display !== "none").map(c => c.dataset.id);
+    if (ids.length < 2) { toast("Tick two or more issues to merge", true); return; }
+    edits.merged.push(ids); $$("#ptlist .ptsel").forEach(c => c.checked = false); setState(); toast(`${ids.join(", ")} will be merged into ${ids[0]} when you save`);
+  };
+  $("#ptsave").onclick = async () => {
+    const body = {issues: issues.filter(i => edits.changed.has(i.id)).map(i => ({id: i.id, type: i.type, severity: i.severity, title: i.title, said: i.said,
+                    expected: i.expected, observed: i.observed, suggestion: i.suggestion, area: i.area, retracted: !!i.retracted})),
+                  deleted: [...edits.deleted], merged: edits.merged, split: edits.split, accepted_auto: [...edits.accepted]};
+    $("#ptsave").disabled = true;
+    try { await api(`/api/playthrough/${jid}/save`, {method: "POST", body}); toast("Saved: the report, tasks and bundle were written again"); pgPlaythrough(main, [jid]); }
+    catch (err) { toast(err.message, true); $("#ptsave").disabled = false; }
+  };
+  $("#ptre").onclick = () => {
+    const p = d.params || {};
+    const close = modal({title: "Re-analyse with other settings", body: `<p class="help" style="margin-top:0">The transcript is kept; only finding the issues and the frames and clips run again (a new job).</p>
+      <label class="f"><span class="l">Glossary <span class="t">one term per line, or "heard as -> correct"</span></span><textarea id="rg" rows="5">${esc(p.glossary || "")}</textarea></label>
+      <label class="f"><span class="l">Marker words <span class="t">comma separated; empty for the defaults</span></span><input type="text" id="rm" value="${esc(Array.isArray(p.markers) ? p.markers.join(", ") : p.markers || "")}"></label>
+      <div class="ptgrid"><label class="f"><span class="l">Seconds before</span><input type="number" id="rlb" value="${esc(p.lookback_seconds ?? 6)}"></label>
+        <label class="f"><span class="l">Seconds after</span><input type="number" id="raf" value="${esc(p.after_seconds ?? 3)}"></label>
+        <label class="f"><span class="l">Clip seconds</span><input type="number" id="rcs" value="${esc(p.clip_seconds ?? 10)}"></label>
+        <label class="f"><span class="l">Frames per issue</span><input type="number" id="rfp" value="${esc(p.frames_per_issue ?? 3)}"></label>
+        <label class="f"><span class="l">Burst frames (1-60)</span><input type="number" id="rbf" value="${esc(p.max_burst_frames ?? 30)}"></label>
+        <label class="f"><span class="l">Burst</span><select id="rbm">${opt(["auto", "every_frame", "even"], p.burst_mode || "auto")}</select></label>
+        <label class="f"><span class="l">Vision model</span><select id="rvi">${opt(["auto", "off"], p.vision || "auto")}</select></label>
+        <label class="f"><span class="l">Audio offset (s)</span><input type="number" step="0.05" id="rao" value="${esc(p.audio_offset ?? 0)}"></label></div>
+      <label class="toggle"><input type="checkbox" id="rrt" ${p.read_text === false ? "" : "checked"}><span>Read on-screen text (OCR)</span></label>`,
+      foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="rgo">Re-analyse</button>`,
+      onOpen: (el, c) => { el.querySelector("#rgo").onclick = async () => {
+        const num = id => { const v = el.querySelector(id).value; return v === "" ? undefined : +v; };
+        const args = {glossary: el.querySelector("#rg").value, markers: el.querySelector("#rm").value.split(",").map(x => x.trim()).filter(Boolean),
+          lookback_seconds: num("#rlb"), after_seconds: num("#raf"), clip_seconds: num("#rcs"), frames_per_issue: num("#rfp"),
+          max_burst_frames: num("#rbf"), burst_mode: el.querySelector("#rbm").value, vision: el.querySelector("#rvi").value,
+          audio_offset: num("#rao"), read_text: el.querySelector("#rrt").checked};
+        if (!args.markers.length) delete args.markers;
+        try { const r = await api(`/api/playthrough/${jid}/reanalyse`, {method: "POST", body: {args}}); c(); toast("Re-analysis queued"); location.hash = "#/playthrough/" + r.job_ids[0]; }
+        catch (err) { toast(err.message, true); }
+      }; }});
+  };
+}
+async function playthroughList(main) {
+  main.innerHTML = `<div class="head"><div><h1>Playthroughs</h1><p class="sub">Turn a recorded playthrough with spoken commentary into a bug and feedback report a coding agent can act on.</p></div>
+    <div class="row"><a class="btn primary" href="#/create/review_playthrough">Review a recording</a></div></div>
+    <section class="panel" style="padding:0"><div class="tw" id="ptl"></div></section>
+    <p class="help">Record with separate OBS audio tracks (microphone and game), say a marker word ("bug", "issue", "I expected", "should") each time, say what you expected and what happened, and name the area you are in.</p>`;
+  const load = async () => {
+    const d = await api("/api/jobs?" + new URLSearchParams({tool: "review_playthrough", limit: 100}));
+    $("#ptl").innerHTML = d.jobs.length ? `<table><tbody>${d.jobs.map(j => `<tr class="click" data-id="${j.id}"><td><b>${esc(j.name)}</b><div class="muted" style="font-size:13px">${ago(j.created)}${j.status === "running" && j.progress ? " · " + esc(j.progress) : ""}</div></td><td class="num">${pill(j.status)}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="empty" style="margin:16px">No playthroughs reviewed yet.</div>`;
+    $$("#ptl tr[data-id]").forEach(tr => tr.onclick = () => location.hash = "#/playthrough/" + tr.dataset.id);
+  };
+  await load();
+  every(6000, () => load().catch(() => {}));
+}
+
 /* ------------------------------------------------------------------ jobs */
 const jobsState = {status: "", tool: "", library: "", project: "", q: "", offset: 0, sel: new Set(), steps: false};
 async function pgJobs(main) {
@@ -1808,6 +1949,7 @@ async function pgJob(main, [jid]) {
       ${j.status === "failed" ? `<div class="err" style="margin-bottom:18px"><b>Failed.</b> ${esc(j.error || "")}</div>` : ""}
       ${j.warning ? `<div class="warn" style="margin-bottom:18px">${esc(j.warning)}</div>` : ""}
       ${d.parent ? `<div class="panel" style="margin-bottom:18px">This is a step of <a href="#/job/${esc(d.parent.id)}"><b>${esc(d.parent.name)}</b></a> (${esc(toolName(d.parent.tool))}, ${esc(d.parent.status)}).</div>` : ""}
+      ${j.tool === "review_playthrough" && j.status === "done" ? `<div class="panel" style="margin-bottom:18px"><a class="btn primary" href="#/playthrough/${esc(j.id)}">Open the review page</a> <span class="muted">check and fix the issues before handing the report to a coding agent</span></div>` : ""}
       ${(j.notes || []).length ? `<section class="panel" style="margin-bottom:18px"><h2>Notes</h2><ul style="margin:0;padding-left:20px">${j.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></section>` : ""}
       ${qualityPanel(j)}
       ${wordCheck(j)}

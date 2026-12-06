@@ -374,8 +374,47 @@ def gen_speech(client, jid: str, texts: list[str], voice: dict, seed: int, parts
 
 
 LINE_MEAN_DB = -20.0        # every voice line is brought to this mean level (round 15: a deadpan line sat 15 dB
-                            # under an excited one, and 8 dB under it in the film)
+                            # under an excited one, and 8 dB under it in the film); now only the fallback
+LINE_LUFS = -20.0           # ... and now to this loudness (round 18: one mean level gave -19.9, -18.5 and -17.8 LUFS,
+                            # a 2.1 LU spread: a line with long pauses has a low mean but sounds as loud)
 LINE_PEAK_DB = -1.5
+LIMIT_MAX_DB = 6.0          # a line short of its loudness by up to this much over the peak limit gets a limiter
+
+
+def _lufs_peak(path: Path) -> tuple:
+    """(integrated loudness in LUFS, true peak in dBFS) by EBU R128; (None, None) when too short to measure."""
+    r = S._ffmpeg("-nostats", "-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-")
+    txt = (r.stderr or "").split("Summary:")[-1]
+    i = re.search(r"\bI:\s+(-?[\d.]+) LUFS", txt)
+    pk = re.search(r"\bPeak:\s+(-?[\d.]+|-inf) dBFS", txt)
+    lufs = float(i.group(1)) if i else None
+    if lufs is not None and lufs <= -69.0:           # all gated out: too short or too quiet to measure
+        lufs = None
+    peak = float(pk.group(1)) if pk and pk.group(1) != "-inf" else None
+    return lufs, peak
+
+
+def level_filter(lufs: Optional[float], peak: Optional[float], mean: Optional[float] = None,
+                 mean_peak: Optional[float] = None) -> tuple:
+    """(ffmpeg filter or None, gain in dB, how): to LINE_LUFS by loudness, keeping the peak under LINE_PEAK_DB, with a
+    limiter when the peak would stop it short by no more than LIMIT_MAX_DB; by mean level when loudness can't be
+    measured."""
+    if lufs is not None and peak is not None:
+        gain = max(-12.0, min(LINE_LUFS - lufs, 18.0))
+        over = peak + gain - LINE_PEAK_DB
+        if over > LIMIT_MAX_DB:
+            gain -= over - LIMIT_MAX_DB
+            over = LIMIT_MAX_DB
+        if abs(gain) < 0.3:
+            return None, 0.0, "loudness"
+        if over > 0:
+            lim = 10 ** (LINE_PEAK_DB / 20)
+            return f"volume={gain:.2f}dB,alimiter=limit={lim:.4f}:level=false:attack=2:release=60", gain, "loudness+limiter"
+        return f"volume={gain:.2f}dB", gain, "loudness"
+    if mean is not None and mean_peak is not None:
+        gain = max(-12.0, min(LINE_MEAN_DB - mean, LINE_PEAK_DB - mean_peak, 18.0))
+        return (f"volume={gain:.2f}dB" if abs(gain) >= 0.5 else None), gain, "mean level"
+    return None, 0.0, "not measured"
 
 
 def _mean_peak_db(path: Path) -> tuple:
@@ -398,18 +437,19 @@ def take_line(out: dict, wav: Path) -> None:
                  "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(trimmed),
                  what="trimming a voice line")
     raw.unlink(missing_ok=True)
-    gain = 0.0
+    flt, gain, how = None, 0.0, "not measured"
     try:
-        mean, peak = _mean_peak_db(trimmed)
-        if mean is not None and peak is not None:
-            gain = max(-12.0, min(LINE_MEAN_DB - mean, LINE_PEAK_DB - peak, 18.0))
+        lufs, tp = _lufs_peak(trimmed)
+        mean = mpk = None
+        if lufs is None:
+            mean, mpk = _mean_peak_db(trimmed)
+        flt, gain, how = level_filter(lufs, tp, mean, mpk)
     except Exception as exc:  # noqa: BLE001
         S.log.warning("level check of %s skipped: %s", wav, exc)
-    if abs(gain) >= 0.5:
-        S._ffmpeg_ok("-i", str(trimmed), "-af", f"volume={gain:.2f}dB", "-c:a", "flac", str(wav),
-                     what="levelling a voice line")
+    if flt:
+        S._ffmpeg_ok("-i", str(trimmed), "-af", flt, "-c:a", "flac", str(wav), what="levelling a voice line")
         trimmed.unlink(missing_ok=True)
-        S.log.info("voice line %s levelled by %+.1f dB", wav.name, gain)
+        S.log.info("voice line %s levelled by %+.1f dB (%s)", wav.name, gain, how)
     else:
         trimmed.replace(wav)
 

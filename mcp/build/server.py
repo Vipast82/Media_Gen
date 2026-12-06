@@ -49,8 +49,13 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
+try:
+    import freevram  # unload VRAM before the big decodes (freevram.py)
+except ImportError:  # pragma: no cover
+    freevram = None
+
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.29.0"
+SERVER_VERSION = "5.36.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -76,6 +81,9 @@ def pipeline_sfx_model() -> str:
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS", "1800"))   # per ComfyUI run (a music video is many runs)
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "20"))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "500"))
+# a read-only folder of long recordings (OBS playthroughs, several GB), used in place without uploading:
+# media="recordings:<path inside it>"
+RECORDINGS_DIR = Path(os.environ["RECORDINGS_DIR"]) if os.environ.get("RECORDINGS_DIR") else None
 FFMPEG = os.environ.get("FFMPEG_BIN", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE_BIN", "ffprobe")
 LIBRARIES = ("game", "personal")                 # the two built-in libraries; more can be added (state/libraries.json)
@@ -661,10 +669,18 @@ _queue: "queue.Queue[str]" = queue.Queue()
 # never waits behind a two-hour music video
 LIGHT_WORKFLOWS: set[str] = set()
 _light_queue: "queue.Queue[str]" = queue.Queue()
+# long CPU jobs (a 90-minute playthrough review) get a lane of their own, so they don't hold up captions, edits and the
+# finishing step of GPU jobs in the light lane
+LONG_WORKFLOWS: set[str] = set()
+_long_queue: "queue.Queue[str]" = queue.Queue()
+
+
+def _lane(workflow: str) -> str:
+    return "long" if workflow in LONG_WORKFLOWS else "light" if workflow in LIGHT_WORKFLOWS else "gpu"
 
 
 def _lane_queue(workflow: str) -> "queue.Queue[str]":
-    return _light_queue if workflow in LIGHT_WORKFLOWS else _queue
+    return {"long": _long_queue, "light": _light_queue}.get(_lane(workflow), _queue)
 CLIENT_ID = uuid.uuid4().hex
 
 
@@ -701,6 +717,11 @@ def _update(jid: str, **fields) -> dict:
     with _lock:
         job = _jobs[jid]
         before = job.get("status")
+        if fields.get("status") in ("running", "done", "failed") and SERVER_VERSION not in str(job.get("version") or ""):
+            # the Media_Gen version a job ran on, for every result (brief MG-13); a job queued before an update and
+            # run after it says both
+            fields = dict(fields, version=(f"{job['version']}, run on {SERVER_VERSION}" if job.get("version")
+                                           else SERVER_VERSION))
         if (fields.get("status") == "done" and finisher is not None and not job.get("parent")
                 and "finish" not in fields and job.get("finish") != "done" and _wants_finish({**job, **fields})):
             # finishing (brand kit, quality checks) runs on the CPU lane; the job is done after that
@@ -767,11 +788,11 @@ def _position(jid: str) -> int:
     with _lock:
         me = _jobs[jid]
         key = (me["created"], me.get("seq", 0))     # seq breaks ties between jobs queued in the same second
-        light = me.get("workflow") in LIGHT_WORKFLOWS
+        lane = _lane(me.get("workflow", ""))
         return 1 + sum(
             1 for j in _jobs.values()
             if j["status"] in ("queued", "running") and (j["created"], j.get("seq", 0)) < key
-            and (j.get("workflow") in LIGHT_WORKFLOWS) == light
+            and _lane(j.get("workflow", "")) == lane
         )
 
 # ---------------------------------------------------------------- helpers
@@ -815,7 +836,8 @@ def _check_text(name: str, value: str, max_len: int, required: bool = True) -> s
 
 # ---------------------------------------------------------------- libraries
 # Each library is a separate output folder + voice set. Its type sets the licence rule:
-#   commercial - only models whose licence allows commercial use (Breeze, LeVo and SoulX-Singer are refused)
+#   commercial - with COMMERCIAL_LIMITS=on, only models whose licence allows commercial use (Breeze, LeVo, UltraTex
+#                and animate_3d_from_video are refused); off (the default), every model, with a licence note on the job
 #   personal   - every model
 #   private    - every model, plus the console-only private tools (private.py). Never listed or reachable over MCP,
 #                left out of the console's lists unless it is the selected library, optional PIN (state/secrets)
@@ -895,6 +917,21 @@ def library_info(name: str) -> Optional[dict]:
 def is_commercial(library: str) -> bool:
     info = library_info(library)
     return bool(info) and info["type"] == "commercial"
+
+
+# Licence limits on commercial libraries (game). Off by default: the game is a personal / in-house project that makes no
+# money, so every model is allowed everywhere and the better (non-commercial) models are used. COMMERCIAL_LIMITS=on
+# brings the old refusals back (Breeze, LeVo, UltraTex, animate_3d_from_video refused in commercial libraries).
+COMMERCIAL_LIMITS = os.environ.get("COMMERCIAL_LIMITS", "off").strip().lower() in ("1", "on", "true", "yes")
+
+
+def nc_note(library: str, model: str) -> Optional[str]:
+    """A note for files made with non-commercial weights in a commercial library while the limits are off, so the
+    assets can be found and replaced if the project ever earns money."""
+    if is_commercial(library) and not COMMERCIAL_LIMITS:
+        return (f"made with {model}, whose weights are licensed for non-commercial use: fine for a personal or "
+                "in-house project that makes no money; replace it before the game is sold or monetised")
+    return None
 
 
 def _write_libs(libs: list[dict]) -> None:
@@ -1001,7 +1038,7 @@ def _check_library(library: str, personal_only: bool = False) -> str:
         names = ", ".join(f"{l['name']} ({l['type']})" for l in libraries() if not _hidden(l["name"]))
         raise ValueError(f"library must be one of: {names}. If the user asked for a library that isn't in that list, "
                          "tell them it isn't available here; don't save to another library instead.")
-    if personal_only and info["type"] == "commercial":
+    if personal_only and info["type"] == "commercial" and COMMERCIAL_LIMITS:
         raise ValueError(f"'{library}' is a commercial library; this model is licensed for non-commercial use only. "
                          f"Use a personal library ({', '.join(library_names('personal') + library_names('household'))}).")
     return library
@@ -1031,6 +1068,20 @@ _RUN_BRAND = threading.local()      # the brand kit of the job a worker is runni
 finisher = None                     # finish.py: projects, brand kits, branding and quality checks (set at register)
 
 
+def _nc_model(workflow: str, params: dict) -> Optional[str]:
+    """The non-commercial model a job uses, if any (for nc_note)."""
+    params = params or {}
+    if workflow == "levo":
+        return "LeVo 2"
+    if workflow == "speech" and params.get("engine") == "breeze":
+        return "Breeze TTS 2"
+    if workflow == "animate3d":
+        return "CoTracker3 and Video Depth Anything"
+    if params.get("texture_model") == "ultratex":
+        return "UltraTex (FLUX.2 Klein 9B)"
+    return None
+
+
 def _enqueue(*, tool: str, workflow: str, kind: str, library: str, name: str, params: dict, model_label: str) -> str:
     if getattr(_CAPTURE, "on", False):         # capture_job: hand the checked job back instead of queueing it
         raise _Captured({"tool": tool, "workflow": workflow, "kind": kind, "library": library, "name": name,
@@ -1045,9 +1096,13 @@ def _enqueue(*, tool: str, workflow: str, kind: str, library: str, name: str, pa
         "id": jid, "tool": tool, "workflow": workflow, "kind": kind, "library": library,
         "name": name, "model": model_label, "params": params, "status": "queued",
         "created": now(), "seq": time.time_ns(), "prompt_id": None, "files": {}, "error": None,
+        "version": SERVER_VERSION,
     }
     if PROJECT_CTX.get():
         job["project"] = PROJECT_CTX.get()
+    nc = _nc_model(workflow, params)
+    if nc and nc_note(library, nc):
+        job["licence_note"] = nc_note(library, nc)
     with _lock:
         _jobs[jid] = job
         _save(job)
@@ -1093,7 +1148,8 @@ def create_child(parent: str, job: dict) -> str:
     jid = uuid.uuid4().hex[:12]
     rec = {"id": jid, "tool": job["tool"], "workflow": job["workflow"], "kind": job["kind"], "library": job["library"],
            "name": job["name"], "model": job["model_label"], "params": job["params"], "status": "queued",
-           "created": now(), "seq": time.time_ns(), "prompt_id": None, "files": {}, "error": None, "parent": parent}
+           "created": now(), "seq": time.time_ns(), "prompt_id": None, "files": {}, "error": None, "parent": parent,
+           "version": SERVER_VERSION}
     with _lock:
         if _jobs.get(parent, {}).get("project"):
             rec["project"] = _jobs[parent]["project"]
@@ -1123,6 +1179,19 @@ def run_child(client: httpx.Client, cjid: str, label: str) -> dict:
     return job
 
 
+_ETA_RE = re.compile(r"(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?\s*(seconds?|s\b|minutes?|min\b|hours?|h\b)")
+
+
+def eta_seconds(text: str) -> Optional[int]:
+    """'about 30-60 minutes' -> 3600; '3 minutes ..., then the model (10-60 minutes)' -> 3780: the upper bounds of
+    every duration in an estimate, added up. None when there is none."""
+    total = 0.0
+    for a, b, unit in _ETA_RE.findall(str(text or "")):
+        mult = 1 if unit.startswith("s") else 60 if unit.startswith("m") else 3600
+        total += float(b or a) * mult
+    return int(total) if total else None
+
+
 def submit(*, variations: int = 1, eta: str = "15-90 seconds per job", **job) -> str:
     """Queue one job, or several with consecutive seeds (results vary a lot by seed; pick the best)."""
     if getattr(_CAPTURE, "on", False):
@@ -1134,13 +1203,17 @@ def submit(*, variations: int = 1, eta: str = "15-90 seconds per job", **job) ->
         raise ValueError(f"The queue is full ({MAX_QUEUE} jobs). Try again after some finish.")
     base_seed = job["params"]["seed"]
     ids = []
+    eta_s = eta_seconds(eta)
     for i in range(variations):
         params = dict(job["params"], seed=base_seed + i)
         ids.append(_enqueue(**dict(job, params=params)))
-    light = job["workflow"] in LIGHT_WORKFLOWS
+        _update(ids[-1], eta=eta_s, eta_text=eta)
+    light = job["workflow"] in LIGHT_WORKFLOWS or job["workflow"] in LONG_WORKFLOWS
     lines = [f"job_id: {j}  (" + ("" if light else f"seed {base_seed + i}, ") + f"queue position {_position(j)})"
              for i, j in enumerate(ids)]
-    where = ("This runs on the media server's CPU editing lane (beside the GPU queue)" if light
+    where = ("This runs on the media server's CPU, in a lane of its own for long jobs (beside the GPU queue and the "
+             "editing lane)" if job["workflow"] in LONG_WORKFLOWS
+             else "This runs on the media server's CPU editing lane (beside the GPU queue)" if light
              else "This runs on the remote media server" if job["workflow"] in ("explainer", "tutorial", "parody_video", "comic", "presenter", "short_film")
              else "This runs on a remote GPU server")
     return (
@@ -1379,7 +1452,8 @@ def _license(model_label: str) -> str:
 def _sidecar(path: Path, job: dict, **extra) -> None:
     meta = {
         "job_id": job["id"], "tool": job["tool"], "model": job["model"], "library": job["library"],
-        "license": _license(job["model"]), "params": job["params"], "created": job["created"], "finished": now(), **extra,
+        "license": _license(job["model"]), "params": job["params"], "created": job["created"], "finished": now(),
+        "media_gen_version": job.get("version") or SERVER_VERSION, **extra,
     }
     path.with_suffix(".json").write_text(json.dumps(meta, indent=1))
 
@@ -1394,7 +1468,8 @@ MEDIA_EXT = {
     "document": {".txt", ".md", ".pdf", ".docx", ".html", ".htm"},
 }
 MEDIA_HELP = ("Pass a job_id from this server (e.g. 'a1b2c3d4e5f6', or 'a1b2c3d4e5f6#2' for its 3rd file), "
-              "an 'upload:...' reference from the upload page, a download URL from this server, "
+              "an 'upload:...' reference from the upload page, 'recordings:<path>' for a file in the server's "
+              "recordings folder, a download URL from this server, "
               "any http(s) URL, or a data: URI.")
 
 
@@ -1544,6 +1619,36 @@ def find_uploads(query: str = "", kind: Optional[str] = None, limit: int = 10) -
     return hits
 
 
+def recording_path(rel: str, label: str = "media") -> Path:
+    """A file in RECORDINGS_DIR (read in place). The path must stay inside the folder."""
+    if RECORDINGS_DIR is None:
+        raise ValueError(f"{label}: no recordings folder is set up on the media server (RECORDINGS_DIR). Upload the file, "
+                         "or ask the server's owner to mount one")
+    root = RECORDINGS_DIR.resolve()
+    path = (root / rel.strip().lstrip("/\\")).resolve()
+    if root not in path.parents and path != root:
+        raise ValueError(f"{label}: that path is outside the recordings folder")
+    if not path.is_file():
+        raise ValueError(f"{label}: no file {rel!r} in the recordings folder; list_recordings shows what is there")
+    return path
+
+
+def list_recordings(limit: int = 200) -> list:
+    """Video and audio files in RECORDINGS_DIR, newest first: [{ref, name, folder, bytes, mtime}]."""
+    if RECORDINGS_DIR is None or not RECORDINGS_DIR.is_dir():
+        return []
+    ext = MEDIA_EXT["video"] | MEDIA_EXT["audio"]
+    out = []
+    for p in RECORDINGS_DIR.rglob("*"):
+        if p.is_file() and p.suffix.lower() in ext and not p.name.startswith("."):
+            st = p.stat()
+            rel = p.relative_to(RECORDINGS_DIR).as_posix()
+            out.append({"ref": f"recordings:{rel}", "name": p.name, "folder": str(Path(rel).parent),
+                        "bytes": st.st_size, "mtime": st.st_mtime})
+    out.sort(key=lambda r: -r["mtime"])
+    return out[:limit]
+
+
 def _media(ref: Optional[str], kind: str, label: str) -> str:
     """Resolve an image/video/audio reference to a local file path (string, so it can live in job params)."""
     ref = (ref or "").strip()
@@ -1567,7 +1672,10 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
         path = found[idx]
     elif ref.startswith("upload:"):
         path = UPLOAD_DIR / Path(ref[7:]).name
-    elif ref.startswith("/files/") or ref.startswith(PUBLIC_BASE_URL + "/files/"):
+    elif ref.startswith("recordings:"):
+        path = recording_path(ref[11:], label)
+    elif ref.startswith("/files/") or ref.startswith(PUBLIC_BASE_URL + "/files/") or \
+            any(ref.startswith(b + "/files/") for b in _CLIENT_BASES):
         path = _url_to_path(ref)
         if path and _hidden(_path_library(path)):
             path = None
@@ -1881,6 +1989,7 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
             _comfy_free(client)
         if fam:
             _ltx_loaded["family"] = fam
+        _free_before_decode(client, jid, graph)
         resp = client.post("/prompt", json={"prompt": graph, "client_id": CLIENT_ID})
         if resp.status_code != 200:
             raise RuntimeError("ComfyUI rejected the job: " + _comfy_submit_error(resp))
@@ -1895,6 +2004,38 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
     if is_private(job.get("library")):
         _comfy_forget(client, jid, pid)
     return entry
+
+
+_free_node = {"at": 0.0, "ok": False}
+
+
+def free_node_installed(client: httpx.Client) -> bool:
+    """Whether ComfyUI has the MediaGenFreeVRAM node (ComfyUI-MediaGen pack); asked again every 5 minutes, so an
+    add-on install followed by a ComfyUI restart is picked up without restarting media-mcp."""
+    if freevram is None:
+        return False
+    if time.time() - _free_node["at"] > 300:
+        try:
+            r = client.get(f"/object_info/{freevram.NODE}", timeout=10)
+            _free_node["ok"] = r.status_code == 200 and freevram.NODE in (r.json() or {})
+        except Exception:  # noqa: BLE001
+            _free_node["ok"] = False
+        _free_node["at"] = time.time()
+    return _free_node["ok"]
+
+
+def _free_before_decode(client: httpx.Client, jid: str, graph: dict) -> None:
+    """FREE_BEFORE_DECODE (on by default): unload every model from VRAM right before each big decode (see
+    freevram.py). Only when ComfyUI has the node, so a graph never fails on an older pack."""
+    if freevram is None or not freevram.enabled() or not free_node_installed(client):
+        return
+    try:
+        added = freevram.add_free_vram(graph)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: could not add the free-VRAM steps: %s", jid, exc)
+        return
+    if added:
+        log.info("job %s: %d free-VRAM step(s) before the decodes", jid, added)
 
 
 def _comfy_forget(client: httpx.Client, jid: str, pid: str) -> None:
@@ -3336,7 +3477,7 @@ def _run_job(client: httpx.Client, jid: str, job: dict) -> None:
 
 
 QUEUE_PAUSED = threading.Event()     # set = finish the running job, start nothing new (web console "Pause queue")
-CURRENT_JOB: dict = {"id": None, "light": None}   # jobs the workers are executing now (the console won't delete them)
+CURRENT_JOB: dict = {"id": None, "light": None, "long": None}   # jobs the workers are executing now (the console won't delete them)
 
 
 def worker(q: "queue.Queue[str]" = _queue, slot: str = "id") -> None:
@@ -3417,7 +3558,8 @@ mcp = FastMCP(
         "-F \"file=@<path>;filename=<folder>/<name>\" keeps a folder name) and use the upload:... reference in the JSON reply; "
         "never paste a file's contents into a tool argument. Earlier uploads are found by name, folder or the words "
         "printed on them with search_library (\"the King Coon concept sheet\"). Each library keeps its own files, voices and saved characters; "
-        "commercial ones only use commercially licensed models. 'game' is for Animal Uprising assets, 'personal' "
+        + ("commercial ones only use commercially licensed models. " if COMMERCIAL_LIMITS else "every model works in every library. ")
+        + "'game' is for Animal Uprising assets, 'personal' "
         "for anything else; ask if the library isn't clear. When the user names a project, pass project=... (it files the "
         "result there and applies that project's brand kit). Parody: analyze_song, then media_check_job to read its numbered lines, then "
         "generate_parody_song. "
@@ -3469,7 +3611,8 @@ REMOTE_NOTE = (
     "Never try to read, view or play the files."
 )
 LIBRARY_NOTE = ("library: where the result is saved; each library has its own files and voices and they never mix. "
-                "Commercial libraries (game = Animal Uprising) only use commercially licensed models.")
+                + ("Commercial libraries (game = Animal Uprising) only use commercially licensed models." if COMMERCIAL_LIMITS
+                   else "Every model works in every library (the game is a personal, in-house project)."))
 MEDIA_NOTE = ("Image/video/audio inputs accept: a finished job_id from this server (e.g. 'a1b2c3d4e5f6'; "
               "'a1b2c3d4e5f6#1' for its 2nd file), an 'upload:...' reference (uploaded at "
               f"{PUBLIC_BASE_URL}/upload; search_library finds earlier uploads by name), a download URL from this "
@@ -4188,7 +4331,7 @@ def _resolve_voice(voice: str, library: str, engine: str, reference_text: Option
 def _check_engine(engine: str, library: str) -> None:
     if engine not in ("voxcpm", "breeze"):
         raise ValueError('engine must be "voxcpm" or "breeze"')
-    if engine == "breeze" and is_commercial(library):
+    if engine == "breeze" and is_commercial(library) and COMMERCIAL_LIMITS:
         raise ValueError(f"Breeze TTS 2 is licensed for non-commercial use only, so it can't be used in the commercial "
                          f"'{library}' library. Use engine 'voxcpm', or a personal library.")
 
@@ -4419,8 +4562,9 @@ def list_voices(library: Optional[str] = None) -> str:
 
 
 DOC_SONG_PERSONAL = """Write-and-sing songs with LeVo 2 (Tencent SongGeneration 2): strong vocals and full arrangements,
-up to 4.5 minutes. PERSONAL LIBRARY ONLY - the LeVo 2 weights are licensed for research/education, not commercial
-use, so these songs can never go into the game (use generate_music for game songs).
+up to 4.5 minutes. The LeVo 2 weights are licensed for research/education, not commercial use: library defaults to
+personal; the game library works too while the server's COMMERCIAL_LIMITS is off (an in-house game that makes no money),
+and the job notes say so.
 
 lyrics: the words, with section tags on their own lines: [Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge],
   [Instrumental]/[Solo]/[Break], [Outro]. Short lines, one sung phrase per line. (LeVo's own format
@@ -4450,6 +4594,7 @@ def generate_song_personal(
     cfg: float = 1.5,
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    library: str = "personal",
 ) -> str:
     if not LEVO_URL:
         raise ValueError("the LeVo 2 service is not set up on this server (LEVO_URL is empty)")
@@ -4465,11 +4610,12 @@ def generate_song_personal(
               "duration": round(_check_range("duration_seconds", duration_seconds, 30, 270), 1),
               "model": model, "steps": int(_check_range("steps", steps, 10, 100)),
               "cfg": round(_check_range("cfg", cfg, 0.5, 5.0), 2), "seed": _seed(seed)}
-    jid = _enqueue(tool="generate_song_personal", workflow="levo", kind="music", library="personal",
+    jid = _enqueue(tool="generate_song_personal", workflow="levo", kind="music",
+                   library=_check_library(library or "personal", personal_only=True),
                    name=slug(name or style, "song"), params=params, model_label=f"LeVo 2 {model}")
     return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
             f"LeVo 2 {model}, {params['duration']:g} s. Takes about {max(2, round(params['duration'] / 60 * 3.5 + 0.5))} minutes "
-            "(measured: 60 s of song in 3.5 min on the 4060 Ti). Personal library only. Tell the user the job_id and STOP; "
+            "(measured: 60 s of song in 3.5 min on the 4060 Ti). Tell the user the job_id and STOP; "
             "call media_check_job once when the user asks.")
 
 
@@ -4683,6 +4829,7 @@ def _file_gone(url) -> bool:
 
 def _describe(job: dict) -> str:
     lines = [f"job_id: {job['id']}", f"STATUS: {job['status']}", f"tool: {job['tool']} ({job['model']})",
+             f"Media_Gen version: {job.get('version') or 'before 5.33.0 (not recorded)'}",
              f"library: {job.get('library')}" + (f", project: {job['project']}" if job.get("project") else "")]
     if job["status"] == "queued":
         lines.append(f"position in queue: {_position(job['id'])}")
@@ -4869,26 +5016,39 @@ analysis, 3D model):
         for k in sorted(_LAST_CHECK, key=lambda k: _LAST_CHECK[k][0])[:250]:
             _LAST_CHECK.pop(k, None)
     if job["status"] in ("queued", "running") and prev and now - prev[0] < CHECK_REPEAT_S and prev[1:] == state:
-        later = datetime.now().astimezone() + timedelta(minutes=5)
+        later = datetime.now(timezone.utc) + timedelta(minutes=5)
         text = (f"STOP: this job was checked {int(now - prev[0])} s ago and nothing has changed. Tell the user it is "
-                f"still {job['status']} and end your turn; check again after {later.strftime('%H:%M')} or when the "
-                "user asks.\n" + text)
+                f"still {job['status']} and end your turn; check again in about 5 minutes (after "
+                f"{later.strftime('%H:%M')} UTC) or when the user asks.\n" + text)
     return text
 
 
 @mcp.tool()
-def media_list_jobs(limit: int = 10) -> str:
+def media_list_jobs(limit: int = 10, before: Optional[str] = None) -> str:
     """List the most recent media jobs, newest first: job_id, status, tool, library, name and time.
     Use it to find the job_id the user means ("my last song", "that image") or to see what is queued or running.
-    limit: 1-50 (default 10)."""
+    limit: 1-50 (default 10). before: a job_id or an ISO time; lists the jobs older than it (to page back past the
+    newest 50). Older jobs can also be found by name or words with search_library."""
     hide = set() if private_open() else private_names()
     with _lock:
-        jobs = sorted((j for j in _jobs.values() if j.get("library") not in hide and not j.get("parent")),
-                      key=lambda j: j["created"], reverse=True)[: max(1, min(limit, 50))]
+        alljobs = sorted((j for j in _jobs.values() if j.get("library") not in hide and not j.get("parent")),
+                         key=lambda j: j["created"], reverse=True)
+        cut = None
+        if before:
+            ref = _jobs.get(str(before).strip().lower())
+            cut = ref["created"] if ref else str(before).strip()
+            alljobs = [j for j in alljobs if j["created"] < cut]
+        n = max(1, min(int(limit or 10), 50))
+        jobs, more = alljobs[:n], len(alljobs) > n
     if not jobs:
-        return "No jobs yet."
-    return "\n".join(f"{j['id']}  {j['status']:<9} {j['tool']:<18} {j.get('library', ''):<8} {j['name']}  ({j['created']})"
-                     for j in jobs)
+        return "No jobs yet." if not before else f"No jobs older than {before}."
+    out = "\n".join(f"{j['id']}  {j['status']:<9} {j['tool']:<18} {j.get('library', ''):<8} {j['name']}  ({j['created']}"
+                    + (f", Media_Gen {j['version']}" if j.get("version") else "") + ")"
+                    for j in jobs)
+    if more:
+        out += (f"\n(more, older jobs: media_list_jobs(before=\"{jobs[-1]['id']}\"), or search_library by name or "
+                "words)")
+    return out
 
 
 @mcp.tool()
@@ -5080,6 +5240,13 @@ async def health_info() -> tuple[dict, bool]:
                 if rr.status_code != 200 or cls not in (rr.json() or {}):
                     missing.append(cls)
             info["voice_nodes"] = "ok" if not missing else f"missing: {', '.join(missing)}"
+            if freevram is None or not freevram.enabled():
+                info["free_vram_before_decode"] = "off (FREE_BEFORE_DECODE=0)"
+            else:
+                rr = await c.get(f"/object_info/{freevram.NODE}")
+                info["free_vram_before_decode"] = ("on" if rr.status_code == 200 and freevram.NODE in (rr.json() or {})
+                                                   else "off: ComfyUI has no MediaGenFreeVRAM node "
+                                                        "(re-run comfyui/addons/install.sh, restart ComfyUI)")
     except Exception as exc:  # noqa: BLE001
         info["comfyui"] = f"unreachable: {exc}"
     for name in EXPECTED_NODES:
@@ -5121,25 +5288,37 @@ async def health_info() -> tuple[dict, bool]:
 
 
 STRUCTURED_FROM = "2025-06-18"      # the first MCP revision with structuredContent
+URLS_FROM_REQUEST = os.environ.get("URLS_FROM_REQUEST", "true").lower() in ("1", "true", "yes")
+_CLIENT_BASES: set = set()          # base URLs clients reached us at (their file links resolve as ours)
+
+
+_MIME_FIX = {"ass": "text/x-ssa", "ssa": "text/x-ssa", "srt": "application/x-subrip", "vtt": "text/vtt",
+             "glb": "model/gltf-binary", "gltf": "model/gltf+json", "fbx": "application/octet-stream",
+             "obj": "model/obj", "stl": "model/stl", "lua": "text/x-lua", "json": "application/json",
+             "md": "text/markdown", "txt": "text/plain"}
 
 
 def _job_struct(job: dict) -> dict:
     """A job as structured data (MCP structuredContent): what a client program needs without reading the text."""
     out = {"job_id": job["id"], "status": job["status"], "tool": job.get("tool"), "library": job.get("library"),
-           "name": job.get("name")}
+           "name": job.get("name"), "media_gen_version": job.get("version"),
+           **({"licence_note": job["licence_note"]} if job.get("licence_note") else {})}
     if job["status"] == "queued":
         out["queue_position"] = _position(job["id"])
     if job.get("progress") and job["status"] == "running":
         out["progress"] = job["progress"]
-    if job.get("eta"):
-        out["eta"] = job["eta"]
+    if job.get("eta") and job["status"] in ("queued", "running"):
+        out["eta"] = job["eta"]                       # seconds (the estimate's upper bound)
+        if job.get("eta_text"):
+            out["eta_text"] = job["eta_text"]
     if job["status"] == "done":
         files = []
         for key, url in (job.get("files") or {}).items():
             if not isinstance(url, str):
                 continue
             ext = url.rsplit(".", 1)[-1].lower() if "." in url.rsplit("/", 1)[-1] else ""
-            files.append({"key": key, "url": url, "mime": mimetypes.guess_type("x." + ext)[0] or "application/octet-stream"})
+            mime = _MIME_FIX.get(ext) or mimetypes.guess_type("x." + ext)[0] or "application/octet-stream"
+            files.append({"key": key, "url": url, "mime": mime})
         out["files"] = files
     if job.get("error"):
         out["error"] = str(job["error"])[:1000]
@@ -5168,6 +5347,41 @@ def _install_structured() -> None:
         except (LookupError, AttributeError):
             return ""
 
+    def client_base() -> str:
+        """The base URL the client reached this server at (its Host header), when that differs from PUBLIC_BASE_URL
+        and is allowed (batch 1: links named the server's LAN address, which clients on another network can't reach)."""
+        if not URLS_FROM_REQUEST:
+            return ""
+        try:
+            req = srv.request_context.request
+            if req is None:
+                return ""
+            host = (req.headers.get("x-forwarded-host") or req.headers.get("host") or "").split(",")[0].strip()
+            proto = (req.headers.get("x-forwarded-proto") or req.url.scheme or "http").split(",")[0].strip()
+        except (LookupError, AttributeError):
+            return ""
+        if not host or not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9A-Fa-f:]+\](:\d{1,5})?", host):
+            return ""
+        if host.split(":")[0] in ("localhost", "127.0.0.1", "0.0.0.0", "media-mcp"):   # in-container calls
+            return ""
+        allowed = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "*").split(",") if h.strip()]
+        if allowed and allowed != ["*"] and host not in allowed and host.split(":")[0] not in allowed:
+            return ""
+        base = f"{'https' if proto == 'https' else 'http'}://{host}"
+        return "" if base == PUBLIC_BASE_URL else base
+
+    def rebase(res, base: str):
+        r = res.root
+        if not isinstance(r, mt.CallToolResult):
+            return
+        for c in r.content:
+            if getattr(c, "type", "") == "text" and PUBLIC_BASE_URL in (c.text or ""):
+                c.text = c.text.replace(PUBLIC_BASE_URL, base)
+        if r.structuredContent is not None:
+            js = json.dumps(r.structuredContent)
+            if PUBLIC_BASE_URL in js:
+                r.structuredContent = json.loads(js.replace(json.dumps(PUBLIC_BASE_URL)[1:-1], base))
+
     async def handler(req):
         res = await orig(req)
         try:
@@ -5183,6 +5397,13 @@ def _install_structured() -> None:
                     r.structuredContent = {"jobs": jobs}
         except Exception as exc:  # noqa: BLE001
             log.debug("structured result skipped: %s", exc)
+        try:
+            base = client_base()
+            if base:
+                _CLIENT_BASES.add(base)               # links given back to us at this host resolve as ours
+                rebase(res, base)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("link host rewrite skipped: %s", exc)
         return res
     srv.request_handlers[mt.CallToolRequest] = handler
 
@@ -5332,6 +5553,22 @@ except ImportError as exc:
     log.warning("insight.py not loaded (%s); transcribe_media, media_info, search_library, list_assets, media_status "
                 "and completion notices are off", exc)
 
+# ---------------------------------------------------------------- UltraTex texture painting (ultratex.py)
+try:
+    import ultratex  # noqa: E402
+    ultratex.register(sys.modules[__name__])
+except ImportError as exc:
+    ultratex = None
+    log.warning("ultratex.py not loaded (%s); generate_3d_model's texture_model=\"ultratex\" is off", exc)
+
+# ---------------------------------------------------------------- playthrough reviews (playthrough.py, pt_*.py)
+try:
+    import playthrough  # noqa: E402
+    playthrough.register(sys.modules[__name__])
+except ImportError as exc:
+    playthrough = None
+    log.warning("playthrough.py not loaded (%s); review_playthrough is off", exc)
+
 # ---------------------------------------------------------------- what MCP clients see (mcp_compat.py)
 try:
     import mcp_compat  # noqa: E402
@@ -5371,6 +5608,7 @@ def main() -> None:
     backfill_upload_text()
     threading.Thread(target=worker, name="job-worker", daemon=True).start()
     threading.Thread(target=worker, args=(_light_queue, "light"), name="light-worker", daemon=True).start()
+    threading.Thread(target=worker, args=(_long_queue, "long"), name="long-worker", daemon=True).start()
     threading.Thread(target=idle_free_loop, name="comfy-idle-free", daemon=True).start()
     transport = os.environ.get("MCP_TRANSPORT", "both")
     log.info("media-mcp on port %d (%s), ComfyUI at %s", PORT, transport, COMFY_URL)

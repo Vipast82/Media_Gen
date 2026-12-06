@@ -580,6 +580,10 @@ window.afterLayout = () => {
         .map(([fx, fy]) => [head.x + head.w * fx, head.y + head.h * fy]);
       const otherF = otherFacesOf(head);
       const bodyHit = (X, Y) => otherF.some(f => X > f.x - f.w * 0.2 && X < f.x + f.w * 1.2 && Y > f.y + f.h && Y < f.y + f.h * 3);
+      // an extra copy the picture kept counts as a character: a tail must not end in it or run across it (round 18:
+      // "Grab the deck!" ended on the extra bat's feet, a thought's circles passed the second bat's ear)
+      const ownHead = (X, Y) => X > head.x && X < head.x + head.w && Y > head.y && Y < head.y + head.h;
+      const extraHit = (X, Y) => !ownHead(X, Y) && hides.some(f => inR(X, Y, f));
       let best = null;
       for (const [ax0, ay0] of aims) {
         const dx = ax0 - cx, dy = ay0 - cy, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
@@ -595,24 +599,34 @@ window.afterLayout = () => {
         const burstOut = kind === "shout" ? Math.max(0, 1 / Math.sqrt((ux / (rx * 1.28)) ** 2 + (uy / (ry * 1.38)) ** 2)
                                                        - 1 / Math.sqrt((ux / rx) ** 2 + (uy / ry) ** 2)) : 0;
         const L = Math.max(need, burstOut + m * 0.035);
-        let crossesOther = false, under = 0, overBody = 0;
+        let crossesOther = false, under = 0, overBody = 0, overExtra = 0;
         for (let q = 1; q <= 40; q++) {
           const d = L * q / 40, X = sx + ux * d, Y = sy + uy * d;
           if (otherF.some(f => inR(X, Y, f))) crossesOther = true;
           if (hits(X, Y)) under += L / 40;
           if (bodyHit(X, Y)) overBody += L / 40;
+          if (extraHit(X, Y)) overExtra += L / 40;
         }
         const tx3 = sx + ux * L, ty3 = sy + uy * L;
         const tipUnder = hits(tx3, ty3);
-        const ownD = boxD(head, tx3, ty3), nearOther = otherF.some(f => boxD(f, tx3, ty3) < ownD + m * 0.03);
+        const ownD = boxD(head, tx3, ty3);
+        // nearer another head, or ending in an extra copy, or short of its own head (round 18: a tip between the
+        // owl's wing and the hedgehog, 41 px from the owl's box and 58 from the hedgehog's)
+        const nearOther = otherF.some(f => boxD(f, tx3, ty3) < ownD + m * 0.03);
+        const tipExtra = extraHit(tx3, ty3), tipOff = ownD > m * 0.02;
+        // across another body (not only a face) or an extra copy for more than a short stretch (round 18: "MY
+        // DECK!" ran across the flying owl's chest and wing)
+        const bodyLong = overBody > Math.max(m * 0.06, L * 0.35), extraLong = overExtra > Math.max(m * 0.04, L * 0.25);
         const over = Math.max(0, L - need);
         const sc = over * 2 + (crossesOther ? 3 * m : 0) + (nearOther ? m : 0) + under * 4 + (tipUnder ? m : 0)
-                   + overBody * 1.5 + L * 0.5;
-        if (!best || sc < best.sc) best = {sx, sy, ux, uy, L, sc, under, burstOut, crossesOther, tipUnder, nearOther};
+                   + overBody * 1.5 + overExtra * 3 + (tipExtra ? m : 0) + (tipOff ? m * 0.5 : 0) + L * 0.5;
+        if (!best || sc < best.sc) best = {sx, sy, ux, uy, L, sc, under, burstOut, crossesOther, tipUnder, nearOther,
+                                           tipExtra, tipOff, bodyLong, extraLong};
       }
       if (!best) {                                              // the speaker's head is under the bubble
         best = {sx: cx, sy: cy + ry, ux: 0, uy: 1, L: m * 0.035, sc: 0, under: 0, burstOut: 0,
-                crossesOther: false, tipUnder: false, nearOther: false};
+                crossesOther: false, tipUnder: false, nearOther: false, tipExtra: false, tipOff: false,
+                bodyLong: false, extraLong: false};
       }
       return best;
     };
@@ -624,7 +638,13 @@ window.afterLayout = () => {
     // or a bubble lying on another character's body, moves its bubble next to its speaker. This runs once every
     // bubble is placed, and every tail is routed again after each move, so a bubble moved later can't leave an
     // earlier tail under it (round 17: two such tails were noted or hidden but their bubbles never moved)
-    const tailBad = b => b.crossesOther || b.tipUnder || b.nearOther || b.under > b.L * 0.5;
+    // how bad a tail is: 0 is fine. Thought circles follow the same line and are judged the same way
+    const sev = b => (b.crossesOther ? 3 : 0) + (b.tipUnder ? 2 : 0) + (b.nearOther ? 2 : 0) + (b.under > b.L * 0.5 ? 2 : 0)
+                     + (b.tipExtra ? 2 : 0) + (b.extraLong ? 2 : 0) + (b.bodyLong ? 1 : 0) + (b.tipOff ? 1 : 0);
+    const tailBad = b => sev(b) > 0;
+    const why = b => ["crossesOther", "tipUnder", "nearOther", "tipExtra", "extraLong", "bodyLong", "tipOff"]
+      .filter(k => b[k]).concat(b.under > b.L * 0.5 ? ["under"] : []).join(",");
+    const tlog = window.__TAILLOG__ = (window.__TAILLOG__ || []).filter(t => t.panel !== pi + 1);
     // on another character's body and nearer that one's head than its own speaker's: reads as the other's line
     const bodyBad = (g, x, y) => { if (onBody(g, x, y) <= 0.25) return false;
       const cx = x + g.bw / 2, cy = y + g.bh / 2, ownD = boxD(g.head, cx, cy);
@@ -640,6 +660,46 @@ window.afterLayout = () => {
       for (let q = 1; q <= 20; q++) { const d = b2.L * q / 20; if (inR(b2.sx + b2.ux * d, b2.sy + b2.uy * d, RR)) u++; }
       return a + (inR(b2.sx + b2.ux * b2.L, b2.sy + b2.uy * b2.L, RR) ? m : 0) + u / 20 * b2.L * 4;
     }, 0);
+    const findSpot = (g, b, bad, body0) => {
+      const {bw, bh, head} = g, [pX, pY] = padOf(g);
+      const gp = m * 0.008, fmg = m * 0.01;
+      const fits = (nx, ny) => nx - pX >= w * 0.012 && nx + bw + pX <= w * 0.988 && ny - pY >= h * 0.012
+        && ny + bh + pY <= h * 0.988
+        && !placed.some((r, k) => k !== g.idx && nx - pX - gp < r.x + r.w && nx + bw + pX + gp > r.x
+                                   && ny - pY - gp < r.y + r.h && ny + bh + pY + gp > r.y)
+        && !faces.some(f => nx - pX < f.x + f.w + fmg && nx + bw + pX > f.x - fmg && ny - pY < f.y + f.h + fmg
+                           && ny + bh + pY > f.y - fmg)
+        && !(cap && nx - pX < cap.offsetLeft + cap.offsetWidth && nx + bw + pX > cap.offsetLeft
+             && ny - pY < cap.offsetTop + cap.offsetHeight && ny + bh + pY > cap.offsetTop);
+      // beside the speaker first, then anywhere in the panel (round 17: the six spots beside the fox were all
+      // taken, so a hidden tail stayed)
+      const hcx = head.x + head.w / 2, hcy = head.y + head.h / 2, cands = [];
+      for (const near of [m * 0.05, m * 0.025, m * 0.012])
+        cands.push([hcx - bw / 2, head.y - bh - pY - near], [head.x - bw - pX - near, hcy - bh / 2],
+                   [head.x + head.w + pX + near, hcy - bh / 2], [hcx - bw / 2, head.y + head.h + pY + near],
+                   [head.x - bw - pX - near, head.y - bh - pY], [head.x + head.w + pX + near, head.y - bh - pY],
+                   [head.x, head.y - bh - pY - near], [head.x + head.w - bw, head.y - bh - pY - near]);
+      const xs = Math.max(4, w * 0.025), ys = Math.max(4, h * 0.025);
+      for (let ny = pY + h * 0.012; ny <= h * 0.988 - bh - pY; ny += ys)
+        for (let nx = pX + w * 0.012; nx <= w * 0.988 - bw - pX; nx += xs) cands.push([nx, ny]);
+      const own = total(g, b, g.x, g.y);
+      let pick = null;
+      const sev0 = sev(b);
+      for (const [nx, ny] of cands) {
+        if (!fits(nx, ny)) continue;
+        const b2 = routeAt(g, nx, ny);
+        // a tail that reads as its speaker's (or at least less wrongly than now); off other bodies, or at least on
+        // half as much of them as before (in a crowded picture the bodies fill the lower part)
+        const s2 = sev(b2);
+        if ((s2 > 0 && s2 >= sev0) || (bodyBad(g, nx, ny) && onBody(g, nx, ny) > body0 * 0.5)) continue;
+        const t2 = total(g, b2, nx, ny) + harm(g, {x: nx, y: ny, w: bw, h: bh}) + s2 * m
+                   + 0.15 * Math.hypot(nx + bw / 2 - hcx, ny + bh / 2 - hcy);
+        if (!pick || t2 < pick.t) pick = {x: nx, y: ny, b: b2, t: t2};
+      }
+      // a long or half-hidden tail only moves for a clearly better one (a third lower cost or more)
+      if (pick && !bad && !(pick.t < own * 0.67)) pick = null;
+    return pick;
+    };
     for (let pass = 0; pass < 3; pass++) {
       let movedAny = false;
       for (const g of HG) {
@@ -647,41 +707,20 @@ window.afterLayout = () => {
         const bad = strongBad(g, b, g.x, g.y);
         if (!(bad || b.L > m * 0.45 || b.under > b.L * 0.25)) continue;
         const body0 = onBody(g, g.x, g.y);
-        const {bw, bh, head} = g, [pX, pY] = padOf(g);
-        const gp = m * 0.008, fmg = m * 0.01;
-        const fits = (nx, ny) => nx - pX >= w * 0.012 && nx + bw + pX <= w * 0.988 && ny - pY >= h * 0.012
-          && ny + bh + pY <= h * 0.988
-          && !placed.some((r, k) => k !== g.idx && nx - pX - gp < r.x + r.w && nx + bw + pX + gp > r.x
-                                     && ny - pY - gp < r.y + r.h && ny + bh + pY + gp > r.y)
-          && !faces.some(f => nx - pX < f.x + f.w + fmg && nx + bw + pX > f.x - fmg && ny - pY < f.y + f.h + fmg
-                             && ny + bh + pY > f.y - fmg)
-          && !(cap && nx - pX < cap.offsetLeft + cap.offsetWidth && nx + bw + pX > cap.offsetLeft
-               && ny - pY < cap.offsetTop + cap.offsetHeight && ny + bh + pY > cap.offsetTop);
-        // beside the speaker first, then anywhere in the panel (round 17: the six spots beside the fox were all
-        // taken, so a hidden tail stayed)
-        const hcx = head.x + head.w / 2, hcy = head.y + head.h / 2, cands = [];
-        for (const near of [m * 0.05, m * 0.025, m * 0.012])
-          cands.push([hcx - bw / 2, head.y - bh - pY - near], [head.x - bw - pX - near, hcy - bh / 2],
-                     [head.x + head.w + pX + near, hcy - bh / 2], [hcx - bw / 2, head.y + head.h + pY + near],
-                     [head.x - bw - pX - near, head.y - bh - pY], [head.x + head.w + pX + near, head.y - bh - pY],
-                     [head.x, head.y - bh - pY - near], [head.x + head.w - bw, head.y - bh - pY - near]);
-        const xs = Math.max(4, w * 0.025), ys = Math.max(4, h * 0.025);
-        for (let ny = pY + h * 0.012; ny <= h * 0.988 - bh - pY; ny += ys)
-          for (let nx = pX + w * 0.012; nx <= w * 0.988 - bw - pX; nx += xs) cands.push([nx, ny]);
-        const own = total(g, b, g.x, g.y);
-        let pick = null;
-        for (const [nx, ny] of cands) {
-          if (!fits(nx, ny)) continue;
-          const b2 = routeAt(g, nx, ny);
-          // a tail that reads as its speaker's; off other bodies, or at least on half as much of them as before
-          // (in a crowded picture the bodies fill the lower part)
-          if (tailBad(b2) || (bodyBad(g, nx, ny) && onBody(g, nx, ny) > body0 * 0.5)) continue;
-          const t2 = total(g, b2, nx, ny) + harm(g, {x: nx, y: ny, w: bw, h: bh})
-                     + 0.15 * Math.hypot(nx + bw / 2 - hcx, ny + bh / 2 - hcy);
-          if (!pick || t2 < pick.t) pick = {x: nx, y: ny, b: b2, t: t2};
+        let pick = findSpot(g, b, bad, body0), narrowed = false;
+        if (!pick && bad && sev(b) > 0) {
+          // no free place for the bubble as it is: wrap it narrower (more lines) and look again (round 18: the
+          // hedgehog's wide thought had no place clear of the extra bat, so its circles crossed the bat)
+          const keep = {bw: g.bw, bh: g.bh, mw: g.bub.style.maxWidth};
+          g.bub.style.maxWidth = Math.max(m * 0.2, g.bw * 0.68) + "px";
+          const nbw = g.bub.offsetWidth, nbh = g.bub.offsetHeight;
+          if (nbw < keep.bw - 4 && nbh < h * 0.4) { g.bw = nbw; g.bh = nbh; pick = findSpot(g, b, bad, body0); }
+          if (pick) narrowed = true;
+          else { g.bub.style.maxWidth = keep.mw; g.bw = keep.bw; g.bh = keep.bh; }
         }
-        // a long or half-hidden tail only moves for a clearly better one (a third lower cost or more)
-        if (pick && !bad && !(pick.t < own * 0.67)) pick = null;
+        const {bw, bh} = g, [pX, pY] = padOf(g);
+        if (bad) tlog.push({panel: pi + 1, bubble: g.idx + 1, kind: g.kind, pass, failed: why(b) || "body",
+                            moved: !!pick, narrowed, after: pick ? (why(pick.b) || "ok") : "no better place"});
         if (!pick) continue;
         g.x = pick.x; g.y = pick.y;
         g.bub.style.left = g.x + "px"; g.bub.style.top = g.y + "px";
@@ -746,7 +785,9 @@ window.afterLayout = () => {
           <line x1="${lx2}" y1="${ly2}" x2="${tx2}" y2="${ty2}" stroke="#111" stroke-width="${stroke2}" stroke-linecap="round"/>`;
       }
     };
-    HG.forEach(g => drawTail(g, routes.get(g), {reads_other: bodyBad(g, g.x, g.y)}));
+    HG.forEach(g => { const b = routes.get(g);
+      drawTail(g, b, {reads_other: bodyBad(g, g.x, g.y), bad: why(b), crosses_extra: !!(b.tipExtra || b.extraLong),
+                      crosses_body: !!b.bodyLong, short: !!b.tipOff}); });
     lastBad = HG.filter(g => strongBad(g, routes.get(g), g.x, g.y)).length;
     // a bubble whose speaker the cast check couldn't find, in a picture where it found others: the tail points to
     // empty picture, at least a head's width from every character found (round 17: the owl's "WINGS!" pointed at the

@@ -140,6 +140,11 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
         if "relayvsr_video" in S.BUILDERS:
             out += [("upscale video (RelayVSR 2x)", "relayvsr_video", {"scale": 2, "seed": 1}, {"video": "wfcheck_video.mp4"}),
                     ("upscale video (RelayVSR 4x)", "relayvsr_video", {"scale": 4, "seed": 1}, {"video": "wfcheck_video.mp4"})]
+    if "ultratex" in S.BUILDERS:          # optional UltraTex paint stage (ultratex.py)
+        mesh = {"mesh": "wfcheck_model.glb"}
+        out += [("UltraTex front silhouette", "ultratex_frame", {}, mesh),
+                ("UltraTex paint (FLUX.2 Klein base 9B)", "ultratex", {"texture_size": 2048},
+                 {**mesh, "reference": "wfcheck_image.png", "reference_mask": "wfcheck_image.png"})]
     return out
 
 
@@ -148,7 +153,10 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
 ADDON_ONLY = {"mesh3d_d3d": "needs the Direct3D-V3 add-ons in ComfyUI (comfyui/addons/install.sh in the media-gen "
                             "package); generate_3d_model refines with Hi3D until then"}
 NEWER_ONLY = {"relayvsr_video": "needs a newer ComfyUI (0.46 or later has the RelayVSR nodes); upscale_video uses "
-                                "SeedVR2 until then"}
+                                "SeedVR2 until then",
+              "ultratex": "needs ComfyUI 0.46 or later (built-in UltraTex nodes); generate_3d_model paints with Hi3D "
+                          "until then",
+              "ultratex_frame": "needs ComfyUI 0.46 or later (Render Mesh); only used by the UltraTex paint"}
 
 
 # ------------------------------------------------------------------ validation against /object_info
@@ -187,6 +195,7 @@ def _check_value(name: str, kind, opts: dict, value, problems: list, models: lis
                 models.append(f"{value} ({cls})")
             elif not (isinstance(value, str) and ("upload" in (opts or {}) or (opts or {}).get("image_upload")
                                                   or (opts or {}).get("video_upload") or (opts or {}).get("audio_upload")
+                                                  or (opts or {}).get("file_upload")
                                                   or name in ("image", "file", "audio", "video"))):
                 problems.append(f"{where}: '{str(value)[:60]}' is not one of its choices")
         return
@@ -286,6 +295,19 @@ def validate(graph: dict, oi: dict) -> dict:
             "missing_models": sorted(set(models))[:20], "nodes": len(graph)}
 
 
+def _check(graph: dict, oi: dict) -> dict:
+    """Validate the graph media-mcp would send: with the MediaGenFreeVRAM steps when ComfyUI has that node and
+    FREE_BEFORE_DECODE is on (the same rule as the submit in server.py)."""
+    fv = getattr(S, "freevram", None)
+    added = 0
+    if fv is not None and fv.enabled() and fv.NODE in oi:
+        added = fv.add_free_vram(graph)
+    out = validate(graph, oi)
+    if added:
+        out["free_vram_steps"] = added
+    return out
+
+
 # ------------------------------------------------------------------ the run
 def run(reason: str = "requested") -> dict:
     if not _LOCK.acquire(blocking=False):
@@ -320,7 +342,7 @@ def run(reason: str = "requested") -> dict:
                 results.append({"label": label, "tool": tool, "workflow": wf, "status": "error",
                                 "problems": [f"the graph could not be built: {str(exc)[:200]}"]})
                 continue
-            results.append({"label": label, "tool": tool, "workflow": wf, **validate(g, oi)})
+            results.append({"label": label, "tool": tool, "workflow": wf, **_check(g, oi)})
         for label, builder, params, names in _direct(m):
             try:
                 g = S.BUILDERS[builder](params, "mcp/wfcheck/x", names)
@@ -328,9 +350,11 @@ def run(reason: str = "requested") -> dict:
                 results.append({"label": label, "workflow": builder, "status": "error",
                                 "problems": [f"the graph could not be built: {str(exc)[:200]}"]})
                 continue
-            r = {"label": label, "workflow": builder, **validate(g, oi)}
-            if (builder in NEWER_ONLY and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
-                r["status"] = "newer"                 # an optional engine whose nodes this ComfyUI doesn't have yet
+            r = {"label": label, "workflow": builder, **_check(g, oi)}
+            if builder in NEWER_ONLY and r["status"] == "error" and r.get("missing_nodes"):
+                # an optional engine whose nodes this ComfyUI doesn't have yet; a choice an older node lacks (RenderMesh
+                # mode 'world normal' on 0.42) is part of the same "needs a newer ComfyUI", so it doesn't make it broken
+                r["status"] = "newer"
                 r["why"] = NEWER_ONLY[builder]
             if (builder in ADDON_ONLY and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
                 r["status"] = "addon"                 # an optional refiner whose add-on nodes aren't installed
@@ -372,7 +396,9 @@ def summary() -> str:
             f"{c.get('ok', 0)} ok, {c.get('warn', 0)} with models missing, {c.get('error', 0)} broken, "
             f"{c.get('skipped', 0)} not installed")
     if c.get("newer"):
-        line += f", {c['newer']} waiting for a newer ComfyUI (RelayVSR; upscale_video uses SeedVR2)"
+        waiting = sorted({"RelayVSR" if r.get("workflow") == "relayvsr_video" else "UltraTex"
+                          for r in d.get("results") or [] if r["status"] == "newer"})
+        line += f", {c['newer']} waiting for a newer ComfyUI ({', '.join(waiting)})"
     ch = d.get("comfyui_changed") or {}
     if ch.get("text"):
         line += f" (last version change: {ch['text'].replace('ComfyUI changed from ', '')}, {str(ch.get('at', ''))[:10]})"

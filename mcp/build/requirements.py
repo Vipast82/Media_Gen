@@ -101,6 +101,14 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors": ("loras", "lightx2v/Qwen-Image-Edit-2511-Lightning", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"),
     "qwen-image-edit-2511-multiple-angles-lora.safetensors": ("loras", "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA", "qwen-image-edit-2511-multiple-angles-lora.safetensors"),
     "wan_2.1_vae.safetensors": ("vae", "Comfy-Org/Wan-2.2", "split_files/vae/wan_2.1_vae.safetensors"),
+    # UltraTex (generate_3d_model texture_model="ultratex", optional). FLUX Non-Commercial License: personal libraries only
+    "flux-2-klein-base-9b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/UltraTex", "diffusion_models/flux-2-klein-base-9b_int8_convrot.safetensors"),
+    "flux-2-klein-base-9b_bf16.safetensors": ("diffusion_models", "Comfy-Org/UltraTex", "diffusion_models/flux-2-klein-base-9b_bf16.safetensors"),
+    "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors"),
+    "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors"),
+    "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors"),
+    "flux-2-klein-9b_empty_prompt.safetensors": ("embeddings", "Comfy-Org/UltraTex", "embeddings/flux-2-klein-9b_empty_prompt.safetensors"),
+    "ultratex_flux2_vae_fp32.safetensors": ("vae", "Comfy-Org/UltraTex", "vae/ultratex_flux2_vae_fp32.safetensors"),
 }
 
 # the file sets of the built-in engines
@@ -126,6 +134,10 @@ SETS = {
     "ltx25": ["ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
               "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors", "ltx-2.5-video-vae-bf16.safetensors",
               "ltx-2.5-audio-vae-bf16.safetensors", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"],
+    "ultratex": ["flux-2-klein-base-9b_int8_convrot.safetensors", "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors",
+                 "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors",
+                 "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors",
+                 "flux-2-klein-9b_empty_prompt.safetensors", "ultratex_flux2_vae_fp32.safetensors"],
     "qwen_angles": ["qwen_image_edit_2511_int8_convrot.safetensors", "qwen_2.5_vl_7b_fp8_scaled.safetensors",
                     "qwen_image_vae.safetensors", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
                     "qwen-image-edit-2511-multiple-angles-lora.safetensors"],
@@ -137,7 +149,7 @@ SET_LABELS = {"klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Kr
               "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "relayvsr_x2": "RelayVSR 2x", "relayvsr_x4": "RelayVSR 4x", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
               "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium",
               "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)",
-              "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA"}
+              "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA", "ultratex": "UltraTex (FLUX.2 Klein base 9B, non-commercial)"}
 VOICE_NOTE = "Voice models (VoxCPM2, Breeze, Whisper) download by themselves the first time they are used."
 NO_FILES = {"make_graphic", "edit_video", "add_captions", "reformat_video", "check_text", "stitch_videos",
             "add_audio_to_video", "media_check_job", "media_list_jobs", "media_cancel_job", "list_voices"}
@@ -466,6 +478,17 @@ def _status_3d(args: dict) -> dict:
         inst = _installed({SOURCES[f][0] for f in SETS["klein"]})
         req = [_entry(f, inst, dls) for f in SETS["klein"]] + req
         labels.insert(0, SET_LABELS["klein"])
+    if args.get("texture_model") == "ultratex":      # optional UltraTex paint stage (ultratex.py)
+        ut = __import__("sys").modules.get("ultratex")
+        files = ut.files(str(args.get("ultratex_variant") or "int8")) if ut else SETS["ultratex"]
+        inst = _installed({SOURCES[f][0] for f in files})
+        req += [dict(_entry(f, inst, dls), role="ultratex") for f in files]
+        labels.append(SET_LABELS["ultratex"])
+        if ut:
+            nodes += [n for n in ut.missing_nodes() if n not in nodes]
+            notes.append(ut.LICENCE_NOTE + ".")
+            if ut.missing_nodes():
+                notes.append(ut.NEWER_NOTE[0].upper() + ut.NEWER_NOTE[1:] + ".")
     return _summary(req, opt, [], labels, opt_labels, nodes=nodes, extra_notes=notes)
 
 

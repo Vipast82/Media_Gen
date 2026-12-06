@@ -16,14 +16,14 @@ Any MCP client can drive it (it was built for a local LLM router with AnythingLL
 | Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
 | Game assets | `generate_texture` (seamless PBR material: colour, normal, roughness, metalness, height, AO), `generate_icon_set` (icon atlas + Luau module), `generate_sprite_sheet` (poses on one sheet, Roblox flipbooks), `create_character_sheet` (turnaround from one picture) |
 | 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out), `check_3d_model` (Roblox and 3D-print checks), `preview_3d_model` (turntable video), `convert_3d_model` (FBX, OBJ, STL), `rig_3d_model` (UniRig skeleton and skin weights, Roblox-ready FBX), `animate_3d_model` (Puppeteer: rig and animate from a motion prompt or video) |
-| Read and find | `transcribe_media` (word-timed transcript of any audio or video), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
+| Read and find | `transcribe_media` (word-timed transcript of any audio or video), `review_playthrough` (a playthrough recording with spoken commentary -> bug report, frames, clips, tasks), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
 
 Every generation tool queues a job and returns a job id at once; the result is fetched later. One GPU job runs at a time, and editing, captions and graphics run on the CPU beside it.
 
 Around the tools:
 
-- **Libraries** keep files, voices and characters apart. A *commercial* library only uses models whose licence allows commercial use; a *personal* or *household* library can use everything (household is a separate shelf for the family); a *private* library is console-only.
+- **Libraries** keep files, voices and characters apart. A *commercial* library (game) uses every model too unless `COMMERCIAL_LIMITS=on`; a *personal* or *household* library can use everything (household is a separate shelf for the family); a *private* library is console-only.
 - **Private libraries** stay inside the console: MCP clients never see them, the console leaves them out of its lists unless selected, and an optional PIN locks them. They add two tools that run models you install yourself: any SDXL-class checkpoint, Chroma or Anima for pictures (with LoRAs and image-to-image), and an LTX-2.5 fine-tune for video with sound. Presets save a model with its settings under a name, and two pipelines (`create_private_image`, `create_private_video`) turn an idea into a finished result: prompt written in the model's style, several candidates graded, the best refined, and for video an opening picture first and a retake when a clip comes out black, frozen or silent. The tools are console-only unless you switch chat access on, which opens the private libraries to MCP clients.
 - **Projects and brand kits** group a series and put its colours, fonts, caption style, logo, intro and outro on everything made in it.
 - **Saved characters** keep the same face and voice across comics, films and presenter videos.
@@ -60,7 +60,7 @@ MCP clients / console
 
 No model weights are in this repo. ComfyUI downloads or you fetch them (the console's Models page can do it): ACE-Step 1.5 XL, Stable Audio 3.0, FLUX 3 Klein, Krea 2, BiRefNet, SeedVR2, LTX-2.3 and LTX-2.5, VoxCPM2, Breeze TTS 2, Chatterbox VC, LeVo 2, SoulX-Singer, TRELLIS.2, Hi3D, UniRig, Puppeteer, Qwen-Image-Edit 2511, RelayVSR.
 
-Each model has its own licence, and several are non-commercial (Breeze TTS 2, LeVo 2, SoulX-Singer). The server refuses those in commercial libraries. Check the licences yourself before publishing or selling anything.
+Each model has its own licence, and several are non-commercial (Breeze TTS 2, LeVo 2, SoulX-Singer). With `COMMERCIAL_LIMITS=on` the server refuses those in commercial libraries (off by default: the game library holds proof-of-concept assets). Check the licences yourself before publishing or selling anything.
 
 ## Setup
 

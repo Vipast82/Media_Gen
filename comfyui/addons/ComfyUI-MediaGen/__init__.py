@@ -4,6 +4,10 @@ MediaGenFitMeshBounds: a refiner such as Direct3D-V3 returns its mesh in its own
 its grid). The texture bake and the game version expect the frame of the TRELLIS.2 / Pixal3D mesh it was refined
 from, so the refined mesh is centred and scaled uniformly onto the reference mesh's bounding box (what Hi3D does
 inside its own decoder). Axes are not changed: both meshes are glTF Y-up with the front on +Z.
+
+MediaGenFreeVRAM: passes its input on unchanged after unloading every model from VRAM. media-mcp puts it on the
+latent link into each big decode (FREE_BEFORE_DECODE), because ComfyUI's legacy memory path (--disable-dynamic-vram)
+keeps the sampler's model on the card while the decode runs. It is never cached, so it runs on every prompt.
 """
 from __future__ import annotations
 
@@ -58,10 +62,45 @@ class MediaGenFitMeshBounds(IO.ComfyNode):
         return IO.NodeOutput(Types.MESH(vertices=out[None].contiguous(), faces=f[None].contiguous()))
 
 
+class MediaGenFreeVRAM(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MediaGenFreeVRAM",
+            display_name="Free VRAM (media-gen)",
+            category="MediaGen",
+            description="Unload every model from VRAM, then pass the value on unchanged (put it before a big decode).",
+            inputs=[IO.AnyType.Input("value"), IO.AnyType.Input("extra", optional=True)],
+            outputs=[IO.AnyType.Output(display_name="value"), IO.AnyType.Output(display_name="extra")],
+            not_idempotent=True,
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return float("nan")          # never equal to itself: the node runs on every prompt
+
+    @classmethod
+    def execute(cls, value, extra=None) -> IO.NodeOutput:
+        import gc
+
+        import comfy.model_management as mm
+        dev = mm.get_torch_device()
+        before = mm.get_free_memory(dev)
+        mm.unload_all_models()
+        mm.soft_empty_cache(True)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        after = mm.get_free_memory(dev)
+        log.info("MediaGenFreeVRAM: freed %.0f MB of VRAM before the decode (%.0f MB free now)",
+                 (after - before) / 2**20, after / 2**20)
+        return IO.NodeOutput(value, extra)
+
+
 class MediaGenExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
-        return [MediaGenFitMeshBounds]
+        return [MediaGenFitMeshBounds, MediaGenFreeVRAM]
 
 
 async def comfy_entrypoint() -> MediaGenExtension:

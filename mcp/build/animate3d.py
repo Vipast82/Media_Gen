@@ -422,7 +422,7 @@ seconds: 2-8 (default 5): the length of the guide video and the animation (10 ke
   video, its first N seconds are used.
 iterations: 100-600 (default 200): longer fits follow the video more closely.
 smooth: true (default) smooths the motion over time.
-Uses non-commercial models (CoTracker3 and Video Depth Anything are CC-BY-NC), so it saves to a personal library only.
+Uses non-commercial models (CoTracker3 and Video Depth Anything are CC-BY-NC): fine in any library while COMMERCIAL_LIMITS is off (an in-house project that makes no money); the job notes say so.
 Slow: the queued reply gives the time for this clip and iteration count (measured from earlier jobs; a 5 s clip at
 200 iterations is the usual case), and the first job downloads about 9.5 GB of models.
 If the user did not say what motion they want (and gave no video), ask them; never make one up."""

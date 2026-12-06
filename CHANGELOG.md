@@ -1,5 +1,426 @@
 # Changelog
 
+## 5.36.1 (2026-12-06)
+- Graph check: on ComfyUI 0.42.0 the UltraTex paint graph showed as "won't run" (its nodes are missing there, and the
+  older RenderMesh node has no 'world normal' mode). Like RelayVSR it now counts as "waiting for a newer ComfyUI"; the
+  summary names which engines wait. The label no longer says non-commercial.
+
+## 5.36.0 (2026-12-06)
+- **Every model works in every library.** The game library is for proof-of-concept work (the release assets will be
+  made by hand), so the licence refusals are off by default: Breeze TTS 2, LeVo 2 (generate_song_personal has a new
+  `library` argument, default personal), UltraTex and animate_3d_model now run in the game library too. A job made
+  with non-commercial weights in a commercial library keeps a `licence_note` in its record (job data and sidecar), so
+  those files can be found later; it isn't shown in the chat report. `COMMERCIAL_LIMITS=on` on media-mcp brings the
+  old refusals back. Tool descriptions and the console's library note say every model works in the game library.
+- **UltraTex texture painting** (ultratex.py, new): generate_3d_model has `texture_model` ("auto" default,
+  "ultratex", "hi3d") and `ultratex_variant` ("int8" default, "bf16"). UltraTex (built into ComfyUI 0.46+, FLUX.2
+  Klein base 9B with the UltraTex LoRAs) frames the front drawing on the model's front outline, paints six views
+  (albedo, then metal and roughness) and bakes them onto the game model. "auto" uses it when its six files (13 GB) are
+  installed and ComfyUI has its nodes, else Hi3D's paint with a note saying why. The Hi3D-painted model is kept as
+  `glb_hi3d` to compare; a poor outline match (under 0.55) is a warning; any failure keeps the Hi3D paint. Child,
+  retry and multi-object builds inherit the choice. The models are listed under Models (requirements) and the graph
+  check validates both UltraTex graphs.
+- **ComfyUI 0.47.3 ready** (freevram.py, ComfyUI-MediaGen `MediaGenFreeVRAM` node): both earlier upgrade failures were
+  VRAM, not system RAM (an LTX decode with 14.3-14.6 GB still held, a TRELLIS.2 shape decode with 10 GB held), so
+  media-mcp now adds a free-VRAM step before every big decode when ComfyUI has the node. `--disable-dynamic-vram`
+  stays (dynamic VRAM crashed driver 590.44). All 35 graphs pass ComfyUI's own validator on 0.42.0 and 0.47.3. Steps
+  in docs/COMFYUI_UPGRADE_0473.md. Health shows `free_vram_before_decode`; `FREE_BEFORE_DECODE=0` turns it off.
+- **Texture paint options** (texproject.py): `warp` (bends a drawing onto the model's outline near its edge),
+  `drift_repaint` (recolours parts whose colour drifted, hidden sides too), `palette_snap` (pulls colours toward the
+  drawing's palette) and diagonal / top views. Measured on 8 batch models they did not beat 5.35's paint (colour error
+  flat or slightly worse on 5 of 8; a ghost of the Bison Chief's horns), so all three are off by default and kept for
+  later. The outline fit is about 50x faster (3-6 s per model instead of 11-17 s).
+- Test: mcp/tests/check_texproject.py, mcp/tests/check_freevram.py.
+
+## 5.35.1 (2026-12-05)
+From the live re-check of the brief's 46 batch builds through check_3d_model(review=true) on 5.34.0 (Strata vision):
+of the first 30 redos 25 got a warning (some for the wrong reason) and 5 none (Bear, Bison, Bunny, Gecko, Skunk); of
+3 passes, 2 got false alarms (the owl's ear tufts as "ears where the drawing has 0", the goose's second shoulder pad
+"missing").
+- A part the drawing counts as 0 (ears, tails, horns...) is no longer a problem when the model shows some: stylised or
+  hidden parts read as 0 in drawings. Heads and faces still count.
+- Fewer held or worn items than drawn (but not none) is no longer a problem: partial views hide them. Missing items
+  (0) and extra items still are.
+- Fewer ears seen than drawn (but not none) is no longer a problem either (Kettlebottom: "1 ears where the drawing has
+  2").
+- "Different from the drawing" counts only when it names a part or item from the list, not the whole object ("the
+  cleaver may differ" made three passed props unsure).
+- A second-face question for creatures: the front view and up to four views from behind, asked yes / no whether there
+  is a second face (eyes, nose, mouth, beak) on the back, rump, tail, shell or pack. A "yes" is a problem ("a head or
+  face at both ends?") with the view named. The per-group face count missed the skunk's second face.
+
+## 5.35.0 (2026-12-05)
+- **review_playthrough** (new; playthrough.py, pt_ingest.py, pt_issues.py, pt_evidence.py, pt_report.py): a recorded
+  playthrough with spoken commentary becomes a bug and feedback report a coding agent can act on without the video.
+  Built from Victor's prompt by four parallel agents (ingest, issues, evidence, report and review page) plus the
+  server side; each part has its own test script in mcp/tests (no GPU, no network, ffmpeg-made videos at 30 fps,
+  60 fps and variable frame rate).
+  - Ingest: every stream probed (frame rates, variable frame rate, a damaged crash-safe MKV tail); with several audio
+    tracks the one with most speech is the commentary and another the game sound (a mixed single track is said
+    loudly, and speech away from marker words is marked unattributed). Audio read in 20-minute pieces (no ffmpeg call
+    near its 1800 s limit), levelled, then faster-whisper with the glossary as prompt and hotwords, word confidence
+    kept; the transcript is cached per audio, model and language. studio.transcribe_words gained initial_prompt,
+    hotwords, model, keep_prob and audio_stream (old calls unchanged).
+  - Issues: the text model groups and classifies the utterances (strict JSON, every field checked against the words
+    that were said; anything invented is dropped) with marker words and 4 s grouping as the fallback; retractions
+    ("scratch that"), spoken severity, filler stripped from said only (raw kept), repeats merged, "let me try that
+    again" linked, timestamped notes merged, low-confidence stretches listed.
+  - Evidence per issue, all within its window: motion curve at the native frame times, a burst (every_frame around
+    the peak nearest the words, or even), repeated frames flagged, key frames away from black / frozen / blurry ones,
+    a labelled filmstrip and a difference strip, a 720p clip with the commentary, a 0.25x slow-motion clip, OCR on the
+    frames and a frame just after; the game track's loudness around the moment. About 4.5 s per issue at 1080p.
+  - Not mentioned in the commentary (kept apart until accepted): black, frozen and loading stretches, hitches,
+    failure-looking text (OCR every 5 s), loud peaks, clipping and silence on the game track; the 20 strongest.
+  - Outputs: playthrough_report.md (session map, summary table, one section per issue with frames, their OCR and the
+    labelled model description), issues.json (schema_version 1), tasks.md, session_timeline.md, transcript files,
+    bundle.zip; the job notes carry the summary table and the start of the report.
+  - Console: a "Playthroughs" page and a review page per job (edit type, severity, title, said, expected, observed,
+    suggestion, area; delete, merge, split, retract; accept automatic findings; Save writes the files again and marks
+    the report reviewed by the user; Re-analyse runs the later steps again with new settings, reusing the transcript).
+  - Bench: a 75 s test recording (Game + Mic tracks, espeak commentary, a black stretch, a frozen stretch, a one-frame
+    flash) gives the right tracks, 4 spoken issues plus the note line, the 3 unmentioned findings, and the burst
+    around the flash; a re-run with reuse_job takes 33 s.
+- **Long-job lane**: LONG_WORKFLOWS run in their own worker beside the GPU queue and the editing lane (a 90-minute
+  playthrough doesn't hold up captions, edits or the finishing step of GPU jobs). CPU jobs have no job timeout; the
+  per-call ffmpeg limit is respected by working in pieces.
+- **Recordings folder**: RECORDINGS_DIR (read only) lets a long recording be used in place: media="recordings:<path>";
+  list_recordings lists it. Off until the folder is mounted.
+- Not in this version (as agreed): compare_to, chunked browser upload, webcam crop or blur, FPS-overlay reading, the
+  console's audio-offset preview, picking another frame or trimming a clip on the review page.
+
+## 5.34.0 (2026-12-05)
+From update 4 of the Media_Gen Quality Brief (batch 1 finished: 9 of 46 built models pass; new issue MG-17 on prop
+sheets; MG-10 widened to 8 sheets rejected at submit). Rebuild media-mcp only; includes 5.33.0 and 5.33.1 (neither
+installed yet). Tested on the CPU against the studio's 70 reference sheets and on the bench with a stand-in vision
+model; the vision questions are untested against the live vision model.
+- **MG-17, cause found for all four props**: the views were read wrongly before building.
+  - Censer: the FRONT, SIDE and BACK drawings stand close together, so the front's search took the front and half the
+    side drawing as one picture (two lanterns), and the side was never found. A drawing that reaches over the next
+    label's column is now cut half way to each neighbouring label; the censer gives three separate views.
+  - Crossbow (bolt points left in the side drawing, used as the right side), Gadget Launcher (nozzle points right,
+    used as the left side) and Warhammer (the side drawing looks straight at the wheel end, which is the front
+    drawing's right end, i.e. the left end; used as the right side): the same wrong-side reading as MG-15, built
+    front-to-back mirrored (a bolt at each end, 4 wheels; the nozzle mouth on the tank; a flat second wheel).
+    check_facing now handles props too (a prop is a subject whose description names no legs, arms, tail, eyes,
+    character...; or object= on a sheet): the vision model gets the front drawing and the side drawing and is asked
+    which edge the object's front end points to, or, for a side drawing much narrower than the front (an end-on
+    view), which end of the front drawing it shows. Asked twice; both answers must agree to change the side. Without
+    the vision model the note says the side is a guess and which side_view to pass. (A colour-based fallback was
+    tried and left out: right on 1 of 3.)
+- **MG-16 Regulator's Reach** (only the shaft built): its drawings stand 85 % of the sheet's height above their labels
+  and the search looked half the height up. A drawing that runs out of the search area is looked for again over the
+  whole height on that side. This also gives the whole Taste-of-Heat Staff, Zinsu Blade and the Mage's staff.
+- **Outline check (MG-17)**: a drawing whose outline matches the built model under 0.70 (measured by the paint step)
+  is now a warning: "parts may be doubled, mirrored, merged or missing" (crossbow 0.63, Reach 0.37, Arcane Focus 0.55;
+  passed props 0.91-0.97; no passed character under 0.73).
+- **Counted props (MG-17)**: the vision review asks the drawing how many of each item it shows (a crossbow's two
+  valve wheels) and expects that many on the model, not one.
+- **MG-10 sheets rejected at submit**:
+  - Five gear sheets with detail rows (Backyard Bruiser, Taste-of-Heat Staff, Zinsu Blade, Nature Shield, Paladin
+    Shield): when every other object's title reads as a close-up of the same item (item views, details, grip, pose,
+    equip, R15, the item's own name) the big top-row drawings are used, with a note naming the others. Sheets with
+    really different objects (PRP-DEF walls and equipment, King props, Randy's shop and Randy) still ask for object=.
+  - object= matches by shared words too: "ROVING RANDY (character row)" finds the row titled "ROVING".
+  - Caged Ally now reads as one object (front, side, back); Baroness by 5.32.0's unlabelled grouping.
+- Regression check of the view picker on all 70 reference sheets: boxes change on 15, all whole drawings now (the
+  censer split, tall staffs and blades whole, the vest's front and side no longer overlap), the rest a few pixels.
+- Known: the Bison Chief's back picture still holds its unlabelled side drawing; check_views leaves it out as too wide.
+
+## 5.33.1 (2026-12-05)
+- **check_3d_model(review=true)**: runs generate_3d_model's after-build checks on an existing model, without
+  rebuilding it: legs traced from the ground, the surface, and the 16-view vision review against the drawing (review_png,
+  verdict, warning). With a generate_3d_model job_id, that job's description, counts and views picture are used (or
+  give drawing=, description=, expected_legs=, expected_parts=, other_ground_contacts=, qa_votes=); the note says which
+  job and version were re-checked. Made to re-check the Quality Brief's 5.31.0 builds against the live vision model.
+
+## 5.33.0 (2026-12-05)
+From updates 2 and 3 of the Media_Gen Quality Brief (29 batch-1 models re-reviewed from 16 views: 3 pass, 26 redo,
+1 out of memory; MG-14, MG-15, MG-16 new). Rebuild media-mcp only; no new models or packages. 5.32.0 was never
+installed, so this one carries it too. Tested on the CPU against the 5.31.0 batch builds and sheets, and on the bench
+with a stand-in vision model; the vision questions are untested against the live vision model.
+- **MG-15 a head or face at both ends (cause found)**: which way the side drawing faces was read from the top third of
+  its outline. A tall upright tail or a shell is the top third, so the head end was taken as the tail end, the side
+  drawing was used as the wrong side, and the build grew a head at the back. On the studio's sheets this hit EN-SKUNK,
+  EN-SQUIRREL, EN-TURTLE and BS-TORTOISE (all face left, all used as the right side); the other 33 character sheets
+  are read the right way. Now:
+  - the vision model is asked (twice) which picture edge the head points to, for every side drawing read from a sheet
+    with side_view="auto"; when both answers agree and differ from the outline guess, the side is used the other way
+    round, with a note;
+  - the outline guess says when it is unsure (a high point at each end, or the highest part over the middle of the
+    body); without the vision model the note says it is a guess and which side_view to pass;
+  - a redrawn side view (fix_pose, fix_views) is compared with the original and its mirror image; one that came back
+    turned round is mirrored back before building (tested on the skunk, bison, boar and bear redraws: real redraws
+    overlap the original 82-95 %, their mirror images 27-69 %).
+  - The vision review counts faces anywhere (the back, a tail tip, under a tail, the back of a shell); a creature is
+    expected to have 1 head and 1 face.
+- **MG-14 extra paws under the chest**: the vision review counts paws or hands held off the ground ("arms"); a
+  creature on four legs is expected to have none unless expected_parts says so; the drawing is counted the same way
+  for bipeds. The slice-based leg counter can't see paws folded against the belly (tried a thickness-based limb finder
+  as well; it merges them with the front legs), so this rests on the vision review.
+- **MG-16 props simplified or lost**: the drawing is asked for every item the character wears, holds, carries or sits
+  on (up to 8); each is counted on the build, and the drawing is shown beside every group of views with the question
+  what came out clearly different (reduced to a box, a piece missing, a pattern lost, a wrong colour, in the wrong
+  place). Such changes make the verdict "unsure"; with qa_votes, a change both passes name makes it "bad".
+- **Worn items**: items a description names (bow tie, monocle, goggles, glasses, hat, helmet, crown, scarf, bandana,
+  cape, radio, backpack, whistle, mask, visor...) are counted one each (the elephant's monocle as 2 rings, the
+  raccoon's 2 radios, the hawk's missing goggles). expected_parts takes "worn": [...] and "faces"; "arms" counts raised
+  paws.
+- **MG-08 surface check recalibrated**: the goose (passed) measured as crumpled. Only roughness decides now (over 0.32:
+  hawk 0.35, vulture 0.38, tortoise shell 0.39; goose 0.30); a high thin-sheet share is reported, and named as a
+  problem only with a crumpled surface (neat feather plates are thin sheets too).
+- **Version in every result (MG-13)**: every job records the Media_Gen version it ran on ("5.32.0, run on 5.33.0" when
+  queued before an update), shown in media_check_job ("Media_Gen version: ..."), media_list_jobs, the structured
+  result (media_gen_version) and each file's .json sidecar.
+- **Checked on the 5.31.0 builds of update 2 with 5.32.0's leg counter (also in this package)**: the Gecko's first
+  build counts 4 (5.31.0 said 7 and rebuilt it needlessly), the Goose 2 (was "1 foot + 1 other"), the EN-Rhino's 6
+  legs, the Rat's extra paw on the ground, the Raccoon Scout's stub; the Elephant has a fifth leg in the middle of its
+  right side (5 soles from below), which it flags. The Frog's raised hands are left to the vision review. The surface
+  check flags the Hawk and no longer the Goose.
+
+## 5.32.0 (2026-12-05)
+From the Media_Gen Quality Brief (five test rounds plus the first 17 models of batch 1, each reviewed from 16 views:
+6 pass, 10 redo, 1 out of memory; the vision check said "good" on 6 of the 10 redos). Rebuild media-mcp only (new
+files qa3d.py, partcheck.py, geomcheck.py). No new models or packages. Built by four parallel agents and checked on
+the batch-1 models on the CPU; the vision parts are untested against the live vision model.
+- **MG-02 legs and feet**: legs are traced from the ground up through horizontal slices (legs.count_legs), paired
+  left/right, a column much wider than a leg split into lobes; a leg ending over 3.5 % of the height above the
+  ground is a stub; tails, sacks, hems and wing tips are counted apart as other ground contacts. More AND fewer legs
+  than expected, stubs and spare leg-like parts are problems. On 22 batch models it gives the right verdict on 21
+  (Rhino 6, Tortoise 6, Boar 3 reaching + 1 stub, the round-4 wolves; Alpha's shard fur still hides a leg).
+- **MG-08 crumpled surfaces**: geomcheck.surface_quality (fold-edge share, thin-sheet share) flags the Vulture and
+  the Tortoise; the Alpha's closed shard fur measures smoother than the Bison Chief's cloth, so it is left to the
+  vision review.
+- **MG-03 retries**: any failed check (legs wrong, a stub, a crumpled surface) starts one rebuild: the side redrawn
+  in a neutral pose / redrawn again / left out for legs, the other refiner for a crumpled surface, another seed for
+  one picture. Every check runs again on both builds (legs, surface, and the 16-view vision review when the vision
+  model is ready); the build with fewer problems is kept, the other is glb_first_try / glb_retry, and the note gives
+  both results.
+- **MG-05 counting words**: expected_legs counts real legs only; new other_ground_contacts (wing tips, a tail tip, a
+  cape hem). Counts and ground-contact wording ("(the wing tips rest on the ground, so four ground contacts)") are
+  taken out of every text the picture models get (turnaround, fix_views, redraws) and only feed the checks.
+- **MG-06 vision review** (qa3d.py, mesh_tools.review_renders): 16 views at 768 px framed tight (the model fills
+  about 88 % of each tile): 8 turns, 4 low under-belly, top, bottom, 2 at ground level -> review_png; 12-15 s on the
+  CPU. The vision model gets 4 tiles at a time at full size plus the drawing, with per-part counting questions
+  (heads, tails, legs reaching the ground, stubs, horns, wings, ears, held items), the same questions for the
+  drawing, and must name the view for each part. Verdict good / unsure (views disagree, a part not visible) / bad
+  with the views that show each problem; qa_votes=true asks twice with other groupings and keeps problems seen both
+  times. Hole reports on a closed model are left out. Every batch-1 defect in the brief is clearly visible in at
+  least one 768 px tile (Alpha's plume, King's 2 tails, Bison's hump horns, the Crow's second glass, the Bat's
+  wing-tip feet, Rhino/Tortoise 6 legs, the Boar's stub).
+- **MG-04 duplicated parts**:
+  - expected_parts ({"tails": 1, "horns": 2, "heads": 1, "wings": 0, "held_props": [...]}, else read from the
+    description) is checked on the model by the review.
+  - part_check (partcheck.py, default on): before building, the vision model places the named parts in each drawing
+    as boxes, and code checks them against the outlines: a part seen past the body (Bison: horns beside the hump from
+    behind -> the back drawing is left out; Alpha, King: a tail beside the body in front -> the front is redrawn with
+    it hidden), a part on the wrong side (Crow: the glass drawn over the belly in the left view -> redrawn without
+    it), or more copies than expected (-> redrawn). With recorded boxes it flags those four and none of Bear,
+    Badger, Bunny, Owl, Wedgie (also with the boxes moved +-5 % at random).
+- **MG-07 paint**: projection only onto faces turned within 60 degrees of a view that pass the depth test, 8 px
+  inside the outline; views with outline match 0.70-0.80 paint only where model and drawing agree locally; colour
+  differences in Lab with a hue check; where the drawing is plain and the model's texture busy, the drawing wins and
+  the relief there is flattened (a print copied from the other side goes). Drifting part colours are reported. Found:
+  the King's crown is mostly silver in concept-v2 (the model matches it); the Capo's striped sack comes from the
+  texture model (not paint; his views fit at 0.73-0.76); the Wedgie's cap is cut off in the framed front; Gus's
+  whistle on the back is geometry; the Bison Chief's single-view route has no paint step.
+- **MG-09 out of GPU memory**: every 3D job unloads what other jobs left on the GPU and waits for the memory before
+  it starts; a job that runs out of memory is freed and run once more. (The shape step can't go below 1024.)
+- **MG-10 unlabelled sheets**: when no view label is found, the big drawings are grouped by row, size and colour;
+  the best-mirrored pair is front and back (front = the one with a face), the rest the side; object= picks a group.
+  BS-BARONESS: front, left, back. The 11 labelled batch-1 sheets read exactly as before.
+- **MG-13**: file links use the host the client called (Host / X-Forwarded-Host; only hosts in ALLOWED_HOSTS when
+  that is set; URLS_FROM_REQUEST=false turns it off), and those links are accepted back as references. 3D estimates
+  come from the last finished jobs of the same kind on the server ("about 6-18 minutes (measured on the last N
+  jobs ...)"), with the old fixed text until there are 3.
+- MG-12 (lathe, extrude) is in 5.31.1.
+
+## 5.31.1 (2026-12-05)
+From round 5 on 5.31.0 (wolves, King, mirror and warhammer good; the oil cauldron failed with method="lathe"; the
+extruded gate one flat slab; two vision-check false alarms). Rebuild media-mcp only. No new models.
+- **`method="lathe"` (oil cauldron)**:
+  - The round body is one continuous closed shape: it is found by colour and followed down its drawn outline from
+    the rim (the stand, front plate and wood had joined it through thin shadow lines, which made the stacked
+    discs); where the stand hides the outline it is filled in from the rows around and smoothed; the foot is closed
+    where the front plate hides it. Heaped oil comes back as a low dome on the lid inside a rim lip.
+  - The wall a device is drawn in (stone pillars at the edges, wall tops, the back panel) is found and left out of
+    every view, with a note, so the sheet works directly. On the round-5 views it removes
+    47-64 % of the drawing; on redrawn views without a wall, nothing.
+  - The stand has real depth: uprights and pivots 0.3 of the pot's width, a front plate set in front of the pot or
+    as a base under it, thin parts kept thin; no slab through the pot. Stand sides show the drawing's edge detail.
+  - Cauldron from the sheet: 4,304 triangles, closed, CPU about 2 s.
+- **`method="extrude"` (gate)**: posts at the ends (a long straight inner edge, at least as tall as the middle) get
+  the side drawing's thickness, the part between them 0.45 of it (gate: posts 0.31, doors 0.14). Tops, bottoms and
+  hidden sides show the drawing's detail folded across their depth instead of one stretched row. The mirror is
+  unchanged.
+- **`fix_views` with `method="extrude"` or `"lathe"`**: the views are redrawn first (e.g. a wall removed, a tipped
+  side set upright), then the prop is built from the redrawn ones in the same job.
+- Fixed: `fix_views` with `"all"` plus a per-view change crashed when the job also passed internal options
+  ("dictionary update sequence element") - a loop variable shadowed them.
+- **Vision check false alarms**:
+  - It is told to compare each side of the model with the drawing of that side (the mirror's wooden back is right
+    when the back drawing shows wood), and that a handle end, a base or an underside seen from below is not a hole.
+  - "Hole", "gap" or "torn" reports are checked against the model's open edges and left out, with a note, when the
+    model is closed there. The round-5 hammer, mirror, King, wolf and cauldron are closed (0.0); the round-4 torn
+    gate (1.87) and hollow cauldron (1.25) are open, so those reports would stay.
+
+## 5.31.0 (2026-12-05)
+From the round-4 ten-angle review on 5.29.1 (wolf 8 legs in every variant; the side-drawing turnaround grew a second
+head; mirror and oil cauldron failed; gate posts crumpled), chat-test round 18 (comics and films) and the router's
+5.29 compatibility check. Includes 5.30.0. Rebuild media-mcp only (new files legs.py and lathe.py). No new models.
+- **Extra legs (round 4: 8 paws on every wolf)**:
+  - The cause is the drawings: the sheet's side view is mid-stride (four separate paws on the ground) while the front
+    stands square (two), and the multi-view model keeps legs for both, 4 x 2 = 8.
+  - Before building, the side drawing's paws on the ground are counted against the front's (legs.py). When the side
+    shows 3 or more and more than the front, it is redrawn in a neutral stance first (legs straight under the body,
+    front pair together, hind pair together) with a note. It fires on the wolf sheet, the wolf crops and the side
+    crop, and not on Gus, the King, the mirror, the gate or a neutral wolf set. `fix_pose=false` turns it off.
+  - After building, the game model's feet are counted from below at four heights (a lifted paw still counts; tails,
+    hems and lumps on the centre line don't). On the round-4 models: wolves 8, 7 and 7, the turnaround wolf 6, Gus 2,
+    King 2 (plus his tail and the lump), the hammer 1.
+  - More feet than expected (from `description`, `expected_legs`, or the side drawing's count) by more than one
+    starts one automatic rebuild: the side redrawn in a neutral stance, or redrawn again (a real drawing is never
+    dropped), or left out. The model nearer the expected count is kept and the other is saved as glb_first_try /
+    glb_retry. `leg_retry=false` turns it off. The estimate says the rebuild can double the time.
+- **Drawing check (round 4: the side-crop turnaround was built from two drawn views only and grew a second head)**:
+  - Separate pictures (views= and one-picture turnarounds) are scaled to the front's height first, and the side
+    height test runs on sheets only: separate pictures share no scale, which is what dropped the real side.
+  - **`image_view`** (front, left, right, back or auto): a one-picture turnaround uses your picture as the view it
+    shows and Klein draws only the others; auto asks the vision model, else front. A side picture also gets the
+    stance check.
+  - A sheet turnaround keeps the real front and draws only the side and back.
+  - Drawn views are checked against the real drawing before building; one that disagrees is drawn once more ("match
+    the first image") instead of the real one being left out. `keep_views` protects any view from check_views.
+  - The mirror's back is no longer left out (5.30.0); a rigid prop's back is only left out when drawn in perspective.
+- **`method="extrude"` for props with separate parts (the mirror)**: each part of the front outline gets its own
+  depth: the main part the side drawing's thickness (measured above a stand drawn behind it, which becomes a strut),
+  compact parts boxes as deep as they are wide. A thin ground strip or drawn shadow line no longer joins parts. Back
+  faces show the back drawing straightened onto the main part. Mirror: a 0.07-thick frame with brown wood behind,
+  two crate planters, the strut; 332 triangles. Gate: clean straight posts from the sheet and from crops.
+- **`method="lathe"` (new) for round props with a stand (the oil cauldron)**: the round body is turned from the front
+  outline (closed, with a lid where the contents show over the rim), the stand and fittings extruded, coloured from
+  the front and back drawings. Oil cauldron from the redrawn views: one closed pot with an oil lid on its blue stand,
+  4,896 triangles, about 2 seconds on the CPU. Draw it without its wall first (a fix_views job), then pass the
+  redrawn views as views=. Known: oil heaped above the rim is lost; the front plate becomes a solid block.
+- **Comics, twice-drawn characters (round 18: 6 of 8 panels kept an extra)**:
+  - A character the scene gives a big action (diving, flying, swooping, lunging, hanging, running, walking away) is
+    asked for once, doing that, with no second copy sitting, standing or watching; in the cast line its action
+    replaces its place among the others (a place plus an action drew it twice). The scene rewrite says the same.
+  - The crop and the third drawing now run on every panel that still has an extra after the paint-out: refused,
+    partial or with no box from the cast check (take 2 panel 2 had no third drawing).
+  - The note lists each step and why it didn't remove the extra: "not painted out: ...; not cropped: cropping it
+    off would cut into the Fox's head; a third drawing had it too". A crop may shave 12 % of a kept head's loose
+    box.
+- **Comics, blank balloons (round 18 take 2 panel 3)**:
+  - The style's lettering words ("clearly lettered speech bubbles") are left out of the picture prompts and the
+    character references, with a note: the page letters the bubbles.
+  - The picture prompts ran 1,900-2,700 characters and were cut at 1,800, which dropped "no word balloons" and the
+    no-text line from every panel. They are now shortened to fit (composition line, then the looks of characters
+    with a reference picture, the style, the scene last), and the no-text wording ("no speech bubbles or word
+    balloons, not even empty ones") is always kept.
+  - Empty balloons are found before lettering (a pale, flat, unmarked, oval shape with an inked outline) and redrawn
+    or painted out like drawn words. On the round 15-18 panels and keyframes it finds the two in f02da5dd360f panel
+    3 and nothing in the other 17.
+- **Films, a second character in a shot (round 18 shot 7)**:
+  - Keyframes are checked against the characters on screen only. The Narrator was in the shot's cast, so the check
+    expected him and turned down every fix for the second fox, which was already in the keyframe.
+  - The keyframe prompt asks for the shot's first moment only ("opens the tin ... and walks away" drew the fox
+    holding the tin and walking off).
+  - Each clip's cast is counted on a late frame (vision model); a character drawn twice gets one remake, the take
+    with fewer is kept, and the note says what happened.
+  - A shot with one character on screen says "only one fox in the whole shot" in the clip prompt.
+- **Tails (round 18)**:
+  - An extra copy that stays in the picture counts as a character: a tail must not end in it or run across it.
+  - A tail across another character's body for more than a short stretch, or ending short of its own speaker's
+    head, is bad too; thought circles are judged the same way.
+  - A bubble with no free place is tried again wrapped narrower (the hedgehog's thought in take 2 panel 4 now moves
+    off the extra bat).
+  - Each re-check is logged (which tail failed, why, whether it moved, what was left), and tails that still cross an
+    extra copy or a body get their own note.
+- **Smaller items (round 18)**:
+  - Comic time estimate: panels whose cast flies, dives or lunges add 5 minutes each, and the estimate says "longer
+    if panels are redrawn: about 5 more minutes each" (round 18's pages now get about 15-56 minutes; they took 47-49).
+  - Voice lines are levelled by loudness (EBU R128, -20 LUFS) instead of mean volume, with a limiter when the peak
+    would stop a line short; the three round-18 Narrator lines come out at -20.0 LUFS (were a 2.1 LU spread).
+  - script.txt is written from the final plan: one block per shot with its scene, and its line under it.
+- **Router findings (5.29 compatibility check)**:
+  - The structured result now has `eta` (seconds) and `eta_text` while a job is queued or running.
+  - The STOP line says "check again in about 5 minutes (after HH:MM UTC)".
+  - File mimes: .ass/.ssa text/x-ssa, .srt application/x-subrip, .vtt text/vtt (and glb, lua, json, md, txt).
+  - `media_list_jobs(before=...)` pages back by job id or time, and the reply says how to get older jobs.
+
+## 5.30.0 (2026-12-05)
+From the round-4 ten-angle review (wolf extra legs and a forked tail tip; gate crumpled posts and plain back; King
+lump behind a foot; mirror back wrong) and a research pass on preparing multi-view input. The research found that
+Pixal3D multi-view averages each voxel's features over the views with no visibility test (in ComfyUI 0.47 too), so
+drawings that disagree (a mid-stride side view, a tail at a different angle, a perspective back) make chimeras:
+the fix is upstream, in the drawings. Includes 5.29.1. Rebuild media-mcp (new Python packages: shapely,
+mapbox_earcut). No new models.
+- **`method="extrude"` for flat props** (gates, walls, doors, fences, signs, panels; new module flatprop.py):
+  - The front drawing's outline (with its holes) is extruded to the thickness the side drawing shows; all views
+    share one scale after framing.
+  - The front faces show the front drawing; the back faces show the back drawing, straightened onto the front's
+    outline when it is drawn in perspective (four-corner warp); the side faces show the side drawing.
+  - The outline matches the drawing by construction, with no crumpled thin parts: the tier-2 gate came out at 316
+    triangles in about 30 seconds on the CPU.
+  - Not for props whose parts stand apart (the mirror's planters merge into the slab) or rounded objects.
+- **Turnaround from a sheet** (`turnaround=true` with sheet or views): FLUX 3 Klein redraws front, left and back as
+  one consistent set, with all the drawings as references (up to 4). Characters are drawn in a neutral standing
+  pose: legs straight under the body, the tail straight back. Props are drawn upright and at rest. The same number
+  of tails, ears, horns, wings and limbs is kept. The model is then built from the redrawn set.
+- **`description`**: one line saying what the subject is and how many legs and tails it has. It goes into the
+  redraw prompts (turnaround, fix_views) and the checks. The 3D models read pictures only.
+- **`fix_views` "all" plus per-view changes**, e.g. `{"all": "remove the stone pillars", "side": "show it upright,
+  not tipped"}`. Redraws no longer pass through the prompt rewriter (`enhance_prompt=false`), so the exact wording
+  reaches Klein.
+- **check_views rules from round 4**:
+  - A character's back drawing over 15 % narrower than the front is left out: the King's tail is drawn at his side
+    in front and centred behind, which made the lump.
+  - The rule for props is now a perspective test (the back's top edge slopes over 3 % while the front's is level):
+    it catches the gate's three-quarter back.
+  - It no longer drops the mirror's back drawing just because that drawing leaves out the planters.
+  - Measured on 12 sheets: only the wolf back, the King back, the cauldron's tipped side and the gate back are left
+    out.
+- **10-angle sheet on every 3D job** (`angles_png`): 8 turns every 45 degrees, plus top and bottom, from the same
+  viewer as the turntable. `preview_3d_model` returns it too.
+- **Ground contacts**: every game model reports how many separate places it stands on (a geometric count of the
+  lowest 6 % of its height seen from above). With a description that says N legs, more than N+1 contacts becomes a
+  WARNING (likely extra legs or a lump).
+- **Vision check** (`qa`, when the vision model is ready): counts heads, tails, legs, arms and wings in the drawings
+  and in the 10 renders, plus problems seen. It is advisory only: research shows vision models miscount legs badly.
+  The expected counts are never put in the prompt.
+- **`mv_fov`** (experiment): the multi-view camera's field of view, default 20. The drawings are orthographic; at 20
+  degrees near and far parts project about 15 % off, and about 8 makes the cameras nearly flat.
+
+## 5.29.1 (2026-12-04)
+Fixes from the 5.29.0 retest (round 3: Gus, warhammer, mirror and the wolf without its back drawing good; the full
+wolf sheet still two tail ends; King's crown silver and blotchier; the tier-2 gate and the oil cauldron failed).
+Rebuild media-mcp only.
+- **`check_views` (default on)**: before a sheet or multi-view model is built, drawings that disagree with the
+  front are left out, with a note saying why and how to keep them (check_views=false, or fix_views to redraw them):
+  - the back drawing is over 12 % wider than the front for its height (a tail or cape swung to one side in the back
+    drawing only): the full wolf sheet's back is 26 % wider, which is what made its second tail end;
+  - a side drawing's height differs from the front's by over 12 % (drawn tipped, opened or in another pose): the
+    oil cauldron's pouring side view is 15 % taller;
+  - for one object of a sheet of several props, a back whose outline doesn't mirror the front's (IoU under 0.80):
+    the tier-2 gate's "back" is a perspective three-quarter drawing (0.70), and it caused the torn patches and
+    shards.
+  Measured on 12 sheets (bosses, heroes, NPCs, enemies, props): only those three views are left out; every other
+  sheet keeps all its drawings.
+- **`turnaround` for one picture**: FLUX 3 Klein first draws the subject from the front, its left side and behind,
+  "keeping the same number of tails, ears, horns, wings and limbs: a single tail stays one single tail". The model
+  is then built from those three views (Pixal3D multi-view) instead of a back guessed from one picture, which is
+  where the fox's second tail came from. The drawn views come back as front_view_png, left_view_png and
+  back_view_png. create_character_sheet's view prompt has the same one-tail rule.
+- **paint_views**:
+  - A drawing's background colour is never painted. The King's thin crown spikes picked up the sheet's grey
+    background where model and drawing were a few pixels apart, which made the crown silver.
+  - It now stays 8 px inside each drawing's outline (was 4).
+  - Where the drawing and the model's own colours already agree, the drawing is blended at half strength, so the
+    model's detail stays and fur and capes are less blotchy. Where they differ (a face on the back of a head, a grey
+    panel drawn wood) it still replaces them; this is decided on a blurred difference map, by regions.
+  - Checked on the synthetic duck: the grey texture comes back from the views, and a correct texture stays almost
+    unchanged.
+
 ## 5.29.0 (2026-12-04)
 Everything from the December research review that can be built without new models or a ComfyUI upgrade, plus
 vehicles for the racing game. Includes 5.28.22. Rebuild media-mcp **and** the rig image (media-rig). No new models.

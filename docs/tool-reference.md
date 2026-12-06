@@ -46,7 +46,7 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | media\_list\_jobs | Recent jobs | — | — |
 | media\_cancel\_job | Cancels a queued or running job | — | — |
 
-**Libraries.** Every output goes to one of two libraries that never mix. `game` is for Animal Uprising (a commercial Roblox game) and only allows commercially licensed models. `personal` is for everything else. Breeze TTS 2 and LeVo 2 have research / non-commercial licences, so the server refuses them for `game`. Registered voices also stay in the library they were registered in.
+**Libraries.** Every output goes to one of two libraries that never mix. `game` is for Animal Uprising proof-of-concept assets (the release assets are made by hand) and, like `personal`, can use every model; `personal` is for everything else. With `COMMERCIAL_LIMITS=on` on media-mcp the server refuses non-commercial models (Breeze TTS 2, LeVo 2, UltraTex, animate\_3d\_model) in commercial libraries again. Registered voices also stay in the library they were registered in.
 
 ## Connection
 
@@ -266,7 +266,7 @@ Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Writ
 
 #### generate\_song\_personal
 
-Write-and-sing songs with LeVo 2 (Tencent SongGeneration 2): strong vocals and full arrangements, up to 4.5 minutes. PERSONAL LIBRARY ONLY - the LeVo 2 weights are licensed for research/education, not commercial use, so these songs can never go into the game (use generate\_music for game songs). There is no library parameter: output always goes to personal.
+Write-and-sing songs with LeVo 2 (Tencent SongGeneration 2): strong vocals and full arrangements, up to 4.5 minutes. The LeVo 2 weights are licensed for research/education, not commercial use. `library` defaults to personal; the game library works too while `COMMERCIAL_LIMITS` is off (the default).
 
 - `lyrics`: the words, with section tags on their own lines: \[Intro\], \[Verse\], \[Pre-Chorus\], \[Chorus\], \[Bridge\], \[Instrumental\]/\[Solo\]/\[Break\], \[Outro\]. Short lines, one sung phrase per line. (LeVo's own format "\[verse\] line. line. ; \[chorus\] line." is also accepted.) Keep it under \~1500 characters.
 - `style`: comma-separated keywords, NOT sentences: gender (male/female), timbre (warm, bright, dark, soft, magnetic), genre (pop, rock, R&B, jazz, folk, electronic, country, hip-hop, blues), emotion (sad, energetic, romantic, melancholic, inspirational), instruments (piano, acoustic guitar, synthesizer, drums, strings). Example: "female, warm, pop, romantic, piano, acoustic guitar".
@@ -848,7 +848,7 @@ Each panel picture is checked: drawn words, balloons and signs are painted out, 
 
 | Type | Models allowed | Use for |
 | --- | --- | --- |
-| commercial | only models whose licence allows commercial use (Breeze, LeVo and the parody singer are refused) | anything sold or monetised |
+| commercial | every model while `COMMERCIAL_LIMITS` is off (the default); with it on, only models whose licence allows commercial use | the game's proof-of-concept assets |
 | personal | every model | personal projects, comedy, tests |
 | household (v5.26) | every model, like personal | a separate shelf for the family: its own files, voices and characters |
 | private | every model plus your own presets | console only (chat sees it only when switched on), optional PIN |
@@ -918,7 +918,7 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 
 ### 3D models (server v5.20)
 
-**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size (1024 in the game library, else 2048), keep_detail=true, change_picture, shaded_render=false, seed, name)
+**generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size (1024 in the game library, else 2048), texture_model="auto" ("ultratex" / "hi3d"), ultratex_variant="int8", keep_detail=true, change_picture, shaded_render=false, seed, name)
 
 `change_picture` (optional): an instruction that changes the picture first with FLUX 3 Klein (e.g. "exactly one tail, standing straight, arms slightly away from the body"); the model is built from the edited picture, which is kept as `picture_png`. The 3D models take no text, so this is how to correct what they would misread.
 
@@ -1030,7 +1030,7 @@ Files: `animated_glb`, `animated_fbx`, `compare_mp4` (the guide next to Puppetee
 
 Setup: build `puppet/` as `foundry/puppet:local` (Python 3.10, torch 2.1.1 + CUDA 11.8, xformers 0.0.23, pytorch3d 0.7.5, flash-attn 2.6.3, Puppeteer at a pinned commit with its submodules), add the `puppet` service from `compose/media-gen.example.yaml`, and set `PUPPET_URL=http://puppet:8199` and `PUPPET_DIR=/puppet` on `media-mcp` with the same data folder mounted at /puppet in both (for example `media-gen/puppet-data`). The first jobs download about 9.5 GB of checkpoints into `/puppet/ckpt` (Michelangelo shape encoder, Puppeteer skeleton and skinning, PartField, CoTracker3, Video Depth Anything Large); DPFlow's weights go to `/puppet/torch`. Without the service the tool is refused with a clear message; `media_status` and the Health page's Puppet card say whether it answers and which files are downloaded.
 
-Licences: Puppeteer code and weights Apache-2.0; CoTracker3 and Video Depth Anything Large are CC-BY-NC-4.0 (non-commercial), PartField's checkpoint carries no licence statement, so the tool only saves to personal or household libraries.
+Licences: Puppeteer code and weights Apache-2.0; CoTracker3 and Video Depth Anything Large are CC-BY-NC-4.0 (non-commercial), PartField's checkpoint carries no licence statement, so with `COMMERCIAL_LIMITS=on` the tool only saves to personal or household libraries.
 
 ### Graph check (server v5.27)
 
@@ -1060,6 +1060,63 @@ Word-timed transcript of the speech or singing in any audio or video (faster-whi
 | `name` | string | from the file | |
 
 Files: `txt` (paragraphs with [mm:ss] times), `srt` and `vtt` (subtitle lines), `words_json` (every word with its start and end, plus the lines).
+
+#### review\_playthrough
+
+(5.35.0) A recorded playthrough with the player's spoken commentary becomes a bug and feedback report a coding agent can
+act on without watching the video. It runs on the CPU in a lane of its own (a long recording doesn't hold up captions
+or edits) and calls nothing outside the server except the configured local text and vision models. media\_check\_job
+shows the summary table and the start of the report inline.
+
+| Parameter | Type | Default | Allowed / notes |
+| --- | --- | --- | --- |
+| `media` | string | **required** | The recording: upload:, `recordings:<path>` (a file in the server's recordings folder, for files over the upload limit; see `list_recordings`), job\_id, /files/ link or URL |
+| `library` | string | **required** | Where the report is saved |
+| `game`, `build` | string | none | Shown in the report |
+| `notes` | string | none | `mm:ss text` lines (one per line), added as issues |
+| `glossary` | string | none | Game words, one per line; `heard as -> correct` fixes a word Whisper mishears. Used by the transcription, as a find-and-replace and by the issue finder |
+| `markers` | string | default list | Words that start an issue, comma or line separated |
+| `language` | string | `"auto"` | |
+| `mic_track`, `game_track` | integer | auto | Audio track numbers (0 = first). Auto: the track with most speech is the mic |
+| `audio_offset` | number | `0` | -30 to 30 s, shifts the speech against the picture |
+| `lookback_seconds` | number | `6` | Window captured before each issue |
+| `after_seconds` | number | `3` | Window captured after it |
+| `clip_seconds` | number | `10` | 2-60 |
+| `frames_per_issue` | integer | `3` | 1-8 key frames |
+| `max_burst_frames` | integer | `30` | 1-60 frames in order around the moment (30 = 1.0 s at 30 fps, 0.5 s at 60 fps) |
+| `burst_mode` | string | `"auto"` | `every_frame` (fast animation), `even` (spread over the window) |
+| `slowmo` | boolean | `true` | A 0.25x clip for every\_frame bursts |
+| `vision` | string | `"auto"` | `on` / `off`: describe frames with the vision model (labelled unverified) |
+| `read_text` | boolean | `true` | OCR on the frames |
+| `whisper_model` | string | server default | `small` (about 0.4x the recording's length), `medium` (about 1x), `large-v3` (about 2.5x) |
+| `reuse_job` | string | none | An earlier review's job\_id: its transcript is reused, only the later steps run again |
+| `name` | string | from the file | |
+
+Files: `report_md` (playthrough\_report.md: session map, summary table, one section per issue with what was said,
+expected, observed, suggested, on-screen text and a model description, relative image links), `issues_json` (schema
+version 1), `tasks_md` (proposed changes by area and severity), `timeline_md`, `txt` / `srt` / `vtt` / `words_json`
+(the transcript), `bundle_zip` (everything, relative paths). Per issue: key frames, a burst folder, a filmstrip and a
+difference strip, a clip with the commentary, a slow-motion clip for fast moments. Things the commentary didn't mention
+(freezes, black screens, hitches, error text, long loading) are listed apart until accepted on the review page.
+
+The console's review page (from the job card) lets you correct type, severity, title, said, expected, observed,
+suggestion and area, delete, merge, split or retract issues, accept automatic findings, then save: the report,
+issues.json, tasks.md and the bundle are written again and marked "reviewed by the user".
+
+**How to record a playthrough**
+- Give the mic and the game sound their own OBS audio tracks (Output > Recording > Audio Track 1 and 2).
+- Say a marker word each time ("bug", "issue", "expected", "suggestion"), then what you expected and what you see,
+  in that order, and pause a moment after each issue.
+- Name the place ("inventory screen", "level 2 door") and the key or button you pressed: inputs aren't in the video.
+- "Scratch that" or "never mind" takes back the last issue.
+- For an animation pass record at 60 fps if disk space allows; keep a stats or FPS overlay on screen when checking
+  performance.
+- Long recordings: put them in the server's recordings folder and pass `recordings:<path>` instead of uploading.
+
+#### list\_recordings
+
+The files in the server's recordings folder (RECORDINGS\_DIR), newest first, with their `recordings:<path>` references.
+`query` filters by name.
 
 #### media\_info
 

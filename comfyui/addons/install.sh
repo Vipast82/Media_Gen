@@ -20,6 +20,19 @@ say() { printf '[media-gen add-ons] %s\n' "$*"; }
 [ -x "$PY" ] || { say "no ComfyUI Python at $PY"; exit 1; }
 [ -d "$NODES" ] || { say "no custom_nodes folder at $NODES"; exit 1; }
 
+# Optional, off unless ULTRATEX=1: UltraTex (generate_3d_model texture_model="ultratex"). Its nodes are built into
+# ComfyUI 0.46 and later, so there is no node pack to install; this only checks that the running ComfyUI has them.
+# (The separate visualbruno/ComfyUI-UltraTex pack is not used: it duplicates the built-in nodes, needs Triton and
+# loads a different, larger set of model files.) The model files (13 GB, FLUX Non-Commercial License, personal
+# libraries only) are installed from the console's Models page.
+if [ "${ULTRATEX:-0}" = "1" ]; then
+    if [ -f "$APP/comfy_extras/nodes_ultratex.py" ]; then
+        say "UltraTex: built into this ComfyUI ($(git -C "$APP" describe --tags 2>/dev/null || echo 'version unknown')); nothing to install"
+    else
+        say "UltraTex: this ComfyUI ($(git -C "$APP" describe --tags 2>/dev/null || echo 'version unknown')) has no UltraTex nodes; update ComfyUI to 0.46 or later"
+    fi
+fi
+
 TAG="$("$PY" -c 'import sys, torch; v=".".join(torch.__version__.split("+")[0].split(".")[:2]); c=(torch.version.cuda or "").replace(".",""); print(f"torch{v}.cu{c}-cp{sys.version_info[0]}{sys.version_info[1]}")')"
 say "ComfyUI Python/torch: $TAG"
 WHEELS=$(ls "$HERE"/wheels/*+"${TAG%-*}"-"${TAG##*-}"-"${TAG##*-}"-linux_x86_64.whl 2>/dev/null || true)
