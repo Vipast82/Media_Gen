@@ -55,7 +55,7 @@ except ImportError:  # pragma: no cover
     freevram = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.36.1"
+SERVER_VERSION = "5.38.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -722,6 +722,10 @@ def _update(jid: str, **fields) -> dict:
             # run after it says both
             fields = dict(fields, version=(f"{job['version']}, run on {SERVER_VERSION}" if job.get("version")
                                            else SERVER_VERSION))
+        if before == "cancelled" and fields.get("status") in ("running", "done", "failed"):
+            # a cancelled job stays cancelled: its own thread may still be finishing a step (5.38.2: a build cancelled
+            # during its rebuild went back to "running" and painted the model, holding the queue for five minutes)
+            fields = {k: v for k, v in fields.items() if k not in ("status", "progress", "finished", "started")}
         if (fields.get("status") == "done" and finisher is not None and not job.get("parent")
                 and "finish" not in fields and job.get("finish") != "done" and _wants_finish({**job, **fields})):
             # finishing (brand kit, quality checks) runs on the CPU lane; the job is done after that
@@ -5063,7 +5067,20 @@ def media_cancel_job(job_id: str) -> str:
         return f"Job {job_id} is already {job['status']}."
     if job.get("phase") == "finish":
         return f"Job {job_id} has finished rendering; only its brand kit and quality checks are still running."
-    targets = [job] + [c for c in (_get(x) for x in job.get("children") or []) if c and c["status"] in ("queued", "running")]
+    with _lock:                                 # every step under it, at any depth: a 3D rebuild is a job with
+        by_parent: dict = {}                    # steps of its own, linked by "parent" (5.38.2)
+        for j_ in _jobs.values():
+            if j_.get("parent"):
+                by_parent.setdefault(j_["parent"], []).append(j_["id"])
+    targets, seen_, todo = [job], {job_id}, list(job.get("children") or []) + by_parent.get(job_id, [])
+    while todo:
+        c = _get(todo.pop())
+        if not c or c["id"] in seen_:
+            continue
+        seen_.add(c["id"])
+        todo += list(c.get("children") or []) + by_parent.get(c["id"], [])
+        if c["status"] in ("queued", "running"):
+            targets.append(c)
     for t in targets:                           # a pipeline job takes its running step with it
         _update(t["id"], status="cancelled", finished=now())
         if t.get("prompt_id"):

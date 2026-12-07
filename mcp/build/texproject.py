@@ -46,6 +46,9 @@ AGREE_LO, AGREE_HI = 10.0, 25.0   # colour difference (Lab, lightness at half we
                                   # model: below LO the drawing is blended in at half strength (keeps the model's
                                   # detail), above HI fully. A hue change counts fully (a pink visor drawn orange)
 HUE_DEG = 25.0         # two chromatic colours whose hues differ by more than this are different colours
+OVERRIDE_LO, OVERRIDE_HI = 0.25, 0.45   # override=True (over UltraTex): the drawing takes over from these facings
+MIRROR_PLAIN_SD = 7.0  # a mirrored drawing paints only where it is this plain (grey-level std in a 15 px window)
+MIRROR_WEIGHT = 0.6    # ... and with this weight against a real drawing that sees the same surface
 BLEND_LO, BLEND_HI = 0.5, 0.75    # facing of the best view: below LO keep the model's colour, above HI the drawing's
 FILL_REACH = 0.25      # hidden surface takes its own part's drawn colour up to this far (share of the model's size)
 NECK_K = 6.0           # surface paths that bend sharply (the seam between a sack and the tail behind it) cost more
@@ -201,6 +204,649 @@ def _write_glb(path: Path, gltf: dict, binary: bytes, replace: dict, views_data:
         fh.write(struct.pack("<II", len(out), 0x004E4942))
         fh.write(bytes(out))
     tmp.replace(path)
+
+
+def make_matte(glb: Path, roughness: float = 0.9, out: Optional[Path] = None) -> dict:
+    """Make every material non-metal: metallicFactor 0, roughnessFactor `roughness`, and the metallic/roughness map
+    taken off. glTF's default metallicFactor is 1, so a material without the map and without the factor renders as
+    polished metal; and UltraTex's own metallic map painted mirror-chrome eyes and patches on stylised models (the
+    2026-12-07 quality pass: fur, cloth and eye whites marked as metal, eyes with roughness 0). The occlusion slot
+    goes too when it read the same image (its red channel was plain white on all 27 models). The colour and normal
+    maps stay. Writes out (default: in place). Returns {"materials": n, "maps_removed": n}."""
+    glb = Path(glb)
+    gltf, binary = _read_glb(glb)
+    removed = 0
+    for mat in gltf.get("materials", []):
+        pbr = mat.setdefault("pbrMetallicRoughness", {})
+        mr = pbr.pop("metallicRoughnessTexture", None)
+        if mr is not None:
+            removed += 1
+            occ = mat.get("occlusionTexture")
+            if occ and occ.get("index") == mr.get("index"):
+                mat.pop("occlusionTexture", None)
+        pbr["metallicFactor"] = 0.0
+        pbr["roughnessFactor"] = float(roughness)
+        for ext in ("KHR_materials_specular", "KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_ior"):
+            (mat.get("extensions") or {}).pop(ext, None)
+    _write_glb(Path(out) if out else glb, gltf, binary, {})
+    return {"materials": len(gltf.get("materials", [])), "maps_removed": removed}
+
+
+def _fill_gutters(rgb: np.ndarray, inside: np.ndarray, reach: Optional[int] = None) -> np.ndarray:
+    """Give every texel outside the UV islands (inside == False) the colour of its nearest island texel (within
+    `reach` texels; None = the whole map), in place. A texture is read with filtering, so the texels just outside an
+    island show along its seams: they must carry that island's own colours. (A max-dilation, used until 5.38.1,
+    carries the LIGHTEST neighbour instead: pale lines along every seam of a dark surface.)"""
+    from scipy import ndimage
+    out = ~np.asarray(inside, bool)
+    if not out.any() or out.all():
+        return rgb
+    d, (iy, ix) = ndimage.distance_transform_edt(out, return_indices=True)
+    sel = out if reach is None else (out & (d <= reach))
+    rgb[sel] = rgb[iy[sel], ix[sel]]
+    return rgb
+
+
+def resize_colour_map(glb: Path, size: int, out: Optional[Path] = None) -> bool:
+    """Scale the colour map to size x size. UltraTex bakes at twice the game size and the map is reduced once at the
+    end: edges that sit at an angle to the texel grid (an iris on an island turned 45 degrees) come out smooth, not
+    saw-toothed. The reduction is done per UV island (5.38.2): each small texel is the mean of the big texels of it
+    that lie inside an island, and the gutters are then filled from the nearest island, so a neighbouring island's
+    colour (or the lightest colour nearby) never lands on a seam. -> True when the map was resized."""
+    glb = Path(glb)
+    gltf, binary, _pos, faces, uv, _nrm, img_i = _load(glb)
+    img = _image_array(gltf, binary, img_i)
+    if max(img.size) <= size:
+        return False
+    alpha = img.getchannel("A").resize((size, size), Image.LANCZOS) if img.mode in ("RGBA", "LA") else None
+    big = np.asarray(img.convert("RGB")).astype(np.float32)
+    S0 = big.shape[0]
+    small = None
+    if big.shape[0] == big.shape[1] and S0 % size == 0:
+        try:
+            k = S0 // size
+            ys, xs, _f, _b = _texel_map(uv, faces, S0)
+            ins = np.zeros((S0, S0), np.float32)
+            ins[ys, xs] = 1.0
+            num = (big * ins[:, :, None]).reshape(size, k, size, k, 3).sum(axis=(1, 3))
+            den = ins.reshape(size, k, size, k).sum(axis=(1, 3))
+            small = num / np.maximum(den, 1.0)[:, :, None]
+            small = _fill_gutters(small, den > 0)
+        except Exception:  # noqa: BLE001
+            small = None
+    if small is None:
+        new = img.convert("RGB").resize((size, size), Image.LANCZOS)
+    else:
+        new = Image.fromarray(np.clip(small + 0.5, 0, 255).astype(np.uint8))
+    if alpha is not None:
+        new.putalpha(alpha)
+    _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(new), "image/png")})
+    return True
+
+
+def mend_seams(glb: Path, out: Optional[Path] = None, gap: float = 22.0, agree: float = 12.0) -> float:
+    """Remove one-texel rims along the UV islands' borders. A bake leaves the outermost texel of an island lighter or
+    darker than the surface just inside it (the bake's background mixed in): on the model that is a thin pale or dark
+    line along every seam. An island's border texel that differs from the texel two steps inside by more than `gap`
+    (mean of RGB), where the texels two and three steps inside agree within `agree` (so it is a rim, not a gradient
+    or a drawn edge running on), takes the inner colour; the gutters are then filled from the nearest island texel.
+    -> share of the border texels that were mended."""
+    from scipy import ndimage
+    glb = Path(glb)
+    gltf, binary, _pos, faces, uv, _nrm, img_i = _load(glb)
+    img = _image_array(gltf, binary, img_i)
+    a = np.asarray(img.convert("RGB")).astype(np.float32).copy()
+    if a.shape[0] != a.shape[1]:
+        return 0.0
+    S = a.shape[0]
+    ys, xs, _f, _b = _texel_map(uv, faces, S)
+    ins = np.zeros((S, S), bool)
+    ins[ys, xs] = True
+    d = ndimage.distance_transform_edt(ins)
+    edge = ins & (d <= 1.01)
+    share = 0.0
+    c2, c3 = d >= 2.0, d >= 3.0
+    if edge.any() and c3.any():
+        d2, (y2, x2) = ndimage.distance_transform_edt(~c2, return_indices=True)
+        d3, (y3, x3) = ndimage.distance_transform_edt(~c3, return_indices=True)
+        e = edge & (d2 <= 2.5) & (d3 <= 3.6)
+        in2, in3 = a[y2[e], x2[e]], a[y3[e], x3[e]]
+        bad = (np.abs(a[e].mean(1) - in2.mean(1)) >= gap) & (np.abs(in2 - in3).max(1) <= agree)
+        ey, ex = np.nonzero(e)
+        a[ey[bad], ex[bad]] = in2[bad]
+        share = float(bad.sum() / max(int(edge.sum()), 1))
+    a = _fill_gutters(a, ins)
+    new = Image.fromarray(np.clip(a + 0.5, 0, 255).astype(np.uint8))
+    if img.mode in ("RGBA", "LA"):
+        new.putalpha(img.getchannel("A"))
+    _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(new), "image/png")})
+    return round(share, 4)
+
+
+def _yaw(deg: float) -> np.ndarray:
+    """Rotation about +Y (up) by deg, as a matrix for row vectors' transpose: p' = p @ R.T. +90 turns -X to +Z."""
+    a = math.radians(deg)
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def transform_model(glb: Path, M: np.ndarray, out: Optional[Path] = None) -> None:
+    """Apply the 3x3 matrix M to the model's vertex data itself (positions; normals by the inverse transpose and
+    made unit length again; tangents; POSITION min/max updated), so every tool downstream sees the result."""
+    glb = Path(glb)
+    gltf, binary = _read_glb(glb)
+    M = np.asarray(M, dtype=np.float64)
+    N = np.linalg.inv(M).T
+    data = bytearray(binary)
+    done = set()
+    for mesh in gltf.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            for name in ("POSITION", "NORMAL", "TANGENT"):
+                ai = prim.get("attributes", {}).get(name)
+                if ai is None or ai in done:
+                    continue
+                done.add(ai)
+                acc = gltf["accessors"][ai]
+                if acc.get("componentType") != 5126 or acc.get("type") not in ("VEC3", "VEC4") or "sparse" in acc:
+                    raise ValueError(f"cannot transform the model: its {name} data is not plain float32")
+                bv = gltf["bufferViews"][acc["bufferView"]]
+                width = 3 if acc["type"] == "VEC3" else 4
+                stride = bv.get("byteStride") or width * 4
+                start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+                n = acc["count"]
+                raw = np.frombuffer(bytes(data[start:start + (n - 1) * stride + width * 4]), dtype=np.uint8)
+                idx = (np.arange(n)[:, None] * stride + np.arange(width * 4)[None, :]).reshape(-1)
+                vals = raw[idx].copy().view(np.float32).reshape(n, width).astype(np.float64)
+                if name == "POSITION":
+                    vals[:, :3] = vals[:, :3] @ M.T
+                else:
+                    v = vals[:, :3] @ (N.T if name == "NORMAL" else M.T)
+                    vals[:, :3] = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+                packed = vals.astype(np.float32).view(np.uint8).reshape(-1)
+                buf = raw.copy()
+                buf[idx] = packed
+                data[start:start + len(raw)] = buf.tobytes()
+                if name == "POSITION":
+                    acc["min"] = [float(v) for v in vals[:, :3].min(axis=0)]
+                    acc["max"] = [float(v) for v in vals[:, :3].max(axis=0)]
+    _write_glb(Path(out) if out else glb, gltf, bytes(data), {})
+
+
+def rotate_y(glb: Path, degrees: float, out: Optional[Path] = None) -> None:
+    """Turn the model about its up axis (+Y) by `degrees`, in the vertex data itself. For builds made from a side
+    drawing: the shape model poses the mesh to its picture (the pictured side toward +Z), and the game model must
+    face +Z."""
+    transform_model(glb, _yaw(degrees), out)
+
+
+def symmetry_yaw(glb: Path, span: float = 18.0, step: float = 1.0, pre: float = 0.0) -> float:
+    """The small turn about the up axis (within +-span degrees) that brings the model's own left-right mirror plane
+    onto x = 0: a side drawing is rarely a pure profile (the Bear's was 6 degrees off), and the shape model poses the
+    mesh to it exactly, so the model stands a few degrees askew. Measured on the surface points: for each turn, how
+    far each point is from the nearest point of the model mirrored in x. pre: a turn already decided (degrees),
+    applied first. -> degrees to add (0.0 when no turn is clearly better)."""
+    from scipy.spatial import cKDTree
+    pos, _faces = _geometry(Path(glb))[:2]
+    pts = pos[np.random.default_rng(0).choice(len(pos), min(len(pos), 6000), replace=False)] @ _yaw(pre).T
+    size = float(np.ptp(pts, axis=0).max()) or 1.0
+
+    def cost(deg: float) -> float:
+        p = pts @ _yaw(deg).T
+        p = p - np.array([(p[:, 0].min() + p[:, 0].max()) / 2, 0.0, 0.0])
+        d, _ = cKDTree(p).query(p * np.array([-1.0, 1.0, 1.0]))
+        return float(np.mean(d)) / size
+    cands = np.arange(-span, span + 1e-6, step)
+    costs = np.array([cost(float(c)) for c in cands])
+    best = float(cands[int(costs.argmin())])
+    here = cost(0.0)
+    if abs(best) < 2.0 or costs.min() > 0.85 * here:
+        return 0.0
+    return best
+
+
+PROP_BAND = (0.30, 0.75)  # rows (share of the height from the top) whose widths are compared: the trunk
+
+
+def _band_width(mask: np.ndarray, band=PROP_BAND) -> Optional[float]:
+    """Median width of the outline's rows in `band` (share of its height from the top), over its height. The trunk,
+    not the box: splayed paws, a ground shadow or an ear tuft move a box, not the middle rows."""
+    ys, xs = np.nonzero(mask)
+    if len(ys) < 50:
+        return None
+    y0, y1 = int(ys.min()), int(ys.max())
+    h = max(1, y1 - y0)
+    widths = []
+    for y in range(y0 + int(band[0] * h), y0 + int(band[1] * h) + 1):
+        row = np.nonzero(mask[y])[0]
+        if len(row):
+            widths.append(row.max() - row.min() + 1)
+    return float(np.median(widths)) / h if widths else None
+
+
+def proportion_fix(glb: Path, drawings: dict, shape_view: str, lo: float = 0.85, hi: float = 1.3,
+                   dead: float = 0.07) -> tuple:
+    """A model built from ONE drawing has the proportions that drawing shows; the direction it does not show is the
+    shape model's guess (the side-anchored Bear came out a quarter too narrow). The other drawings do show it: the
+    front and back drawings give width over height for a side anchor, a side drawing gives length over height for a
+    front anchor. Compared on the trunk (the median width of the middle rows, _band_width) of the model's outline
+    and the drawing's from the same side (5.38.3: comparing the boxes narrowed the Bear by 9% because his front
+    paws splay wider than his body). -> (axis 0 = width | 2 = length | None, factor) for the scale that brings the
+    model to them, within lo..hi, None when it is within `dead` of them already or no drawing tells."""
+    pos, faces = _geometry(Path(glb))[:2]
+    side = _view_key(shape_view) in ("left", "right")
+    tell = ("front", "back") if side else ("left", "right")
+    factors = []
+    for view, path in drawings.items():
+        key = _view_key(view)
+        if key not in tell or not path or not Path(path).is_file():
+            continue
+        dm = _drawing_mask(np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS)))
+        right, down, toward = _basis(key)
+        xy = np.stack([pos @ right, pos @ down], axis=1)
+        lo_, hi_ = xy.min(axis=0), xy.max(axis=0)
+        sc = (RES - 16) / max(float((hi_ - lo_).max()), 1e-9)
+        ids, _zb = _render((xy - lo_) * sc + 8, -(pos @ toward), faces, RES)
+        wd, wm = _band_width(dm), _band_width(ids >= 0)
+        if wd and wm:
+            factors.append(wd / wm)
+    if not factors:
+        return None, 1.0
+    axis = 0 if side else 2
+    factor = float(np.clip(float(np.median(factors)), lo, hi))
+    if abs(factor - 1.0) < dead:
+        return None, 1.0
+    return axis, factor
+
+
+def orientation_scores(glb: Path, drawings: dict, yaws=(0.0, 90.0, 180.0, 270.0)) -> dict:
+    """How well the model, turned by each yaw, matches the drawings' outlines: {yaw: mean outline IoU over the
+    drawings}. drawings: {"front"/"left"/"back"/"right": framed png}. A side drawing tells front from back (the nose
+    points the other way), the front drawing tells facing the camera from standing side-on."""
+    pos, faces = _geometry(Path(glb))[:2]
+    loaded = []
+    for view, path in drawings.items():
+        key = _view_key(view)
+        if key in AZIMUTH and path and Path(path).is_file():
+            img = np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS))
+            loaded.append((key, _drawing_mask(img)))
+    scores = {}
+    for yaw in yaws:
+        p = pos @ _yaw(yaw).T
+        vals = []
+        for key, target in loaded:
+            right, down, toward = _basis(key)
+            fit = _fit_view(np.stack([p @ right, p @ down], axis=1), -(p @ toward), faces, target)
+            vals.append(fit[2] if fit else 0.0)
+        scores[float(yaw)] = round(float(np.mean(vals)), 3) if vals else 0.0
+    return scores
+
+
+def mirror_clean_half(path: Path, palette_from: Path, out: Optional[Path] = None, far: float = 26.0,
+                      min_share: float = 0.10, min_gap: float = 0.06) -> dict:
+    """A sheet's "wings spread" construction view often shows one wing in joint-plan colours (blue, green and red
+    feather groups) for the rigger. Built and painted from as it is, the model gets one rainbow wing. This compares
+    each half of the picture (left and right of the drawing's middle) with the colours of the character's front
+    drawing: when one half holds clearly more colours the front drawing has none of, that half is replaced by the
+    mirror image of the other. path: the framed spread view; palette_from: the framed front drawing.
+    -> {"mirrored": bool, "side": "left" | "right" | None, "odd": {"left": share, "right": share}}."""
+    import cv2
+    from sheetviews import _background
+    path = Path(path)
+    img = np.asarray(Image.open(path).convert("RGB"))
+    m = _drawing_mask(img)
+    ref = np.asarray(Image.open(palette_from).convert("RGB").resize((512, 512), Image.LANCZOS))
+    rm = _drawing_mask(ref)
+    if m.sum() < 500 or rm.sum() < 500:
+        return {"mirrored": False, "side": None, "odd": {}}
+    pal, _ = _kmeans(_lab(ref[rm].astype(np.float32)), 10)
+    lab = _lab(img.reshape(-1, 3).astype(np.float32)).reshape(img.shape)
+    d = np.linalg.norm(lab[:, :, None, :] - pal[None, None, :, :], axis=3).min(axis=2)
+    odd = (d > far) & m
+    xs = np.nonzero(m.any(axis=0))[0]
+    mid = int(round((xs.min() + xs.max()) / 2))
+    # the body's own symmetry axis, not the middle of the box (a wing stretched further on one side moves the box):
+    # the column about which the outline near the middle mirrors best
+    span = int(xs.max() - xs.min())
+    hw = max(8, int(0.12 * span))
+    best = (-1.0, mid)
+    for c in range(max(hw, mid - int(0.15 * span)), min(m.shape[1] - hw, mid + int(0.15 * span)) + 1):
+        a, b = m[:, c - hw:c], m[:, c:c + hw][:, ::-1]
+        u = np.logical_or(a, b).sum()
+        v = float(np.logical_and(a, b).sum() / u) if u else 0.0
+        if v > best[0] + 1e-9 or (abs(v - best[0]) <= 1e-9 and abs(c - mid) < abs(best[1] - mid)):
+            best = (v, c)
+    mid = best[1]
+    share = {"left": float(odd[:, :mid].sum() / max(m[:, :mid].sum(), 1)),
+             "right": float(odd[:, mid:].sum() / max(m[:, mid:].sum(), 1))}
+    worse = max(share, key=share.get)
+    better = "left" if worse == "right" else "right"
+    res = {"mirrored": False, "side": None, "odd": {k: round(v, 3) for k, v in share.items()}}
+    if share[worse] < min_share or share[worse] - share[better] < min_gap:
+        return res
+    H, W = m.shape
+    outimg = img.copy()
+    bg = _background(img).astype(np.uint8)
+    half = min(mid, W - mid)
+    if worse == "right":                       # the left half, mirrored, replaces the right
+        src = img[:, mid - half:mid][:, ::-1]
+        outimg[:, mid:] = bg
+        outimg[:, mid:mid + half] = src
+    else:
+        src = img[:, mid:mid + half][:, ::-1]
+        outimg[:, :mid] = bg
+        outimg[:, mid - half:mid] = src
+    # a soft join down the middle so the body shows no seam
+    band = max(2, W // 256)
+    blend = cv2.GaussianBlur(outimg, (0, 0), band)
+    outimg[:, mid - band:mid + band] = blend[:, mid - band:mid + band]
+    Image.fromarray(outimg).save(Path(out) if out else path)
+    res.update(mirrored=True, side=worse)
+    return res
+
+
+def strip_rim_glow(path: Path, out: Optional[Path] = None, band_frac: float = 0.014, min_ring: float = 0.55) -> dict:
+    """Concept art for elite variants has a soft gold glow drawn round the whole outline. Left in, the shape model
+    builds a rim and the paint bakes it onto the skin as orange lines (EL-RHINO in the 2026-12-07 quality pass).
+    A glow ring is: pixels in a thin band along the drawing's outline (holes between the legs included) that are
+    yellow-gold, brighter than and clearly different from the drawing's own colour just inside them, round at least
+    `min_ring` of the outline. When found, the gold is painted with the background (twice when the ring is wider than
+    the band), and what it leaves standing apart from the drawing (the glow's pale outer edge) goes too. Only the
+    gold is touched, so cream horns and spikes at the outline stay. A yellow character's own edge is not a ring: its
+    edge has the colour of what lies just inside. -> {"stripped": bool, "ring": share}."""
+    import cv2
+    from scipy import ndimage
+    from sheetviews import _background, _mask
+    path = Path(path)
+    img = np.asarray(Image.open(path).convert("RGB")).copy()
+    bg = _background(img)
+    H, W = img.shape[:2]
+    r = max(3, int(round(band_frac * max(H, W))))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    k3 = np.ones((3, 3), np.uint8)
+
+    def ring_of(im):
+        m = cv2.morphologyEx(_mask(im, bg).astype(np.uint8), cv2.MORPH_OPEN, k3) > 0
+        inner = cv2.erode(m.astype(np.uint8), k) > 0
+        band = m & ~inner
+        if band.sum() < 50 or inner.sum() < 50:
+            return None
+        f = im.astype(np.float32) / 255.0
+        mx, mn = f.max(axis=2), f.min(axis=2)
+        sat = (mx - mn) / np.maximum(mx, 1e-6)
+        d = np.maximum(mx - mn, 1e-6)
+        rr, gg, bb = f[..., 0], f[..., 1], f[..., 2]
+        hue = np.where(mx == rr, ((gg - bb) / d) % 6, np.where(mx == gg, (bb - rr) / d + 2, (rr - gg) / d + 4)) * 60.0
+        gold = (hue >= 22) & (hue <= 62) & (sat >= 0.22) & (mx >= 0.70)
+        _, idx = ndimage.distance_transform_edt(~inner, return_indices=True)
+        inside = im[idx[0], idx[1]].astype(np.float32)              # the drawing's colour just inside each pixel
+        lab_d = np.linalg.norm(_lab(im.reshape(-1, 3).astype(np.float32)) - _lab(inside.reshape(-1, 3)), axis=1
+                               ).reshape(H, W)
+        brighter = mx > inside.max(axis=2) / 255.0 + 0.06
+        glow = band & gold & (lab_d > 18.0) & brighter
+        edge = m & ~(cv2.erode(m.astype(np.uint8), k3) > 0)
+        near = cv2.dilate(glow.astype(np.uint8), k) > 0
+        return m, inner, band, glow, float((edge & near).sum() / max(edge.sum(), 1))
+
+    got = ring_of(img)
+    if got is None or got[4] < min_ring:
+        return {"stripped": False, "ring": round(got[4], 3) if got else 0.0}
+    first = got[4]
+    for n in range(2):
+        m, inner, band, glow, ring = got
+        if n and ring < min_ring / 2:
+            break
+        img[(cv2.dilate(glow.astype(np.uint8), k3) > 0) & band] = bg.astype(np.uint8)
+        got = ring_of(img)
+        if got is None:
+            break
+    # what the gold left standing apart from the drawing: thin pieces of the glow's pale outer edge
+    m = _mask(img, bg)
+    lab_, n_ = ndimage.label(m)
+    if n_ > 1:
+        sizes = np.bincount(lab_.ravel())
+        sizes[0] = 0
+        main = sizes.max()
+        thick = cv2.erode(m.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r + 1, r + 1))) > 0
+        solid = np.unique(lab_[thick])                       # pieces with real body to them
+        for j in range(1, n_ + 1):
+            if sizes[j] < 0.05 * main and j not in solid:
+                img[lab_ == j] = bg.astype(np.uint8)
+    Image.fromarray(img).save(Path(out) if out else path)
+    return {"stripped": True, "ring": round(first, 3)}
+
+
+def match_drawing_colours(glb: Path, drawings: dict, out: Optional[Path] = None, k: int = 8,
+                          max_shift: float = 40.0, min_iou: float = 0.6) -> dict:
+    """Pull the texture's colours back to the drawings'. UltraTex drifts: the Bear's cocoa-brown fur came out bright
+    orange on two builds (the 2026-12-07 quality pass and the first 5.38.0 test). For every drawing that fits the
+    model's outline from its side, each texel that side sees head-on is paired with the drawing's pixel there. The
+    texture's colours are grouped (k-means in Lab), and each group that maps to ONE drawing colour (its pixels in the
+    drawing agree with each other) is shifted by the difference of the medians: fur to fur, vest to vest. Groups that
+    map to several colours (a misregistered edge, a pattern) stay as they are. The shift is applied over the whole
+    texture, softly by colour, so the back and underside follow. drawings: {"front"/"left"/"back"/"right": png}.
+    -> {"shifted": bool, "groups": n shifted, "largest": biggest shift in Lab units, "views": [used]}."""
+    import cv2
+    glb = Path(glb)
+    gltf, binary, pos, faces, uv, _nrm, img_i = _load(glb)
+    base = _image_array(gltf, binary, img_i)
+    alpha = base.getchannel("A") if base.mode in ("RGBA", "LA") else None
+    rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+    H0, W0 = rgb.shape[:2]
+    size = max(H0, W0)
+    if H0 != W0:
+        rgb = np.asarray(base.convert("RGB").resize((size, size), Image.LANCZOS)).astype(np.float32)
+    ys, xs, f, bary = _texel_map(uv, faces, size)
+    p3 = (pos[faces[f]] * bary[:, :, None]).sum(1)
+    fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    n3 = fn[f]
+    extent = float(np.ptp(pos, axis=0).max()) or 1.0
+    tex_c, draw_c, used = [], [], []
+    for view, path in drawings.items():
+        key = _view_key(view)
+        if key not in AZIMUTH or not path or not Path(path).is_file():
+            continue
+        img = np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS))
+        target = _drawing_mask(img)
+        right, down, toward = _basis(key)
+        xy0 = np.stack([pos @ right, pos @ down], axis=1)
+        depth = -(pos @ toward)
+        fit = _fit_view(xy0, depth, faces, target)
+        if not fit or fit[2] < min_iou:
+            continue
+        sc, t, _iou = fit
+        _ids, zb = _render(xy0 * sc + t, depth, faces, RES)
+        pq = np.stack([p3 @ right, p3 @ down], axis=1) * sc + t
+        px = np.clip(np.round(pq[:, 0]).astype(int), 0, RES - 1)
+        py = np.clip(np.round(pq[:, 1]).astype(int), 0, RES - 1)
+        inner = cv2.erode(target.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0     # away from the outline
+        sel = (n3 @ toward > 0.5) & (-(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent) & inner[py, px]
+        if sel.sum() < 200:
+            continue
+        tex_c.append(rgb[ys[sel], xs[sel]])
+        draw_c.append(img[py[sel], px[sel]].astype(np.float32))
+        used.append(key)
+    res = {"shifted": False, "groups": 0, "largest": 0.0, "views": used}
+    if not tex_c:
+        return res
+    lab_t, lab_d = _lab(np.concatenate(tex_c)), _lab(np.concatenate(draw_c))
+    if len(lab_t) > 60000:                                   # plenty for medians
+        pick = np.random.default_rng(0).choice(len(lab_t), 60000, replace=False)
+        lab_t, lab_d = lab_t[pick], lab_d[pick]
+    centres, idx = _kmeans(lab_t.astype(np.float64), k)
+    deltas = np.zeros((len(centres), 3))
+    for c in range(len(centres)):
+        m = idx == c
+        if m.sum() < 0.01 * len(lab_t):
+            continue
+        med_d = np.median(lab_d[m], axis=0)
+        spread = float(np.median(np.linalg.norm(lab_d[m] - med_d, axis=1)))
+        if spread > 14.0:                                    # this colour lands on several drawing colours: leave it
+            continue
+        d = med_d - np.median(lab_t[m], axis=0)
+        n = float(np.linalg.norm(d))
+        if n < 4.0:
+            continue
+        deltas[c] = d * min(1.0, max_shift / n)
+    shifted = int((np.linalg.norm(deltas, axis=1) > 0).sum())
+    if not shifted:
+        return res
+    lab_all = _lab(rgb.reshape(-1, 3)).astype(np.float64)
+    d2 = ((lab_all[:, None, :] - centres[None, :, :]) ** 2).sum(-1)
+    w = np.exp(-(d2 - d2.min(axis=1, keepdims=True)) / (2 * 9.0 ** 2))
+    w /= w.sum(axis=1, keepdims=True)
+    new = np.clip(_rgb((lab_all + w @ deltas).astype(np.float32)), 0, 255).reshape(size, size, 3).astype(np.uint8)
+    img_out = Image.fromarray(new)
+    if (H0, W0) != (size, size):
+        img_out = img_out.resize((W0, H0), Image.LANCZOS)
+    if alpha is not None:
+        img_out.putalpha(alpha)
+    _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(img_out), "image/png")})
+    res.update(shifted=True, groups=shifted, largest=round(float(np.linalg.norm(deltas, axis=1).max()), 1))
+    return res
+
+
+INV_DENSE = 0.30       # share of edge pixels in a window of the painted model that counts as "busy"
+INV_CALM = 0.12        # ... where the drawing (anywhere near) and the Hi3D paint have at most this share
+INV_MIXED = 25.0       # Lab spread (10th to 90th percentile) of the drawing over a patch above which it shows two parts
+INV_MAX_SHARE = 0.08   # more of a view flagged than this: the drawing doesn't register, nothing is changed
+
+
+def _edge_density(lum: np.ndarray, mask: np.ndarray, win: int, g: float = 10.0) -> np.ndarray:
+    """Share of pixels with a clear brightness step in a win x win window, counted inside mask."""
+    import cv2
+    lum = cv2.GaussianBlur(lum.astype(np.float32), (0, 0), 0.8)
+    gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3)
+    e = ((np.hypot(gx, gy) / 4.0) > g) & mask
+    num = cv2.boxFilter(e.astype(np.float32), -1, (win, win))
+    den = cv2.boxFilter(mask.astype(np.float32), -1, (win, win))
+    return num / np.maximum(den, 1e-3)
+
+
+def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optional[Path] = None,
+                         min_iou: float = 0.75) -> dict:
+    """Take out decoration UltraTex painted that no drawing shows (5.38.2: a ridged, vent-like rectangle under a
+    bear's tail, on plain fur in the back drawing). For every drawing that fits the model's outline from its side
+    (IoU >= min_iou): the painted model and the Hi3D-painted model are drawn from that side, and a patch counts as
+    invented when the painted model is busy there (many fine edges), the drawing is calm there and all around it
+    (so a small misregistration can't hide drawn detail), and Hi3D's paint is calm too. Those texels take Hi3D's
+    colours, moved to the tone of UltraTex's paint around the patch. Both GLBs must be the same mesh and UV layout.
+    -> {"patches": n, "share": share of the surface repainted, "views": [views a patch was found in]}."""
+    import cv2
+    from scipy import ndimage
+    glb, hi3d_glb = Path(glb), Path(hi3d_glb)
+    gltf, binary, pos, faces, uv, _nrm, img_i = _load(glb)
+    g2, b2, pos2, faces2, uv2, _n2, img2_i = _load(hi3d_glb)
+    res = {"patches": 0, "share": 0.0, "views": []}
+    if not (pos.shape == pos2.shape and faces.shape == faces2.shape and np.allclose(uv, uv2, atol=1e-6)):
+        return res
+    base = _image_array(gltf, binary, img_i)
+    rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+    if rgb.shape[0] != rgb.shape[1]:
+        return res
+    size = rgb.shape[0]
+    hi = np.asarray(_image_array(g2, b2, img2_i).convert("RGB").resize((size, size), Image.LANCZOS)).astype(np.float32)
+    ys, xs, f, bary = _texel_map(uv, faces, size)
+    p3 = (pos[faces[f]] * bary[:, :, None]).sum(1)
+    fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
+    a3 = 0.5 * np.linalg.norm(fn, axis=1)
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    n3 = fn[f]
+    extent = float(np.ptp(pos, axis=0).max()) or 1.0
+    tuv = uv[faces] * size
+    auv = 0.5 * np.abs((tuv[:, 1, 0] - tuv[:, 0, 0]) * (tuv[:, 2, 1] - tuv[:, 0, 1])
+                       - (tuv[:, 2, 0] - tuv[:, 0, 0]) * (tuv[:, 1, 1] - tuv[:, 0, 1]))
+    ta = (a3 / np.maximum(auv, 1e-9))[f]
+    ut_t, hi_t = rgb[ys, xs], hi[ys, xs]
+    weight = np.zeros(len(p3), np.float32)
+    win = (RES // 40) | 1
+    for view, path in (drawings or {}).items():
+        key = _view_key(view)
+        if key not in AZIMUTH or not path or not Path(path).is_file():
+            continue
+        img = np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS))
+        target = _drawing_mask(img)
+        right, down, toward = _basis(key)
+        xy0 = np.stack([pos @ right, pos @ down], axis=1)
+        depth = -(pos @ toward)
+        fit = _fit_view(xy0, depth, faces, target)
+        if not fit or fit[2] < min_iou:
+            continue
+        sc, t, _iou = fit
+        _ids, zb = _render(xy0 * sc + t, depth, faces, RES)
+        pq = np.stack([p3 @ right, p3 @ down], axis=1) * sc + t
+        px = np.clip(np.round(pq[:, 0]).astype(int), 0, RES - 1)
+        py = np.clip(np.round(pq[:, 1]).astype(int), 0, RES - 1)
+        sel = (n3 @ toward > 0.3) & (-(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent)
+        if sel.sum() < 500:
+            continue
+        got = np.zeros((RES, RES), bool)
+        got[py[sel], px[sel]] = True
+        d, (iy, ix) = ndimage.distance_transform_edt(~got, return_indices=True)
+        seen = got | (d <= 2)
+        lum_m = np.zeros((RES, RES), np.float32)
+        lum_h = np.zeros((RES, RES), np.float32)
+        lum_m[py[sel], px[sel]] = ut_t[sel].mean(1)
+        lum_h[py[sel], px[sel]] = hi_t[sel].mean(1)
+        lum_m, lum_h = lum_m[iy, ix], lum_h[iy, ix]
+        inner = cv2.erode(seen.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        t_in = cv2.erode(target.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        d_m = _edge_density(lum_m, inner, win)
+        d_h = _edge_density(lum_h, inner, win)
+        d_d = cv2.dilate(_edge_density(img.astype(np.float32).mean(2), t_in, win), np.ones((3 * win, 3 * win), np.uint8))
+        flag = (d_m >= INV_DENSE) & (d_d <= INV_CALM) & (d_h <= INV_CALM) & inner & t_in
+        n, lab, st, _c = cv2.connectedComponentsWithStats(flag.astype(np.uint8), 8)
+        keep = np.zeros((RES, RES), np.uint8)
+        found = 0
+        d_lab = _lab(img.reshape(-1, 3).astype(np.float32)).reshape(RES, RES, 3)
+        for i in range(1, n):
+            if st[i, 4] < win * win:
+                continue
+            comp = cv2.dilate((lab == i).astype(np.uint8), np.ones((win, win), np.uint8)) > 0
+            # the drawing is one colour across the patch: two drawn parts meeting there (the edge of a vest on the
+            # fur) means the busy paint may be that edge, misregistered (5.38.3: the Bear's vest edge was repainted
+            # into a lilac smear)
+            dl = d_lab[comp & t_in]
+            if len(dl) and float(np.linalg.norm(np.percentile(dl, 90, axis=0) - np.percentile(dl, 10, axis=0))) > INV_MIXED:
+                continue
+            keep[lab == i] = 1
+            found += 1
+        if not found or keep.sum() > INV_MAX_SHARE * max(int(inner.sum()), 1):
+            continue
+        keep = cv2.dilate(keep, np.ones((win, win), np.uint8))            # the density window shrinks a patch
+        soft = cv2.GaussianBlur(keep.astype(np.float32), (0, 0), 3.0)
+        near = (n3 @ toward > 0.0) & (-(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent)   # round the patch's edge too
+        w_v = np.where(near, soft[py, px], 0.0)
+        weight = np.maximum(weight, w_v)
+        res["patches"] += found
+        res["views"].append(key)
+    if not res["patches"]:
+        return res
+    core = weight > 0.5
+    ring = (weight > 0.02) & (weight < 0.3)
+    # the fill: the drawing shows this surface plain, so the paint around the patch has its colour; Hi3D gives only
+    # the light and shade (5.38.3: Hi3D's own colour there was the vest's and left a lilac smear on the Bear's fur)
+    hi_lab = _lab(hi_t)
+    base_ = ring if ring.sum() >= 50 else core
+    if base_.sum() >= 50:
+        ring_ut = np.median(_lab(ut_t[base_]), axis=0)
+        fill = np.repeat(ring_ut[None, :], len(hi_lab), axis=0)
+        shade = hi_lab[:, 0] - np.median(hi_lab[core if core.sum() >= 50 else base_, 0])
+        fill[:, 0] = ring_ut[0] + np.clip(shade, -12.0, 12.0)
+        hi_lab = fill
+    new_t = ut_t * (1 - weight[:, None]) + _rgb(hi_lab) * weight[:, None]
+    new = rgb.copy()
+    new[ys, xs] = new_t
+    ins = np.zeros((size, size), bool)
+    ins[ys, xs] = True
+    new = _fill_gutters(new, ins, reach=max(4, round(8 * size / 1024.0)))
+    img_out = Image.fromarray(np.clip(new + 0.5, 0, 255).astype(np.uint8))
+    if base.mode in ("RGBA", "LA"):
+        img_out.putalpha(base.getchannel("A"))
+    _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(img_out), "image/png")})
+    res["share"] = round(float((weight * ta).sum() / max(float(ta.sum()), 1e-12)), 4)
+    return res
 
 
 # ------------------------------------------------------------------ geometry
@@ -712,7 +1358,8 @@ def _where(p3: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> str:
 
 def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_limit: float = ANGLE_LIMIT,
                      fill_hidden: bool = False, warp: bool = False, palette_snap: bool = False,
-                     snap_strength: float = SNAP_STRENGTH, drift_repaint: bool = False) -> dict:
+                     snap_strength: float = SNAP_STRENGTH, drift_repaint: bool = False, override: bool = False,
+                     mirror_missing: bool = False) -> dict:
     """Project the framed views ({view: PNG path}, Pixal3D's front / left / back / right) onto the GLB's colour map.
     Writes the GLB in place (or to out). Returns {"painted": bool, "views": {view: iou}, "skipped": {view: reason},
     "coverage": share of the surface the drawings painted, "filled": share of hidden surface re-coloured from its own
@@ -738,7 +1385,13 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
       * palette_snap: the drawings' palette (k-means in Lab, near colours merged) and, when the drawings are flat-
         shaded, every texel near a palette colour (picked on an edge-aware smoothed copy, in UV space) moves
         snap_strength of the way to its colour, lightness only SNAP_L of that (shading stays); gradients and glows
-        in the drawing are left alone; result "palette"."""
+        in the drawing are left alone; result "palette".
+
+    override (used over UltraTex, which invents decoration where its single front reference shows nothing): a drawing
+    replaces the model's colour fully wherever it is the view that faces the surface (blend from facing 0.25, full from
+    0.45, no half-strength where they agree). mirror_missing: a missing left or right drawing is the other one mirrored,
+    used only where the mirrored drawing is plain (flat colour, not a small detail such as a monocle or a badge), so an
+    invented pattern on the undrawn side gives way to the drawn base colour without copying one-sided details."""
     import cv2
     glb = Path(glb)
     gltf, binary, pos, faces, uv, nrm, img_i = _load(glb)
@@ -771,6 +1424,14 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
             continue
         img = np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS))
         loaded.append((key, img, _drawing_mask(img), _background(img).astype(np.float32)))
+    mirrored = set()
+    if mirror_missing:
+        have = {k for k, *_ in loaded}
+        for a, b in (("left", "right"), ("right", "left")):
+            if a in have and b not in have:
+                k_, im_, m_, bg_ = next(x for x in loaded if x[0] == a)
+                loaded.append((b, np.ascontiguousarray(im_[:, ::-1]), np.ascontiguousarray(m_[:, ::-1]), bg_))
+                mirrored.add(b)
     # the drawings' palette, and whether they are flat-shaded at all (palette snap)
     pal = np.zeros((0, 3))
     pal_info: dict = {"on": bool(palette_snap), "colours": [], "flat": None, "snapped": 0.0, "why_not": None}
@@ -844,6 +1505,12 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
         if iou < MIN_IOU:
             local_only.append(view)
         w = np.where(vis, np.clip(cos, 0, 1) ** EXP * np.clip((inner[py, px] - EDGE_PX) / 6.0, 0, 1), 0.0)
+        if view in mirrored:              # only the plain areas of a mirrored drawing (no one-sided details)
+            g_ = img.astype(np.float32).mean(2)
+            m_ = cv2.blur(g_, (15, 15))
+            sd_ = np.sqrt(np.maximum(cv2.blur(g_ * g_, (15, 15)) - m_ * m_, 0))
+            plain_ = cv2.erode((sd_ < MIRROR_PLAIN_SD).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+            w = np.where(plain_[py, px], w * MIRROR_WEIGHT, 0.0)
         col = _bilinear(img, pq)
         w = np.where(np.linalg.norm(col - bg, axis=1) < BG_DIST, 0.0, w)
         acc += col * w[:, None]
@@ -866,6 +1533,8 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
     if _DEBUG.get("on"):
         _DEBUG.update(ys=ys, xs=xs, f=f, p3=p3, n3=n3, wsum=wsum, best_cos=best_cos, painted=painted)
     lo, hi = max(facing_min, BLEND_LO), max(facing_min + 0.1, BLEND_HI)
+    if override:
+        lo, hi = max(facing_min, OVERRIDE_LO), max(facing_min + 0.1, OVERRIDE_HI)
     blend = np.clip((best_cos - lo) / max(hi - lo, 1e-6), 0, 1) * has
     # where the drawing and the model already agree, blend half (the model's own detail stays); where they differ
     # (a face on the back of a head, a grey panel drawn wood, a pink visor drawn orange) the drawing replaces it.
@@ -890,7 +1559,8 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
     m2 = cv2.blur(lum * lum, (5, 5)) / np.maximum(cv2.blur(pres, (5, 5)), 1e-6)
     busy = np.clip((np.sqrt(np.maximum(m2 - m1 * m1, 0))[ys, xs] - BUSY_LO) / BUSY_LO, 0, 1)
     differs = np.maximum(np.clip((diff - AGREE_LO) / (AGREE_HI - AGREE_LO), 0, 1), busy * plain)
-    blend *= 0.5 + 0.5 * differs
+    if not override:
+        blend *= 0.5 + 0.5 * differs
     new_t = base_t * (1 - blend[:, None]) + painted * blend[:, None]
     # relief: where a plain area of the drawing replaced a clearly different colour (a whistle on the back of a
     # shirt the drawing shows plain), the model's baked normal and occlusion detail of that feature goes too
@@ -1094,11 +1764,7 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
     # carry the new colours a few texels into the UV gutters (no old colour peeking out along seams)
     inside = np.zeros((size, size), np.uint8)
     inside[ys, xs] = 1
-    grown = cv2.dilate(new, np.ones((3, 3), np.uint8), iterations=1)
-    ring = (cv2.dilate(inside, np.ones((5, 5), np.uint8)) > 0) & (inside == 0)
-    for _ in range(2):
-        new[ring] = grown[ring]
-        grown = cv2.dilate(new, np.ones((3, 3), np.uint8), iterations=1)
+    new = _fill_gutters(new, inside > 0, reach=max(4, round(8 * size / 1024.0)))
     out_img = Image.fromarray(np.clip(new, 0, 255).astype(np.uint8))
     if has_alpha:
         out_img.putalpha(base.getchannel("A"))
@@ -1118,6 +1784,9 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
             f"{angle_limit:.0f} degrees")
     if local_only:
         note += f" ({', '.join(local_only)}: a looser match, painted only where model and drawing agree locally)"
+    if mirrored & set(used):
+        note += (f"; the {' and '.join(sorted(mirrored & set(used)))} side has no drawing, so the other side's drawing "
+                 "was mirrored and used only on its plain areas")
     if filled_share >= 0.005:
         note += (f"; {filled_share * 100:.0f}% of the hidden surface had another part's colours and took its own "
                  "part's drawn colour")
@@ -1148,6 +1817,323 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
     return {"painted": True, "views": used, "skipped": skipped, "coverage": round(cover, 3),
             "filled": round(filled_share, 3), "repainted": repainted, "alignment": alignment,
             "seen": {"before": sb, "after": sa}, "palette": pal_info, "drift_parts": drift_parts, "note": note}
+
+
+# ------------------------------------------------------------------ hybrid paint (UltraTex front + Hi3D elsewhere)
+
+HYB_COS_LO, HYB_COS_HI = 0.15, 0.5   # facing toward the front camera (normal . +Z): below LO Hi3D, above HI UltraTex
+HYB_VIS_TOL = 0.02     # a texel this much (share of the model's size) behind the front depth buffer is hidden
+HYB_FEATHER = 3.0      # Gaussian feather of the blend mask in UV space (texels at 1024)
+HYB_TRUST = 0.9        # texels weighted at least this are where both paints are trusted (colour transfer statistics)
+HYB_SMOOTH = 0.03      # the blend mask is diffused over the mesh about this far (share of the model's size): softens
+                       # the hard step where the body hides part of a tail (passes = 2 (r / median edge)^2, max 40)
+HYB_GROUPS = 6         # colour groups of the tone match
+HYB_GROUP_SIGMA = 12.0 # Lab distance over which a Hi3D colour follows a group's offset (soft assignment)
+HYB_MAX_SHIFT = 25.0   # largest tone-match offset (Lab)
+BLEED_WHITE = 230      # UltraTex texels at least this light on every channel (and grey) may be baked background
+BLEED_GAP = 60.0       # ... when the Hi3D paint of the same point is this much darker (mean of RGB)
+
+
+def _smoothstep(x: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    t = np.clip((x - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _closest_on_mesh(pts: np.ndarray, pos: np.ndarray, faces: np.ndarray, k: int = 8, chunk: int = 200000):
+    """Closest triangle and barycentric coordinates on (pos, faces) for each point: the k triangles with the nearest
+    centroids are tried, each point projected onto the triangle's plane and its barycentrics clipped (exact for
+    points on the surface, which is the use here: the same mesh painted twice)."""
+    from scipy.spatial import cKDTree
+    tri = pos[faces]
+    tree = cKDTree(tri.mean(axis=1))
+    k = min(k, len(faces))
+    out_f = np.zeros(len(pts), np.int64)
+    out_b = np.zeros((len(pts), 3))
+    for s in range(0, len(pts), chunk):
+        p = pts[s: s + chunk]
+        _d, cand = tree.query(p, k=k)
+        cand = cand.reshape(len(p), k)
+        best_d = np.full(len(p), np.inf)
+        for j in range(k):
+            t = tri[cand[:, j]]
+            v0, v1, v2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0], p - t[:, 0]
+            d00 = (v0 * v0).sum(1); d01 = (v0 * v1).sum(1); d11 = (v1 * v1).sum(1)
+            d20 = (v2 * v0).sum(1); d21 = (v2 * v1).sum(1)
+            den = d00 * d11 - d01 * d01
+            den = np.where(np.abs(den) < 1e-18, 1e-18, den)
+            b1 = (d11 * d20 - d01 * d21) / den
+            b2 = (d00 * d21 - d01 * d20) / den
+            b = np.clip(np.stack([1 - b1 - b2, b1, b2], axis=1), 0, None)
+            b /= np.maximum(b.sum(1, keepdims=True), 1e-12)
+            q = (t * b[:, :, None]).sum(1)
+            d = np.linalg.norm(q - p, axis=1)
+            better = d < best_d
+            best_d = np.where(better, d, best_d)
+            out_f[s: s + chunk][better] = cand[better, j]
+            out_b[s: s + chunk][better] = b[better]
+    return out_f, out_b
+
+
+def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views: Optional[dict] = None,
+                 cos_lo: float = HYB_COS_LO, cos_hi: float = HYB_COS_HI, feather: float = HYB_FEATHER,
+                 smooth: float = HYB_SMOOTH, tone_match: bool = True, seen_from: Optional[list] = None) -> dict:
+    """Keep UltraTex's colours where the FRONT drawing sees the surface, take the Hi3D paint's colours elsewhere.
+
+    UltraTex paints from the front drawing only and invents decoration on the sides and back (armour panels and a
+    number plate on a badger's flanks, gold swirls on a cape's back); the Hi3D paint of the same mesh, averaged from
+    all the drawings, is blotchier but invents nothing. Per texel of UltraTex's colour map: its 3D point and smooth
+    normal; the Hi3D colour at the same surface point (same UV when both GLBs share the UV layout, else the closest
+    point on the Hi3D mesh and that triangle's UV); a weight from how directly the front camera (+Z, orthographic,
+    depth-tested) sees it, smoothstep(cos_lo, cos_hi) of the facing, feathered in UV space. The Hi3D colours are
+    matched to UltraTex's tone (per-channel mean/std transfer in Lab, measured where the front sees well and both
+    paints are trusted) so the join shows no colour jump. Metallic/roughness/normal maps stay as they are.
+
+    cos_lo / cos_hi: facing band of the blend; smooth: how far (share of the size) the mask spreads over the mesh; feather:
+    UV-space blur (texels at 1024); tone_match=False leaves Hi3D's colours as they are.
+
+    seen_from (["front", "left", "back", ...], default the front alone): the views UltraTex had a drawing for (its
+    reference and extra references); its colours are kept wherever one of those cameras sees the surface.
+    views ({"left": png, "back": png, ...}, optional): reported only (the result's "views_note"); a drawing UltraTex
+    was not given does not make its colours there any less invented.
+
+    Writes out (default: in place of ut_glb). Returns {"kept_ultratex": share of the surface (by area) from
+    UltraTex, "from_hi3d": share from Hi3D, "uv_same": bool, "transfer": {...}, "seconds": float, "note": str}."""
+    import time
+    import cv2
+    t_start = time.time()
+    seen = [v for v in dict.fromkeys(_view_key(v) for v in (seen_from or ["front"])) if v in AZIMUTH] or ["front"]
+    ut_glb, hi3d_glb = Path(ut_glb), Path(hi3d_glb)
+    gltf, binary, pos, faces, uv, _nrm, img_i = _load(ut_glb)
+    g2, b2, pos2, faces2, uv2, _nrm2, img2_i = _load(hi3d_glb)
+    base = _image_array(gltf, binary, img_i)
+    has_alpha = base.mode in ("RGBA", "LA")
+    ut_rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+    H0, W0 = ut_rgb.shape[:2]
+    size = max(H0, W0)
+    if H0 != W0:
+        ut_rgb = np.asarray(base.convert("RGB").resize((size, size), Image.LANCZOS)).astype(np.float32)
+    hi_img = _image_array(g2, b2, img2_i).convert("RGB")
+    hi_rgb = np.asarray(hi_img).astype(np.float32)
+    hh, hw = hi_rgb.shape[:2]
+
+    ys, xs, f, bary = _texel_map(uv, faces, size)
+    p3 = (pos[faces[f]] * bary[:, :, None]).sum(1)
+    # smooth normals over the welded mesh (low-poly models are flat-shaded: per-facet normals would cut the blend
+    # mask into facets)
+    inv, wf, nw = _weld(pos, faces)
+    fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
+    wn = np.zeros((nw, 3))
+    for c in range(3):
+        np.add.at(wn, wf[:, c], fn)
+    vn = wn[inv]
+    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+    n3 = (vn[faces[f]] * bary[:, :, None]).sum(1)
+    n3 /= np.maximum(np.linalg.norm(n3, axis=1, keepdims=True), 1e-12)
+    extent = float(np.ptp(pos, axis=0).max()) or 1.0
+
+    # the same surface point on the Hi3D model
+    uv_same = (pos.shape == pos2.shape and faces.shape == faces2.shape and bool(np.array_equal(faces, faces2))
+               and bool(np.allclose(pos, pos2, atol=1e-5 * extent)) and bool(np.allclose(uv, uv2, atol=1e-6)))
+    if uv_same:
+        q_uv = (uv[faces[f]] * bary[:, :, None]).sum(1)
+    else:
+        f2, bary2 = _closest_on_mesh(p3, pos2, faces2)
+        q_uv = (uv2[faces2[f2]] * bary2[:, :, None]).sum(1)
+    hi_s = _bilinear(hi_rgb, np.stack([q_uv[:, 0] * hw - 0.5, q_uv[:, 1] * hh - 0.5], axis=1))
+    ut_s = ut_rgb[ys, xs]
+
+    # how well a camera that UltraTex had a drawing for sees each texel: facing and that view's depth buffer; the
+    # best of those views counts (5.38.0: the side and back drawings are references too, see ultratex.fit_extras)
+    w_raw = np.zeros(len(p3))
+    for view in seen:
+        right, down, toward = _basis(view)
+        xy0 = np.stack([pos @ right, pos @ down], axis=1)
+        lo, hi = xy0.min(axis=0), xy0.max(axis=0)
+        s = (RES - 16) / max(float((hi - lo).max()), 1e-9)
+        t = 8.0 - lo * s
+        depth = -(pos @ toward)
+        ids, zb = _render(xy0 * s + t, depth, faces, RES)
+        pq = np.stack([p3 @ right, p3 @ down], axis=1) * s + t
+        px = np.clip(np.round(pq[:, 0]).astype(int), 0, RES - 1)
+        py = np.clip(np.round(pq[:, 1]).astype(int), 0, RES - 1)
+        cos = n3 @ toward
+        visible = -(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent
+        w_raw = np.maximum(w_raw, _smoothstep(cos, cos_lo, cos_hi) * visible)
+
+    # soften the mask along the surface (an occlusion edge, where the body hides part of a tail, is a hard step):
+    # texel weights are gathered on the welded vertices, diffused about `smooth` (share of the model's size) along
+    # the mesh's edges (never across a gap, so a cape's back doesn't mix with its front), and interpolated back;
+    # then feathered a little in UV space
+    a3 = 0.5 * np.linalg.norm(fn, axis=1)
+    tuv = uv[faces] * size
+    auv = 0.5 * np.abs((tuv[:, 1, 0] - tuv[:, 0, 0]) * (tuv[:, 2, 1] - tuv[:, 0, 1])
+                       - (tuv[:, 2, 0] - tuv[:, 0, 0]) * (tuv[:, 1, 1] - tuv[:, 0, 1]))
+    ta = (a3 / np.maximum(auv, 1e-9))[f]               # surface area each texel stands for
+    acc_v = np.zeros(nw)
+    wt_v = np.zeros(nw)
+    wv_f = wf[f]
+    for c in range(3):
+        np.add.at(acc_v, wv_f[:, c], bary[:, c] * ta * w_raw)
+        np.add.at(wt_v, wv_f[:, c], bary[:, c] * ta)
+    vpos = np.zeros((nw, 3))
+    vpos[inv] = pos
+    vn_w = wn / np.maximum(np.linalg.norm(wn, axis=1, keepdims=True), 1e-12)
+    vq = (vpos @ np.stack([right, down], axis=1)) * s + t
+    vx = np.clip(np.round(vq[:, 0]).astype(int), 0, RES - 1)
+    vy = np.clip(np.round(vq[:, 1]).astype(int), 0, RES - 1)
+    w_vert = _smoothstep(vn_w @ toward, cos_lo, cos_hi) * (-(vpos @ toward) <= zb[vy, vx] + HYB_VIS_TOL * extent)
+    wv = np.where(wt_v > 0, acc_v / np.maximum(wt_v, 1e-18), w_vert)
+    if smooth > 0:
+        from scipy import sparse
+        e = np.concatenate([wf[:, [0, 1]], wf[:, [1, 2]], wf[:, [2, 0]]])
+        e = e[e[:, 0] != e[:, 1]]
+        adj = sparse.coo_matrix((np.ones(2 * len(e)), (np.concatenate([e[:, 0], e[:, 1]]),
+                                                       np.concatenate([e[:, 1], e[:, 0]]))), shape=(nw, nw)).tocsr()
+        adj.data[:] = 1.0
+        deg = np.asarray(adj.sum(1)).ravel()
+        edge = float(np.median(np.linalg.norm(vpos[e[:, 0]] - vpos[e[:, 1]], axis=1))) or 1e-9
+        passes = int(min(40, round(2.0 * (smooth * extent / edge) ** 2)))
+        for _ in range(passes):
+            wv = 0.5 * wv + 0.5 * (adj @ wv) / np.maximum(deg, 1)
+    w_s = (wv[wv_f] * bary).sum(1)
+    inside = np.zeros((size, size), np.float32)
+    inside[ys, xs] = 1.0
+    wmap = np.zeros((size, size), np.float32)
+    wmap[ys, xs] = w_s
+    sig = max(0.5, feather * size / 1024.0)
+    num = cv2.GaussianBlur(wmap, (0, 0), sig)
+    den = cv2.GaussianBlur(inside, (0, 0), sig)
+    w = np.clip(num[ys, xs] / np.maximum(den[ys, xs], 1e-6), 0.0, 1.0)
+
+    ut_min, ut_lum, hi_lum = ut_s.min(1), ut_s.mean(1), hi_s.mean(1)
+    core = (ut_min >= BLEED_WHITE) & (ut_s.max(1) - ut_min <= 12) & (hi_lum <= ut_lum - BLEED_GAP)
+    bleed = core.copy()
+    if core.any():
+        cmap = np.zeros((size, size), np.uint8)
+        cmap[ys, xs] = core
+        r = max(1, round(6 * size / 1024.0))
+        near = cv2.dilate(cmap, np.ones((2 * r + 1, 2 * r + 1), np.uint8))[ys, xs] > 0
+        bleed |= near & ((ut_lum - hi_lum >= BLEED_GAP / 2.5) | (np.abs(ut_s - hi_s).max(1) >= 40))
+    bleed_share = float(ta[bleed].sum() / max(float(ta.sum()), 1e-12))
+
+    # tone-match Hi3D to UltraTex where both are trusted (the front sees the surface well): Hi3D's trusted colours
+    # are grouped (k-means in Lab) and each group gets the median Lab offset UltraTex - Hi3D over its texels; every
+    # Hi3D sample moves by the offsets of the groups near its colour (soft assignment), so the fur, the cape and the
+    # vest each get their own correction (one global mean/std transfer over-saturated a vest to make a face match)
+    trust = (w_raw >= HYB_TRUST) & ~bleed
+    transfer = {"texels": int(trust.sum())}
+    hi_lab = _lab(hi_s)
+    if tone_match and trust.sum() >= 200:
+        ut_lab_t = _lab(ut_s[trust])
+        hi_lab_t = hi_lab[trust]
+        diff = ut_lab_t - hi_lab_t
+        rng = np.random.default_rng(0)
+        sub = rng.choice(len(hi_lab_t), min(20000, len(hi_lab_t)), replace=False)
+        cen, _ = _kmeans(hi_lab_t[sub], HYB_GROUPS)
+        lab_t = ((hi_lab_t[:, None, :] - cen[None]) ** 2).sum(-1).argmin(1)
+        g_off = np.median(diff, axis=0)
+        offs = []
+        for j in range(len(cen)):
+            m = lab_t == j
+            o = np.median(diff[m], axis=0) if m.sum() >= 50 else g_off
+            k_ = m.sum() / (m.sum() + 500.0)             # few texels: lean on the global offset
+            o = k_ * o + (1 - k_) * g_off
+            nrm_o = np.linalg.norm(o)
+            offs.append(o * min(1.0, HYB_MAX_SHIFT / max(nrm_o, 1e-9)))
+        offs = np.array(offs)
+        d2 = ((hi_lab[:, None, :] - cen[None]) ** 2).sum(-1)
+        sw = np.exp(-(d2 - d2.min(1, keepdims=True)) / (2 * HYB_GROUP_SIGMA ** 2))
+        sw /= sw.sum(1, keepdims=True)
+        hi_lab = hi_lab + sw @ offs
+        hi_s = _rgb(hi_lab)
+        transfer.update(groups=len(cen), offset=[round(float(v), 1) for v in g_off])
+    # background bleed (5.38.2): UltraTex's generated views follow the drawing's outline, not the mesh's, so where
+    # the mesh shows through a gap the drawing has (the far leg seen between the near legs) it bakes the picture's
+    # white background onto the model. Texels that are pure white where the Hi3D paint of the same point is clearly
+    # darker take Hi3D's colour, with the blended rim around them
+    w = np.where(bleed, 0.0, w)
+    new_t = ut_s * w[:, None] + hi_s * (1.0 - w[:, None])
+
+    new = ut_rgb.copy()
+    new[ys, xs] = new_t
+    # carry the new colours a few texels into the UV gutters (no invented colour peeking out along seams / mips)
+    ins8 = inside.astype(np.uint8)
+    # (each gutter texel takes its nearest painted texel: a dilation takes the lightest neighbour, which kept the
+    # white of a replaced background patch alive along its seams)
+    new = _fill_gutters(new, ins8 > 0, reach=max(4, round(8 * size / 1024.0)))
+    out_img = Image.fromarray(np.clip(new + 0.5, 0, 255).astype(np.uint8))
+    if out_img.size != base.size:
+        out_img = out_img.resize(base.size, Image.LANCZOS)
+    if has_alpha:
+        out_img.putalpha(base.getchannel("A"))
+    _write_glb(Path(out or ut_glb), gltf, binary, {img_i: (_png_bytes(out_img), "image/png")})
+
+    # shares by surface area
+    kept = float((w * ta).sum() / max(ta.sum(), 1e-12))
+    views_note = None
+    if views:
+        unused = sorted(_view_key(v) for v in views if _view_key(v) not in seen)
+        if unused:
+            views_note = f"drawings {', '.join(unused)} were not given to UltraTex, so they keep none of its colours"
+    where = "the front drawing sees" if seen == ["front"] else f"the {', '.join(seen)} drawings see"
+    note = (f"hybrid paint: UltraTex kept where {where} the surface ({kept * 100:.0f}% of it), Hi3D's paint "
+            f"(tone-matched) on the other and hidden surfaces ({(1 - kept) * 100:.0f}%), so no invented decoration "
+            "where no drawing shows any")
+    if bleed_share >= 0.0005:
+        note += (f"; white background that UltraTex baked onto the model ({bleed_share * 100:.1f}% of the surface, "
+                 "seen through a gap in a drawing) was replaced by Hi3D's colours")
+    return {"kept_ultratex": round(kept, 3), "from_hi3d": round(1.0 - kept, 3), "uv_same": uv_same,
+            "bleed": round(bleed_share, 4), "transfer": transfer, "views_note": views_note, "seconds": round(time.time() - t_start, 1), "note": note}
+
+
+def separate_parts(glb: Path, min_share: float = 0.02, gap: float = 0.015) -> list:
+    """Parts of the model that are separate pieces standing clear of the body (5.38.2: the King's tail came out twice
+    as a lump on the ground beside him, 11% of the surface and 5% of his size away from his body; his front drawing
+    shows the tail beside him and not where it joins). A piece counts when it holds at least min_share of the surface
+    and its surface comes no nearer than gap (share of the model's size) to the largest piece's; a piece that pokes
+    into the body crosses its surface and is joined for every practical purpose. Distances are taken between points
+    spread evenly over both surfaces, so a few large triangles measure like many small ones.
+    -> [{"share": of the surface, "gap": nearest distance / model size, "centre": [x, y, z]}], largest first."""
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    _g, _b, pos, faces, _uv, _n, _i = _load(Path(glb))
+    inv, wf, nw = _weld(pos, faces)
+    e = np.concatenate([wf[:, [0, 1]], wf[:, [1, 2]], wf[:, [2, 0]]])
+    nc, lab = connected_components(sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(nw, nw)),
+                                   directed=False)
+    if nc < 2:
+        return []
+    tri = pos[faces]
+    fa = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    flab = lab[wf[:, 0]]
+    area = np.bincount(flab, weights=fa, minlength=nc)
+    total = max(float(area.sum()), 1e-12)
+    order = np.argsort(-area)
+    extent = float(np.ptp(pos, axis=0).max()) or 1.0
+    rng = np.random.default_rng(0)
+
+    def spread(sel, n):
+        """n points evenly over the faces sel (by area), plus their corners."""
+        idx = np.nonzero(sel)[0]
+        pick = rng.choice(idx, size=n, p=fa[idx] / max(float(fa[idx].sum()), 1e-12))
+        r1, r2 = np.sqrt(rng.random(n)), rng.random(n)
+        t3 = tri[pick]
+        pts = (1 - r1)[:, None] * t3[:, 0] + (r1 * (1 - r2))[:, None] * t3[:, 1] + (r1 * r2)[:, None] * t3[:, 2]
+        return np.concatenate([pts, tri[idx].reshape(-1, 3)])
+
+    tree = cKDTree(spread(flab == order[0], 120000))
+    out = []
+    for k in order[1:]:
+        share = float(area[k] / total)
+        if share < min_share:
+            break
+        pts = spread(flab == k, max(4000, int(120000 * share)))
+        d, _ = tree.query(pts)
+        if float(d.min()) / extent > gap:
+            out.append({"share": round(share, 3), "gap": round(float(d.min()) / extent, 3),
+                        "centre": [round(float(v), 3) for v in pts.mean(axis=0)]})
+    return out
 
 
 # ------------------------------------------------------------------ loose pieces

@@ -2,8 +2,16 @@
 
 UltraTex (SIGGRAPH Asia 2026, github.com/yiboz2001/UltraTex) repaints a finished mesh from one reference picture: the
 mesh is rendered as six world-normal views (four sides, top, bottom), FLUX.2 Klein base 9B wearing the UltraTex LoRAs
-turns those views plus the reference into six 1024 px texture views, and the views are baked onto the mesh's own UVs:
-albedo in one pass, packed metallic/roughness in a second.
+turns those views plus the reference into six 1024 px texture views, and the views are baked onto the mesh's own UVs.
+
+Two things differ from ComfyUI's template since 5.38.0 (the 2026-12-07 quality pass, 27 builds reviewed):
+- colour only. The template's second pass (the metallic/roughness LoRA) painted mirror-chrome eyes and patches on ten
+  of the 27 stylised models; the models are matte cartoon surfaces, so the pass is left out and the material is set
+  to non-metal (texproject.make_matte). It also halves the paint time.
+- more references. UltraTex Conditioning takes the object seen from the other views as well (extra_views): the side
+  and back drawings, each fitted to the model's silhouette from that side, go in when they match it. With the front
+  drawing alone UltraTex invented decoration on every side it was not shown (number plates, logos, panels, ghost
+  copies of props).
 
 It is built into ComfyUI 0.46 and later (comfy_extras/nodes_ultratex.py plus the mesh nodes Render Mesh, Bake Texture
 From Views and Apply Texture to Mesh), so no node pack is needed. The graph below follows ComfyUI's own template
@@ -38,7 +46,7 @@ UNETS = {"int8": "flux-2-klein-base-9b_int8_convrot.safetensors",     # 9.44 GB,
          "bf16": "flux-2-klein-base-9b_bf16.safetensors"}             # 18.16 GB: more than the 4060 Ti holds, offloads
 DISTILL_LORA = "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors"          # 1.96 GB, at 0.5 under albedo
 ALBEDO_LORA = "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors"                 # 478 MB
-MR_LORA = "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors"         # 478 MB, no distillation LoRA
+MR_LORA = "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors"         # 478 MB; not used since 5.38.0
 EMPTY_PROMPT = "flux-2-klein-9b_empty_prompt.safetensors"                            # 25 MB, embeddings/
 VAE = "ultratex_flux2_vae_fp32.safetensors"                                          # 336 MB
 DISTILL_STRENGTH = 0.5
@@ -46,16 +54,25 @@ DISTILL_STRENGTH = 0.5
 VIEW_RES = 1024          # rendered views and latents (the trained resolution; 6 views = a 2x3 grid of 1024 tiles)
 TEXTURE_RES = 2048       # baked maps (the template bakes 4096; generate_3d_model's texture_size overrides)
 ALBEDO_STEPS, ALBEDO_SEED = 4, 1
-MR_STEPS, MR_SEED = 8, 4
+BLEND_EXP = 8.0          # cos^n view weights in the bake. The template's 4 blended two views into one eye on 3 of 8
+                         # models looked at (two irises, two highlights a third of an eye apart); at 8 the most
+                         # head-on view decides each texel
+BAKE_OVER = 2            # the views are baked at this many times the game map's size (up to 4096), and the map is
+                         # reduced once after the hybrid: smooth edges on islands that sit at an angle to the grid
 SLA_KEEP = 20.0          # the template's sparse attention: SLA keeping 20 % of key blocks, from the first step
 # UltraTex's camera: the mesh normalised to a unit-diameter bounding sphere, 1.67 away, 35.5 degree field of view
 CAM_DISTANCE = 1.67
 CAM_FOV = 35.5
 MIN_FIT_IOU = 0.55       # reference silhouette vs the model's front silhouette, below this the result is flagged
+EXTRA_MIN_IOU = 0.62     # a side or back drawing goes in as an extra reference only when it matches the model this well
+# UltraTex's view names (orbit order: front, then +90 degree steps) -> the drawing that shows that side. Its "right"
+# camera stands at +X and so sees the model's LEFT side (texproject's "left" view), its "left" camera the right side.
+ORBIT = ["front", "right", "back", "left"]
+DRAWING_FOR = {"right": "left", "back": "back", "left": "right"}
 
 NODES = ["Load3DAdvanced", "Get3DComponents", "CreateCameraInfo", "CreateCameraOrbit", "RenderMesh", "MaskToImage",
          "UltraTexConditioning", "ConditioningLoader", "BlockSparseAttention", "LoraLoaderModelOnly", "UNETLoader",
-         "VAELoader", "EmptyFlux2LatentImage", "KSampler", "VAEDecode", "BakeTextureFromViews", "SplitImageChannels",
+         "VAELoader", "EmptyFlux2LatentImage", "KSampler", "VAEDecode", "BakeTextureFromViews",
          "ApplyTextureToMesh", "SaveGLB", "LoadImage", "ImageToMask", "SaveImage"]
 NEWER_NOTE = "UltraTex needs ComfyUI 0.46 or later (its nodes are built into ComfyUI from 0.46)"
 LICENCE_NOTE = "UltraTex runs on FLUX.2 Klein 9B under the FLUX Non-Commercial License"
@@ -63,7 +80,7 @@ LICENCE_NOTE = "UltraTex runs on FLUX.2 Klein 9B under the FLUX Non-Commercial L
 
 def files(variant: str = "int8") -> list[str]:
     """Model files UltraTex needs (all in requirements.SOURCES)."""
-    return [UNETS.get(variant, UNETS["int8"]), DISTILL_LORA, ALBEDO_LORA, MR_LORA, EMPTY_PROMPT, VAE]
+    return [UNETS.get(variant, UNETS["int8"]), DISTILL_LORA, ALBEDO_LORA, EMPTY_PROMPT, VAE]
 
 
 def check_library(library: str) -> str:
@@ -111,23 +128,26 @@ def _mesh_and_camera(n, glb_name: str) -> tuple:
 
 
 def build_frame(p: dict, prefix: str, names: dict) -> dict:
-    """Step 1: the model's front silhouette as the UltraTex front camera sees it (white = model), to fit the
-    reference to."""
+    """Step 1: the model's silhouettes as UltraTex's four side cameras see it (white = model; ORBIT order: front,
+    +X, back, -X), to fit the drawings to."""
     g: dict = {}
 
     def n(nid, cls, **inputs):
         g[nid] = {"class_type": cls, "inputs": inputs}
 
     mesh, cam = _mesh_and_camera(n, names["mesh"])
-    n("4", "RenderMesh", mesh=mesh, mode="solid", width=VIEW_RES, height=VIEW_RES, background="#000000", camera_info=cam)
+    n("7", "CreateCameraOrbit", camera_info=cam, count=4, yaw=360.0, pitch=0.0, poles="none")
+    n("4", "RenderMesh", mesh=mesh, mode="solid", width=VIEW_RES, height=VIEW_RES, background="#000000",
+      camera_info=["7", 0])
     n("5", "MaskToImage", mask=["4", 1])
     n("6", "SaveImage", images=["5", 0], filename_prefix=f"{prefix}_utframe")
     return g
 
 
 def build(p: dict, prefix: str, names: dict) -> dict:
-    """Step 2: the UltraTex paint. names: mesh (the GLB in ComfyUI's input folder), reference (RGB on white, fitted
-    to the front silhouette), reference_mask (white = object). p: variant, texture_size, seed (optional)."""
+    """Step 2: the UltraTex paint (colour only). names: mesh (the GLB in ComfyUI's input folder), reference (RGB on
+    white, fitted to the front silhouette), reference_mask (white = object), and optionally extra: {UltraTex view
+    name ("right", "back", "left"): fitted picture}. p: variant, texture_size, seed (optional)."""
     g: dict = {}
 
     def n(nid, cls, **inputs):
@@ -148,18 +168,23 @@ def build(p: dict, prefix: str, names: dict) -> dict:
     n("13", "LoadImage", image=names["reference_mask"])
     n("14", "ImageToMask", image=["13", 0], channel="red")
 
-    # model: Klein base 9B with SLA sparse attention; albedo = distillation LoRA 0.5 + albedo LoRA, MR = MR LoRA alone
+    extra = {k: v for k, v in (names.get("extra") or {}).items() if k in DRAWING_FOR and v}
+    for i, (k, v) in enumerate(sorted(extra.items())):
+        n(f"15{i}", "LoadImage", image=v)
+        extra[k] = [f"15{i}", 0]
+
+    # model: Klein base 9B with SLA sparse attention; albedo = distillation LoRA 0.5 + albedo LoRA
     n("20", "UNETLoader", unet_name=UNETS.get(variant, UNETS["int8"]), weight_dtype="default")
     n("21", "BlockSparseAttention", model=["20", 0], **{"selection": "sla", "selection.keep_percent": SLA_KEEP},
       start_percent=0.0, end_percent=1.0, dense_blocks="", min_tokens=12288, extra_tokens=256,
       sink_conditioning="exact_kv_and_rows", verbose=False)
     n("22", "LoraLoaderModelOnly", model=["21", 0], lora_name=DISTILL_LORA, strength_model=DISTILL_STRENGTH)
     n("23", "LoraLoaderModelOnly", model=["22", 0], lora_name=ALBEDO_LORA, strength_model=1.0)
-    n("24", "LoraLoaderModelOnly", model=["21", 0], lora_name=MR_LORA, strength_model=1.0)
     n("25", "ConditioningLoader", conditioning_name=EMPTY_PROMPT)
     n("26", "VAELoader", vae_name=VAE)
     n("27", "UltraTexConditioning", conditioning=["25", 0], vae=["26", 0], normals=["11", 0], masks=["11", 1],
-      reference=["12", 0], reference_mask=["14", 0], extra_views="off")
+      reference=["12", 0], reference_mask=["14", 0],
+      **({"extra_views": "on", **{f"extra_views.{k}": v for k, v in extra.items()}} if extra else {"extra_views": "off"}))
     n("28", "EmptyFlux2LatentImage", width=VIEW_RES, height=VIEW_RES, batch_size=6)
 
     ks = dict(cfg=1.0, sampler_name="euler", scheduler="simple", denoise=1.0)
@@ -167,15 +192,9 @@ def build(p: dict, prefix: str, names: dict) -> dict:
       seed=ALBEDO_SEED + seed, steps=ALBEDO_STEPS, **ks)
     n("31", "VAEDecode", samples=["30", 0], vae=["26", 0])
     n("32", "BakeTextureFromViews", mesh=mesh, images=["31", 0], camera_info=["10", 0], resolution=tex,
-      blend_exponent=4.0, fill_unseen=True)
-    n("40", "KSampler", model=["24", 0], positive=["27", 0], negative=["27", 0], latent_image=["28", 0],
-      seed=MR_SEED + seed, steps=MR_STEPS, **ks)
-    n("41", "VAEDecode", samples=["40", 0], vae=["26", 0])
-    n("42", "BakeTextureFromViews", mesh=mesh, images=["41", 0], camera_info=["10", 0], resolution=tex,
-      blend_exponent=4.0, fill_unseen=True)
-    n("43", "SplitImageChannels", image=["42", 0])          # glTF packing: green = roughness, blue = metallic
-
-    n("50", "ApplyTextureToMesh", mesh=mesh, base_color=["32", 0], metallic=["43", 2], roughness=["43", 1])
+      blend_exponent=BLEND_EXP, fill_unseen=True)
+    # colour only: no metallic/roughness pass (see the module docstring); paint() sets the material to non-metal
+    n("50", "ApplyTextureToMesh", mesh=mesh, base_color=["32", 0])
     n("51", "SaveGLB", mesh=["50", 0], filename_prefix=f"{prefix}_ultratex")
     if p.get("keep_views"):
         n("52", "SaveImage", images=["31", 0], filename_prefix=f"{prefix}_utviews")
@@ -204,23 +223,33 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.logical_and(a, b).sum() / u) if u else 0.0
 
 
-def fit_reference(front_png, silhouette: np.ndarray, out_rgb: Path, out_mask: Path) -> dict:
-    """Scale and place the front drawing on the model's front silhouette (same size along the model's longer side,
-    same centre), on white, and its mask; mirrored when that matches the silhouette clearly better. Returns
-    {iou, mirrored, note}."""
+def fit_reference(front_png, silhouette: np.ndarray, out_rgb: Path, out_mask: Path, what: str = "front",
+                  allow_mirror: bool = True, stretch: float = 0.0) -> dict:
+    """Scale and place a drawing on the model's silhouette from the same side (same size along the model's longer
+    side, same centre), on white, and its mask. The front drawing is mirrored when that matches the silhouette
+    clearly better (allow_mirror); a side or back drawing never is, a mirrored one shows the other side.
+    stretch: how far (0.15 = 15 %) the drawing may be scaled differently across than up to meet the silhouette's box,
+    for side and back drawings whose proportions differ a little from the model's. Returns {iou, mirrored,
+    iou_mirrored, note}."""
     img = Image.open(front_png)
     m = _mask_of(img)
     rgb = np.asarray(img.convert("RGB"))
     H, W = silhouette.shape
     fb, rb = _bbox(m), _bbox(silhouette)
     if fb is None or rb is None:
-        raise RuntimeError("UltraTex: " + ("the front view has no drawing in it" if fb is None
-                                           else "the model's front silhouette is empty"))
+        raise RuntimeError("UltraTex: " + (f"the {what} view has no drawing in it" if fb is None
+                                           else f"the model's {what} silhouette is empty"))
     fx0, fy0, fx1, fy1 = fb
     rx0, ry0, rx1, ry1 = rb
     rw, rh = rx1 - rx0, ry1 - ry0
     s = rh / (fy1 - fy0) if rh >= rw else rw / (fx1 - fx0)
-    nw, nh = max(1, round((fx1 - fx0) * s)), max(1, round((fy1 - fy0) * s))
+    sx = sy = s
+    if stretch > 0:                                  # meet the box on the other axis too, within the limit
+        if rh >= rw:
+            sx = float(np.clip(rw / (fx1 - fx0), s * (1 - stretch), s * (1 + stretch)))
+        else:
+            sy = float(np.clip(rh / (fy1 - fy0), s * (1 - stretch), s * (1 + stretch)))
+    nw, nh = max(1, round((fx1 - fx0) * sx)), max(1, round((fy1 - fy0) * sy))
     crop = Image.fromarray(rgb[fy0:fy1, fx0:fx1]).resize((nw, nh), Image.LANCZOS)
     cmask = Image.fromarray((m[fy0:fy1, fx0:fx1] * 255).astype(np.uint8)).resize((nw, nh), Image.BILINEAR)
     ox, oy = round((rx0 + rx1) / 2 - nw / 2), round((ry0 + ry1) / 2 - nh / 2)
@@ -236,27 +265,120 @@ def fit_reference(front_png, silhouette: np.ndarray, out_rgb: Path, out_mask: Pa
     flip = place(crop.transpose(Image.FLIP_LEFT_RIGHT), cmask.transpose(Image.FLIP_LEFT_RIGHT))
     iou_same = _iou(np.asarray(same[1]) >= 128, silhouette)
     iou_flip = _iou(np.asarray(flip[1]) >= 128, silhouette)
-    mirrored = iou_flip > iou_same + 0.06
+    mirrored = allow_mirror and iou_flip > iou_same + 0.06
     canvas, mk = flip if mirrored else same
     iou = iou_flip if mirrored else iou_same
     canvas.save(out_rgb)
     mk.save(out_mask)
     note = None
     if mirrored:
-        note = f"UltraTex: the front drawing was mirrored to match the model (outline match {iou:.2f} vs {iou_same:.2f})"
+        note = (f"UltraTex: the {what} drawing was mirrored to match the model (outline match {iou:.2f} vs "
+                f"{iou_same:.2f})")
     if iou < MIN_FIT_IOU:
         note = ((note + "; ") if note else "UltraTex: ") + (
-            f"the front drawing matches the model's front outline poorly ({iou:.2f}), so the paint may sit off its parts")
-    return {"iou": round(iou, 3), "mirrored": mirrored, "note": note}
+            f"the {what} drawing matches the model's {what} outline poorly ({iou:.2f}), so the paint may sit off its "
+            "parts")
+    return {"iou": round(iou, 3), "mirrored": mirrored, "iou_mirrored": round(iou_flip, 3), "note": note}
+
+
+def fit_extras(views: dict, silhouettes: dict, work: Path, top_sym: Optional[float] = None) -> tuple:
+    """Fit the side and back drawings to the model's silhouettes. views: {"left"/"back"/"right": png} (the model's
+    own sides); silhouettes: {UltraTex view name: mask}. A drawing goes in when it matches its silhouette
+    (EXTRA_MIN_IOU) and does not match clearly better mirrored (then it is drawn facing the other way and would
+    put that side's props on this one). -> ({UltraTex view name: fitted png path}, {drawing: iou}, [notes])."""
+    fitted, ious, notes = {}, {}, []
+    for ut_name, drawing in DRAWING_FOR.items():
+        src, sil = views.get(drawing), silhouettes.get(ut_name)
+        if not src or sil is None or not Path(src).is_file():
+            continue
+        try:
+            out = work / f"extra_{ut_name}.png"
+            f = fit_reference(src, sil, out, work / f"extra_{ut_name}_mask.png", what=drawing, allow_mirror=False,
+                              stretch=0.15)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"the {drawing} drawing could not be fitted ({str(exc)[:80]})")
+            continue
+        ious[drawing] = f["iou"]
+        if f["iou_mirrored"] > f["iou"] + 0.08:
+            notes.append(f"the {drawing} drawing faces the other way than the model's {drawing} side (outline match "
+                         f"{f['iou']:.2f}, mirrored {f['iou_mirrored']:.2f}), so it is not used as a reference")
+        elif f["iou"] < EXTRA_MIN_IOU:
+            notes.append(f"the {drawing} drawing does not match the model's {drawing} outline ({f['iou']:.2f}), so it "
+                         "is not used as a reference")
+        else:
+            fitted[ut_name] = out
+    # 5.38.2: one side drawing, and a model that is the same on both sides: the drawing, mirrored, is the reference
+    # for the other flank too. (Without it that flank kept Hi3D's paint: the Bear's vest was crisp with two rivets on
+    # the drawn side, soft blue-black with smeared studs on the other.) A model with a tail, a prop or an eyepiece
+    # on one side is not symmetric in outline and keeps Hi3D there.
+    side_cam = {"left": "right", "right": "left"}                       # drawing -> UltraTex camera that sees it
+    have = [d for d in ("left", "right") if side_cam[d] in fitted]
+    if len(have) == 1:
+        d = have[0]
+        other = "right" if d == "left" else "left"
+        cam_o = side_cam[other]
+        sym = min(_mirror_iou(silhouettes.get("front")), _mirror_iou(silhouettes.get("back")),
+                  1.0 if top_sym is None else top_sym)      # top_sym: a tail curled to one side behind the body
+        if not views.get(other) and silhouettes.get(cam_o) is not None and sym >= MIRROR_SYM:
+            try:
+                flipped = work / f"mirrored_{d}.png"
+                Image.open(views[d]).transpose(Image.FLIP_LEFT_RIGHT).save(flipped)
+                out = work / f"extra_{cam_o}.png"
+                f = fit_reference(flipped, silhouettes[cam_o], out, work / f"extra_{cam_o}_mask.png", what=other,
+                                  allow_mirror=False, stretch=0.15)
+                if f["iou"] >= EXTRA_MIN_IOU:
+                    fitted[cam_o] = out
+                    ious[other] = f["iou"]
+                    notes.append(f"the model is the same on both sides (outlines match mirrored, {sym:.2f}), so the "
+                                 f"{d} drawing, mirrored, is the reference for the {other} side too")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"the mirrored {d} drawing could not be fitted ({str(exc)[:80]})")
+    return fitted, ious, notes
+
+
+MIRROR_SYM = 0.93      # outline match, mirrored, above which a model counts as the same on both sides
+
+
+def _top_symmetry(glb_path) -> Optional[float]:
+    """Mirror match of the model's outline seen from above (X across, Z along), or None when it can't be read."""
+    try:
+        import texproject
+        _g, _b, pos, faces, _uv, _n, _i = texproject._load(Path(glb_path))
+        xy = np.stack([pos[:, 0], pos[:, 2]], axis=1)
+        lo, hi = xy.min(axis=0), xy.max(axis=0)
+        s = (512 - 16) / max(float((hi - lo).max()), 1e-9)
+        ids, _zb = texproject._render((xy - lo) * s + 8, np.zeros(len(pos)), faces, 512)
+        return _mirror_iou(ids >= 0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("UltraTex: top symmetry could not be measured: %s", exc)
+        return None
+
+
+def _mirror_iou(a, b=None) -> float:
+    """How well silhouette a matches the mirror image of b (default: of itself), each cut to its own box and brought
+    to the same size. 0.0 when either is missing or empty."""
+    if a is None:
+        return 0.0
+    b = a if b is None else b
+    ba, bb = _bbox(np.asarray(a) > 0), _bbox(np.asarray(b) > 0)
+    if ba is None or bb is None:
+        return 0.0
+    ca = (np.asarray(a) > 0)[ba[1]:ba[3], ba[0]:ba[2]]
+    cb = (np.asarray(b) > 0)[bb[1]:bb[3], bb[0]:bb[2]][:, ::-1]
+    cb = np.asarray(Image.fromarray(cb.astype(np.uint8) * 255).resize((ca.shape[1], ca.shape[0]), Image.NEAREST)) > 0
+    union = (ca | cb).sum()
+    return float((ca & cb).sum() / union) if union else 0.0
 
 
 # ------------------------------------------------------------------ hook
 
 def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8", texture_size: Optional[int] = None,
-          seed: int = 0) -> dict:
+          seed: int = 0, views: Optional[dict] = None) -> dict:
     """Repaint glb_path with UltraTex from front_png (the framed front view) and save the result to out_glb.
-    Two ComfyUI steps: the front silhouette, then the paint. Returns {glb, fit, model}. Raises when the nodes or the
-    library don't allow it; the caller keeps the Hi3D paint then."""
+    views: the other drawings by the model's own side ({"left": png, "back": png, "right": png}); each that matches
+    the model from that side goes in as an extra reference. Two ComfyUI steps: the silhouettes, then the paint.
+    Returns {glb, fit, model, references: [drawings used], extra_fit: {drawing: iou}, notes: [...]}. Raises when the
+    nodes or the library don't allow it; the caller keeps the Hi3D paint then."""
     job = S._get(jid) or {}
     check_library(job.get("library") or "")
     miss = missing_nodes()
@@ -269,25 +391,38 @@ def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8",
     try:
         mesh_name = S._comfy_upload(client, glb_path, f"mcp_{jid}_ut_mesh.glb", jid)
 
-        S._update(jid, progress="UltraTex: framing the reference on the model's front")
+        S._update(jid, progress="UltraTex: framing the drawings on the model")
         entry = S._comfy_exec(client, jid, "ultratex_frame", lambda: build_frame({}, prefix, {"mesh": mesh_name}))
         shots = S._outputs(entry, "images")
         if not shots:
-            raise RuntimeError("UltraTex: ComfyUI saved no front silhouette")
-        sil_png = S._take(shots[0], work / "silhouette.png")
-        silhouette = np.asarray(Image.open(sil_png).convert("L")) >= 128
-        fit = fit_reference(front_png, silhouette, work / "reference.png", work / "reference_mask.png")
+            raise RuntimeError("UltraTex: ComfyUI saved no silhouette")
+        sils = {}
+        for i, name in enumerate(ORBIT[:len(shots)]):
+            png = S._take(shots[i], work / f"silhouette_{name}.png")
+            sils[name] = np.asarray(Image.open(png).convert("L")) >= 128
+        fit = fit_reference(front_png, sils["front"], work / "reference.png", work / "reference_mask.png")
+        extra, extra_fit, notes = fit_extras(views or {}, sils, work, top_sym=_top_symmetry(glb_path))
         names = {"mesh": mesh_name,
                  "reference": S._comfy_upload(client, work / "reference.png", f"mcp_{jid}_ut_ref.png", jid),
-                 "reference_mask": S._comfy_upload(client, work / "reference_mask.png", f"mcp_{jid}_ut_refmask.png", jid)}
+                 "reference_mask": S._comfy_upload(client, work / "reference_mask.png", f"mcp_{jid}_ut_refmask.png", jid),
+                 "extra": {k: S._comfy_upload(client, v, f"mcp_{jid}_ut_ref_{k}.png", jid) for k, v in extra.items()}}
+        used = ["front"] + [DRAWING_FOR[k] for k in ORBIT[1:] if k in extra]
 
-        S._update(jid, progress="UltraTex: painting six views (albedo, then metal and roughness) and baking them")
-        p = {"variant": variant, "texture_size": texture_size or TEXTURE_RES, "seed": seed}
+        S._update(jid, progress=f"UltraTex: painting six views from the {', '.join(used)} drawing"
+                                f"{'s' if len(used) > 1 else ''} and baking them")
+        final = int(texture_size or TEXTURE_RES)
+        p = {"variant": variant, "texture_size": min(4096, final * BAKE_OVER), "seed": seed}
         entry = S._comfy_exec(client, jid, "ultratex_paint", lambda: build(p, prefix, names))
         items = S._outputs(entry, "3d")
         if not items:
             raise RuntimeError("UltraTex: ComfyUI finished but saved no model")
         S._take(items[0], out_glb)
+        try:
+            import texproject
+            texproject.make_matte(out_glb)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: could not set the UltraTex material to non-metal: %s", jid, exc)
+            notes.append("the material could not be set to non-metal; it may look glossy")
     finally:
         for f in work.glob("*"):
             f.unlink(missing_ok=True)
@@ -295,7 +430,8 @@ def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8",
             work.rmdir()
         except OSError:
             pass
-    return {"glb": str(out_glb), "fit": fit, "model": f"UltraTex (FLUX.2 Klein base 9B, {variant})"}
+    return {"glb": str(out_glb), "fit": fit, "model": f"UltraTex (FLUX.2 Klein base 9B, {variant})",
+            "references": used, "extra_fit": extra_fit, "notes": notes, "final_size": final}
 
 
 def register(server) -> None:

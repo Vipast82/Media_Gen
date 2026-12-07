@@ -6,7 +6,7 @@ Same protocol as the singer container.
 Files are exchanged through the shared /rig folder (mounted in media-mcp too): media-mcp writes the inputs
 into /rig/work/<id>/ and reads the outputs from there.
 
-POST   /jobs           {"id", "kind": rig|convert|animate, ...spec}  -> 202 (409 if busy)
+POST   /jobs           {"id", "kind": rig|convert|animate|vehicle|template, ...spec}  -> 202 (409 if busy)
 GET    /status/<id>    -> status.json written by the job ({"state", "progress", "error", "result"})
 POST   /cancel/<id>    -> SIGTERM to the running job
 DELETE /job/<id>       -> remove its work folder (not while running)
@@ -32,7 +32,7 @@ MODELS = ROOT / "models"
 PORT = int(os.environ.get("PORT", "8198"))
 UNIRIG_DIR = Path(os.environ.get("UNIRIG_DIR", "/opt/unirig"))
 HF_HOME = Path(os.environ.get("HF_HOME", "/rig/hf-cache"))
-KINDS = ("rig", "convert", "animate", "vehicle")
+KINDS = ("rig", "convert", "animate", "vehicle", "template")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _lock = threading.Lock()
 _busy: dict = {"id": None, "proc": None}
@@ -118,6 +118,7 @@ class Handler(BaseHTTPRequestHandler):
                       "skin weights (UniRig)": any(h.startswith("skin/") for h in have)}
             blender = (UNIRIG_DIR / "BLENDER_VERSION").read_text().strip() if (UNIRIG_DIR / "BLENDER_VERSION").is_file() else "?"
             return self.send_json(200, {"ok": True, "busy": busy, "unirig": commit, "blender": blender, "models": models,
+                                        "template": (Path(__file__).parent / "rig_template.py").is_file(),
                                         "note": "models download on the first rig job (about 2 GB)"})
         if self.path.startswith("/status/"):
             j = self.jid("/status/")
@@ -134,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
                 j = spec["id"]
                 assert ID_RE.match(j) and spec.get("kind") in KINDS
             except Exception:  # noqa: BLE001
-                return self.send_json(400, {"error": "need id and kind (rig, convert, animate or vehicle)"})
+                return self.send_json(400, {"error": "need id and kind (rig, convert, animate, vehicle or template)"})
             existing = read_status(j)
             if existing and existing.get("state") not in ("failed", "cancelled"):
                 return self.send_json(200, existing)

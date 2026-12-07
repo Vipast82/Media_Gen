@@ -1,5 +1,246 @@
 # Changelog
 
+## 5.38.4 (2026-12-07)
+Three options from PixelArtistry's TRELLIS.2 workflows (visualbruno's ComfyUI-Trellis2 pack), done with ComfyUI's own
+nodes, so nothing new is installed. All off by default until they are compared on the GPU.
+- **shape_views** (generate_3d_model, with TRELLIS.2 as the anchor model): more drawings shape the model together
+  with the anchor, e.g. ["back"] for an upright character built from its front, so the side it cannot see (the
+  King's tail, the back of his head) comes from a drawing instead of a guess. Each drawing is encoded with
+  Trellis2Conditioning and the positives are joined with ConditioningCombine: at every step ComfyUI averages the
+  model's prediction over them, as TRELLIS's own multi-image mode does, and every stage (structure, shape, upsample,
+  texture) reads the joined conditioning. One more model pass per added drawing. "side" adds the side drawing,
+  "all" every drawing. Unlike Pixal3D multi-view, TRELLIS.2 places nothing by camera, so whether disagreeing
+  drawings still double a part is what the GPU test has to show.
+- **sampling** "standard" (12 / 20 / 12 steps for structure, shape, full-resolution shape) or "high" (50 / 50 / 25,
+  as the PixelArtistry high-quality workflow).
+- **shape_resolution** 1024 (default) or 1536.
+- Not taken over: the pack's own TRELLIS.2 refiner and its quad reconstruction (CuMesh) would need the pack, its
+  compiled parts built for Python 3.12 / torch 2.14 / CUDA 13, the original TRELLIS.2-4B weights and gated DINOv3-L;
+  held until the native options are measured.
+
+## 5.38.3 (2026-12-07)
+From the first builds on 5.38.2's defaults, each reviewed from 22 views. The Bear came out grade B (accept after
+repaint; the first B): cocoa fur, both vest flanks right, clean eyes. The King grade C (from D): his tail is now one
+piece with his body. What they showed, and the changes:
+- **Width and length fix measured the trunk, not the box** (texproject.proportion_fix, _band_width): the median
+  width of the middle rows of the outline (30-75% of the height), the model's against the drawing's from the same
+  side. The box comparison narrowed the Bear by 9% (his splayed front paws make the box wide) and stretched the King
+  by 29% front to back (his side drawing's box includes his tail), which also turned his round crown oval. Measured
+  on the trunk: the Bear wants 1.08 back, the King 1.13 instead of 1.29.
+- **Invented-detail repaint takes the colour round the patch** (drop_invented_detail): the drawing shows the surface
+  plain, so the paint around the patch has its colour; Hi3D gives only the light and shade. It took Hi3D's colour,
+  which was the vest's, and left a lilac smear on the Bear's shoulder. A patch where the drawing shows two parts
+  meeting (an edge) is left alone.
+- **Three-quarter anchor keeps the body plan** (Q3_PROMPT): the redraw for the four-legged Bear came back standing
+  upright on two legs with arms, and the build followed it. The prompt now says four legs, body level as in the side
+  drawing, never upright, no arms (or upright on two legs for a biped).
+
+## 5.38.2 (2026-12-07)
+From the rest of the first test round on the GPU (the Bear and the King, each built four ways and looked at from 22
+views). Paint faults found in those builds, each reproduced and fixed on the real files:
+- **White patches**: UltraTex's generated views follow the drawing's outline, not the mesh's. Where the mesh shows
+  through a gap the drawing has (the Bear's far hind leg, seen between the near legs) it baked the picture's white
+  background onto the model, with a dark outline round it. hybrid_paint now gives texels that are pure white where the
+  Hi3D paint of the same point is clearly darker Hi3D's colour, with the rim around them; white paint over a surface
+  Hi3D also has light is kept. The job note says how much was replaced.
+- **Pale lines along texture seams** (9% of the border texels of every UV island were 25+ levels lighter than the
+  surface beside them; 1.5% on the Hi3D paint the same mesh started with). Two causes, both ours: the gutters between
+  islands were filled by a dilation, which carries the LIGHTEST neighbouring colour, and the 2x map was reduced with a
+  Lanczos filter that mixes the gutter and the next island into each border texel. Now: texproject._fill_gutters gives
+  every gutter texel its nearest island texel (hybrid paint, drawing paint, reduction); resize_colour_map reduces per
+  island (each texel is the mean of its own island's texels only); texproject.mend_seams, run last, replaces a
+  one-texel rim that differs from the surface two and three texels inside (where those two agree, so a drawn edge
+  that runs on inwards is left alone).
+- **Invented decoration on a surface a drawing shows plain** (a ridged, vent-like rectangle under the Bear's tail,
+  which the built-in review also reported). texproject.drop_invented_detail draws the painted model, the Hi3D-painted
+  model and each drawing that fits (outline match 0.75 or better) from the same side, and repaints a patch from Hi3D,
+  in the tone of the paint around it, when the painted model is busy with fine edges there while the drawing (there
+  and all around, so a small misregistration can't hide drawn detail) and the Hi3D paint are calm. Stripes the drawing
+  has are kept; more than 8% of a view flagged means the drawing does not register and nothing is changed.
+- **One flank crisp, the other smeared**: UltraTex had the side drawing for one flank only, so the other kept Hi3D's
+  paint (the Bear's vest: charcoal with two sharp rivets on the left, blue-black with smeared studs on the right).
+  When a model is the same on both sides (its outline from the front, the back and above matches its mirror image,
+  0.93 or better; the Bear 0.996, the King 0.47 with his tail to one side), the side drawing, mirrored, is the
+  reference for the other flank too (ultratex.fit_extras, _mirror_iou, _top_symmetry).
+- Tests: mcp/tests/check_paint_cleanup.py (bleed, gutters, per-island reduction, seam rims, invented detail);
+  check_ultratex_refs.py (the mirrored reference, and a lopsided model keeping Hi3D on the undrawn flank).
+
+**Which shape model** (the Bear and the King, each built several ways; 22 views each):
+- Pixal3D on one drawing + refiner (the 5.38.0 default): Bear narrow, 7 degrees askew, round glasses, one eye
+  squashed (C, rebuild); King's tail a loose lump, back of the head jagged (D, rebuild).
+- Pixal3D on one drawing, no refiner: the Bear's glasses right, 18 degrees askew; the King's face and monocle good, his
+  tail joined, the back of his head still torn.
+- TRELLIS.2 on one drawing + refiner: Bear straight (0 degrees), mirror-symmetric (0.99), the right width, four
+  clean legs, matched eyes (high C, accept after repaint: colour, lens colour, the glasses' shape); King with an
+  attached striped tail, a clean cape and head, a round crown with its handle, but both eyes broken into shards.
+- Every drawing together (the old route, with 5.38.0's clean-up): the Bear came out with 6 legs again.
+- TRELLIS.2 on one drawing, no refiner: the King's eyes, monocle, half-glasses and chain clean (the shards came from
+  the refiner's relief on small glass parts), cape and head clean; but his tail is a lump of its own beside him (11%
+  of the surface, 5% of his size clear of the body) with a stump under the cape, as on the first Pixal3D build. His
+  front drawing shows the tail beside him, not where it joins.
+- **anchor_model now defaults to "trellis2".**
+- **A part that stands apart is found and rebuilt** (texproject.separate_parts, build_checks): a piece holding 2% or
+  more of the surface whose surface comes no nearer than 1.5% of the model's size to the body is reported in the
+  warning; at 5% or more the model is built once more from the OTHER drawing (the side when the front was the anchor,
+  the front when the side was), which shows where the part joins, and the better build is kept (a separate part
+  counts 3 in the score). A piece that pokes into the body counts as joined.
+- clean_mesh="always": the watertight rebuild for refiner="none" too (off by default there: an unrefined shape is
+  used as the shape model made it).
+- The template rig on the TRELLIS.2 Bear, on the server: quadruped template, 20 bones, idle, walk, run, attack, hit
+  and death, in about a minute; every clip rendered and looked at (legs alternate in the walk, it rears in the
+  attack, falls on its side in the death, no torn skin).
+
+**Queue**
+- media_cancel_job cancels every step under a job at any depth (a 3D rebuild is a job with steps of its own, linked
+  by "parent"; only one level was cancelled), a cancelled job can no longer go back to "running" from its own
+  thread, and a build cancelled during its rebuild stops before the paint. Found when a cancelled test build went on
+  to paint for five minutes with two jobs waiting behind it.
+
+## 5.38.1 (2026-12-07)
+From the first two 5.38.0 builds on the GPU (Bear from its side drawing, 24 min; King from his front drawing, 17 min),
+each reviewed from 22 views. What 5.38.0 fixed held: no doubled parts, no invented decoration, no chrome, surface
+roughness 0.01-0.03 (was about 0.3), nothing loose. What the review still found, and the changes:
+- **Colour drift**: the Bear's cocoa-brown fur was painted bright orange (the same on its 5.37.0 build).
+  texproject.match_drawing_colours pairs each texel a drawing sees head-on with the drawing's pixel there, groups the
+  texture's colours, and shifts each group that maps to one drawing colour by the difference of the medians, over the
+  whole texture. On the Bear: cocoa brown all round, the tan muzzle kept. Runs after the hybrid paint.
+- **Standing askew**: a side drawing is rarely a pure profile, and the shape model poses the mesh to it exactly (the
+  Bear stood 6 degrees off). texproject.symmetry_yaw finds the model's own mirror plane; side-anchored builds are
+  turned onto it.
+- **Width or length guessed**: the side-anchored Bear was a quarter too narrow. texproject.proportion_fix scales the
+  direction the anchor does not show to the other drawings (width from the front and back drawings for a side anchor,
+  length from the side drawing for a front anchor), within 0.85-1.3. transform_model applies any 3x3 to positions,
+  normals and tangents.
+- **anchor_view** ("auto", "front", "side", "three_quarter") on generate_3d_model. One drawing shows one side: from
+  the side the face is guessed (the Bear's rectangular sunglasses came out round, one eye squashed against the rim);
+  from the front the back is (the King's tail came out as a loose lump beside him, his front is right).
+  "three_quarter": FLUX 3 Klein draws one three-quarter view from every drawing of the sheet (anchor_view_png), the
+  shape is built from it, and the model's facing is found from the drawings' outlines (every 10 degrees, then finely,
+  then the mirror plane). To be compared on the GPU before it becomes the default.
+
+## 5.38.0 (2026-12-07)
+The quality pass. The 27 character builds of the 5.37.0 rebuild batch were each reviewed from 22 views with eye
+close-ups: none was clean (18 D, 7 C, 2 F; 20 to rebuild, 7 to repaint), 214 serious faults, three in four of them
+involving the paint. Two audits (the pipeline against its 27 job records, and the meshes and materials) and two research
+passes gave the causes; this version changes how a character is built. Nothing here has run on the GPU yet: the bench
+replaces ComfyUI with a stand-in, so the new routes are to be proved on a small test set before any batch.
+
+**Shape**
+- **One anchor drawing decides the shape** (generate_3d_model shape_from="auto" | "anchor" | "views", anchor_model
+  "pixal3d" | "trellis2"). A sheet's front, side and back are separate perspective renders that disagree (a tail in
+  three places, a prop on the visible flank of the side view, mid-stride legs), and Pixal3D's multi-view rig averages
+  them with no visibility test, so it built both versions: 11 of 25 builds had a doubled part (two tails, six legs, a
+  briefcase on each flank). Characters are now built from one drawing with Pixal3D on one picture: the side for four
+  legs, the front for upright bodies. The other drawings paint and check the model. A side-anchored model is turned to
+  face forward, and the turn is checked against the drawings' outlines (texproject.rotate_y, orientation_scores).
+  Props (sheet + object) keep the build from every view; shape_from="views" forces it.
+- **Wings** (wings="auto" | "spread" | "as_drawn"): a bird drawn with folded wings was built with them fused to its
+  back (5 of 6 birds), and no skeleton makes those flap. When a winged character's front shows the wings folded,
+  FLUX 3 Klein redraws the front with both wings spread first; the sheet's "wings spread" drawing, when it has one, is
+  a reference for the redraw (one wing in joint-plan colours is replaced by the mirror of the other,
+  texproject.mirror_clean_half; a panel with two drawings is not used). The job says so when the redraw still shows
+  them folded.
+- **Clean game mesh** (clean_mesh, default true): 22 of 27 game models were not watertight, 23 self-intersected, and
+  up to 41 % of a model's triangles sat buried where no view sees them. The refined mesh is now rebuilt as one
+  watertight solid (Remesh Mesh, solid mode, crumbs dropped) before it is decimated; the bakes read the clean mesh.
+- **refiner="none"**: the shape model's own 1024 shape goes straight to the game mesh. The refiners add fur and
+  feather relief that 20 000 triangles cannot hold (the shard feathers); to be compared on the test set.
+- **Sheet reading** (sheetviews): a row's labels are matched to its drawings as a set, one each (BS-CAPO's SIDE
+  drawing was fed in as the BACK view); the cut no longer erases parts of the drawing that are close to the panel's
+  grey (the elephant's back, the raccoon scout's torso) and keeps floor bands and neighbours out; a side drawn up to
+  30 % taller is scaled, not left out, and the views left are framed again together; find_panels / frame_one read
+  extra labelled panels; a doubtful back gets a "BACK UNSURE" note.
+
+**Paint**
+- **UltraTex paints colour only.** Its metallic/roughness pass painted fur, cloth and eye whites as metal (chrome
+  eyes on at least ten models; 36 % of one texture metal). The pass is gone (and with it half the paint time), the
+  material is set to non-metal (texproject.make_matte), and the dead occlusion slot is dropped.
+- **The side and back drawings are references too.** UltraTex Conditioning's extra_views take the object seen from
+  the other sides; each drawing is fitted to the model's silhouette from that side and goes in when it matches (and
+  does not match better mirrored). With the front alone, UltraTex invented decoration on every side it was not shown.
+  The hybrid keeps UltraTex wherever a drawing it was given sees the surface, Hi3D's colours elsewhere.
+- **Eyes**: measured 35-60 texels across, seams through 5 of 8, two views blended into one eye on 3 of 8. The views
+  are baked at twice the game map's size and reduced once after the hybrid; the bake's view weights went from cos^4 to
+  cos^8 (the most head-on view decides a texel); the unwrap's seam padding went from 1 to 3 texels.
+- repaint_3d_model "ultratex" blended the new paint with the old UltraTex paint (invented decoration carried back in);
+  it now uses the build's real Hi3D copy. "hybrid" also sets the material to non-metal.
+
+**Checks**
+- **Check first, paint after.** The leg and surface checks and the one retry run before the paint; the two builds are
+  compared unpainted and the kept one is painted. 14 of 27 first builds had been painted for nothing (4-6 GPU minutes
+  each), and the notes described the discarded build.
+- **Retries** start only for clearly too many legs, two or more too few, or a crumpled surface. The leg counter's
+  warnings were wrong 4 times in 6 (wing claws, tails, fur shards) and each cost a 17-minute rebuild; a stub or one
+  leg short is now a warning. Extra leg-like parts count as legs off (an eight-hoofed boar had scored 0), a vision
+  "unsure" and every reported defect count, a tie keeps the first build, and a four-legged body is never rebuilt
+  without its side drawing (that built a boar with two heads).
+- **Strict review** (qa3d): the built-in review said "good" on 11 of 13 builds that were not. It now asks, per single
+  item, whether there is one on each flank (left, right and a both-sides view together); checks the eyes on head
+  close-ups from five views (count, size, height, extra eye-like marks, chrome, pupils, blur); asks each side and the
+  back for decoration the drawings do not show; lets defect words in its own remarks decide the verdict; and is shown
+  the 1024 px drawings, one per image. 11-13 questions per model (was 6). Tested with scripted answers only.
+
+**Skeleton and motion**
+- **rig_3d_model method="template"** (the default for animals; rig/rig_template.py, CPU, about a minute): one fixed
+  skeleton per body type (quadruped, biped, bird, bat) fitted to the model from its shape, instead of UniRig's
+  skeleton, which differs from model to model, has unnamed bones and often no wing or tail bones. Same bone names and
+  hierarchy on every model of a type; skin weights measured through the solid model with limbs gated from each other;
+  4 influences, an unweighted Root at the origin. It bakes a clip library per skeleton at 30 fps (idle, walk, run,
+  attack, hit, death; birds and bats: idle, hop, flap, glide, takeoff, attack, death; feet planted with IK, the flap
+  leading with the upper wing), every clip also as its own file for Roblox. body_type and clips are new parameters;
+  the type is taken from the build's description when the model is a generate_3d_model job.
+- The fit checks the model and warns when it cannot be animated: wings folded or fused (flagged on the Hawk, Vulture
+  and Wedgie builds), the wrong number of legs (the Tortoise's six), legs touching, a mid-stride pose.
+- On the 27 audited builds: rigs written for all 26 that load, 2.5-34 s each; clips looked at frame by frame on Bear,
+  Frog, Rat, King, Bat and Crow. Not yet tried in Roblox Studio. Limits: no jaw bone, capes dragged by the limbs they
+  touch, paired horns get ear bones, run is a trot.
+- UniRig stays for skeleton="r15" and as method="unirig". animate_3d_model (video-driven, 18+ minutes a clip) is
+  unchanged; the template clips replace it for the standard motions.
+
+Tests: mcp/tests/check_shape_anchor.py, check_ultratex_refs.py, check_qa3d_strict.py, check_sheet_cut.py,
+check_rig_template.py.
+
+## 5.37.2 (2026-12-06)
+- UltraTex builds no longer get the side and back drawings painted over them (added in 5.37.0). With the drawings
+  placed slightly off the model they painted ghost parts: a second tail on the Bear's rump (its back drawing's tail
+  sits lower than the model's), a cream horn patch beside the Bison's real horn. The hybrid paint (UltraTex front,
+  Hi3D elsewhere) covers the sides instead. repaint_3d_model "ultratex" likewise; "drawings" still projects them.
+  Builds without UltraTex keep the drawing paint as before. 5.37.1 was never installed; this includes it.
+
+## 5.37.1 (2026-12-06)
+- **Hybrid paint** (texproject.hybrid_paint): UltraTex paints from the front drawing only and invents decoration on the
+  sides it doesn't see (the Badger's rebuild got armour panels, logos, bolts and a "1" plate on its flanks and back;
+  the King's cape got gold swirls). Every UltraTex build now keeps UltraTex where the front sees the surface (facing
+  0.15-0.5 smoothstep, front depth buffer, mask spread along the mesh and feathered in UV) and takes the Hi3D paint's
+  colours elsewhere, tone-matched per colour cluster. About 1-2 s per model. On the Badger and King it removed the
+  invented decoration and kept the clean front.
+- **repaint_3d_model texture_model="hybrid"** (now the default; CPU, seconds): applies the same to a finished build
+  from its own glb_hi3d, so builds made on 5.36-5.37.0 can be fixed without rebuilding.
+- Test: mcp/tests/check_hybrid_paint.py.
+- Over UltraTex, the side and back drawings now override (texproject.paint_from_views override=True: full blend from
+  facing 0.25-0.45, no half strength where colours agree) and a missing left/right drawing is the other one mirrored,
+  used only on its plain areas (mirror_missing=True). On the King it painted 16% of the surface (was about 10%); the
+  invented gold dots on the back of the cape stay, because no drawing sees the back there.
+
+## 5.37.0 (2026-12-06)
+- **repaint_3d_model** (new): paint an existing generate_3d_model build again without rebuilding its shape.
+  texture_model "ultratex" (GPU, about 4-6 min): UltraTex from the front drawing, then the side and back drawings
+  projected over it; "drawings" (CPU, about a minute): the drawings only. The build's own drawings are used (a kept
+  retry's redrawn side included); the result is a new .glb with glb_before, review_png (16 views) and angles_png.
+- **Side and back drawings over UltraTex**: after UltraTex paints the game model from the front drawing, the side and
+  back drawings are projected over it (mesh3d.paint_drawings), so what is drawn only from the side can come back. On
+  the Gecko it painted 8% of the surface (left side, outline match 0.84); subtle patterns stay subtle.
+- **Seated and crouched poses**: when the description says the character sits, crouches, squats, lies, kneels or is
+  tucked up, fewer legs reaching the ground (and legs that stop above it) are accepted with a note instead of
+  rebuilding (the Matriarch's leg retry turned a good seated build into a crumpled 3-legged one). More legs than
+  expected still count.
+- **Bison Chief sheet** (sheetviews): the turnaround's hooves stand just above the next row of panels, so the search
+  for the back drawing ran into the panels, took their colour as the background and read the whole top row as one
+  drawing (the side bison inside the back crop). _panel_edge() now stops the search at the panel row, and a caption
+  at a drawing's corner (SIDE) finds its drawing. Boxes: front 325x344, side 526x344 (was missing), back 276x344
+  (was 679x347). 83 sheets compared: only the Bison Chief changed. check_views drops a narrower back below 0.82 of
+  the front (was 0.85), so the Bison Chief's back (0.85, narrower horns) is kept and the King's lump (0.74) still is not.
+  Test: mcp/tests/check_sheet_bisonchief.py.
 ## 5.36.1 (2026-12-06)
 - Graph check: on ComfyUI 0.42.0 the UltraTex paint graph showed as "won't run" (its nodes are missing there, and the
   older RenderMesh node has no 'world normal' mode). Like RelayVSR it now counts as "waiting for a newer ComfyUI"; the

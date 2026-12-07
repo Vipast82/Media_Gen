@@ -160,6 +160,44 @@ def do_rig(spec: dict) -> dict:
             "skeleton": skeleton, "r15": rep.get("r15")}
 
 
+def do_template(spec: dict) -> dict:
+    """A fixed-name template skeleton fitted to the model, with its clip library (rig_template.py): CPU only, no
+    UniRig. A model with a skeleton already, an STL or an FBX goes through Blender first, as for UniRig."""
+    src = WORK / spec["input"]
+    base = spec.get("base") or "model"
+    notes: list[str] = []
+    if src.suffix.lower() in (".stl", ".fbx", ".obj") or (src.suffix.lower() == ".glb" and has_skin(src)):
+        rep0 = blender("convert", src, WORK, "input_conv", {"formats": ["glb"], "strip_rig": True})
+        notes += rep0.get("notes") or []
+        src = WORK / "input_conv.glb"
+    out = WORK / "out"
+    err = WORK / "blender_error.txt"
+    err.unlink(missing_ok=True)
+    clips = spec.get("clips")
+    args = [sys.executable, str(APP / "rig_template.py"), str(src), str(out), "--base", base,
+            "--type", spec.get("body_type") or "auto",
+            "--clips", ",".join(clips) if isinstance(clips, list) and clips else (clips or "all"),
+            "--formats", ",".join(spec.get("formats") or ["glb", "fbx"]),
+            "--clip-mesh", spec.get("clip_mesh") or "plain"]
+    rep = out / f"{base}_template.json"
+    try:
+        step("template rig: fitting the skeleton, skin weights, clips, export", args, cwd=WORK, timeout=1800,
+             env={"RIG_ERROR_FILE": str(err)})
+    except RuntimeError:
+        if not rep.is_file():            # exit 2 with a report = no rig could be made; the report says why
+            raise RuntimeError(err.read_text().strip()[:800] if err.is_file() and err.read_text().strip()
+                               else "the template rig failed (see the rig service log)") from None
+    if not rep.is_file():
+        raise RuntimeError("the template rig wrote no result (see the rig service log)")
+    r = json.loads(rep.read_text())
+    if not r.get("ok"):
+        raise RuntimeError("no skeleton could be fitted: " + "; ".join(r.get("problems") or ["unknown reason"]))
+    return {"files": {k: str(Path("out") / v) for k, v in (r.get("files") or {}).items()},
+            "report": r.get("report"), "notes": notes + list(r.get("notes") or []), "method": "template",
+            "body_type": r.get("body_type"), "bones": r.get("bones"), "clips": r.get("clips"),
+            "problems": r.get("problems") or [], "warnings": r.get("warnings") or []}
+
+
 def do_convert(spec: dict) -> dict:
     out = WORK / "out"
     opts = {"formats": spec.get("formats") or ["fbx"]}
@@ -206,7 +244,7 @@ def main() -> None:
     status(state="running", progress="starting", started=time.time())
     try:
         result = {"rig": do_rig, "convert": do_convert, "animate": do_animate,
-                  "vehicle": do_vehicle}[spec["kind"]](spec)
+                  "vehicle": do_vehicle, "template": do_template}[spec["kind"]](spec)
     except Exception as exc:  # noqa: BLE001
         log("failed:", exc)
         status(state="failed", error=str(exc)[:1000], progress=None)

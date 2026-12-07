@@ -434,13 +434,19 @@ def _status_3d(args: dict) -> dict:
     m3 = __import__("sys").modules["mesh3d"]
     model = args.get("model") if args.get("model") in ("trellis2", "pixal3d") else "trellis2"
     multi = bool(args.get("sheet") or args.get("views"))
-    if multi:                                         # several views: Pixal3D's multi-view model
+    sf = str(args.get("shape_from") or "auto")
+    anchor = multi and sf != "views" and not (sf == "auto" and str(args.get("object") or "").strip())
+    if anchor:                                        # a character from a sheet: one anchor drawing, one-picture model
+        model = args.get("anchor_model") if args.get("anchor_model") in ("trellis2", "pixal3d") else "trellis2"
+        multi = False
+    elif multi:                                       # several views: Pixal3D's multi-view model
         model = "pixal3d_mv"
     faces = args.get("game_faces")
     texture = (faces is None or str(faces) not in ("0", "")) and not (args.get("texture") is False or str(args.get("texture")).lower() == "false")
     detail = str(args.get("detail") or "1024")
-    asked = args.get("refiner") if args.get("refiner") in ("hi3d", "direct3d") else "auto"
-    refiner = asked if asked != "auto" else ("hi3d" if not multi else m3.pick_refiner("auto", True, detail)[0])
+    asked = args.get("refiner") if args.get("refiner") in ("hi3d", "direct3d", "none") else "auto"
+    refiner = asked if asked != "auto" else ("none" if anchor else "hi3d" if not multi
+                                             else m3.pick_refiner("auto", True, detail)[0])
     chosen, missing = m3.pick_files(model, texture, refiner)
     inst_names = set(chosen.values())
     dls = _downloads()
@@ -454,7 +460,7 @@ def _status_3d(args: dict) -> dict:
         e["role"] = role
         req.append(e)
     extra = tuple(m3.MV_NODES) if model == "pixal3d_mv" else ()
-    nodes = m3.missing_nodes(extra) if refiner != "direct3d" else m3.missing_nodes_only(m3.CORE_NODES + list(extra))
+    nodes = m3.missing_nodes(extra) if refiner == "hi3d" else m3.missing_nodes_only(m3.CORE_NODES + list(extra))
     notes = []
     if any(n in m3.HI3D_NODES for n in nodes):
         notes.append(f"Install the Hi3D custom nodes ({m3.HI3D_NODES_REPO}) and restart ComfyUI.")

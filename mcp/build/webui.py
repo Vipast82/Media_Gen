@@ -2135,8 +2135,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if model not in ("trellis2", "pixal3d", "pixal3d_mv"):
             raise ApiError("model must be trellis2, pixal3d or pixal3d_mv")
         refiner = request.query_params.get("refiner") or "hi3d"
-        if refiner not in ("hi3d", "direct3d"):
-            raise ApiError("refiner must be hi3d or direct3d")
+        if refiner not in ("hi3d", "direct3d", "none"):
+            raise ApiError("refiner must be hi3d, direct3d or none")
         detail = request.query_params.get("detail") or "1024"
         return await _thread(lambda: m3.status(model, True, refiner, detail if detail in m3.PASSES else "1024"))
 

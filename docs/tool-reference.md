@@ -920,6 +920,32 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 
 **generate_3d_model**(image, library, model="trellis2", detail="1024", game_faces=20000, texture=true, texture_size (1024 in the game library, else 2048), texture_model="auto" ("ultratex" / "hi3d"), ultratex_variant="int8", keep_detail=true, change_picture, shaded_render=false, seed, name)
 
+**Characters from a concept sheet (5.38.0).** With `sheet` or `views`:
+
+| Parameter | Default | What it does |
+| --- | --- | --- |
+| `shape_from` | "auto" | What decides the shape. "auto": characters are built from one anchor drawing (the side for four legs, the front for upright bodies) with Pixal3D on one picture; the other drawings only paint and check the model. Props (`sheet` + `object`) are built from every view. "anchor" / "views" force one or the other. Concept-sheet drawings disagree with each other, and built together they give doubled tails, legs and props. |
+| `anchor_model` | "trellis2" | The one-picture shape model for the anchor. "trellis2" (default since 5.38.2): straight, symmetric bodies and a sound unseen side on the test builds. "pixal3d": follows the drawing's outline more literally, weaker on the side it cannot see. |
+| `anchor_view` | "auto" | Which picture is the anchor: "auto" (side for four legs, front for upright), "front", "side", or "three_quarter" (5.38.1): FLUX 3 Klein draws one three-quarter view from every drawing of the sheet and the shape is built from that (`anchor_view_png`); it shows the face, the flank and the tail together. |
+| `wings` | "auto" | A winged character whose front shows folded wings gets its front redrawn first with both wings spread (FLUX 3 Klein; the sheet's "wings spread" drawing is a reference when it has one), so the wings are built open and separate and can flap. "spread" always redraws, "as_drawn" never. The redraw comes back as `front_view_png`. |
+| `refiner` | "auto" | "none": no refiner; the 1024 shape goes straight to the game mesh. Since 5.38.2 this is what "auto" picks for a character built from one drawing of a sheet: on the test builds the refiner's relief broke small parts (eyes inside a monocle into shards, brows welded onto glasses). Pass "hi3d" to refine anyway. |
+| `shape_views` | none | 5.38.4, TRELLIS.2 anchor only: more drawings that shape the model with the anchor ("front", "left", "right", "back", "side", "all"), e.g. ["back"] for an upright character built from its front. One more model pass per drawing. |
+| `sampling` | "standard" | 5.38.4: "standard" 12/20/12 steps (structure, shape, full-resolution shape) or "high" 50/50/25. |
+| `shape_resolution` | 1024 | 5.38.4: 1024 or 1536 voxels for the shape (1536: more detail, more video memory, longer). |
+| `clean_mesh` | true | The refined mesh is rebuilt as one watertight solid before the game mesh is cut: no loose shards, double shells or buried faces. "always": also for an unrefined shape (refiner "none"). |
+| `texture_model` | "auto" | UltraTex now paints colour only (no metal map, matte material) from the front drawing plus every side and back drawing that matches the model; where no drawing given to it sees the surface, Hi3D's colours are used. |
+
+Order of a build: read the sheet, redraw the anchor if needed (wings, a mid-stride side), shape, turn to face forward, leg and surface checks, at most one rebuild (too many legs, far too few, a crumpled surface, or, since 5.38.2, a part such as a tail that came out as a separate piece clear of the body: that one is rebuilt from the other drawing, which shows where the part joins), paint the kept build, strict review (eyes on head close-ups, single items on both flanks, invented decoration).
+
+Paint clean-up (5.38.2), run after UltraTex on every build, each step reported in the job's notes when it changed something:
+- white background that UltraTex baked onto the model through a gap in a drawing (the far leg seen between the near legs) is replaced by Hi3D's colours;
+- a patch of fine detail on a surface that the drawings show plain (a vent, a label, a panel) is repainted plain;
+- a model that is the same on both sides gets the side drawing, mirrored, as the reference for its other flank, so both flanks are painted alike;
+- colours are pulled back to the drawings' (5.38.1);
+- the colour map is reduced per UV island and one-texel pale or dark rims along the seams are mended, so no lines show along texture seams.
+
+`media_cancel_job` now cancels every step under a job (a 3D rebuild has steps of its own) and a cancelled build no longer goes on to paint.
+
 `change_picture` (optional): an instruction that changes the picture first with FLUX 3 Klein (e.g. "exactly one tail, standing straight, arms slightly away from the body"); the model is built from the edited picture, which is kept as `picture_png`. The 3D models take no text, so this is how to correct what they would misread.
 
 `shaded_render` (optional, default false): redraws the picture first as a shaded 3D-style render (three-quarter view, soft studio light, same design and colours). TRELLIS.2 reads depth from shading, so a flat cartoon, line art or pixel art comes out as an even-thickness relief without it. Works alone or with `change_picture`. Every finished model reports `depth_ratio` (thinnest / largest side of the game GLB); under 0.12 the job's warning says the model came out flat and suggests `shaded_render`.
@@ -956,7 +982,25 @@ Four tools for any 3D model: a `generate_3d_model` job_id (its game `.glb`), an 
 
 **convert_3d_model**(model, library, formats, stl_scale=1, name): `"stl"` (3D printing, colours dropped, stood Z-up for slicers), `"obj"` (zipped with its .mtl and textures), `"glb"`, and `"fbx"` (Roblox Studio's 3D Importer, Unity, Blender; textures embedded). FBX in or out uses Blender in the rig service. `stl_scale=1000` turns metres into millimetres.
 
-**rig_3d_model**(model, library, seed, formats=["fbx","glb"], name): GPU, a few minutes. In the `media-rig` container:
+**rig_3d_model**(model, library, method="auto", body_type="auto", clips, seed, formats=["fbx","glb"], skeleton="auto", name).
+
+*Template skeletons (5.38.0, the default for animals; CPU, about a minute).* One fixed skeleton per body type
+(`quadruped`, `biped`, `bird`, `bat`), fitted to the model from its shape, so every model of a type has the same bone
+names and hierarchy: `Root > Hips > Spine > Chest > Neck > Head`; legs `FrontLeft/FrontRight/HindLeft/HindRight` (or
+`Left/Right`) + `UpperLeg, LowerLeg, Foot`; arms `UpperArm, LowerArm, Hand`; wings `WingUpper, WingLower, WingTip`;
+`Tail1-4` and `LeftEar/RightEar` when the model has them (18-24 bones). Skin weights are measured through the solid
+model, with limbs gated so a leg does not drag its neighbour and a wing does not drag the flank; 4 influences, no
+weights on Root. Clips at 30 fps, baked per frame, loops closed: four legs and upright bodies `idle, walk, run,
+attack, hit, death`; birds and bats `idle, walk (a hop), flap, glide, takeoff, attack, death`. Walk and run plant the
+feet with IK; the flap leads with the upper wing and lags the lower wing and tip. Files: `<name>_rigged.glb/.fbx` with
+every clip, and `<name>__<clip>.glb/.fbx` with one clip each (Roblox imports one animation per file). `body_type`
+"auto" takes the type from the build's description when `model` is a `generate_3d_model` job, else from the shape.
+The fit also checks the model and puts faults in the job's warning: wings folded, tucked or fused to the body (no
+flap), the wrong number of legs, legs touching, a mid-stride pose. Those are faults of the model: rebuild it (wings
+spread, standing), rigging it again gives the same answer. Known limits: no jaw bone; a cape or coat that touches a
+limb is dragged by it; horns in a mirrored pair get ear bones; run is a trot; not yet tried in Roblox Studio.
+
+*UniRig* (`method="unirig"`, or `skeleton="r15"`): GPU, a few minutes. In the `media-rig` container:
 1. A model that already has a skeleton, an STL or an FBX goes through Blender first (old bones and animations removed, GLB out).
 2. UniRig (MIT, VAST-AI-Research) reads the mesh, predicts a skeleton (its articulation model, any creature or object), then the skin weights, and merges both onto the original textured model.
 3. Blender makes it game-ready: at most 4 bone influences per vertex (re-normalised), animations dropped, the rig lifted out of any empty parent node, rotation and scale applied (bones at scale 1, rotation 0) and the rig at the origin; then the rigged `.glb` and `.fbx` (no leaf bones, textures embedded).
@@ -1278,3 +1322,13 @@ All jobs share one RTX 4060 Ti and run one at a time, so wait time = your job + 
 | Files not in ComfyUI's asset panel | expected: outputs are moved to the library | use the /files links from media\_check\_job |
 
 **Health check.** `curl -s http://SERVER_IP:8190/health` returns JSON with `comfyui`, `workflows`, `voice_nodes`, `3d_models`, `levo`, `prompt_llm` and `active_jobs`. HTTP 200 means ComfyUI and all workflows are ready.
+
+### repaint_3d_model
+Paint an existing `generate_3d_model` build again without rebuilding its shape. `model`: the build's job_id (or
+`<job_id>#n` for one of its .glb files, e.g. glb_first_try), `library`, `texture_model`: "hybrid" (default; CPU,
+seconds: UltraTex kept where the front drawing sees the surface, the build's Hi3D copy elsewhere, material set to
+non-metal), "ultratex" (GPU, about 2-4 min: a fresh colour-only UltraTex paint from the front, side and back drawings
+that match, blended with the Hi3D copy) or "drawings" (CPU, about a minute: the drawings projected onto the current
+colours), `ultratex_variant` "int8"/"bf16", `seed`, `name`. Result: a new .glb
+plus glb_before, review_png (16 views) and angles_png (10 angles). The original build is not changed.
+

@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -611,6 +612,104 @@ def _review_existing(jid: str, job: dict, rv: dict, glb: Path, work: Path, folde
     return out
 
 
+def _build_job_of(model_ref: str) -> tuple:
+    """(job, glb path, build params) for a generate_3d_model build given as "<job_id>" or "<job_id>#n": the params of
+    the job that actually built that GLB (a kept leg / surface retry is a child job), so its own drawings are used."""
+    jid = model_ref.strip()[:12]
+    job = S._get(jid)
+    if not job or job.get("tool") != "generate_3d_model":
+        raise ValueError("model: give the job_id of a generate_3d_model build (its drawings are needed to paint it)")
+    files = job.get("files") or {}
+    m = re.fullmatch(r"[0-9a-f]{12}#(\d+)", model_ref.strip())
+    key = list(files)[int(m[1])] if m and int(m[1]) < len(files) else "glb"
+    glb = S._url_to_path(files.get(key) or "")
+    if not glb or not Path(glb).is_file() or Path(glb).suffix.lower() != ".glb":
+        raise ValueError(f"model: job {jid} has no .glb {key}")
+    params = job.get("params") or {}
+    for cid in job.get("children") or []:          # the kept build came from a retry child
+        c = S._get(cid)
+        if c and c.get("tool") == "generate_3d_model" and cid[:8] in Path(glb).stem:
+            params = c.get("params") or params
+    if not (params.get("inputs") or {}).get("image"):
+        raise ValueError(f"model: job {jid} has no drawing to paint from")
+    return job, Path(glb), params
+
+
+def run_repaint(client, jid: str) -> None:
+    """repaint_3d_model: the hybrid of the build's two paints ("hybrid"), a fresh UltraTex paint from the front, side
+    and back drawings, colour only, blended with the build's Hi3D paint ("ultratex"), or the drawings projected onto
+    the model ("drawings"); then the 16 review views and 10 angles of the result."""
+    import mesh3d
+    st = _studio()
+    job = S._get(jid)
+    p = job["params"]
+    S._update(jid, status="running", started=S.now(), progress="copying the model")
+    src = Path(p["inputs"]["model"])
+    bp = dict(p["build"])
+    folder = S._dest(job["library"], "3d")
+    base = _base(job, jid)
+    out = folder / f"{base}.glb"
+    shutil.copyfile(src, out)
+    files, sizes, notes, warn = {"glb": S._url(out)}, {}, [f"repainted {src.name}"], []
+    work = st._work(jid)
+    try:
+        done = False
+        if p["texture_model"] == "hybrid":
+            S._update(jid, progress="keeping UltraTex where the front drawing sees, Hi3D's colours elsewhere")
+            hi = p.get("hi3d_glb")
+            if not hi or not Path(hi).is_file():
+                raise RuntimeError("this build has no Hi3D-painted copy (glb_hi3d) to take the unseen sides from")
+            import texproject
+            shutil.copyfile(out, folder / f"{base}_before.glb")
+            files["glb_before"] = S._url(folder / f"{base}_before.glb")
+            r = texproject.hybrid_paint(out, hi)
+            mt_ = texproject.make_matte(out)
+            try:
+                texproject.mend_seams(out)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: seam mend failed: %s", jid, exc)
+            notes.append(r.get("note") or "hybrid paint done")
+            notes.append("material set to non-metal" + (" (UltraTex's metal map, the cause of chrome eyes and "
+                                                        "patches, taken off)" if mt_.get("maps_removed") else ""))
+        elif p["texture_model"] == "ultratex":
+            S._update(jid, progress="painting with UltraTex (FLUX.2 Klein 9B, six views)")
+            bp.update(ultratex_variant=p.get("ultratex_variant") or "int8", seed=p.get("seed") or 0,
+                      texture_size=bp.get("texture_size") or 1024)
+            done, note, w = mesh3d._ultratex_paint(jid, bp, files, sizes, folder, base, hi3d_src=p.get("hi3d_glb"))
+            if files.get("glb_hi3d"):
+                files["glb_before"] = files.pop("glb_hi3d")
+            notes.append((note or "").replace("the Hi3D-painted version is glb_hi3d to compare",
+                                              "the colours before are in glb_before"))
+            if w:
+                warn.append(w)
+            if not done:
+                raise RuntimeError(note)
+        if p["texture_model"] == "drawings":
+            S._update(jid, progress="painting from the drawings")
+            note, w = mesh3d.paint_drawings(jid, bp, out, after_ultratex=done)
+            if note:
+                notes.append(note)
+            if w:
+                warn.append(w)
+        S._update(jid, progress="drawing the 16 review views")
+        try:
+            rv = review_renders(out, work, work / "tiles")
+            rp = folder / f"{base}_review.png"
+            shutil.copyfile(rv["sheet"], rp)
+            files["review_png"] = S._url(rp)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: review renders failed: %s", jid, exc)
+        ang = angles_sheet(out, work, folder / f"{base}_angles.png")
+        if ang:
+            files["angles_png"] = S._url(ang)
+        notes.append("review_png shows the repainted model from 16 views and angles_png from 10")
+        _records(job, files)
+        st._done(jid, job, files, Path(S._url_to_path(files.get("angles_png") or files["glb"])), notes=notes,
+                 **({"warning": "; ".join(warn)} if warn else {}))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_preview(client, jid: str) -> None:
     st = _studio()
     job = S._get(jid)
@@ -796,8 +895,14 @@ def run_rig(client, jid: str) -> None:
     src = Path(p["inputs"]["model"])
     base = _base(job, jid)
     r15 = p.get("skeleton") == "r15"
-    res = rig_run(client, jid, {"kind": "rig", "base": base, "seed": p["seed"], "formats": p["formats"],
-                                "faces_target": 50000, "skeleton": p.get("skeleton") or "auto"}, src)
+    template = p.get("method") == "template"
+    if template:
+        res = rig_run(client, jid, {"kind": "template", "base": base, "formats": p["formats"],
+                                    "body_type": p.get("body_type") or "auto", "clips": p.get("clips") or "all",
+                                    "clip_mesh": "plain"}, src)
+    else:
+        res = rig_run(client, jid, {"kind": "rig", "base": base, "seed": p["seed"], "formats": p["formats"],
+                                    "faces_target": 50000, "skeleton": p.get("skeleton") or "auto"}, src)
     folder = S._dest(job["library"], "3d")
     files = {}
     for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "rigged_glb"):   # the .glb first: tools
@@ -822,7 +927,31 @@ def run_rig(client, jid: str) -> None:
     rig_cleanup(jid)
     bones = rep.get("bones", 0)
     infl = max((m.get("max_influences", 0) for m in rep.get("meshes", [])), default=0)
-    if r15:
+    warning = None
+    if template:
+        clips = res.get("clips") or {}
+        names = list(clips) if isinstance(clips, dict) else [c.get("name") for c in clips if isinstance(c, dict)]
+        notes = [f"skeleton: the {res.get('body_type')} template, {bones or len(res.get('bones') or [])} bones with fixed "
+                 f"names (Root, Hips, Spine, Chest, Neck, Head, legs, and wings, tail and ears when the model has "
+                 f"them), fitted to this model; at most {infl} bone influence{'' if infl == 1 else 's'} per vertex; "
+                 f"Root at the origin with no weights"]
+        if names:
+            notes.append(f"clips ({len(names)}), 30 frames a second: {', '.join(str(n) for n in names)}. The rigged "
+                         ".glb / .fbx hold every clip; each clip is also its own file (<name>__<clip>.fbx), because "
+                         "Roblox imports one animation per file")
+        notes += list(res.get("notes") or [])
+        for w_ in res.get("warnings") or []:
+            notes.append("look at: " + str(w_))
+        probs = [str(x) for x in (res.get("problems") or [])]
+        if probs:
+            warning = ("the skeleton was fitted, but the model itself needs fixing: " + "; ".join(probs)
+                       + ". Rigging it again gives the same result (the fit has no seed): rebuild the model (wings "
+                         "spread, legs apart and standing) and rig that")
+        notes.append("For Roblox: import the rigged .fbx with the 3D Importer as a Custom rig with \"Keep Zero "
+                     "Influence Bones\" on (Root has no weights on purpose); import each <clip>.fbx as one "
+                     "animation and mark idle, walk, run, flap and glide as looped. Every model of the same body "
+                     "type has the same bone names. This import has not been tried in Studio yet.")
+    elif r15:
         parts = (res.get("r15") or {}).get("parts") or {}
         notes = [f"skeleton: Roblox R15 ({bones} bones: Root, HumanoidRootNode and the 15 body parts), read from "
                  f"UniRig's skeleton (seed {res.get('seed')}); the model is cut into {len(parts)} body-part meshes "
@@ -842,7 +971,8 @@ def run_rig(client, jid: str) -> None:
                      "skeleton=\"r15\". The .glb is the same rig for Blender, Unity or the web; preview_3d_model or "
                      f"check_3d_model with job_id '{jid}' reads it.")
     _records(job, files, rig=rep)
-    S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes, rig=rep)
+    S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes, rig=rep,
+              **({"warning": warning} if warning else {}))
 
 
 # ================================================================== tools
@@ -858,6 +988,16 @@ tails, legs, raised paws, horns, wings, ears, worn and held items, what came out
 job_id as model, its description, counts and drawings are used unless given here. drawing: the concept sheet or views
 picture to compare with (an image ref). description, expected_legs, expected_parts, other_ground_contacts, qa_votes:
 as in generate_3d_model."""
+
+DOC_REPAINT = """Paint an existing generate_3d_model build again without rebuilding its shape. model: that build's
+job_id (or "<job_id>#n" for one of its .glb files, e.g. glb_first_try). texture_model "hybrid" (default, CPU, seconds):
+for builds painted with UltraTex - keeps UltraTex where the front drawing sees the surface and takes the build's
+Hi3D-painted copy (glb_hi3d) elsewhere, removing decoration UltraTex invented on unseen sides, and sets the material
+to non-metal (no chrome eyes or patches). "ultratex" (GPU, about 2-4 min): a fresh UltraTex paint, colour only, from
+the front drawing plus the side and back drawings that match the model, kept where those drawings see the surface,
+with the build's Hi3D colours elsewhere. "drawings" (CPU, about a minute): only the drawings are projected onto the
+current colours. The result is a new .glb with review_png (16 views) and angles_png (10 angles); the original build
+is left as it is."""
 
 DOC_PREVIEW = """Turntable video and thumbnail of a 3D model, drawn on the CPU (the GPU stays free). Use it to show a model
 in chat, in a video (edit_video) or on a page.
@@ -900,21 +1040,63 @@ cut_arches: true (default). symmetrize: "off" (default), "left" or "right": copy
   other side (lettering on the other side comes out mirrored). flip: true when the front came out at the back.
 rim_color, tyre_color: "#rrggbb". spokes: 0-12 (default 5)."""
 
-DOC_RIG = """Add a skeleton and skin weights to a 3D model so it can be animated (UniRig, MIT licence, on the GPU), then
-make it game-ready with Blender: at most 4 bone influences per vertex, frozen transforms and the root at the origin
-(Roblox's rules). Gives a rigged .fbx for Roblox Studio's 3D Importer and a rigged .glb, plus a thumbnail and a report.
-Works on characters, animals and objects with parts (best on a single character in a neutral pose). Takes a few minutes.
+RIG_CLIPS = ("idle", "walk", "run", "attack", "hit", "death", "flap", "glide", "takeoff")
+
+
+def _body_type_of(model_ref_: str) -> Optional[str]:
+    """The template body type of a generate_3d_model build, from its description and counts: bat, bird (two wings),
+    quadruped (four legs), biped (two legs); None when the model is not a build or says nothing."""
+    try:
+        job = S._get(str(model_ref_).strip()[:12])
+        if not job or job.get("tool") != "generate_3d_model":
+            return None
+        p = job.get("params") or {}
+        desc = str(p.get("description") or "")
+        import texproject
+        wings = (p.get("expected_parts") or {}).get("wings")
+        if wings is None:
+            wings = texproject.expected_count(desc, "wing")
+        legs = p.get("expected_legs")
+        if legs is None:
+            legs = texproject.expected_count(desc, "leg")
+        if re.search(r"\bbat\b", desc, re.I) and (wings or 0) >= 2:
+            return "bat"
+        if (wings or 0) >= 2:
+            return "bird"
+        if (legs or 0) >= 4:
+            return "quadruped"
+        if legs == 2:
+            return "biped"
+    except Exception as exc:  # noqa: BLE001
+        log.info("body type not read from the build: %s", exc)
+    return None
+
+DOC_RIG = """Add a skeleton, skin weights and animation clips to a 3D model, game-ready for Roblox: at most 4 bone
+influences per vertex, frozen transforms, an unweighted Root at the origin. Gives a rigged .fbx for Roblox Studio's 3D
+Importer and a rigged .glb, plus a thumbnail and a report.
 model: the model to rig: a generate_3d_model job_id (uses its game .glb), an upload:, a /files/ link or a URL
   (.glb, .fbx, .obj or .stl).
-seed: a different seed gives a different skeleton; try another when a limb or tail has no bone.
+method: "auto" (default): the template skeleton for animals and creatures, UniRig when skeleton="r15" or the rig
+  service is too old for templates.
+  "template" (CPU, about a minute): one fixed skeleton per body type, fitted to this model from its shape: the same
+  bone names and hierarchy on every model of that type (Root > Hips > Spine > Chest > Neck > Head; legs as
+  UpperLeg / LowerLeg / Foot; wings as WingUpper / WingLower / WingTip; Tail1-4 and ears when the model has them),
+  so one set of animations fits every bear, boar and wolf. It comes with baked clips at 30 frames a second:
+  four legs and upright bodies: idle, walk, run, attack, hit, death; birds and bats: idle, walk (a hop), flap, glide,
+  takeoff, attack, death. Each clip is also saved as its own file (Roblox imports one animation per file).
+  The fit checks the model and says so in the warning when it cannot be animated well: wings folded or fused to the
+  body (they cannot flap), the wrong number of legs, legs fused together, a pose caught mid-stride. That is a fault
+  of the model, not of the rig: rebuild the model, do not rig it again.
+  "unirig" (GPU, 2-6 minutes): UniRig predicts a skeleton of its own for any shape; bones are unnamed and differ
+  from model to model, and tails and wings are often missed. No clips.
+body_type: "auto" (default) reads it from the shape; say "quadruped", "biped" (upright, two arms), "bird" or "bat"
+  when you know it: the guess between an upright animal and a bird rests on how thick the legs are.
+clips: which clips to make (default: all the body type has).
+seed: UniRig only: a different seed gives a different skeleton.
 formats: "fbx" and/or "glb" (default both).
-skeleton: "auto" (default): UniRig's own skeleton, any shape (animals, objects, tails), a custom rig in Roblox.
-  "r15": Roblox's standard R15 humanoid skeleton (Root, HumanoidRootNode, LowerTorso, UpperTorso, Head, upper/lower
-  arms, hands, upper/lower legs, feet), so Roblox's own R15 animations and the Animation Editor's R15 tools work on it.
-  Only when the user or the chat asks for R15 or Roblox's standard animations, and only for humanoids (two legs, two
-  arms, a head; a tail, cape, ears or a held staff are fine and move with the body part they grow from). The model is
-  also cut into the 15 R15 body-part meshes (<Part>_Geo) with the hips at the origin, as Studio's 3D Importer expects
-  for an R15 rig. A model UniRig doesn't see as a humanoid is refused with the reason (try another seed)."""
+skeleton: "auto" (default) or "r15" (UniRig only): Roblox's standard R15 humanoid skeleton, so Roblox's own R15
+  animations work on it; only for humanoids (two legs, two arms, a head), and only when asked for. The model is also
+  cut into the 15 R15 body-part meshes with the hips at the origin."""
 
 
 def register(server) -> None:
@@ -922,7 +1104,9 @@ def register(server) -> None:
     S = server
     S.LIGHT_WORKFLOWS.update({"model_check", "model_preview", "model_convert"})
     S.LOCAL_RUNNERS.update({"model_check": run_check, "model_preview": run_preview, "model_convert": run_convert,
-                            "rig3d": run_rig, "vehicle3d": run_vehicle})
+                            "rig3d": run_rig, "vehicle3d": run_vehicle, "mesh3d_repaint": run_repaint,
+                            "mesh3d_repaint_cpu": run_repaint})
+    S.LIGHT_WORKFLOWS.add("mesh3d_repaint_cpu")          # drawings only: no GPU
     S.MODEL_LICENSES.update({"UniRig": "MIT (code and weights)", "Blender": "GPL (used as a tool; outputs are yours)",
                              "model-viewer": "Apache-2.0", "trimesh": "MIT"})
     S.RUN_TIMEOUTS["rig3d"] = 3 * 3600
@@ -987,6 +1171,42 @@ def register(server) -> None:
                         model_label="trimesh + model-viewer" + (" + the 3D checks and vision review" if rv else ""),
                         eta="about 2-4 minutes on the CPU and the vision model" if rv else
                         "about 10-40 seconds on the CPU")
+
+    @mcp.tool(description=DOC_REPAINT + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
+    def repaint_3d_model(model: str, library: str,
+                         texture_model: Literal["hybrid", "ultratex", "drawings"] = "hybrid",
+                         ultratex_variant: Literal["int8", "bf16"] = "int8", seed: Optional[int] = None,
+                         name: Optional[str] = None) -> str:
+        job, glb, bp = _build_job_of(model)
+        if texture_model not in ("hybrid", "ultratex", "drawings"):
+            raise ValueError('texture_model must be "hybrid", "ultratex" or "drawings"')
+        u = (job.get("files") or {}).get("glb_hi3d")
+        hi3d_glb = S._url_to_path(u) if u else None
+        if hi3d_glb and not Path(hi3d_glb).is_file():
+            hi3d_glb = None
+        if texture_model == "hybrid":
+            if not hi3d_glb:
+                raise ValueError(f"model: job {job['id']} has no Hi3D-painted copy (glb_hi3d), which hybrid needs; "
+                                 "use texture_model=\"ultratex\" or \"drawings\". Nothing was queued.")
+        if texture_model == "ultratex":
+            ut = sys.modules.get("ultratex")
+            if ut is None:
+                raise ValueError("UltraTex is not loaded on this server; use texture_model=\"drawings\"")
+            ok, why = ut.ready(ultratex_variant)
+            if not ok:
+                raise ValueError(f"UltraTex is not ready ({why}). Nothing was queued.")
+        build = {k: bp.get(k) for k in ("inputs", "texture_size", "description", "model")}
+        return S.submit(tool="repaint_3d_model", workflow="mesh3d_repaint" if texture_model == "ultratex"
+                        else "mesh3d_repaint_cpu", kind="model3d",
+                        library=S._check_library(library), name=S.slug(name or _stem(str(glb)) + "_repaint", "repaint"),
+                        params={"inputs": {"model": str(glb)}, "of_job": job["id"], "build": build,
+                                "texture_model": texture_model, "ultratex_variant": ultratex_variant,
+                                "seed": int(seed or 0), **({"hi3d_glb": str(hi3d_glb)} if hi3d_glb else {})},
+                        model_label={"ultratex": "UltraTex (FLUX.2 Klein 9B, colour only, every matching drawing)",
+                                     "hybrid": "UltraTex where the front sees + Hi3D elsewhere",
+                                     "drawings": "the drawings projected onto the model"}[texture_model],
+                        eta="about 2-4 minutes on the GPU" if texture_model == "ultratex" else
+                        "under a minute on the CPU")
 
     @mcp.tool(description=DOC_PREVIEW + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
     def preview_3d_model(model: str, library: str, seconds: float = 6, size: int = 720, elevation: float = 72,
@@ -1097,7 +1317,10 @@ def register(server) -> None:
     @mcp.tool(description=DOC_RIG + "\n" + S.LIBRARY_NOTE + "\nname: optional.")
     def rig_3d_model(model: str, library: str, seed: Optional[int] = None,
                      formats: Optional[list[Literal["fbx", "glb"]]] = None,
-                     skeleton: Literal["auto", "r15"] = "auto", name: Optional[str] = None) -> str:
+                     skeleton: Literal["auto", "r15"] = "auto",
+                     method: Literal["auto", "template", "unirig"] = "auto",
+                     body_type: Literal["auto", "quadruped", "biped", "bird", "bat"] = "auto",
+                     clips: Optional[list[str]] = None, name: Optional[str] = None) -> str:
         if not RIG_URL:
             raise ValueError("Rigging is not installed on the media server: the rig service (UniRig + Blender) is not set "
                              "up (no RIG_URL). Tell the user to add the media-rig container from the media-gen install "
@@ -1113,7 +1336,33 @@ def register(server) -> None:
             raise ValueError('formats must be "fbx" and/or "glb"')
         if skeleton not in ("auto", "r15"):
             raise ValueError('skeleton must be "auto" or "r15"')
-        params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts, "skeleton": skeleton}
+        if method not in ("auto", "template", "unirig"):
+            raise ValueError('method must be "auto", "template" or "unirig"')
+        if body_type not in ("auto", "quadruped", "biped", "bird", "bat"):
+            raise ValueError('body_type must be "auto", "quadruped", "biped", "bird" or "bat"')
+        has_template = bool((h or {}).get("template"))
+        if method == "template" and not has_template:
+            raise ValueError("The rig service on the media server is older than the template skeletons: rebuild the "
+                             "media-rig container from this version's rig folder. Nothing was queued.")
+        if method == "template" and skeleton == "r15":
+            raise ValueError('skeleton="r15" is UniRig\'s route (method="unirig"); the template skeletons are for '
+                             "animals. Nothing was queued.")
+        use_template = method == "template" or (method == "auto" and has_template and skeleton != "r15")
+        if use_template and body_type == "auto":
+            body_type = _body_type_of(model) or "auto"       # the build's own description knows what it is
+        if clips is not None:
+            clips = [str(c).strip().lower() for c in clips if str(c).strip()]
+            bad = [c for c in clips if c not in RIG_CLIPS]
+            if bad:
+                raise ValueError(f"clips: unknown {', '.join(bad)}; use any of {', '.join(RIG_CLIPS)} (or leave it out "
+                                 "for all the body type has)")
+        params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts, "skeleton": skeleton,
+                  "method": "template" if use_template else "unirig", "body_type": body_type, "clips": clips or "all"}
+        if use_template:
+            return S.submit(tool="rig_3d_model", workflow="rig3d", kind="model3d_rig",
+                            library=S._check_library(library), name=S.slug(name or _stem(path) + "_rig", "rig"),
+                            params=params, model_label="template skeleton + clip library (Blender)",
+                            eta="about 1-2 minutes on the CPU")
         return S.submit(tool="rig_3d_model", workflow="rig3d", kind="model3d_rig", library=S._check_library(library),
                         name=S.slug(name or _stem(path) + ("_r15" if skeleton == "r15" else "_rig"), "rig"), params=params,
                         model_label="UniRig + Blender" + (" (R15)" if skeleton == "r15" else ""),

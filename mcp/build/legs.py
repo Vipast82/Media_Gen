@@ -374,7 +374,7 @@ def count_legs(glb, expected_legs: Optional[int] = None, other_contacts: Optiona
             + (f"; expected {expected_legs}" if expected_legs is not None else ""))
     return {"legs": n_legs, "reaching": reaching, "stubs": n_stubs, "other_contacts": other_n,
             "per_leg": per_leg, "belly": round(hs[min(belly, len(hs) - 1)], 3), "ok": not problems,
-            "hanging": hanging, "problems": problems, "note": note}
+            "hanging": hanging, "extra": int(extra), "problems": problems, "note": note}
 
 
 # --- counts in a description: what the checks expect, and a prompt without them (MG-05) ---
