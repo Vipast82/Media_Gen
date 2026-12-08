@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.38.5 (2026-12-08)
+From the 5.38.4 tests, each build reviewed from 22 views. Shaping from more than one drawing gave the best Bear yet
+(grade B: no doubled parts, sharp eyes, the back and length right), and doubled the King's tail where his front
+and back drawings disagree. More sampling steps bought little (the game mesh is cut to the same 20 000 faces), so
+sampling stays "standard".
+- **shape_views "auto" is the default**: for a side anchor (four legs) the front and back drawings also shape the
+  model, for a front anchor (upright) the back drawing, each only when it agrees with its mirror partner. Front and
+  back outlines, brought to one height and mirrored, must cover each other but for a thin rim (perspective); a thick
+  patch of difference is a part only one of them shows (the King's tail beside him in front, straight down behind),
+  and that drawing then only paints and checks the model (texproject.mirror_agreement / shape_view_check). Tuned on
+  the 18 sheets with a back drawing: the Bear agrees (0.96), the King (0.80, a 12%-thick patch at his tail), Alpha,
+  Elephant, Badger and Mole are left out. ["none"]: the anchor drawing alone. Named drawings are used even when
+  they disagree; the notes say so. About one more model pass per drawing (the Bear: 35 minutes against 20).
+- **The width/length correction skips an axis a drawing already shaped** (proportion_fix shaped=): it narrowed the
+  three-drawing Bear to 0.81 width over height against 0.93 drawn.
+- **Lenses for open glasses rims** (texproject.find_lenses / cap_lenses, after the paint, on glb and glb_hi3d): the
+  shape model leaves a frame as an open wire loop, so the background showed through the rims and the lens tint was
+  painted on the face behind. A lens opening is found from the front (a region much deeper than the loop of thin
+  geometry round it, with the rim's inner walls); when the front drawing shows a solid, tinted lens there (dark and
+  even), a flat lens is added inside the rim in the drawing's lens colour, through a small block of the colour map
+  no triangle uses. See-through glasses (an eye behind a monocle, light reading glasses) are left open. Checked on
+  every Bear and King build: the four Bears with sunglasses get two lenses each, no King build gets one.
+- The "shape built from the X drawing alone" note is dropped when other drawings shape the model too.
+- Not done: the ghost temple arm painted on the fur past a short geometric temple (the drawing's temple reaches the
+  ear); telling it from a drawn brow is not reliable yet.
+
 ## 5.38.4 (2026-12-07)
 Three options from PixelArtistry's TRELLIS.2 workflows (visualbruno's ComfyUI-Trellis2 pack), done with ComfyUI's own
 nodes, so nothing new is installed. All off by default until they are compared on the GPU.

@@ -126,6 +126,10 @@ def turning(argv: list) -> None:
         axis, factor = texproject.proportion_fix(thin, drawn, "left")
         base_axis, base_factor = texproject.proportion_fix(glb, drawn, "left")
         assert axis == 0 and 1.15 < factor / base_factor < 1.4, (axis, factor, base_factor)
+        # 5.38.5: when the front or back drawing shaped the model too, its width is not a guess and stays
+        for shaped in (["front"], ["back", "right"], ("front", "back")):
+            assert texproject.proportion_fix(thin, drawn, "left", shaped=shaped) == (None, 1.0), shaped
+        assert texproject.proportion_fix(thin, drawn, "left", shaped=["right"])[0] == 0   # the right side tells no width
         ext0, ext1 = np.ptp(a[2], axis=0), np.ptp(texproject._load(thin)[2], axis=0)
         assert abs(ext1[0] / ext0[0] - 0.75) < 1e-4 and abs(ext1[1] / ext0[1] - 1) < 1e-6
         n = texproject._load(thin)[5]
@@ -268,7 +272,47 @@ def drawings() -> None:
     print("  drawings ok")
 
 
+def agreement() -> None:
+    """5.38.5: front and back drawings that disagree about a part do not both shape the model."""
+    import tempfile
+    from PIL import Image, ImageDraw
+    import texproject
+    tmp = Path(tempfile.mkdtemp())
+
+    def figure(name, tail=None, wide=1.0):
+        im = Image.new("RGB", (512, 512), (200, 200, 205))
+        d = ImageDraw.Draw(im)
+        d.ellipse((256 - 90 * wide, 140, 256 + 90 * wide, 470), fill=(110, 90, 70))     # body
+        d.ellipse((196, 40, 316, 160), fill=(110, 90, 70))                              # head
+        d.ellipse((170, 30, 215, 80), fill=(110, 90, 70))                               # ears
+        d.ellipse((297, 30, 342, 80), fill=(110, 90, 70))
+        if tail == "right":
+            d.ellipse((330, 330, 470, 440), fill=(60, 50, 40))                          # a tail beside it
+        im.save(tmp / f"{name}.png")
+        return str(tmp / f"{name}.png")
+
+    front, back_same, back_wider = figure("f"), figure("b"), figure("bw", wide=1.08)
+    front_tail = figure("ft", tail="right")
+    side = figure("s")
+    r = texproject.mirror_agreement(front, back_same)
+    assert not r["disagree"] and r["iou"] > 0.97, r
+    assert not texproject.mirror_agreement(front, back_wider)["disagree"], "a few % of perspective is not a part"
+    r = texproject.mirror_agreement(front_tail, back_same)
+    assert r["disagree"] and r["part"]["in"] == "a" and r["part"]["x"] > 0.67 and r["part"]["y"] > 0.6, r
+    # a front anchor keeps a back that agrees and leaves out one that does not
+    kept, out, _n = texproject.shape_view_check({"front": front, "back": back_same, "left": side}, "front", ["back"])
+    assert kept == ["back"] and not out
+    kept, out, _n = texproject.shape_view_check({"front": front_tail, "back": back_same}, "front", ["back"])
+    assert kept == [] and "bottom right" in out["back"], out
+    # a side anchor keeps the front (the face) and leaves out the back
+    kept, out, _n = texproject.shape_view_check({"front": front_tail, "back": back_same, "left": side}, "left",
+                                                ["front", "back"])
+    assert kept == ["front"] and list(out) == ["back"], (kept, out)
+    print("  drawing agreement ok")
+
+
 if __name__ == "__main__":
+    agreement()
     drawings()
     graphs()
     turning(sys.argv[1:])

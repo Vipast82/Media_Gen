@@ -424,17 +424,22 @@ def _band_width(mask: np.ndarray, band=PROP_BAND) -> Optional[float]:
 
 
 def proportion_fix(glb: Path, drawings: dict, shape_view: str, lo: float = 0.85, hi: float = 1.3,
-                   dead: float = 0.07) -> tuple:
+                   dead: float = 0.07, shaped=()) -> tuple:
     """A model built from ONE drawing has the proportions that drawing shows; the direction it does not show is the
     shape model's guess (the side-anchored Bear came out a quarter too narrow). The other drawings do show it: the
     front and back drawings give width over height for a side anchor, a side drawing gives length over height for a
     front anchor. Compared on the trunk (the median width of the middle rows, _band_width) of the model's outline
     and the drawing's from the same side (5.38.3: comparing the boxes narrowed the Bear by 9% because his front
     paws splay wider than his body). -> (axis 0 = width | 2 = length | None, factor) for the scale that brings the
-    model to them, within lo..hi, None when it is within `dead` of them already or no drawing tells."""
-    pos, faces = _geometry(Path(glb))[:2]
+    model to them, within lo..hi, None when it is within `dead` of them already or no drawing tells.
+    shaped: the other drawings that shaped the model with the anchor (shape_views). When one of the drawings that
+    tells the missing direction shaped the model, that direction is not a guess and is left alone (5.38.5: the Bear
+    shaped from all three drawings was narrowed by 0.91 to 0.81 width over height, against 0.93 drawn)."""
     side = _view_key(shape_view) in ("left", "right")
     tell = ("front", "back") if side else ("left", "right")
+    if any(_view_key(v) in tell for v in (shaped or ())):
+        return None, 1.0
+    pos, faces = _geometry(Path(glb))[:2]
     factors = []
     for view, path in drawings.items():
         key = _view_key(view)
@@ -456,6 +461,404 @@ def proportion_fix(glb: Path, drawings: dict, shape_view: str, lo: float = 0.85,
     if abs(factor - 1.0) < dead:
         return None, 1.0
     return axis, factor
+
+
+# 5.38.5 drawings that disagree. A drawing from behind is the mirror image of the drawing from the front in outline
+# (and the right side of the left), up to the perspective of the render: the outlines, brought to one height and
+# mirrored, cover each other except for a thin rim. A part one of them shows and the other does not (the King's
+# tail beside him in front, hanging straight down behind) is a thick patch of difference. Shaping the model from
+# both builds both versions of it (his tail came out twice), so such a drawing is left out of the shape.
+AGREE_H = 256           # outline height the pair is compared at
+AGREE_THICK = 0.05      # a difference this thick (inscribed radius over the height) is a part, not a rim
+AGREE_AREA = 0.02       # ... and this large (share of the joined outlines)
+AGREE_IOU = 0.85        # below this the outlines disagree overall
+
+
+def _height_crop(m: np.ndarray, h: int = AGREE_H) -> Optional[np.ndarray]:
+    import cv2
+    b = _bbox(m)
+    if b is None or b[3] - b[1] < 8:
+        return None
+    x0, y0, x1, y1 = b
+    c = m[y0:y1, x0:x1].astype(np.uint8) * 255
+    w = max(1, int(round((x1 - x0) * h / (y1 - y0))))
+    return cv2.resize(c, (w, h), interpolation=cv2.INTER_AREA) > 127
+
+
+def mirror_agreement(a_img, b_img) -> Optional[dict]:
+    """How well two drawings from opposite sides agree (front/back or left/right): both outlines brought to one
+    height, b mirrored, then the best width scale (0.85-1.15, perspective) and shift. -> {"iou", "part": the
+    thickest patch of difference as {"thick", "area", "in": "a" | "b", "x", "y"} (x, y: its centre as a share of
+    a's outline, x from a's left) or None, "disagree": bool} or None when an outline is missing."""
+    import cv2
+    masks = []
+    for im in (a_img, b_img):
+        arr = np.asarray(Image.open(im).convert("RGB") if not isinstance(im, np.ndarray) else im)
+        masks.append(_height_crop(_drawing_mask(arr)))
+    A, B = masks
+    if A is None or B is None:
+        return None
+    B = B[:, ::-1]
+    H = AGREE_H
+
+    def centre(m):                                  # the trunk's middle: a tail or a held prop does not move it
+        cs = [(np.nonzero(m[y])[0][[0, -1]].mean()) for y in range(int(PROP_BAND[0] * H), int(PROP_BAND[1] * H))
+              if m[y].any()]
+        return float(np.median(cs)) if cs else m.shape[1] / 2.0
+
+    W = int(max(A.shape[1], B.shape[1]) * 2.4) + 40
+    ca = np.zeros((H, W), bool)
+    oa = int(round(W / 2 - centre(A)))
+    ca[:, oa:oa + A.shape[1]] = A
+    cxb = centre(B)
+    best, cb = -1.0, None
+    span = int(0.06 * H)
+    for sx in np.arange(0.85, 1.151, 0.03):
+        Bs = cv2.resize(B.astype(np.uint8), (max(1, int(B.shape[1] * sx)), H), interpolation=cv2.INTER_NEAREST) > 0
+        for dx in range(-span, span + 1, 2):
+            off = int(round(W / 2 - cxb * sx)) + dx
+            if off < 0 or off + Bs.shape[1] > W:
+                continue
+            c = np.zeros((H, W), bool)
+            c[:, off:off + Bs.shape[1]] = Bs
+            i = _iou(ca, c)
+            if i > best:
+                best, cb = i, c
+    x = np.logical_xor(ca, cb).astype(np.uint8)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(x, connectivity=8)
+    dt = cv2.distanceTransform(x, cv2.DIST_L2, 5)
+    u = max(1, int(np.logical_or(ca, cb).sum()))
+    part = None
+    for i in range(1, n):
+        sel = lab == i
+        thick, area = float(dt[sel].max()) / H, float(st[i, cv2.CC_STAT_AREA]) / u
+        if part is None or thick > part["thick"]:
+            part = {"thick": round(thick, 3), "area": round(area, 3), "in": "a" if ca[sel].mean() > 0.5 else "b",
+                    "x": round(float(cen[i][0] - oa) / A.shape[1], 2), "y": round(float(cen[i][1]) / H, 2)}
+    big = part is not None and part["thick"] >= AGREE_THICK and part["area"] >= AGREE_AREA
+    return {"iou": round(best, 3), "part": part, "disagree": bool(big or best < AGREE_IOU)}
+
+
+def _picture_spot(x: float, y: float) -> str:
+    v = "top" if y < 0.33 else ("bottom" if y > 0.67 else "middle")
+    h = "left" if x < 0.33 else ("right" if x > 0.67 else "centre")
+    return f"{v} {h}" if h != "centre" else (f"{v} centre" if v != "middle" else "centre")
+
+
+def shape_view_check(drawings: dict, anchor: str, extra: list) -> tuple:
+    """Which of the extra drawings may shape the model with the anchor (5.38.5). Front and back are compared, and
+    left and right; when a pair disagrees, the back (or the side that is not the anchor, else the right) is left out
+    of the shape: it still paints and checks the model. -> (kept views, {view: reason left out}, notes)."""
+    keep, out, notes = list(extra), {}, []
+    have = {_view_key(k): v for k, v in drawings.items() if v and Path(v).is_file()}
+    for a, b in (("front", "back"), ("left", "right")):
+        if a not in have or b not in have or (a not in keep and a != anchor) or (b not in keep and b != anchor):
+            continue
+        try:
+            r = mirror_agreement(have[a], have[b])
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"the {a} and {b} drawings could not be compared ({str(exc)[:60]})")
+            continue
+        if not r or not r["disagree"]:
+            continue
+        drop = b if b != anchor else a
+        if drop in keep:
+            keep.remove(drop)
+            pt = r["part"] or {}
+            shown = a if pt.get("in") == "a" else b
+            other = b if shown == a else a
+            where = _picture_spot(pt.get("x", 0.5), pt.get("y", 0.5)) if pt else ""
+            why = (f"the {a} and {b} drawings disagree (mirrored outlines match {r['iou']:.2f}"
+                   + (f"; the {shown} drawing shows a part at the {where} of the {a} picture that the {other} "
+                      "drawing does not have there" if pt and pt.get("thick", 0) >= AGREE_THICK else "") + ")")
+            out[drop] = why
+    return keep, out, notes
+
+
+# 5.38.5 lenses. A glasses frame comes out of the shape model as an open wire loop: no lens surface, so the
+# background shows through the rims from the side and the drawing's dark lens is painted on the face behind
+# (reviewed on every Bear build). A lens hole is found in the front view: a region seen much deeper than the thin
+# geometry closing round it. When the front drawing shows a solid, tinted lens there (dark and even), a flat lens
+# is added inside the rim in the drawing's lens colour. A see-through lens (an eye seen through a monocle, light
+# reading glasses) is left open: what is painted behind it is what the drawing shows.
+LENS_RES = 1024
+LENS_GAP = 0.02         # the lens hole is this much deeper than the rim round it (share of the model size)
+LENS_THIN = 0.02        # geometry this thin (share of the model size) can be a rim
+LENS_AREA = (0.0015, 0.08)   # share of the front picture (a chain link's opening is smaller)
+LENS_TOP = 0.42         # glasses sit on the head: the hole's centre is in the top of the front picture
+LENS_CLOSER = 0.7       # share of the ring round the hole that is in front of it
+LENS_RIM_THIN = 0.6     # share of the ring that is thin geometry
+LENS_DARK = 80          # drawing's lens: median luminance below this ...
+LENS_EVEN = 32          # ... and luminance spread below this: a solid tinted lens
+
+
+def _thin_faces(pos: np.ndarray, faces: np.ndarray, thin: float, n: int = 200000, seed: int = 0) -> np.ndarray:
+    """Faces with an opposite-facing surface within `thin` behind them (a wire, a rim, an ear flap)."""
+    from scipy.spatial import cKDTree
+    v0, v1, v2 = pos[faces[:, 0]], pos[faces[:, 1]], pos[faces[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    area = np.linalg.norm(fn, axis=1) * 0.5
+    fn = fn / (2 * area[:, None] + 1e-12)
+    rng = np.random.default_rng(seed)
+    fi = rng.choice(len(faces), n, p=area / max(area.sum(), 1e-12))
+    a, b = rng.random(n), rng.random(n)
+    m = a + b > 1
+    a[m], b[m] = 1 - a[m], 1 - b[m]
+    pts = v0[fi] + a[:, None] * (v1[fi] - v0[fi]) + b[:, None] * (v2[fi] - v0[fi])
+    pn = fn[fi]
+    c = (v0 + v1 + v2) / 3
+    # asked from half the thickness inside the surface: the face's own side is thin/2 away from there, so whatever is
+    # within thin/2 is another surface behind it (the asking from the surface itself is crowded out by its own side)
+    q = c - fn * (thin * 0.5)
+    k = 16
+    d, idx = cKDTree(pts).query(q, k=k, distance_upper_bound=thin * 0.55)
+    out = np.zeros(len(faces), bool)
+    for j in range(k):
+        ii = np.nonzero(np.isfinite(d[:, j]))[0]
+        sel = idx[ii, j]
+        opp = np.einsum("ij,ij->i", pn[sel], fn[ii]) < -0.3
+        out[ii[opp]] = True
+    return out
+
+
+def _free_block(uv: np.ndarray, faces: np.ndarray, size: int, half: int = 4) -> Optional[tuple]:
+    """A spot of the colour map no triangle samples, `half` texels clear all round: (x, y) or None."""
+    import cv2
+    ys, xs, _f, _b = _texel_map(uv, faces, size)
+    free = np.ones((size, size), np.uint8)
+    free[ys, xs] = 0
+    k = 2 * (half + 3) + 1
+    free = cv2.erode(free, np.ones((k, k), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    ys, xs = np.nonzero(free)
+    if not len(xs):
+        return None
+    i = int(np.argmin((xs - size / 2) ** 2 + (ys - size / 2) ** 2))
+    return int(xs[i]), int(ys[i])
+
+
+def find_lenses(glb: Path, front_drawing=None) -> dict:
+    """Lens holes in the front view (see LENS_*): {"holes": [{"mask", "depth", "solid", "colour", ...}], "render":
+    (lo, sc, right, down, toward, size)}. With the front drawing, each hole is sampled there: solid when the drawing
+    shows an even, dark lens."""
+    import cv2
+    gltf, binary, pos, faces, uv, nrm, img_i = _load(Path(glb))
+    R = LENS_RES
+    right, down, toward = _basis("front")
+    xy = np.stack([pos @ right, pos @ down], axis=1)
+    lo, hi = xy.min(axis=0), xy.max(axis=0)
+    size = float((hi - lo).max())
+    sc = (R - 16) / max(size, 1e-9)
+    ids, zb = _render((xy - lo) * sc + 8, -(pos @ toward), faces, R)
+    occ = ids >= 0
+    thin = _thin_faces(pos, faces, LENS_THIN * float(np.ptp(pos, axis=0).max()))
+    tmask = np.zeros_like(occ)
+    tmask[occ] = thin[ids[occ]]
+    nf = np.where(occ, -zb, (-zb[occ]).min() - size).astype(np.float32)
+    k = int(R * 0.08) | 1
+    closed = cv2.erode(cv2.dilate(nf, np.ones((k, k), np.uint8)), np.ones((k, k), np.uint8))
+    deep = occ & (closed - nf > LENS_GAP * size) & ~tmask
+    # a wide opening (goggles) is wider than the closing reaches: what a loop of thin geometry closes round counts
+    loops = cv2.morphologyEx(tmask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool)
+    m_, l_, s_, _c = cv2.connectedComponentsWithStats((~loops).astype(np.uint8), connectivity=4)
+    for j in range(1, m_):
+        x_, y_, w_, h_ = s_[j, :4]
+        if x_ == 0 or y_ == 0 or x_ + w_ >= R or y_ + h_ >= R:
+            continue                                # reaches the picture's edge: outside, not inside a loop
+        deep |= (l_ == j) & occ
+    n, lab, st, cen = cv2.connectedComponentsWithStats(deep.astype(np.uint8), connectivity=8)
+    holes = []
+    used = set()
+    for i in range(1, n):
+        a = st[i, cv2.CC_STAT_AREA] / (R * R)
+        if not LENS_AREA[0] <= a <= LENS_AREA[1] or cen[i][1] / R > LENS_TOP:
+            continue
+        reg = lab == i
+        # a rim with a sliver of geometry across it (a lump of the frame, the eye behind) splits the opening:
+        # the neighbouring pieces that are deep behind the same rim join it
+        near = cv2.dilate(reg.astype(np.uint8), np.ones((11, 11), np.uint8)).astype(bool)
+        for j in np.unique(lab[near & (lab > 0) & (lab != i)]):
+            if j in used or st[j, cv2.CC_STAT_AREA] > st[i, cv2.CC_STAT_AREA]:
+                continue
+            rj = lab == j
+            rg = cv2.dilate(rj.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & ~rj & ~reg
+            if rg.any() and float((nf[rg] > float(np.median(nf[rj])) + LENS_GAP * size).mean()) >= 0.5:
+                reg = reg | rj
+                used.add(int(j))
+        ring = cv2.dilate(reg.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & ~reg
+        hd = float(np.median(nf[reg]))
+        closer = float((nf[ring] > hd + LENS_GAP * size).mean())
+        rim_thin = float(tmask[ring].mean())
+        if closer < LENS_CLOSER or rim_thin < LENS_RIM_THIN:
+            continue
+        rim = ring & tmask & (nf > hd + LENS_GAP * size)
+        # the opening is everything the rim closes round, not only the deep middle: face surface that bulges up
+        # close behind the rim (cheeks) shows through it too
+        x0, y0, w0, h0 = cv2.boundingRect(reg.astype(np.uint8))
+        px, py = int(w0 * 0.6) + 4, int(h0 * 0.6) + 4
+        X0, Y0, X1, Y1 = max(0, x0 - px), max(0, y0 - py), min(R, x0 + w0 + px), min(R, y0 + h0 + py)
+        loop = tmask[Y0:Y1, X0:X1].astype(np.uint8)
+        loop = cv2.morphologyEx(loop, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        inner = (~loop.astype(bool)) & occ[Y0:Y1, X0:X1]
+        m2, l2 = cv2.connectedComponents(inner.astype(np.uint8), connectivity=4)
+        seeds = np.unique(l2[reg[Y0:Y1, X0:X1] & inner])
+        seeds = seeds[seeds > 0]
+        if len(seeds):
+            opening = np.isin(l2, seeds)
+            touches_edge = opening[0].any() or opening[-1].any() or opening[:, 0].any() or opening[:, -1].any()
+            if not touches_edge and opening.sum() <= 3 * reg[Y0:Y1, X0:X1].sum():
+                full = np.zeros_like(reg)
+                full[Y0:Y1, X0:X1] = opening
+                reg = reg | full
+        # a deep rim (goggle-like) shows its inner walls between the opening and the frame's front: they slope back
+        # from it, so they are the rim pixels next to the opening clearly behind the frame's front face
+        front = float(np.median(nf[rim])) if rim.any() else float(np.median(nf[ring]))
+        lip = cv2.dilate(nf, np.ones((9, 9), np.uint8))          # the nearest surface a few pixels round
+        for _ in range(12):
+            grow = cv2.dilate(reg.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~reg
+            wall = grow & tmask & (nf < lip - 0.006 * size)
+            if not wall.any():
+                break
+            reg = reg | wall
+        holes.append({"mask": reg, "depth": front - 0.003 * size,
+                      "area": round(a, 4), "closer": round(closer, 2), "rim_thin": round(rim_thin, 2),
+                      "x": round(float(cen[i][0]) / R, 2), "y": round(float(cen[i][1]) / R, 2),
+                      "solid": None, "colour": None})
+    if holes and front_drawing and Path(front_drawing).is_file():
+        img = np.asarray(Image.open(front_drawing).convert("RGB").resize((RES, RES), Image.LANCZOS))
+        fit = _fit_view(xy, -(pos @ toward), faces, _drawing_mask(img))
+        if fit and fit[2] >= 0.55:
+            s_, t_ = fit[0], fit[1]
+            lum = img.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+            for h in holes:
+                ys, xs = np.nonzero(cv2.erode(h["mask"].astype(np.uint8), np.ones((5, 5), np.uint8)))
+                if len(xs) < 20:
+                    ys, xs = np.nonzero(h["mask"])
+                mx = (xs - 8) / sc + lo[0]
+                my = (ys - 8) / sc + lo[1]
+                dx = np.clip(np.round(mx * s_ + t_[0]).astype(int), 0, RES - 1)
+                dy = np.clip(np.round(my * s_ + t_[1]).astype(int), 0, RES - 1)
+                L = lum[dy, dx]
+                h["drawn_lum"], h["drawn_spread"] = round(float(np.median(L)), 1), round(float(np.std(L)), 1)
+                h["solid"] = bool(np.median(L) < LENS_DARK and np.std(L) < LENS_EVEN)
+                h["colour"] = tuple(int(v) for v in np.median(img[dy, dx], axis=0))
+    return {"holes": holes, "render": (lo, sc, right, down, toward, size)}
+
+
+def cap_lenses(glb: Path, front_drawing, out: Optional[Path] = None) -> dict:
+    """Add a flat lens in each solid lens hole find_lenses reports (see the LENS_* note), coloured from the front
+    drawing through a small block of the colour map no triangle uses. -> {"lenses": n, "open": n see-through holes
+    left open, "note"}."""
+    import cv2
+    glb = Path(glb)
+    found = find_lenses(glb, front_drawing)
+    solid = [h for h in found["holes"] if h["solid"]]
+    res = {"lenses": 0, "open": sum(1 for h in found["holes"] if h["solid"] is False), "note": None}
+    if not solid:
+        return res
+    gltf, binary = _read_glb(glb)
+    _g, _b, pos, faces, uv, nrm, img_i = _load(glb)
+    mesh_i = None
+    for mi, mesh in enumerate(gltf["meshes"]):
+        for prim in mesh["primitives"]:
+            if prim.get("attributes", {}).get("POSITION") is not None and \
+                    gltf["accessors"][prim["attributes"]["POSITION"]]["count"] == len(pos):
+                mesh_i, P = mi, prim
+    if mesh_i is None or "indices" not in P:
+        return {**res, "note": "lens holes found but the model's layout is not one the lens step can extend"}
+    m = _node_matrices(gltf).get(mesh_i, np.eye(4))
+    if not np.allclose(m, np.eye(4)):
+        return {**res, "note": "lens holes found but the model carries a node transform; no lenses added"}
+    attrs = dict(P["attributes"])
+    for name, ai in list(attrs.items()) + [("indices", P["indices"])]:
+        acc = gltf["accessors"][ai]
+        bv = gltf["bufferViews"][acc["bufferView"]]
+        width = _NCOMP[acc["type"]] * np.dtype(_COMP[acc["componentType"]]).itemsize
+        if acc.get("byteOffset", 0) or bv.get("byteStride", width) != width or "sparse" in acc or \
+                bv["byteLength"] != acc["count"] * width or \
+                sum(1 for a in gltf["accessors"] if a.get("bufferView") == acc["bufferView"]) != 1 or \
+                (name != "indices" and acc["componentType"] != 5126):
+            return {**res, "note": "lens holes found but the model's buffers are interleaved; no lenses added"}
+    base = _image_array(gltf, binary, img_i).convert("RGB")
+    size = base.size[0]
+    spot = None
+    lo, sc, right, down, toward, msize = found["render"]
+    new_pos, new_tri, cols = [], [], []
+    for h in solid:
+        mask = cv2.dilate(h["mask"].astype(np.uint8), np.ones((5, 5), np.uint8))      # tuck under the rim
+        cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cs:
+            continue
+        c = max(cs, key=cv2.contourArea)
+        c = cv2.approxPolyDP(c, 1.5, True).reshape(-1, 2).astype(np.float64)
+        if len(c) < 3:
+            continue
+        try:
+            import mapbox_earcut as earcut
+            tri = np.asarray(earcut.triangulate_float64(c, np.array([len(c)], dtype=np.uint32))).reshape(-1, 3)
+        except Exception:  # noqa: BLE001
+            tri = np.array([[0, i, i + 1] for i in range(1, len(c) - 1)])
+        if not len(tri):
+            continue
+        X = (c[:, 0] - 8) / sc + lo[0]
+        Y = (c[:, 1] - 8) / sc + lo[1]
+        Z = np.full(len(c), h["depth"])
+        P3 = X[:, None] * right + Y[:, None] * down + Z[:, None] * toward
+        new_tri.append(tri + sum(len(v) for v in new_pos))
+        new_pos.append(P3)
+        cols.append(h["colour"])
+    if not new_pos:
+        return res
+    spot = _free_block(uv, faces, size)
+    if spot is None:
+        return {**res, "note": "lens holes found but the colour map has no free room for the lens colour"}
+    sx, sy = spot
+    colour = tuple(int(v) for v in np.median(np.array(cols), axis=0))
+    arr = np.asarray(base).copy()
+    arr[sy - 4:sy + 5, sx - 4:sx + 5] = colour
+    replace = {img_i: (_png_bytes(Image.fromarray(arr)), "image/png")}
+    mat = gltf["materials"][P["material"]] if "material" in P else {}
+    ntex = mat.get("normalTexture")
+    if ntex is not None:
+        ni = gltf["textures"][ntex["index"]]["source"]
+        nimg = np.asarray(_image_array(gltf, binary, ni).convert("RGB")).copy()
+        f = nimg.shape[1] / size
+        y0, y1, x0, x1 = int((sy - 4) * f), int((sy + 5) * f), int((sx - 4) * f), int((sx + 5) * f)
+        nimg[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)] = (128, 128, 255)
+        replace[ni] = (_png_bytes(Image.fromarray(nimg)), "image/png")
+    V = np.concatenate(new_pos)
+    T = np.concatenate(new_tri).astype(np.int64)
+    nV = len(V)
+    add = {"POSITION": V, "NORMAL": np.tile(toward, (nV, 1)),
+           "TEXCOORD_0": np.tile([(sx + 0.5) / size, (sy + 0.5) / size], (nV, 1)),
+           "TANGENT": np.tile([right[0], right[1], right[2], 1.0], (nV, 1))}
+    views_data = {}
+    for name, ai in attrs.items():
+        acc = gltf["accessors"][ai]
+        old = _accessor(gltf, binary, ai).astype(np.float32)
+        if name in add:
+            extra = np.asarray(add[name], np.float32)[:, :old.shape[1]]
+        else:                                  # any other attribute: repeat its first value
+            extra = np.repeat(old[:1], nV, axis=0)
+        allv = np.concatenate([old, extra])
+        views_data[acc["bufferView"]] = allv.astype(np.float32).tobytes()
+        acc["count"] = len(allv)
+        if name == "POSITION":
+            acc["min"] = [float(v) for v in allv.min(axis=0)]
+            acc["max"] = [float(v) for v in allv.max(axis=0)]
+    iacc = gltf["accessors"][P["indices"]]
+    idx = _accessor(gltf, binary, P["indices"]).reshape(-1).astype(np.int64)
+    allidx = np.concatenate([idx, (T + len(pos)).reshape(-1)])
+    dt = np.uint32 if allidx.max() > 65535 or iacc["componentType"] == 5125 else np.uint16
+    iacc["componentType"] = 5125 if dt == np.uint32 else 5123
+    iacc["count"] = len(allidx)
+    iacc.pop("min", None)
+    iacc.pop("max", None)
+    views_data[iacc["bufferView"]] = allidx.astype(dt).tobytes()
+    _write_glb(Path(out) if out else glb, gltf, binary, replace, views_data=views_data)
+    n = len(new_pos)
+    res.update(lenses=n, note=f"{'a lens' if n == 1 else f'{n} lenses'} added inside the glasses rim"
+               f"{'s' if n > 1 else ''} (the shape model leaves them open), in the front drawing's lens colour")
+    return res
 
 
 def orientation_scores(glb: Path, drawings: dict, yaws=(0.0, 90.0, 180.0, 270.0)) -> dict:

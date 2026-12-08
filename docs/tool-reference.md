@@ -929,7 +929,7 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 | `anchor_view` | "auto" | Which picture is the anchor: "auto" (side for four legs, front for upright), "front", "side", or "three_quarter" (5.38.1): FLUX 3 Klein draws one three-quarter view from every drawing of the sheet and the shape is built from that (`anchor_view_png`); it shows the face, the flank and the tail together. |
 | `wings` | "auto" | A winged character whose front shows folded wings gets its front redrawn first with both wings spread (FLUX 3 Klein; the sheet's "wings spread" drawing is a reference when it has one), so the wings are built open and separate and can flap. "spread" always redraws, "as_drawn" never. The redraw comes back as `front_view_png`. |
 | `refiner` | "auto" | "none": no refiner; the 1024 shape goes straight to the game mesh. Since 5.38.2 this is what "auto" picks for a character built from one drawing of a sheet: on the test builds the refiner's relief broke small parts (eyes inside a monocle into shards, brows welded onto glasses). Pass "hi3d" to refine anyway. |
-| `shape_views` | none | 5.38.4, TRELLIS.2 anchor only: more drawings that shape the model with the anchor ("front", "left", "right", "back", "side", "all"), e.g. ["back"] for an upright character built from its front. One more model pass per drawing. |
+| `shape_views` | "auto" | TRELLIS.2 anchor only: more drawings that shape the model with the anchor. "auto" (5.38.5 default): front and back for a side anchor, the back for a front anchor, each only when its outline agrees with its mirror partner (a part shown by one drawing only would be built twice, so a disagreeing drawing only paints and checks). ["none"]: the anchor alone. Or name them ("front", "left", "right", "back", "side", "all"); named drawings are used even when they disagree. About one more model pass per drawing. |
 | `sampling` | "standard" | 5.38.4: "standard" 12/20/12 steps (structure, shape, full-resolution shape) or "high" 50/50/25. |
 | `shape_resolution` | 1024 | 5.38.4: 1024 or 1536 voxels for the shape (1536: more detail, more video memory, longer). |
 | `clean_mesh` | true | The refined mesh is rebuilt as one watertight solid before the game mesh is cut: no loose shards, double shells or buried faces. "always": also for an unrefined shape (refiner "none"). |
@@ -943,6 +943,7 @@ Paint clean-up (5.38.2), run after UltraTex on every build, each step reported i
 - a model that is the same on both sides gets the side drawing, mirrored, as the reference for its other flank, so both flanks are painted alike;
 - colours are pulled back to the drawings' (5.38.1);
 - the colour map is reduced per UV island and one-texel pale or dark rims along the seams are mended, so no lines show along texture seams.
+- open glasses rims get a lens (5.38.5): where the front view shows an opening in a loop of thin geometry and the front drawing shows a solid, tinted lens there, a flat lens in the drawing's lens colour is added inside the rim (on `glb` and `glb_hi3d`); see-through glasses (an eye behind a monocle) stay open.
 
 `media_cancel_job` now cancels every step under a job (a 3D rebuild has steps of its own) and a cancelled build no longer goes on to paint.
 

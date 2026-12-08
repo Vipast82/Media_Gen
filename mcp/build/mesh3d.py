@@ -593,6 +593,23 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         glb_path = S._url_to_path(files["glb"])
         paint_note, outline_warn = paint_drawings(jid, p, glb_path)
         sizes["glb"] = Path(glb_path).stat().st_size
+    lens_note = None
+    if main_role == "game" and p.get("texture") and not p.get("paint_later") and (p.get("inputs") or {}).get("image"):
+        # 5.38.5: open glasses rims get a lens where the front drawing shows a solid, tinted one
+        import texproject
+        for key in ("glb", "glb_hi3d"):
+            if key not in files:
+                continue
+            try:
+                lr = texproject.cap_lenses(S._url_to_path(files[key]), (p.get("inputs") or {}).get("image"))
+                if key == "glb" and (lr.get("lenses") or lr.get("note")):
+                    lens_note = lr.get("note")
+                    if lr.get("lenses"):
+                        reviewed.pop(str(S._url_to_path(files["glb"])), None)
+                        reviewed.pop("_sheet_" + str(S._url_to_path(files["glb"])), None)
+                sizes[key] = Path(S._url_to_path(files[key])).stat().st_size
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: lens step failed on %s: %s", jid, key, exc)
     if ut_done or paint_note:                  # a review made before the paint (the retry's) no longer shows the model
         kept_ = str(S._url_to_path(files["glb"]))
         reviewed.pop(kept_, None)
@@ -666,6 +683,8 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         notes.append(ut_note)
     if paint_note:
         notes.append(paint_note)
+    if lens_note:
+        notes.append(lens_note)
     if contacts_note:
         notes.append(contacts_note)
     if qa_note:
@@ -758,7 +777,7 @@ def _face_front(jid: str, p: dict, files: dict) -> Optional[str]:
     try:
         tmp = Path(main).with_suffix(".turned.glb")
         texproject.transform_model(main, M, out=tmp)
-        axis, factor = texproject.proportion_fix(tmp, drawn, view)
+        axis, factor = texproject.proportion_fix(tmp, drawn, view, shaped=p.get("shape_views") or ())
         tmp.unlink(missing_ok=True)
         if axis is not None:
             S_ = np.eye(3)
@@ -2163,9 +2182,14 @@ Hi3D 1.0 from the front picture (10-25 minutes). "direct3d": Direct3D-V3 for any
 If a Direct3D-V3 run fails, the model is refined with Hi3D instead and the notes say why. "none": no refiner; the
 shape model's own 1024 shape goes straight to the game mesh (faster by the refiner's minutes, and no fine fur or
 feather relief for the game mesh to turn into shards); try it for flat-shaded low-poly characters.
-shape_views (5.38.4, with the TRELLIS.2 anchor model): more drawings that shape the model together with the anchor:
-"front", "left", "right", "back", "side" (whichever side drawing there is) or "all"; e.g. ["back"] for an upright
-character built from its front, so the back and the tail come from a drawing, not a guess. One more model pass each.
+shape_views (with the TRELLIS.2 anchor model): more drawings that shape the model together with the anchor, so the
+sides one drawing cannot show come from a drawing, not a guess. Default "auto" (5.38.5): for a side anchor the front
+and back drawings, for a front anchor the back drawing, each only when it agrees with its mirror partner (front and
+back outlines, mirrored, must cover each other; a part only one of them shows, like a tail beside the body in front
+and behind it at the back, would be built twice, so the disagreeing drawing then only paints and checks). ["none"]:
+the anchor drawing alone. Or name them: "front", "left", "right", "back", "side" (whichever side drawing there is),
+"all"; named drawings shape the model even when they disagree (the notes say so). Each drawing adds a model pass
+(the Bear from three drawings took about 35 minutes against 20 from one).
 sampling: "standard" (default) or "high" (about four times the sampling steps; slower, can give cleaner shapes).
 shape_resolution: 1024 (default) or 1536 voxels for the shape.
 clean_mesh: (default true) before the game mesh is cut, the refined mesh is rebuilt as one watertight solid (loose
@@ -2264,7 +2288,7 @@ def register(server) -> None:
         anchor_model: Literal["pixal3d", "trellis2"] = "trellis2",
         anchor_view: Literal["auto", "front", "side", "three_quarter"] = "auto",
         anchor_image: Optional[str] = None,
-        shape_views: Optional[list[Literal["front", "left", "right", "back", "side", "all"]]] = None,
+        shape_views: Optional[list[Literal["auto", "none", "front", "left", "right", "back", "side", "all"]]] = None,
         sampling: Literal["standard", "high"] = "standard",
         shape_resolution: Literal[1024, 1536] = 1024,
         wings: Literal["auto", "spread", "as_drawn", "drawn"] = "auto",
@@ -2735,19 +2759,47 @@ def register(server) -> None:
                     notes.append("only the front view was found, so the model is built from one view")
             if anchor:
                 CHK = {**CHK, "shape_from": "anchor", "shape_view": anchor}
-                if shape_views and model == "trellis2":
-                    want = set(shape_views)
+                want = set(shape_views or ["auto"])
+                auto = "auto" in want and not (want & {"front", "left", "right", "back", "side", "all"})
+                if "none" in want or (auto and anchor == "three_quarter"):
+                    want = set()
+                elif auto:
+                    # 5.38.5 default: the drawing from the other side of the anchor's pair (and, for a side
+                    # anchor, both front and back), each only when its outline agrees with its mirror partner
+                    want = {"front", "back"} if anchor in ("left", "right") else {
+                        "front": {"back"}, "back": {"front"}}.get(anchor, set())
+                    want |= {"left": {"right"}, "right": {"left"}}.get(anchor, set())
+                if want and model == "trellis2":
                     if "all" in want:
                         want = {"front", "left", "right", "back"}
                     if "side" in want:
                         want |= {v for v in ("left", "right") if v in framed}
                     extra_v = [v for v in ("front", "left", "right", "back") if v in want and v in framed and v != anchor]
                     if extra_v:
+                        import texproject
+                        try:
+                            kept, left_out, cnotes = texproject.shape_view_check(framed, anchor, extra_v)
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("drawing agreement check failed: %s", exc)
+                            kept, left_out, cnotes = extra_v, {}, []
+                        notes += cnotes
+                        for v, why in left_out.items():
+                            if auto:
+                                notes.append(f"{why}: the {v} drawing paints and checks the model but does not shape it, "
+                                             "so the part is not built twice")
+                            else:
+                                notes.append(f"{why}; it shapes the model anyway because shape_views asked for it, "
+                                             "so look for a part built twice")
+                        if auto:
+                            extra_v = kept
+                    if extra_v:
                         CHK = {**CHK, "shape_views": extra_v}
-                        notes.append(f"the {', '.join(extra_v)} drawing{'s' if len(extra_v) > 1 else ''} also shape "
+                        notes[:] = [x for x in notes if not str(x).startswith("shape built from the")]
+                        notes.append(f"the {', '.join(extra_v)} drawing{'s' if len(extra_v) > 1 else ''} also "
+                                     f"shape{'' if len(extra_v) > 1 else 's'} "
                                      f"the model, together with the {anchor} drawing (TRELLIS.2 conditioned on "
                                      f"{len(extra_v) + 1} drawings at once)")
-                elif shape_views:
+                elif want and shape_views:
                     notes.append("shape_views works with TRELLIS.2 (anchor_model=\"trellis2\"); it was not used")
         else:
             local = S._media(image, "image", "image")
