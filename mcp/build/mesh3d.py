@@ -327,7 +327,14 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             n(str(b + 2), "ImageCropToMask", images=[str(b), 0], masks=[str(b + 1), 0], width=1024, height=1024,
               pad_factor=1.1, grow_mask=0, background="#000000")
             n(str(b + 3), "Trellis2Conditioning", clip_vision_model=["5", 0], image=[str(b + 2), 0])
-            n(str(b + 4), "ConditioningCombine", conditioning_1=pos, conditioning_2=[str(b + 3), 0])
+            # 5.38.6: each extra drawing counts SHAPE_EXTRA_WEIGHT against the anchor's 1 in the averaged prediction
+            # (equal shares let the Bear's back drawing put its vest band across his rump as a ridge)
+            n(str(b + 5), "ConditioningSetAreaStrength", conditioning=[str(b + 3), 0], strength=SHAPE_EXTRA_WEIGHT)
+            # ... and only over the first SHAPE_EXTRA_UNTIL of each stage's steps: the early steps settle where the
+            # parts are (the tail, the back, the width), the late ones the surface detail the anchor alone gives
+            n(str(b + 6), "ConditioningSetTimestepRange", conditioning=[str(b + 5), 0], start=0.0,
+              end=SHAPE_EXTRA_UNTIL)
+            n(str(b + 4), "ConditioningCombine", conditioning_1=pos, conditioning_2=[str(b + 6), 0])
             pos = [str(b + 4), 0]                # the negative (zeros) stays one: one more model pass per drawing
         combined = (pos, neg) if pos[0] != "14" else None
 
@@ -435,7 +442,8 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             n("70", "VAELoader", vae_name=f["texture_vae"])
             n("71", "Trellis2TextureStage", positive=["31", 0], negative=["31", 1], shape_latent=["32", 0])
             n("72", "KSampler", model=["10", 0], positive=["71", 0], negative=["71", 1], latent_image=["71", 2],
-              seed=seed + 2, steps=12, cfg=1.0, sampler_name="euler", scheduler="normal", denoise=1.0)
+              seed=seed + 2, steps=TEXTURE_STEPS, cfg=TEXTURE_CFG, sampler_name="euler", scheduler="normal",
+              denoise=1.0)
             n("73", "VaeDecodeTextureTrellis", samples=["72", 0], vae=["70", 0], shape_subdivides=["33", 1])
             # the voxel colours sit in the TRELLIS.2 mesh's frame; Hi3D fits its meshes to that frame
             n("74", "BakeTextureFromVoxel", mesh=low, voxel_colors=["73", 0], texture_size=tex, reference_mesh=["33", 0])
@@ -525,6 +533,15 @@ def _pieces(path) -> Optional[dict]:
         return None
 
 
+def _free_quietly() -> None:
+    """Unload ComfyUI's models (a cancelled build would otherwise leave TRELLIS.2 / Klein in VRAM)."""
+    try:
+        with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:
+            S._comfy_free(c)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not free ComfyUI's memory: %s", exc)
+
+
 def finish_mesh3d(jid: str, entry: dict) -> None:
     job = S._get(jid)
     items = S._outputs(entry, "3d")
@@ -582,6 +599,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
             log.warning("job %s: leg and surface checks failed: %s", jid, exc)
     if (S._get(jid) or {}).get("status") == "cancelled":       # cancelled while it was rebuilt: no paint, no review
         log.info("job %s: cancelled before the paint", jid)
+        _free_quietly()
         return
     ut_note, ut_warn, ut_done = None, None, False
     if main_role == "game" and p.get("texture") and p.get("texture_model") == "ultratex" and not p.get("paint_later"):
@@ -593,8 +611,23 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         glb_path = S._url_to_path(files["glb"])
         paint_note, outline_warn = paint_drawings(jid, p, glb_path)
         sizes["glb"] = Path(glb_path).stat().st_size
+    if (S._get(jid) or {}).get("status") == "cancelled":       # cancelled during the paint: stop here
+        log.info("job %s: cancelled during the paint", jid)
+        _free_quietly()
+        return
+    # every painted copy is matte (5.38.6: the copies that kept the shape model's metal map gave chrome eyes)
+    for key in [k for k in files if k.startswith("glb") and k != "glb_detail"]:     # the detail mesh has no paint
+        try:
+            import texproject
+            texproject.make_matte(S._url_to_path(files[key]))
+            sizes[key] = Path(S._url_to_path(files[key])).stat().st_size
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: matte material on %s failed: %s", jid, key, exc)
     lens_note = None
-    if main_role == "game" and p.get("texture") and not p.get("paint_later") and (p.get("inputs") or {}).get("image"):
+    # a retry build that its parent paints with UltraTex afterwards gets its lenses then, not now
+    repainted_later = bool(job.get("parent")) and p.get("texture_model") == "hi3d" and p.get("paint_views") is False
+    if main_role == "game" and p.get("texture") and not p.get("paint_later") and not repainted_later \
+            and (p.get("inputs") or {}).get("image"):
         # 5.38.5: open glasses rims get a lens where the front drawing shows a solid, tinted one
         import texproject
         for key in ("glb", "glb_hi3d"):
@@ -846,6 +879,9 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
             others = {v: ins.get(f"view_{v}") for v in ("left", "back", "right") if ins.get(f"view_{v}")}
             res = ultratex.paint(c, jid, hi3d, front, glb_path, variant=p.get("ultratex_variant") or "int8",
                                  texture_size=p.get("texture_size"), seed=int(p.get("seed") or 0), views=others)
+    except S.JobCancelled:
+        hi3d.unlink(missing_ok=True)
+        raise
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: UltraTex paint failed: %s", jid, exc)
         hi3d.unlink(missing_ok=True)
@@ -1082,6 +1118,8 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
               mv_fov=p.get("mv_fov") or MV_FOV, leg_retry=False, fix_pose=False, part_check=False,
               expected_legs=want, other_ground_contacts=p.get("other_ground_contacts"),
               expected_parts=p.get("expected_parts"), **_tm_kw(p))
+    if p.get("anchor_image_arg"):                 # a three-quarter anchor picture given by the caller: not redrawn
+        kw["anchor_image"] = p["anchor_image_arg"]
     if kw.get("texture_model") == "ultratex":     # the builds are compared unpainted; the kept one is painted after
         kw.update(texture_model="hi3d", paint_views=False)
     multi = len(refs) > 1
@@ -1628,6 +1666,10 @@ Q3_PROMPT = ("The image{n} show one character from the {which}. Draw this same c
              "part and each accessory once, on the side of the body where the images show it.{about} Low-poly 3D "
              "render like the images, the whole subject in view and centred with space around it, plain light grey "
              "background, even soft studio light, no shadow on the ground, nothing else in the picture.")
+SHAPE_EXTRA_WEIGHT = 0.5   # weight of each drawing that shapes the model with the anchor (the anchor counts 1)
+SHAPE_EXTRA_UNTIL = 0.6    # ... over this first share of each stage's steps
+TEXTURE_STEPS, TEXTURE_CFG = 24, 2.0   # TRELLIS.2's own colour pass (5.38.6, was 12 steps at cfg 1: no guidance from
+#                                        the picture, and it invented a logo on the King's unseen cape back)
 SAMPLING_STEPS = {"standard": (12, 20, 12),   # structure, shape 512, shape at the full resolution
                   "high": (50, 50, 25)}       # 5.38.4: as PixelArtistry's high-quality TRELLIS.2 workflow
 WINGS_OPEN = 1.5       # a front drawing this many times wider than tall has its wings open already (folded fronts in
@@ -2183,13 +2225,15 @@ If a Direct3D-V3 run fails, the model is refined with Hi3D instead and the notes
 shape model's own 1024 shape goes straight to the game mesh (faster by the refiner's minutes, and no fine fur or
 feather relief for the game mesh to turn into shards); try it for flat-shaded low-poly characters.
 shape_views (with the TRELLIS.2 anchor model): more drawings that shape the model together with the anchor, so the
-sides one drawing cannot show come from a drawing, not a guess. Default "auto" (5.38.5): for a side anchor the front
-and back drawings, for a front anchor the back drawing, each only when it agrees with its mirror partner (front and
-back outlines, mirrored, must cover each other; a part only one of them shows, like a tail beside the body in front
-and behind it at the back, would be built twice, so the disagreeing drawing then only paints and checks). ["none"]:
-the anchor drawing alone. Or name them: "front", "left", "right", "back", "side" (whichever side drawing there is),
-"all"; named drawings shape the model even when they disagree (the notes say so). Each drawing adds a model pass
-(the Bear from three drawings took about 35 minutes against 20 from one).
+sides one drawing cannot show come from a drawing, not a guess. Default "auto": for a side anchor the front and back
+drawings, for a front anchor the back drawing, each only when it was checked against its mirror partner and agrees
+(front and back outlines, mirrored, must cover each other; a part only one of them shows, like a tail beside the
+body in front and straight down behind, would be built twice, so the drawing that shows it then only paints and
+checks; a drawing with no partner to check against is left out too). Each added drawing counts half as much as the
+anchor and only over the first 60% of each stage's steps (where the parts go), so its surface detail (a vest band on
+a bear's rump) does not end up in the shape. ["none"]: the anchor drawing alone. Or name them: "front", "left",
+"right", "back", "side" (whichever side drawing there is), "all"; named drawings shape the model even when they
+disagree (the notes say so). About one more model pass per drawing.
 sampling: "standard" (default) or "high" (about four times the sampling steps; slower, can give cleaner shapes).
 shape_resolution: 1024 (default) or 1536 voxels for the shape.
 clean_mesh: (default true) before the game mesh is cut, the refined mesh is rebuilt as one watertight solid (loose
@@ -2379,7 +2423,7 @@ def register(server) -> None:
         CHK = {"expected_parts": expected_parts, "other_ground_contacts": other_ground_contacts,
                "shape_from_arg": shape_from, "anchor_model": anchor_model, "clean_mesh": bool(clean_mesh),
                "clean_always": clean_mesh == "always", "wings_arg": wings,
-               "shape_views_arg": list(shape_views or []), "sampling": sampling,
+               "shape_views_arg": list(shape_views or []), "sampling": sampling, "anchor_image_arg": anchor_image,
                "shape_resolution_arg": int(shape_resolution), "anchor_view_arg": anchor_view,
                "qa_votes": bool(qa_votes), "expected_legs": expected_legs, "texture_model": tm,
                "ultratex_variant": ultratex_variant, **({"texture_model_note": tm_note} if tm_note else {})}
@@ -2482,7 +2526,9 @@ def register(server) -> None:
                     game_faces=game_faces, texture=texture, texture_size=texture_size, keep_detail=keep_detail,
                     texture_model=texture_model, ultratex_variant=ultratex_variant,
                     shape_from=shape_from, anchor_model=anchor_model, clean_mesh=clean_mesh, wings=wings,
-                    anchor_view=anchor_view, paint_views=paint_views, drop_strays=drop_strays, seed=seed, name=part))
+                    anchor_view=anchor_view, paint_views=paint_views, drop_strays=drop_strays, seed=seed, name=part,
+                    shape_views=shape_views, sampling=sampling, shape_resolution=shape_resolution, method=method,
+                    keep_views=keep_views, fix_views=fix_views, image_view=image_view))
             return f"{len(objs)} objects on the sheet, one job each:\n\n" + "\n\n".join(replies)
         if multi:
             import sheetviews
@@ -2768,7 +2814,6 @@ def register(server) -> None:
                     # anchor, both front and back), each only when its outline agrees with its mirror partner
                     want = {"front", "back"} if anchor in ("left", "right") else {
                         "front": {"back"}, "back": {"front"}}.get(anchor, set())
-                    want |= {"left": {"right"}, "right": {"left"}}.get(anchor, set())
                 if want and model == "trellis2":
                     if "all" in want:
                         want = {"front", "left", "right", "back"}
@@ -2778,10 +2823,13 @@ def register(server) -> None:
                     if extra_v:
                         import texproject
                         try:
-                            kept, left_out, cnotes = texproject.shape_view_check(framed, anchor, extra_v)
+                            kept, left_out, cnotes = texproject.shape_view_check(framed, anchor, extra_v,
+                                                                                 need_check=auto)
                         except Exception as exc:  # noqa: BLE001
                             log.warning("drawing agreement check failed: %s", exc)
-                            kept, left_out, cnotes = extra_v, {}, []
+                            # a drawing that could not be checked does not shape the model by default
+                            kept, left_out, cnotes = ([] if auto else extra_v), {}, [
+                                f"the drawings could not be compared ({str(exc)[:60]})"]
                         notes += cnotes
                         for v, why in left_out.items():
                             if auto:

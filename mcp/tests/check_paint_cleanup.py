@@ -164,6 +164,34 @@ def invented(tmp: Path) -> None:
     print("  invented detail ok")
 
 
+def unseen_marks(tmp: Path) -> None:
+    """5.38.6: a small mark Hi3D paints on a side no drawing sees takes the colour round it; a long stripe across
+    that side (a trim) and a mark on the seen side stay."""
+    PURPLE, DARK, GOLD = (140, 80, 190), (95, 50, 140), (230, 180, 40)
+    ut, hi = tmp / "m_ut.glb", tmp / "m_hi.glb"
+    make_glb(ut, CELLS, PURPLE)
+    make_glb(hi, CELLS, PURPLE)
+    img, ins, (gltf, binary, pos, faces, uv, img_i, ys, xs, f, bary) = tex_of(hi)
+    fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
+    fn /= np.linalg.norm(fn, axis=1, keepdims=True)
+    p3 = (pos[faces[f]] * bary[:, :, None]).sum(1)
+    back = fn[f][:, 2] < -0.99
+    mark = back & (np.abs(p3[:, 0] - 0.1) < 0.06) & (np.abs(p3[:, 1] - 0.15) < 0.06)
+    stripe = back & (np.abs(p3[:, 1] + 0.3) < 0.03)
+    hi_img = img.copy()
+    hi_img[ys[mark], xs[mark]] = DARK
+    hi_img[ys[stripe], xs[stripe]] = GOLD
+    write_tex(hi, hi_img)
+    r = T.hybrid_paint(ut, hi, seen_from=["front"])
+    assert r["marks"]["patches"] >= 1, r["marks"]
+    after, _i, _ = tex_of(ut)
+    m_col = after[ys[mark], xs[mark]].mean(0)
+    s_col = after[ys[stripe], xs[stripe]].mean(0)
+    assert np.abs(m_col - np.array(PURPLE)).max() < 20, ("the mark takes the colour round it", m_col)
+    assert np.abs(s_col - np.array(GOLD)).max() < 30, ("the trim stays", s_col)
+    print("  unseen marks ok", r["marks"])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -171,4 +199,5 @@ if __name__ == "__main__":
         gutters_and_reduce(tmp)
         seams(tmp)
         invented(tmp)
+        unseen_marks(tmp)
     print("paint clean-up ok")

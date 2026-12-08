@@ -1,5 +1,62 @@
 # Changelog
 
+## 5.38.8 (2026-12-08)
+From the 5.38.7 builds (same seed): the King's cape back is plain from every view (reviewed C for his tail,
+half-glasses and eyes, unchanged); the Bear's eyes now show through his lenses (B), but the tint came out twice as
+light as the drawing (RGB about 66,43,28 against 35,24,18: reading glasses, not sunglasses) with dark specks along
+the lens edges.
+- **Lens tint from the drawing**: the face texels the front view sees through each lens opening are darkened to the
+  drawing's lens brightness (at most to 35% of their own), so the eyes show faintly through dark lenses as drawn.
+- **No specks along the lens edge**: the lens points tucked under the rim took the frame's black; they now take the
+  UV of the nearest point inside the opening.
+
+## 5.38.7 (2026-12-08)
+From the 5.38.6 builds (same seed). The Bear's rump ridge is gone (reviewed B: single mouth line, the white vest
+chips and the ghost temple paint gone too); the King's cape logo was still there, as a different glyph.
+- **The cape logo came from UltraTex, not the shape model's paint**: its view from the King's left, which looks at
+  the cape back at a slant, invented it, and the hybrid kept UltraTex there. A side or back drawing's view is now
+  trusted only where it looks at the surface squarely (facing band 0.4-0.75; the front keeps 0.15-0.5); the slanted
+  rest takes the guided TRELLIS.2 paint. On the King's build the cape back is plain purple; the Bear is unchanged.
+- **Lenses show the eyes** (cap_lenses): 5.38.6's flat lenses in one colour hid the eyes (the review's main fault
+  on the Bear). A lens is now a surface set back inside the rim whose every point takes the UV of the face straight
+  behind it, so it shows the tint and the eyes the paint put there; from the side it still closes the rim. The
+  colour map is no longer changed for it.
+
+## 5.38.6 (2026-12-08)
+From the 5.38.5 test builds (Bear B, King C), a code audit of the 3D pipeline and a second pass over the workflows
+and reports Victor shared (MostAadTech, PixelArtistry, visualbruno, the Hy3D 3.6 and Tripo reports, HairDeck).
+- **Added drawings shape the model less** (mesh3d build graph): each drawing that shapes the model with the anchor
+  counts half (ConditioningSetAreaStrength 0.5) and only over the first 60% of each stage's steps
+  (ConditioningSetTimestepRange), where the parts are placed; the anchor alone gives the surface detail. The Bear
+  built from three drawings got its width right (0.91 against 0.93 drawn) but a ridge across his rump, the back
+  drawing's vest band. visualbruno's multi-view nodes likewise apply views per stage.
+- **TRELLIS.2's own colour pass is guided by the picture**: 24 steps at cfg 2 (was 12 at cfg 1, which gives no
+  guidance), as the MostAadTech texturing workflows. That pass paints every surface UltraTex has no drawing for; it
+  invented the logo-like mark on the King's cape back.
+- **Marks on surfaces no drawing sees are flattened** (hybrid_paint, _quiet_unseen_marks): a small, isolated patch
+  of a slightly different colour, away from every surface a drawing saw, takes the median colour of the paint round
+  it (two passes); trims, strong colour changes and patterns that run into the seen surface stay. On the King's cape
+  back the mark is nearly gone; the Bears are unchanged.
+- **Invented-detail repaint reaches more drawings** (drop_invented_detail): used down to an outline match of 0.6
+  (the King's back drawing matches 0.69 because of his tail), and the Hi3D/TRELLIS.2 paint no longer has to be calm
+  there (where no drawing reference reached, that paint is the one that invents). Patches it fills where that paint
+  is busy too take the flat colour round them.
+- **Drawing agreement fixes** (shape_view_check): the drawing that shows the extra part is the one left out (it was
+  always the back), never the anchor; with "auto", a drawing with no partner to check against, or one that could
+  not be compared, is left out too; "auto" no longer adds the other side drawing to a side anchor (as documented).
+- **Lenses face the front** (cap_lenses): the triangles were wound backwards, so an engine that hides back faces
+  (Roblox) would not show them; the lens colour block is 17 texels (stays put in the small mip levels).
+- **Every painted copy is matte** (finish_mesh3d): glb_hi3d, glb_first_try and glb_retry kept the shape model's
+  metal map (chrome eyes on the copies).
+- **A cancelled build stops**: UltraTex no longer swallows the cancel, the build stops after the paint if it was
+  cancelled, and ComfyUI's models are unloaded on a cancel.
+- A retry build that its parent repaints with UltraTex no longer adds lenses first (they lost their colour);
+  retries keep a three-quarter anchor picture given by the caller; object="all" passes shape_views, sampling,
+  shape_resolution, method, keep_views, fix_views and image_view on to each object; the hybrid paint's mask for
+  vertices no texel lands on uses the best of the drawing views, not the last one.
+- Next, from the review of the shared material (not built yet): eyes as separate spheres, glasses / crown /
+  tail built as separate parts, 12 UltraTex views (soles, top of the head), best of several structure seeds.
+
 ## 5.38.5 (2026-12-08)
 From the 5.38.4 tests, each build reviewed from 22 views. Shaping from more than one drawing gave the best Bear yet
 (grade B: no doubled parts, sharp eyes, the back and length right), and doubled the King's tail where his front

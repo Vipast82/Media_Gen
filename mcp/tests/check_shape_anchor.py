@@ -51,6 +51,12 @@ def graphs() -> None:
     assert len(conds) == 2 and len(combs) == 1, "the front is the anchor: only the back is added"
     assert g["24"]["inputs"]["positive"] == [combs[0], 0] and g["24"]["inputs"]["negative"] == ["14", 1]
     assert g["29"]["inputs"]["positive"] == [combs[0], 0], "every stage reads the combined drawings"
+    # 5.38.6: the added drawing counts half and only over the first part of each stage's steps
+    add = g[combs[0]]["inputs"]["conditioning_2"][0]
+    assert g[add]["class_type"] == "ConditioningSetTimestepRange" and g[add]["inputs"]["end"] == mesh3d.SHAPE_EXTRA_UNTIL
+    st = g[add]["inputs"]["conditioning"][0]
+    assert g[st]["class_type"] == "ConditioningSetAreaStrength" and g[st]["inputs"]["strength"] == mesh3d.SHAPE_EXTRA_WEIGHT
+    assert g[st]["inputs"]["conditioning"][0] in conds and g[combs[0]]["inputs"]["conditioning_1"] == ["14", 0]
     assert g["24"]["inputs"]["steps"] == 50 and g["30"]["inputs"]["steps"] == 50 and g["32"]["inputs"]["steps"] == 25
     assert g["31"]["inputs"]["target_resolution"] == 1536
     g0 = mesh3d.build_mesh3d({**BASE, "model": "trellis2", "refiner": "none", "clean_mesh": True}, "p", NAMES)
@@ -304,10 +310,18 @@ def agreement() -> None:
     assert kept == ["back"] and not out
     kept, out, _n = texproject.shape_view_check({"front": front_tail, "back": back_same}, "front", ["back"])
     assert kept == [] and "bottom right" in out["back"], out
-    # a side anchor keeps the front (the face) and leaves out the back
+    # a side anchor leaves out the drawing that shows the extra part (5.38.6: it was always the back)
     kept, out, _n = texproject.shape_view_check({"front": front_tail, "back": back_same, "left": side}, "left",
                                                 ["front", "back"])
-    assert kept == ["front"] and list(out) == ["back"], (kept, out)
+    assert kept == ["back"] and list(out) == ["front"], (kept, out)
+    # the anchor is never left out: with the front as anchor and the part in the front, the back goes
+    kept, out, _n = texproject.shape_view_check({"front": front_tail, "back": back_same}, "front", ["back"])
+    assert kept == [] and list(out) == ["back"], (kept, out)
+    # "auto": a drawing with no partner to check against does not shape the model; a named one still does
+    kept, out, _n = texproject.shape_view_check({"front": front, "left": side}, "left", ["front"], need_check=True)
+    assert kept == [] and "no back drawing" in out["front"], (kept, out)
+    kept, out, _n = texproject.shape_view_check({"front": front, "left": side}, "left", ["front"])
+    assert kept == ["front"], kept
     print("  drawing agreement ok")
 
 

@@ -545,33 +545,50 @@ def _picture_spot(x: float, y: float) -> str:
     return f"{v} {h}" if h != "centre" else (f"{v} centre" if v != "middle" else "centre")
 
 
-def shape_view_check(drawings: dict, anchor: str, extra: list) -> tuple:
+def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool = False) -> tuple:
     """Which of the extra drawings may shape the model with the anchor (5.38.5). Front and back are compared, and
-    left and right; when a pair disagrees, the back (or the side that is not the anchor, else the right) is left out
-    of the shape: it still paints and checks the model. -> (kept views, {view: reason left out}, notes)."""
+    left and right. When a pair disagrees, the drawing that shows the extra part is left out of the shape (5.38.6:
+    the back was always the one dropped), never the anchor: with the anchor in the pair, its partner goes. A left-out
+    drawing still paints and checks the model. need_check (the "auto" default): an extra drawing whose partner is
+    missing, or that could not be compared, is left out too, since nothing says it agrees.
+    -> (kept views, {view: reason left out}, notes)."""
     keep, out, notes = list(extra), {}, []
     have = {_view_key(k): v for k, v in drawings.items() if v and Path(v).is_file()}
+    checked = set()
     for a, b in (("front", "back"), ("left", "right")):
-        if a not in have or b not in have or (a not in keep and a != anchor) or (b not in keep and b != anchor):
+        if not ({a, b} & (set(keep) | {anchor})):
+            continue
+        if a not in have or b not in have:
             continue
         try:
             r = mirror_agreement(have[a], have[b])
         except Exception as exc:  # noqa: BLE001
             notes.append(f"the {a} and {b} drawings could not be compared ({str(exc)[:60]})")
             continue
-        if not r or not r["disagree"]:
+        if not r:
             continue
-        drop = b if b != anchor else a
-        if drop in keep:
-            keep.remove(drop)
-            pt = r["part"] or {}
-            shown = a if pt.get("in") == "a" else b
-            other = b if shown == a else a
-            where = _picture_spot(pt.get("x", 0.5), pt.get("y", 0.5)) if pt else ""
-            why = (f"the {a} and {b} drawings disagree (mirrored outlines match {r['iou']:.2f}"
-                   + (f"; the {shown} drawing shows a part at the {where} of the {a} picture that the {other} "
-                      "drawing does not have there" if pt and pt.get("thick", 0) >= AGREE_THICK else "") + ")")
-            out[drop] = why
+        checked |= {a, b}
+        if not r["disagree"]:
+            continue
+        pt = r["part"] or {}
+        thick = pt.get("thick", 0) >= AGREE_THICK
+        shown = (a if pt.get("in") == "a" else b) if thick else b
+        other = b if shown == a else a
+        drop = other if shown == anchor else shown
+        if drop not in keep:
+            continue
+        keep.remove(drop)
+        where = _picture_spot(pt.get("x", 0.5), pt.get("y", 0.5)) if pt else ""
+        out[drop] = (f"the {a} and {b} drawings disagree (mirrored outlines match {r['iou']:.2f}"
+                     + (f"; the {shown} drawing shows a part at the {where} of the {a} picture that the {other} "
+                        "drawing does not have there" if thick else "") + ")")
+    if need_check:
+        for v in list(keep):
+            if v not in checked:
+                keep.remove(v)
+                partner = {"front": "back", "back": "front", "left": "right", "right": "left"}.get(v, "?")
+                out[v] = (f"there is no {partner} drawing to check the {v} drawing against"
+                          if partner not in have else f"the {v} drawing could not be checked against the {partner} one")
     return keep, out, notes
 
 
@@ -579,7 +596,7 @@ def shape_view_check(drawings: dict, anchor: str, extra: list) -> tuple:
 # background shows through the rims from the side and the drawing's dark lens is painted on the face behind
 # (reviewed on every Bear build). A lens hole is found in the front view: a region seen much deeper than the thin
 # geometry closing round it. When the front drawing shows a solid, tinted lens there (dark and even), a flat lens
-# is added inside the rim in the drawing's lens colour. A see-through lens (an eye seen through a monocle, light
+# is added inside the rim, showing what is painted behind it. A see-through lens (an eye seen through a monocle, light
 # reading glasses) is left open: what is painted behind it is what the drawing shows.
 LENS_RES = 1024
 LENS_GAP = 0.02         # the lens hole is this much deeper than the rim round it (share of the model size)
@@ -590,6 +607,9 @@ LENS_CLOSER = 0.7       # share of the ring round the hole that is in front of i
 LENS_RIM_THIN = 0.6     # share of the ring that is thin geometry
 LENS_DARK = 80          # drawing's lens: median luminance below this ...
 LENS_EVEN = 32          # ... and luminance spread below this: a solid tinted lens
+LENS_GRID = 6           # spacing (front-view pixels) of the lens surface's inner points
+LENS_TINT_MIN = 0.35    # the face behind a lens is darkened at most to this share of its brightness
+LENS_UV_SPAN = 0.02     # a lens triangle whose corners lie further apart than this in the colour map takes one colour
 
 
 def _thin_faces(pos: np.ndarray, faces: np.ndarray, thin: float, n: int = 200000, seed: int = 0) -> np.ndarray:
@@ -619,21 +639,6 @@ def _thin_faces(pos: np.ndarray, faces: np.ndarray, thin: float, n: int = 200000
         opp = np.einsum("ij,ij->i", pn[sel], fn[ii]) < -0.3
         out[ii[opp]] = True
     return out
-
-
-def _free_block(uv: np.ndarray, faces: np.ndarray, size: int, half: int = 4) -> Optional[tuple]:
-    """A spot of the colour map no triangle samples, `half` texels clear all round: (x, y) or None."""
-    import cv2
-    ys, xs, _f, _b = _texel_map(uv, faces, size)
-    free = np.ones((size, size), np.uint8)
-    free[ys, xs] = 0
-    k = 2 * (half + 3) + 1
-    free = cv2.erode(free, np.ones((k, k), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    ys, xs = np.nonzero(free)
-    if not len(xs):
-        return None
-    i = int(np.argmin((xs - size / 2) ** 2 + (ys - size / 2) ** 2))
-    return int(xs[i]), int(ys[i])
 
 
 def find_lenses(glb: Path, front_drawing=None) -> dict:
@@ -719,7 +724,7 @@ def find_lenses(glb: Path, front_drawing=None) -> dict:
             if not wall.any():
                 break
             reg = reg | wall
-        holes.append({"mask": reg, "depth": front - 0.003 * size,
+        holes.append({"mask": reg, "depth": front - max(0.006 * size, 0.3 * (front - hd)), "behind": hd,
                       "area": round(a, 4), "closer": round(closer, 2), "rim_thin": round(rim_thin, 2),
                       "x": round(float(cen[i][0]) / R, 2), "y": round(float(cen[i][1]) / R, 2),
                       "solid": None, "colour": None})
@@ -745,9 +750,10 @@ def find_lenses(glb: Path, front_drawing=None) -> dict:
 
 
 def cap_lenses(glb: Path, front_drawing, out: Optional[Path] = None) -> dict:
-    """Add a flat lens in each solid lens hole find_lenses reports (see the LENS_* note), coloured from the front
-    drawing through a small block of the colour map no triangle uses. -> {"lenses": n, "open": n see-through holes
-    left open, "note"}."""
+    """Add a lens in each solid lens hole find_lenses reports (see the LENS_* note): a surface set back inside the
+    rim, each point taking the UV of the face straight behind it, so it shows the tint and the eyes painted there
+    (5.38.6; 5.38.5 gave it one flat colour from the drawing, which hid the eyes). The colour map is not changed.
+    -> {"lenses": n, "open": n see-through holes left open, "note"}."""
     import cv2
     glb = Path(glb)
     found = find_lenses(glb, front_drawing)
@@ -778,58 +784,121 @@ def cap_lenses(glb: Path, front_drawing, out: Optional[Path] = None) -> dict:
                 sum(1 for a in gltf["accessors"] if a.get("bufferView") == acc["bufferView"]) != 1 or \
                 (name != "indices" and acc["componentType"] != 5126):
             return {**res, "note": "lens holes found but the model's buffers are interleaved; no lenses added"}
-    base = _image_array(gltf, binary, img_i).convert("RGB")
-    size = base.size[0]
-    spot = None
+    # the lens shows what is painted on the face behind it (the drawing's tint, with the eyes through it: 5.38.6,
+    # a flat colour hid the eyes): each lens vertex takes the UV of the surface point straight behind it
+    from scipy.spatial import Delaunay
     lo, sc, right, down, toward, msize = found["render"]
-    new_pos, new_tri, cols = [], [], []
+    R = LENS_RES
+    xy = np.stack([pos @ right, pos @ down], axis=1)
+    xyp = (xy - lo) * sc + 8
+    ids, _zb = _render(xyp, -(pos @ toward), faces, R)
+    new_pos, new_uv = [], []
     for h in solid:
         mask = cv2.dilate(h["mask"].astype(np.uint8), np.ones((5, 5), np.uint8))      # tuck under the rim
         cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cs:
             continue
         c = max(cs, key=cv2.contourArea)
-        c = cv2.approxPolyDP(c, 1.5, True).reshape(-1, 2).astype(np.float64)
+        c = cv2.approxPolyDP(c, 2.0, True).reshape(-1, 2).astype(np.float64)
         if len(c) < 3:
             continue
+        inner = cv2.erode(mask, np.ones((5, 5), np.uint8))
+        gy, gx = np.mgrid[0:R:LENS_GRID, 0:R:LENS_GRID]
+        keep = inner[gy, gx] > 0
+        pts = np.concatenate([c, np.stack([gx[keep], gy[keep]], axis=1).astype(np.float64)])
+        if len(pts) < 3:
+            continue
         try:
-            import mapbox_earcut as earcut
-            tri = np.asarray(earcut.triangulate_float64(c, np.array([len(c)], dtype=np.uint32))).reshape(-1, 3)
+            tri = Delaunay(pts).simplices
         except Exception:  # noqa: BLE001
-            tri = np.array([[0, i, i + 1] for i in range(1, len(c) - 1)])
+            continue
+        cen = pts[tri].mean(1)
+        tri = tri[mask[np.clip(cen[:, 1].round().astype(int), 0, R - 1), np.clip(cen[:, 0].round().astype(int), 0, R - 1)] > 0]
         if not len(tri):
             continue
-        X = (c[:, 0] - 8) / sc + lo[0]
-        Y = (c[:, 1] - 8) / sc + lo[1]
-        Z = np.full(len(c), h["depth"])
-        P3 = X[:, None] * right + Y[:, None] * down + Z[:, None] * toward
-        new_tri.append(tri + sum(len(v) for v in new_pos))
-        new_pos.append(P3)
-        cols.append(h["colour"])
+        P2 = pts[tri]
+        cross = (P2[:, 1, 0] - P2[:, 0, 0]) * (P2[:, 2, 1] - P2[:, 0, 1]) - (P2[:, 1, 1] - P2[:, 0, 1]) * (P2[:, 2, 0] - P2[:, 0, 0])
+        tri = np.where((cross > 0)[:, None], tri[:, [0, 2, 1]], tri)   # face the camera (picture y runs down)
+        # the UV behind each point: the face the front view sees there, by its barycentric coordinates
+        px = np.clip(pts[:, 0].round().astype(int), 0, R - 1)
+        py = np.clip(pts[:, 1].round().astype(int), 0, R - 1)
+        fid = ids[py, px]
+        if (fid < 0).any():
+            ok_ = fid >= 0
+            if not ok_.any():
+                continue
+            nn = np.argmin(((pts[:, None, :] - pts[ok_][None]) ** 2).sum(-1), axis=1)
+            fid = fid[ok_][nn]
+        tv = xyp[faces[fid]]                                            # (n, 3, 2)
+        v0, v1, v2 = tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0], pts - tv[:, 0]
+        d00 = (v0 * v0).sum(1); d01 = (v0 * v1).sum(1); d11 = (v1 * v1).sum(1)
+        d20 = (v2 * v0).sum(1); d21 = (v2 * v1).sum(1)
+        den = np.where(np.abs(d00 * d11 - d01 * d01) < 1e-12, 1.0, d00 * d11 - d01 * d01)
+        b1 = np.clip((d11 * d20 - d01 * d21) / den, 0, 1)
+        b2 = np.clip((d00 * d21 - d01 * d20) / den, 0, 1)
+        b0 = np.clip(1 - b1 - b2, 0, 1)
+        bs = np.stack([b0, b1, b2], axis=1)
+        bs /= np.maximum(bs.sum(1, keepdims=True), 1e-9)
+        puv = (uv[faces[fid]] * bs[:, :, None]).sum(1)
+        # points on the rim (the lens is tucked under it) would show the frame's black as specks along the lens
+        # edge (5.38.7 on the GPU): they take the UV of the nearest point inside the opening
+        inside = h["mask"][py, px]
+        if inside.any() and (~inside).any():
+            from scipy.spatial import cKDTree
+            near = cKDTree(pts[inside]).query(pts[~inside], k=1)[1]
+            puv[~inside] = puv[inside][near]
+        X = (pts[:, 0] - 8) / sc + lo[0]
+        Y = (pts[:, 1] - 8) / sc + lo[1]
+        P3 = X[:, None] * right + Y[:, None] * down + h["depth"] * toward
+        # every triangle has its own corners, so a triangle whose corners fall on different UV islands can take
+        # one colour (its first corner's) instead of a smear across the colour map
+        tuv = puv[tri]                                                   # (t, 3, 2)
+        span = np.max(np.linalg.norm(tuv - tuv[:, :1], axis=2), axis=1)
+        tuv = np.where((span > LENS_UV_SPAN)[:, None, None], tuv[:, :1].repeat(3, axis=1), tuv)
+        new_pos.append(P3[tri].reshape(-1, 3))
+        new_uv.append(tuv.reshape(-1, 2))
     if not new_pos:
         return res
-    spot = _free_block(uv, faces, size)
-    if spot is None:
-        return {**res, "note": "lens holes found but the colour map has no free room for the lens colour"}
-    sx, sy = spot
-    colour = tuple(int(v) for v in np.median(np.array(cols), axis=0))
-    arr = np.asarray(base).copy()
-    arr[sy - 4:sy + 5, sx - 4:sx + 5] = colour
-    replace = {img_i: (_png_bytes(Image.fromarray(arr)), "image/png")}
-    mat = gltf["materials"][P["material"]] if "material" in P else {}
-    ntex = mat.get("normalTexture")
-    if ntex is not None:
-        ni = gltf["textures"][ntex["index"]]["source"]
-        nimg = np.asarray(_image_array(gltf, binary, ni).convert("RGB")).copy()
-        f = nimg.shape[1] / size
-        y0, y1, x0, x1 = int((sy - 4) * f), int((sy + 5) * f), int((sx - 4) * f), int((sx + 5) * f)
-        nimg[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)] = (128, 128, 255)
-        replace[ni] = (_png_bytes(Image.fromarray(nimg)), "image/png")
+    # the tint: the face behind the lens is darkened toward the drawing's lens (5.38.7 showed it about twice as light
+    # as the drawing: reading glasses, not sunglasses). Only texels the front view sees inside an opening change;
+    # the eye's detail stays, at the drawing's brightness
+    replace = {}
+    try:
+        base = _image_array(gltf, binary, img_i)
+        rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+        size = rgb.shape[0]
+        tys, txs, tf, tb = _texel_map(uv, faces, size)
+        tp = (pos[faces[tf]] * tb[:, :, None]).sum(1)
+        q = (np.stack([tp @ right, tp @ down], axis=1) - lo) * sc + 8
+        qx = np.clip(q[:, 0].round().astype(int), 0, R - 1)
+        qy = np.clip(q[:, 1].round().astype(int), 0, R - 1)
+        seen = ids[qy, qx] == tf
+        changed = False
+        for h in solid:
+            if h.get("drawn_lum") is None:
+                continue
+            m = cv2.dilate(h["mask"].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            sel = seen & m[qy, qx]
+            if sel.sum() < 20:
+                continue
+            col = rgb[tys[sel], txs[sel]]
+            lum = col @ np.array([0.299, 0.587, 0.114], np.float32)
+            k = float(np.clip(h["drawn_lum"] / max(float(np.median(lum)), 1.0), LENS_TINT_MIN, 1.0))
+            if k < 0.95:
+                rgb[tys[sel], txs[sel]] = col * k
+                changed = True
+        if changed:
+            img_out = Image.fromarray(np.clip(rgb + 0.5, 0, 255).astype(np.uint8))
+            if base.mode in ("RGBA", "LA"):
+                img_out.putalpha(base.getchannel("A"))
+            replace[img_i] = (_png_bytes(img_out), "image/png")
+    except Exception as exc:  # noqa: BLE001
+        import logging
+        logging.getLogger("media-mcp.texproject").warning("lens tint skipped: %s", exc)
     V = np.concatenate(new_pos)
-    T = np.concatenate(new_tri).astype(np.int64)
+    T = np.arange(len(V)).reshape(-1, 3)
     nV = len(V)
-    add = {"POSITION": V, "NORMAL": np.tile(toward, (nV, 1)),
-           "TEXCOORD_0": np.tile([(sx + 0.5) / size, (sy + 0.5) / size], (nV, 1)),
+    add = {"POSITION": V, "NORMAL": np.tile(toward, (nV, 1)), "TEXCOORD_0": np.concatenate(new_uv),
            "TANGENT": np.tile([right[0], right[1], right[2], 1.0], (nV, 1))}
     views_data = {}
     for name, ai in attrs.items():
@@ -857,7 +926,7 @@ def cap_lenses(glb: Path, front_drawing, out: Optional[Path] = None) -> dict:
     _write_glb(Path(out) if out else glb, gltf, binary, replace, views_data=views_data)
     n = len(new_pos)
     res.update(lenses=n, note=f"{'a lens' if n == 1 else f'{n} lenses'} added inside the glasses rim"
-               f"{'s' if n > 1 else ''} (the shape model leaves them open), in the front drawing's lens colour")
+               f"{'s' if n > 1 else ''} (the shape model leaves them open), showing the tint and eyes painted behind")
     return res
 
 
@@ -1113,6 +1182,9 @@ INV_DENSE = 0.30       # share of edge pixels in a window of the painted model t
 INV_CALM = 0.12        # ... where the drawing (anywhere near) and the Hi3D paint have at most this share
 INV_MIXED = 25.0       # Lab spread (10th to 90th percentile) of the drawing over a patch above which it shows two parts
 INV_MAX_SHARE = 0.08   # more of a view flagged than this: the drawing doesn't register, nothing is changed
+INV_MIN_IOU = 0.6      # a drawing is used down to this outline match: every patch is still checked pixel by pixel
+#                        against the drawing being calm all round it (5.38.6: the King's back drawing matches 0.69
+#                        because of his tail, and the logo Hi3D invented on his cape back was never looked at)
 
 
 def _edge_density(lum: np.ndarray, mask: np.ndarray, win: int, g: float = 10.0) -> np.ndarray:
@@ -1128,7 +1200,7 @@ def _edge_density(lum: np.ndarray, mask: np.ndarray, win: int, g: float = 10.0) 
 
 
 def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optional[Path] = None,
-                         min_iou: float = 0.75) -> dict:
+                         min_iou: float = INV_MIN_IOU) -> dict:
     """Take out decoration UltraTex painted that no drawing shows (5.38.2: a ridged, vent-like rectangle under a
     bear's tail, on plain fur in the back drawing). For every drawing that fits the model's outline from its side
     (IoU >= min_iou): the painted model and the Hi3D-painted model are drawn from that side, and a patch counts as
@@ -1163,6 +1235,7 @@ def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optiona
     ta = (a3 / np.maximum(auv, 1e-9))[f]
     ut_t, hi_t = rgb[ys, xs], hi[ys, xs]
     weight = np.zeros(len(p3), np.float32)
+    flat = np.zeros(len(p3), np.float32)        # patches where Hi3D's paint is busy too: no shading from it
     win = (RES // 40) | 1
     for view, path in (drawings or {}).items():
         key = _view_key(view)
@@ -1198,9 +1271,13 @@ def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optiona
         d_m = _edge_density(lum_m, inner, win)
         d_h = _edge_density(lum_h, inner, win)
         d_d = cv2.dilate(_edge_density(img.astype(np.float32).mean(2), t_in, win), np.ones((3 * win, 3 * win), np.uint8))
-        flag = (d_m >= INV_DENSE) & (d_d <= INV_CALM) & (d_h <= INV_CALM) & inner & t_in
+        # Hi3D's paint is not asked to be calm (5.38.6): where no drawing reference reached, the paint IS Hi3D's,
+        # and the King's cape logo was Hi3D's own invention
+        flag = (d_m >= INV_DENSE) & (d_d <= INV_CALM) & inner & t_in
+        busy_h = d_h > INV_CALM
         n, lab, st, _c = cv2.connectedComponentsWithStats(flag.astype(np.uint8), 8)
         keep = np.zeros((RES, RES), np.uint8)
+        hi_busy = np.zeros((RES, RES), np.uint8)
         found = 0
         d_lab = _lab(img.reshape(-1, 3).astype(np.float32)).reshape(RES, RES, 3)
         for i in range(1, n):
@@ -1214,6 +1291,8 @@ def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optiona
             if len(dl) and float(np.linalg.norm(np.percentile(dl, 90, axis=0) - np.percentile(dl, 10, axis=0))) > INV_MIXED:
                 continue
             keep[lab == i] = 1
+            if busy_h[lab == i].mean() > 0.5:
+                hi_busy[lab == i] = 1
             found += 1
         if not found or keep.sum() > INV_MAX_SHARE * max(int(inner.sum()), 1):
             continue
@@ -1222,6 +1301,8 @@ def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optiona
         near = (n3 @ toward > 0.0) & (-(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent)   # round the patch's edge too
         w_v = np.where(near, soft[py, px], 0.0)
         weight = np.maximum(weight, w_v)
+        hb = cv2.dilate(hi_busy, np.ones((win, win), np.uint8)) > 0
+        flat = np.maximum(flat, np.where(near & hb[py, px], 1.0, 0.0))
         res["patches"] += found
         res["views"].append(key)
     if not res["patches"]:
@@ -1236,7 +1317,7 @@ def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optiona
         ring_ut = np.median(_lab(ut_t[base_]), axis=0)
         fill = np.repeat(ring_ut[None, :], len(hi_lab), axis=0)
         shade = hi_lab[:, 0] - np.median(hi_lab[core if core.sum() >= 50 else base_, 0])
-        fill[:, 0] = ring_ut[0] + np.clip(shade, -12.0, 12.0)
+        fill[:, 0] = ring_ut[0] + np.clip(shade, -12.0, 12.0) * (1.0 - flat)
         hi_lab = fill
     new_t = ut_t * (1 - weight[:, None]) + _rgb(hi_lab) * weight[:, None]
     new = rgb.copy()
@@ -2227,12 +2308,23 @@ def paint_from_views(glb: Path, views: dict, out: Optional[Path] = None, angle_l
 HYB_COS_LO, HYB_COS_HI = 0.15, 0.5   # facing toward the front camera (normal . +Z): below LO Hi3D, above HI UltraTex
 HYB_VIS_TOL = 0.02     # a texel this much (share of the model's size) behind the front depth buffer is hidden
 HYB_FEATHER = 3.0      # Gaussian feather of the blend mask in UV space (texels at 1024)
+HYB_EXTRA_COS = (0.4, 0.75)   # the same band for the side and back drawings' views (they invent at a slant)
 HYB_TRUST = 0.9        # texels weighted at least this are where both paints are trusted (colour transfer statistics)
 HYB_SMOOTH = 0.03      # the blend mask is diffused over the mesh about this far (share of the model's size): softens
                        # the hard step where the body hides part of a tail (passes = 2 (r / median edge)^2, max 40)
 HYB_GROUPS = 6         # colour groups of the tone match
 HYB_GROUP_SIGMA = 12.0 # Lab distance over which a Hi3D colour follows a group's offset (soft assignment)
 HYB_MAX_SHIFT = 25.0   # largest tone-match offset (Lab)
+# 5.38.6 marks Hi3D invents where no drawing UltraTex was given sees the surface (a logo-like "m" on the King's cape
+# back): a small, isolated patch of a slightly different colour, inside one colour region, away from every surface a
+# drawing saw. Long lines (a trim along an edge), strong colour changes (gold on purple) and patterns that run on
+# into the seen surface (a tail's rings) are kept.
+MARK_RADIUS = 0.10     # neighbourhood (share of the model's size) whose median colour a texel is compared with
+MARK_K = 160           # ... sampled at up to this many points
+MARK_DE = (9.0, 55.0)  # Lab difference from that median that makes a texel part of a mark (above: a real part edge)
+MARK_EXTENT = 0.20     # a mark is smaller than this across (share of the model's size)
+MARK_SEEN = 0.15       # ... and at most this share of its rim lies on surface a drawing saw
+MARK_MIN_SHARE = 0.0004  # ... and covers at least this share of the surface (single texels are noise)
 BLEED_WHITE = 230      # UltraTex texels at least this light on every channel (and grey) may be baked background
 BLEED_GAP = 60.0       # ... when the Hi3D paint of the same point is this much darker (mean of RGB)
 
@@ -2275,6 +2367,85 @@ def _closest_on_mesh(pts: np.ndarray, pos: np.ndarray, faces: np.ndarray, k: int
             out_f[s: s + chunk][better] = cand[better, j]
             out_b[s: s + chunk][better] = b[better]
     return out_f, out_b
+
+
+def _quiet_unseen_marks(hi_s, ut_s, w, p3, ys, xs, ta, size, extent):
+    """Flatten the marks Hi3D invents on surface no drawing given to UltraTex sees (see MARK_*): each Hi3D texel
+    is compared with the median colour of the model's paint around it in 3D; small, isolated, low-contrast patches
+    away from the seen surface take that median. -> (new hi_s, {"patches", "share"})."""
+    import cv2
+    from scipy.spatial import cKDTree
+    out = {"patches": 0, "share": 0.0}
+    unseen = w < 0.3
+    if unseen.sum() < 500:
+        return hi_s, out
+    comp = ut_s * w[:, None] + hi_s * (1.0 - w[:, None])
+    lab_all = _lab(comp)
+    rng = np.random.default_rng(1)
+    n = len(p3)
+    sub = rng.choice(n, min(80000, n), replace=False)
+    tree = cKDTree(p3[sub])
+    q = np.nonzero(unseen)[0]
+    # the neighbourhood median changes slowly: worked out on every 4th texel and carried to the others
+    qs = q[(ys[q] % 2 == 0) & (xs[q] % 2 == 0)]
+    if len(qs) < 100:
+        qs = q
+    d, idx = tree.query(p3[qs], k=MARK_K, distance_upper_bound=MARK_RADIUS * extent)
+    ok = np.isfinite(d)
+    cnt = ok.sum(1)
+    med_s = np.full((len(qs), 3), np.nan, np.float32)
+    good = np.nonzero(cnt >= 12)[0]
+    for a in range(0, len(good), 20000):
+        g = good[a:a + 20000]
+        nb = np.where(ok[g][:, :, None], lab_all[sub][np.where(ok[g], idx[g], 0)], np.nan)
+        med_s[g] = np.nanmedian(nb, axis=1)
+    near_i = cKDTree(p3[qs]).query(p3[q], k=1)[1]
+    med = med_s[near_i]
+    has = np.isfinite(med).all(1)
+    de = np.linalg.norm(lab_all[q] - med, axis=1)
+    cand = has & (de >= MARK_DE[0]) & (de <= MARK_DE[1])
+    if not cand.any():
+        return hi_s, out
+    cmap = np.zeros((size, size), np.uint8)
+    cmap[ys[q[cand]], xs[q[cand]]] = 1
+    cmap = cv2.morphologyEx(cmap, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    seen_map = np.zeros((size, size), np.uint8)
+    seen_map[ys[w >= 0.5], xs[w >= 0.5]] = 1
+    inside = np.zeros((size, size), np.uint8)
+    inside[ys, xs] = 1
+    tex_i = np.full((size, size), -1, np.int64)
+    tex_i[ys, xs] = np.arange(n)
+    q_pos = np.full(n, -1, np.int64)
+    q_pos[q] = np.arange(len(q))
+    k_n, lab_c, st, _cen = cv2.connectedComponentsWithStats(cmap, connectivity=8)
+    total = float(ta.sum()) or 1.0
+    changed = np.zeros(n, bool)
+    for c in range(1, k_n):
+        sel = lab_c == c
+        ti = tex_i[sel]
+        ti = ti[ti >= 0]
+        if not len(ti):
+            continue
+        area = float(ta[ti].sum()) / total
+        if area < MARK_MIN_SHARE:
+            continue
+        span = float(np.ptp(p3[ti], axis=0).max()) / extent
+        if span > MARK_EXTENT:
+            continue
+        rim = (cv2.dilate(sel.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0) & ~sel & (inside > 0)
+        if rim.any() and float(seen_map[rim].mean()) > MARK_SEEN:
+            continue
+        qi = q_pos[ti]
+        ti, qi = ti[qi >= 0], qi[qi >= 0]
+        if not len(ti):
+            continue
+        changed[ti] = True
+        hi_s = hi_s.copy() if out["patches"] == 0 else hi_s
+        hi_s[ti] = _rgb(med[qi])
+        out["patches"] += 1
+        out["share"] += area
+    out["share"] = round(out["share"], 4)
+    return hi_s, out
 
 
 def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views: Optional[dict] = None,
@@ -2348,6 +2519,10 @@ def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views
     # how well a camera that UltraTex had a drawing for sees each texel: facing and that view's depth buffer; the
     # best of those views counts (5.38.0: the side and back drawings are references too, see ultratex.fit_extras)
     w_raw = np.zeros(len(p3))
+    vpos0 = np.zeros((nw, 3))
+    vpos0[inv] = pos
+    vn_w0 = wn / np.maximum(np.linalg.norm(wn, axis=1, keepdims=True), 1e-12)
+    w_vert = np.zeros(nw)
     for view in seen:
         right, down, toward = _basis(view)
         xy0 = np.stack([pos @ right, pos @ down], axis=1)
@@ -2361,7 +2536,16 @@ def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views
         py = np.clip(np.round(pq[:, 1]).astype(int), 0, RES - 1)
         cos = n3 @ toward
         visible = -(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent
-        w_raw = np.maximum(w_raw, _smoothstep(cos, cos_lo, cos_hi) * visible)
+        # a side or back drawing's view is trusted only where it looks at the surface squarely (5.38.6: UltraTex's
+        # left view, seen at a slant, painted a logo on the King's cape back; the front keeps the wider band)
+        c_lo, c_hi = (cos_lo, cos_hi) if view == "front" else HYB_EXTRA_COS
+        w_raw = np.maximum(w_raw, _smoothstep(cos, c_lo, c_hi) * visible)
+        # the same for the welded vertices no texel lands on (5.38.6: this used the last view only)
+        vq_ = (vpos0 @ np.stack([right, down], axis=1)) * s + t
+        vx_ = np.clip(np.round(vq_[:, 0]).astype(int), 0, RES - 1)
+        vy_ = np.clip(np.round(vq_[:, 1]).astype(int), 0, RES - 1)
+        w_vert = np.maximum(w_vert, _smoothstep(vn_w0 @ toward, c_lo, c_hi)
+                            * (-(vpos0 @ toward) <= zb[vy_, vx_] + HYB_VIS_TOL * extent))
 
     # soften the mask along the surface (an occlusion edge, where the body hides part of a tail, is a hard step):
     # texel weights are gathered on the welded vertices, diffused about `smooth` (share of the model's size) along
@@ -2378,13 +2562,7 @@ def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views
     for c in range(3):
         np.add.at(acc_v, wv_f[:, c], bary[:, c] * ta * w_raw)
         np.add.at(wt_v, wv_f[:, c], bary[:, c] * ta)
-    vpos = np.zeros((nw, 3))
-    vpos[inv] = pos
-    vn_w = wn / np.maximum(np.linalg.norm(wn, axis=1, keepdims=True), 1e-12)
-    vq = (vpos @ np.stack([right, down], axis=1)) * s + t
-    vx = np.clip(np.round(vq[:, 0]).astype(int), 0, RES - 1)
-    vy = np.clip(np.round(vq[:, 1]).astype(int), 0, RES - 1)
-    w_vert = _smoothstep(vn_w @ toward, cos_lo, cos_hi) * (-(vpos @ toward) <= zb[vy, vx] + HYB_VIS_TOL * extent)
+    vpos = vpos0
     wv = np.where(wt_v > 0, acc_v / np.maximum(wt_v, 1e-18), w_vert)
     if smooth > 0:
         from scipy import sparse
@@ -2455,6 +2633,17 @@ def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views
     # white background onto the model. Texels that are pure white where the Hi3D paint of the same point is clearly
     # darker take Hi3D's colour, with the blended rim around them
     w = np.where(bleed, 0.0, w)
+    marks = {"patches": 0, "share": 0.0}
+    try:
+        # twice: the first pass takes a mark's rim, so the second compares its middle with the colour round it
+        for _pass in range(2):
+            hi_s, m_ = _quiet_unseen_marks(hi_s, ut_s, w, p3, ys, xs, ta, size, extent)
+            if _pass == 0:
+                marks = m_
+            if not m_["patches"]:
+                break
+    except Exception as exc:  # noqa: BLE001
+        marks = {"patches": 0, "share": 0.0, "error": str(exc)[:120]}
     new_t = ut_s * w[:, None] + hi_s * (1.0 - w[:, None])
 
     new = ut_rgb.copy()
@@ -2485,8 +2674,12 @@ def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views
     if bleed_share >= 0.0005:
         note += (f"; white background that UltraTex baked onto the model ({bleed_share * 100:.1f}% of the surface, "
                  "seen through a gap in a drawing) was replaced by Hi3D's colours")
+    if marks.get("patches"):
+        note += (f"; {marks['patches']} small mark{'s' if marks['patches'] != 1 else ''} Hi3D painted where no drawing "
+                 f"sees ({marks['share'] * 100:.1f}% of the surface) took the colour round {'them' if marks['patches'] != 1 else 'it'}")
     return {"kept_ultratex": round(kept, 3), "from_hi3d": round(1.0 - kept, 3), "uv_same": uv_same,
-            "bleed": round(bleed_share, 4), "transfer": transfer, "views_note": views_note, "seconds": round(time.time() - t_start, 1), "note": note}
+            "bleed": round(bleed_share, 4), "marks": marks, "transfer": transfer, "views_note": views_note,
+            "seconds": round(time.time() - t_start, 1), "note": note}
 
 
 def separate_parts(glb: Path, min_share: float = 0.02, gap: float = 0.015) -> list:

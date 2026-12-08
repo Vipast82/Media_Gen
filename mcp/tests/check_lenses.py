@@ -1,8 +1,8 @@
 """5.38.5: lenses in open glasses rims (texproject.find_lenses / cap_lenses), on a synthetic head (no GPU).
 
 - a head with two open rectangular rims in front of it: both openings are found from the front
-- with a front drawing that shows dark, even lenses, a flat lens is added in each, in the drawing's lens colour,
-  through a block of the colour map no triangle used; the model keeps every old triangle and texel it used
+- with a front drawing that shows dark, even lenses, a lens is added in each, set back inside the rim and
+  showing the face painted straight behind it, darkened to the drawing's tint; the old triangles stay
 - with a drawing that shows the eyes through the rims (see-through), nothing is added
 - the head alone: no lens
 
@@ -100,14 +100,21 @@ def main() -> None:
         assert len(faces1) > len(faces0) and np.allclose(pos1[:len(pos0)], pos0) and \
             np.array_equal(faces1[:len(faces0)], faces0), "the old triangles stay as they were"
         tex1 = np.asarray(T._image_array(gltf1, b1, img1).convert("RGB"))
-        ys, xs, _f, _b = T._texel_map(uv0, faces0, tex0.shape[0])
-        assert np.array_equal(tex0[ys, xs], tex1[ys, xs]), "no texel the model used is changed"
+        # each lens point shows the face straight behind it: its UV is on the head's front (+Z) side
         new_uv = uv1[len(pos0):]
-        assert np.ptp(new_uv, axis=0).max() < 1e-6, "every lens vertex samples one colour block"
-        u, v = (new_uv[0] * tex1.shape[0] - 0.5).round().astype(int)
-        assert np.abs(tex1[v, u].astype(int) - (40, 28, 20)).max() < 12, tex1[v, u]
+        fz = np.cross(pos0[faces0[:, 1]] - pos0[faces0[:, 0]], pos0[faces0[:, 2]] - pos0[faces0[:, 0]])
+        front_f = faces0[(fz[:, 2] > 0) & (pos0[faces0].mean(1)[:, 2] > 0.49) & (pos0[faces0].mean(1)[:, 2] < 0.51)]
+        fu = uv0[front_f].reshape(-1, 2)
+        lo_, hi_ = fu.min(0) - 1e-3, fu.max(0) + 1e-3
+        assert ((new_uv >= lo_) & (new_uv <= hi_)).all(1).mean() > 0.9, "the lens samples the face behind it"
+        diff = np.abs(tex1.astype(int) - tex0.astype(int)).max(2) > 3
+        assert 0 < diff.mean() < 0.1, ("only the face behind the lenses is darkened", diff.mean())
+        assert tex1[diff].mean() < tex0[diff].mean() * 0.6, "darkened toward the drawing's tint"
         new_pos = pos1[len(pos0):]
         assert (new_pos[:, 2] > 0.5).all() and (new_pos[:, 2] < 0.64).all(), "lenses sit in the rims, off the face"
+        lens_f = faces1[len(faces0):]
+        fn = np.cross(pos1[lens_f[:, 1]] - pos1[lens_f[:, 0]], pos1[lens_f[:, 2]] - pos1[lens_f[:, 0]])
+        assert (fn[:, 2] > 0).all(), "every lens triangle faces the front (engines cull back faces)"
         # the lens covers the opening seen from the front
         f2 = T.find_lenses(out, dark)
         assert not f2["holes"], "no opening is left"
