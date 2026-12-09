@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.40.5 (2026-12-09)
+From the first 5.40.4 build (the Bear): its body came out facing backwards. Its face was where the tail should be,
+the sunglasses sat on its rump, and the front drawing's paint went on its back.
+- Telling front from back: the turn after a build is checked against the drawings' outlines, averaged over the
+  front, side and back drawings. A stocky body's front and back drawings have nearly the same outline, so they
+  diluted the side drawing, the only one that tells nose from tail. The Bear's side outline matched 0.74 turned
+  round against 0.63, but the average only 0.72 against 0.69, under the 0.05 needed. The side drawings alone now
+  decide between the turn and the turn plus half a turn (0.05 margin), and the note says when a model was turned
+  round. On the 19 earlier test builds, all facing correctly, none would be turned (the narrowest margin is the
+  Turtle's, 0.03 the right way).
+- New test: mcp/tests/check_facing.py.
+
 ## 5.40.4 (2026-12-09)
 From the next 5.40.2 builds (Turtle: every prop separate and in place; Hawk: goggles on the forehead, wings spread;
 Vulture: hat on, wings spread):

@@ -808,6 +808,13 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
 
 
 YAW_FOR = {"front": 0.0, "left": 90.0, "back": 180.0, "right": 270.0}
+FLIP_MARGIN = 0.05      # side-outline gain needed to turn a model round (the Bear: 0.10 to 0.12 either way)
+
+
+def flip_scores(glb, sides: dict, yaw: float, flip: float) -> dict:
+    """Side-drawing outline match of the model turned by yaw and by yaw plus half a turn: {yaw: IoU, flip: IoU}."""
+    import texproject
+    return texproject.orientation_scores(glb, sides, yaws=[yaw, flip])
 
 
 def _face_front(jid: str, p: dict, files: dict) -> Optional[str]:
@@ -866,6 +873,23 @@ def _face_front(jid: str, p: dict, files: dict) -> Optional[str]:
                         "was turned that way; check that it faces forward")
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: facing check failed: %s", jid, exc)
+    # front or back (5.40.5): the mean above is diluted by the front and back drawings, whose outlines are nearly
+    # the same shape for a stocky body (a bear's front and rump), so a model built facing backwards slipped through
+    # (side outline 0.74 turned round against 0.63, mean only 0.03 apart). Only a side drawing tells the nose from
+    # the tail: it alone decides between the turn and the turn plus half a turn
+    sides = {k: v for k, v in drawn.items() if k in ("left", "right")}
+    if sides and (view != "front" or p.get("model") != "pixal3d"):
+        try:
+            flip = (yaw + 180.0) % 360.0
+            ss = flip_scores(main, sides, yaw, flip)
+            if ss[flip] > ss[yaw] + FLIP_MARGIN:
+                note = ((note + "; ") if note else "") + (
+                    f"the side drawing{'s' if len(sides) > 1 else ''} matched the model clearly better turned round "
+                    f"(outline match {ss[flip]:.2f} against {ss[yaw]:.2f}), so it was turned half a turn more: it "
+                    "had been built facing backwards")
+                yaw = flip
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: front-back check failed: %s", jid, exc)
     fine = 0.0
     if view in ("left", "right"):              # a side drawing is rarely a pure profile: straighten the few degrees
         try:
