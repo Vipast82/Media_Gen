@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.40.4 (2026-12-09)
+From the next 5.40.2 builds (Turtle: every prop separate and in place; Hawk: goggles on the forehead, wings spread;
+Vulture: hat on, wings spread):
+- The Elephant's build failed: its clean front view missed the stance check twice and was left out, and the body
+  needs a front picture. The front is now kept (the second try) with a note.
+- Birds: the body build redrew the clean front "with the wings spread" a second time (the clean picture already has
+  them spread) and folded them in the redraw; the parts route now builds the body from its own pictures as drawn.
+(5.40.3, sent and not installed, is included.)
+
+## 5.40.3 (2026-12-09)
+From the first four 5.40.2 builds (King: the best yet, crown on, big ringed tail, no invented backpack; Capo: tail
+back, fedora right; Bear and Weasel clean bodies):
+- The back view: the Bear's and the Weasel's came out as another side view and passed the check (it asked for the
+  same character and stance only). The prompt now says "looking at its rump and tail, its face hidden", and the
+  check asks whether each picture really shows that side.
+- Eyewear built as a prop (Capo's sunglasses) is scaled to the face width at the eyes (it came out chest-wide from
+  its drawn box) and seated on the face.
+- Props are built at detail 512 (Capo's sack ran the GPU out of memory twice at 1024; 2000 triangles need no more).
+- Bags, briefcases, satchels and pouches on a strap hang at a flank or hip unless the drawing shows them on the back
+  (the Weasel's briefcase went on its spine).
+- A long prop lying across a round back (the Turtle's bedroll) sinks 30% of its thickness into it instead of resting
+  on the top of the dome.
+
 ## 5.40.2 (2026-12-09)
 From Capo's 5.40.0 build (hat built and seated well; arms apart; but no tail, a dagger he doesn't carry, the sack and
 bombs left off, no sunglasses, a greyed body picture):

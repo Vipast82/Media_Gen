@@ -141,6 +141,7 @@ assert props == ["capo_prop_black_fedora", "capo_prop_sunglasses", "capo_prop_ca
 assert meshes == ["capo_black_fedora", "capo_sunglasses", "capo_candy_sack", "capo_smoke_bombs"], meshes
 prop_kw = jobs[jobs[parent["id"]]["prod"]["mesh_candy_sack"]]["kw"]
 assert prop_kw["game_faces"] == P.PROP_FACES and prop_kw["route"] == "single" and prop_kw["expected_legs"] == 0
+assert prop_kw["detail"] in ("512", "1024", "1536"), prop_kw["detail"]        # the tool takes it as a string
 f = done["files"]
 assert f["glb"].endswith("_parts.glb") and f["glb_body"] and f["parts_json"] and f["reference_png"] and f["body_png"]
 assert {"glb_prop_black_fedora", "glb_prop_candy_sack", "glb_prop_smoke_bombs"} <= set(f), f

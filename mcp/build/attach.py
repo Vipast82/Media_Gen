@@ -56,7 +56,9 @@ POINTS = ("head_top", "face_front", "neck_front", "chest_front", "back_upper", "
 # a long prop lying across a round back (the Turtle's bedroll on its domed shell) touched only the top of the dome and
 # looked like it floated from the front: it sinks this share of its thickness into the back, as if strapped down
 BACK_SINK = 0.3
-KINDS = ("hat", "held", "worn_side", "back", "other")
+KINDS = ("hat", "held", "worn_side", "back", "face", "other")
+FACE_WIDTH = 1.1    # eyewear built as a prop spans this share of the face width at the eyes (Capo's 5.40.2 sunglasses
+                    # were scaled from their drawn box and came out chest-wide)
 
 GRID_N = 150            # voxels along the body's longest side (the solid that slices and inside tests use)
 OPEN_SHARE = 0.02       # thin sheets (a cape, feathers) thinner than about twice this share of the height are opened
@@ -1027,7 +1029,9 @@ def _place(B: Body, P: Prop, part: dict, pts: dict, info: dict, notes: list) -> 
             R = _rot_y(extra) @ R
         else:
             R = _rot_y(_yaw_to(nrm) + extra)
-        if rel:
+        if kind == "face":
+            s = FACE_WIDTH * float(pt["size"] or 0.25 * H) / max(float(P.ext[0]), 1e-6)
+        elif rel:
             s = float(rel) * H / h_p
         elif kind == "back" and long_:
             s = LONG_WIDTH * float(pt["size"] or 0.3 * H) / float(P.ext[0])
@@ -1083,6 +1087,8 @@ def _place(B: Body, P: Prop, part: dict, pts: dict, info: dict, notes: list) -> 
 def _default_kind(att: str) -> str:
     if att == "head_top":
         return "hat"
+    if att == "face_front":
+        return "face"
     if att.startswith("hand_"):
         return "held"
     if att.startswith("back_"):

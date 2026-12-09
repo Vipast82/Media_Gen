@@ -51,10 +51,12 @@ VIEW_TEXT = {
              "facing left, not standing upright",
     "front4": "seen straight from the front at eye level, standing on all four legs, the front legs apart, head level "
               "and facing the viewer",
-    "back": "seen straight from behind at eye level, in the same pose",
+    "back": "seen straight from behind at eye level (we see its back and tail; its face is not visible), in the same "
+            "pose",
     # 5.40.0's "back ... in the same pose" drew the four-legged Bear standing upright and waving
-    "back4": "seen straight from behind at eye level, standing ON ALL FOURS like a real {animal}: body horizontal, all "
-             "four feet flat on the ground, not standing upright",
+    "back4": "seen straight from behind at eye level, looking at its rump and tail (its body runs away from the "
+             "viewer and its face is hidden behind it; not a side view), standing ON ALL FOURS like a real {animal}: "
+             "body horizontal, all four feet flat on the ground, not standing upright",
     "left": "seen exactly from its left side, facing left, at eye level, in the same pose",
 }
 REF_A = ("Turn the character sheet in the first image into ONE clean reference picture for 3D modelling. Draw the "
@@ -94,7 +96,8 @@ PLAN_ASK = ("The picture is the character's concept sheet. {about}List every ite
             "glasses, sunglasses, goggles and monocles, else \"prop\"; attach: where it sits, one of head_top, "
             "face_front, neck_front, chest_front, back_upper, back_top, waist_front, waist_back, waist_left, "
             "waist_right, hand_left, hand_right, flank_left, flank_right (left and right are the CHARACTER's own "
-            "left and right); under: what is underneath it when it is taken off (a few words, e.g. \"the top of the "
+            "left and right; a bag, briefcase, satchel or pouch on a strap hangs at a flank or hip unless the drawing "
+            "clearly shows it on the back); under: what is underneath it when it is taken off (a few words, e.g. \"the top of the "
             "head with two furry ears\"). Also body: \"biped\" (stands upright on two legs), \"quadruped\" (stands "
             "on four legs) or \"bird\" (two legs and wings); and animal: the kind of animal in one or two words. "
             "Answer: {{\"body\": \"...\", \"animal\": \"...\", \"items\": [{{\"name\": \"...\", \"kind\": \"...\", "
@@ -243,6 +246,14 @@ def still_visible(png: str, names: list, llm) -> Optional[list]:
     return [n for n in names if any(n == s or n in s or s in n or n.split()[-1] in s for s in seen)]
 
 
+SEEN = {"front": "seen from the front", "back": "seen from behind", "left": "seen from its left side",
+        "right": "seen from its right side"}
+# 5.40.2's Bear: the "back" view came out as another side view, and the check (same character, same stance) passed it
+LOOK = {"front": "its face toward the viewer", "back": "its back and tail toward the viewer, its face not visible",
+        "left": "its head pointing left, one side of the body toward the viewer",
+        "right": "its head pointing right, one side of the body toward the viewer"}
+
+
 def same_pose(ref_png: str, png: str, view: str, body: str, llm) -> Optional[bool]:
     """Does the drawn view show the same character as the clean picture, in the same kind of stance?"""
     if llm is None:
@@ -252,9 +263,10 @@ def same_pose(ref_png: str, png: str, view: str, body: str, llm) -> Optional[boo
               "biped": "standing upright on two legs"}[body]
     try:
         data = llm(CHECK_SYSTEM, [_img_part(Path(ref_png), 768), _img_part(Path(png), 768), {"type": "text", "text": (
-            f"Picture 1 is a character; picture 2 should be the same character seen from {'behind' if view == 'back' else 'the ' + view}, "
-            f"{stance}, in the same pose as picture 1. Is picture 2 the same character, {stance}, in that pose (no "
-            "raised paws or arms, no other stance)? Answer: {\"same\": true or false}")}], 60, 0.0)
+            f"Picture 1 is a character; picture 2 should be the same character {SEEN[view]}, {stance}, in the same "
+            f"pose as picture 1. Is picture 2 the same character, {stance}, in that pose (no raised paws or arms, no "
+            f"other stance), and is it really {SEEN[view]} ({LOOK[view]})? Answer: {{\"same\": true or false}}")}],
+            60, 0.0)
     except Exception as exc:  # noqa: BLE001
         log.info("parts: view check gave no answer (%s)", exc)
         return None
@@ -464,9 +476,11 @@ def run_parts(client, jid: str) -> None:
             cj, cpng = edit(f"view_{v}_2", f"drawing the clean {v} view again (FLUX Klein)",
                             OTHER_VIEW.format(view=vt, without=without), [b_cj, sheet], seed + 57)
             good = same_pose(b_png, cpng, v, body, llm) if cpng else False
-            if good is False:
+            if good is False and v != "front":
                 notes.append(f"the clean {v} view came out in another pose twice: the body is built without it")
                 continue
+            if good is False:                 # the build needs a front picture (the Elephant failed without one)
+                notes.append("the clean front view came out in another pose twice: the second one is used anyway")
         if off and cpng:
             left = still_visible(cpng, off, llm)
             if left:
@@ -482,6 +496,7 @@ def run_parts(client, jid: str) -> None:
     # out thin and hidden behind the cape from front + back alone)
     _, bjob = run("body", "generate_3d_model", "the body", views=views, library=lib, route="single",
                   shape_views=["all"],
+                  wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them again
                   description=body_desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_body",
                   game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
                   keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
@@ -552,6 +567,7 @@ def run_parts(client, jid: str) -> None:
             _, pjob = run(f"mesh_{tag}", "generate_3d_model", f"the {name}", image=cj, library=lib, route="single",
                           description=f"a {name}, a single object", expected_legs=0, seed=seed, name=f"{nm}_{tag}",
                           game_faces=PROP_FACES, texture=p["texture"], texture_size=1024, keep_detail=False,
+                          detail="512",   # Capo's sack ran the GPU out of memory twice at 1024; 2000 triangles need no more
                           refiner="none", qa=False, part_check=False, leg_retry=False,
                           texture_model=p.get("texture_model_arg") or "auto")
         except RuntimeError as exc:
@@ -566,7 +582,8 @@ def run_parts(client, jid: str) -> None:
         for j, at in enumerate([it["attach"]] + list(it.get("also") or [])):
             built.append({"glb": str(pglb), "name": tag if j == 0 else f"{tag}_{j + 1}", "attach": at,
                           "rel_height": rel,
-                          "kind": ("hat" if at == "head_top" else "held" if at.startswith("hand")
+                          "kind": ("hat" if at == "head_top" else "face" if at == "face_front"
+                                   else "held" if at.startswith("hand")
                                    else "back" if at.startswith("back") else "worn_side")})
     parts_info = {"body": "body", "plan": plan, "props": []}
     if built:
