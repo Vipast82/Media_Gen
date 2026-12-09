@@ -1,0 +1,621 @@
+"""The parts route for characters (5.40.0): concept drawings -> clean 3D-ready pictures -> a clean body mesh plus each
+rigid prop as its own mesh, attached at named points.
+
+Why (the 2026-12-07/08 quality rounds, 40+ builds reviewed from 22 views each): nearly every remaining fault was a
+prop or an accessory fused into one mesh with the body (doubled canteens and briefcases where the side drawing put
+them on the other flank, Capo's sack fused with his tail, the Bear's lumpy glasses, ears growing out of a hat), or a
+part the shape model guessed because the drawing it built from was not a clean modelling reference. PixelArtistry's
+low-poly character pipeline, and every commercial pipeline, starts from ONE clean picture (full body, straight view,
+neutral A-pose, empty hands, plain background, no props) and builds each prop separately (character ~12k triangles,
+prop ~2k), attaching it afterwards. Tested on the GPU on 2026-12-09 with FLUX Klein edit (see the notes per prompt).
+
+Steps (a LOCAL_RUNNER, children like mesh3d_fix; every child resumes after a restart):
+  1. plan: which items come off the body (props, eyewear), where each attaches, what is underneath (vision model,
+     falling back to the description's words);
+  2. picture A: the sheet redrawn as one reference picture in the anchor view (front for upright bodies, the left
+     side on all fours for four legs), items kept: it fixes where each prop sits on the body;
+  3. picture B: the items removed from A (one edit, then one per leftover item, checked by the vision model);
+  4. the other views of the clean body (front / left / back), drawn from B with the sheet as a reference;
+  5. the body: generate_3d_model from the clean views (route "single": TRELLIS.2 anchor, paint, checks);
+  6. each prop: its own picture (only that object, cut from picture A, else from the sheet), checked, then built as
+     a small object (2000 triangles);
+  7. eyewear: rebuilt on the body by glasses.py from picture A (or a front picture with the eyewear put back);
+  8. assembly (attach.py): props placed at their attachment points, scaled from picture A, one GLB with the body and
+     every prop as separate named meshes, plus parts.json for the rig.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Optional
+
+log = logging.getLogger("media-mcp")
+S = None                      # the server module, set by register()
+
+PROP_FACES = 2000             # triangles per prop (PixelArtistry: 2k per prop, 12k per character)
+
+SEED_STEP = 101
+
+# ---------------------------------------------------------------- prompts (FLUX Klein edit; enhance off, 1:1, 1 MP)
+# All tested on the GPU 2026-12-09 on the Bear, King, Capo, Weasel, Turtle, Hawk, Elephant, Vulture and Gecko sheets.
+VIEW_TEXT = {
+    "front": "seen straight from the front at eye level, standing upright in a relaxed A-pose: arms held down and out "
+             "to the sides, clear of the body, hands open; feet apart, flat on the ground",
+    "front_bird": "seen straight from the front at eye level, standing upright, both wings spread out to the sides, "
+                  "clear of the body; feet apart, flat on the ground",
+    # without "on all fours ... not standing upright" Klein drew the four-legged Bear standing upright
+    "left4": "seen exactly from its left side, facing left, at eye level, standing ON ALL FOURS like a real {animal} "
+             "walking: body horizontal, all four feet flat on the ground, four legs visible and apart, head level and "
+             "facing left, not standing upright",
+    "front4": "seen straight from the front at eye level, standing on all four legs, the front legs apart, head level "
+              "and facing the viewer",
+    "back": "seen straight from behind at eye level, in the same pose",
+    # 5.40.0's "back ... in the same pose" drew the four-legged Bear standing upright and waving
+    "back4": "seen straight from behind at eye level, standing ON ALL FOURS like a real {animal}: body horizontal, all "
+             "four feet flat on the ground, not standing upright",
+    "left": "seen exactly from its left side, facing left, at eye level, in the same pose",
+}
+REF_A = ("Turn the character sheet in the first image into ONE clean reference picture for 3D modelling. Draw the "
+         "same character once, full body, {view}. Keep everything identical to the sheet: body proportions, head "
+         "shape, ears, face, eyes, colours and markings, clothing, and every item it wears or carries, where the "
+         "sheet shows it. " )
+CLEAN = ("Pure white background, soft even lighting, no cast shadows, no ground shadow, no outlines, no text or "
+         "labels. The whole character is in frame, centred, with a small margin.")
+# removal on the picture itself: cleaned the Elephant, Weasel, Turtle (but its pouch) and Capo's hat + sunglasses
+# (not his smoke bombs) in one go, so leftovers are checked and removed one at a time
+REMOVE = ("Remove {items} from the character completely, and draw what would be underneath ({under}). Keep everything "
+          "else exactly the same: the character, its pose, the camera angle, the colours, the lighting and the white "
+          "background.")
+OTHER_VIEW = ("The first image shows a character drawn as a clean reference for 3D modelling; the second image is its "
+              "character sheet. Draw the same character as in the first image once more, full body, {view}. Same "
+              "proportions, colours, markings and clothing as the first image. Draw nothing the first image does not "
+              "show{without}. " + CLEAN)
+# a prop alone: from the sheet this isolated the crown, bedroll, briefcase, fedora, sunglasses and monocle, and drew
+# the character instead of the sack and the canteen; from picture A first (same angle as on the body), sheet second
+KEEP_ONLY = ("Keep only {prop}, exactly as it appears in the {where} (same shape, colours and details). Remove the "
+             "character and everything else. Show {prop} alone, whole, centred, seen from the front at eye level, on "
+             "a pure white background, soft even lighting, no shadows, no text.")
+WEAR_BACK = ("Put {items} from the second image on the character in the first image, exactly where the second image "
+             "shows {them}. Keep everything else exactly the same: pose, camera angle, colours, lighting and the white "
+             "background.")
+
+# ---------------------------------------------------------------- the plan
+PLAN_SYSTEM = ("You prepare a game character for 3D modelling. The body is built as one clean mesh; rigid items it "
+               "wears or carries are built as separate meshes and attached afterwards. Answer only with JSON.")
+PLAN_ASK = ("The picture is the character's concept sheet. {about}List every item to take OFF the body and build "
+            "separately: hats, caps, crowns, helmets, headbands with objects, glasses, sunglasses, goggles, monocles, "
+            "held objects, bags, sacks, satchels, briefcases, pouches, canteens, bottles, buckets, bedrolls, "
+            "backpacks, bombs, weapons, tools, badges that stick out, and any rigid gear on straps (the strap goes "
+            "with the item). Do NOT list clothing that hugs the body (shirts, vests, jackets, capes, cloaks, scarves, "
+            "bandanas, bow ties, belts, collars), nor body parts (shells, horns, tails, wings, manes, tufts). For "
+            "each item give: name (a few words with its colour, e.g. \"black fedora hat\"); kind: \"eyewear\" for "
+            "glasses, sunglasses, goggles and monocles, else \"prop\"; attach: where it sits, one of head_top, "
+            "face_front, neck_front, chest_front, back_upper, back_top, waist_front, waist_back, waist_left, "
+            "waist_right, hand_left, hand_right, flank_left, flank_right (left and right are the CHARACTER's own "
+            "left and right); under: what is underneath it when it is taken off (a few words, e.g. \"the top of the "
+            "head with two furry ears\"). Also body: \"biped\" (stands upright on two legs), \"quadruped\" (stands "
+            "on four legs) or \"bird\" (two legs and wings); and animal: the kind of animal in one or two words. "
+            "Answer: {{\"body\": \"...\", \"animal\": \"...\", \"items\": [{{\"name\": \"...\", \"kind\": \"...\", "
+            "\"attach\": \"...\", \"under\": \"...\"}}]}}")
+ATTACH_POINTS = ("head_top", "face_front", "neck_front", "chest_front", "back_upper", "back_top", "waist_front",
+                 "waist_back", "waist_left", "waist_right", "hand_left", "hand_right", "flank_left", "flank_right")
+# the description's words, when the vision model is not there: (pattern, kind, attach, under)
+_WORDS = [
+    (r"(?:\w+ )?(?:hat|fedora|cap|beret|helmet|crown|tiara|beanie|bowler|top hat|cowboy hat)", "prop", "head_top",
+     "the top of the head"),
+    (r"(?:\w+ )?(?:sunglasses|glasses|goggles|spectacles|monocle)", "eyewear", "face_front", "the eyes"),
+    (r"(?:\w+ )?(?:sack|bag|briefcase|satchel|pouch|canteen|bucket|bedroll|backpack|bombs?|sword|axe|hammer|staff|"
+     r"wand|shield|club|bottle|lantern|basket)", "prop", None, "the plain body"),
+]
+_HELD = re.compile(r"\b(?:holds?|holding|carries|carrying|wields?|in (?:his|her|its) (?:right|left)? ?(?:hand|paw))\b",
+                   re.I)
+_WORN_RX = re.compile(r"\b(?:vest|shirt|jacket|cape|cloak|scarf|bandana|bow ?tie|belt|collar|tie|coat|robe|shawl|"
+                      r"apron|onesie|harness)\b", re.I)
+
+
+def body_plan(description: Optional[str], expected_legs: Optional[int]) -> str:
+    d = (description or "").lower()
+    if re.search(r"\bwings?\b", d) and (expected_legs in (None, 2)) and not re.search(r"\b(?:four|4) legs\b", d):
+        return "bird"
+    if expected_legs == 4 or re.search(r"\b(?:four|4) (?:short |long )?legs\b|\bon all fours\b|\bquadruped\b", d):
+        return "quadruped"
+    return "biped"
+
+
+def _attach_for(name: str, description: str, plan: str) -> str:
+    n = name.lower()
+    if re.search(r"hat|cap|crown|helmet|tiara|beanie|bowler|fedora", n):
+        return "head_top"
+    if re.search(r"glasses|goggles|monocle|spectacles", n):
+        return "face_front"
+    if re.search(r"bedroll|backpack|pack\b", n):
+        return "back_top" if plan == "quadruped" else "back_upper"
+    key = re.escape(n.split()[-1])
+    chunk = next((c for c in re.split(r"[,.;]", description) if re.search(rf"\b{key}", c, re.I)), "")
+    side = "left" if re.search(r"\bleft\b", chunk, re.I) else "right"
+    if _HELD.search(chunk):
+        return f"hand_{side}" if plan != "quadruped" else f"flank_{side}"
+    if re.search(r"\b(?:belt|waist|hip)\b", chunk, re.I):
+        return f"waist_{side}" if plan != "quadruped" else f"flank_{side}"
+    if re.search(r"bomb|pouch|canteen|bottle", n):
+        return f"waist_{side}" if plan != "quadruped" else f"flank_{side}"
+    return f"flank_{side}" if plan == "quadruped" else f"waist_{side}"
+
+
+def plan_from_words(description: Optional[str], plan: str) -> list:
+    d = description or ""
+    items, seen = [], set()
+    for rx, kind, attach, under in _WORDS:
+        for m in re.finditer(rf"\b({rx})\b", d, re.I):
+            name = re.sub(r"^(?:and|with|in|on|wearing|wears|holds|holding|carries|carrying|a|an|the|his|her|its)\s+", "", m.group(1).strip().lower())
+            key = name.split()[-1]
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({"name": name, "kind": kind, "attach": attach or _attach_for(name, d, plan),
+                          "under": under})
+    return items
+
+
+def normalise_plan(data, description: Optional[str], plan_hint: str) -> dict:
+    """The vision model's plan, checked: known attach points, kinds, no clothing or body parts; falls back to the
+    description's words for what it leaves out."""
+    out = {"body": plan_hint, "animal": "", "items": []}
+    if isinstance(data, dict):
+        if str(data.get("body") or "").lower() in ("biped", "quadruped", "bird"):
+            out["body"] = str(data["body"]).lower()
+        out["animal"] = str(data.get("animal") or "")[:40]
+        for it in data.get("items") or []:
+            if not isinstance(it, dict) or not str(it.get("name") or "").strip():
+                continue
+            name = re.sub(r"\s+", " ", str(it["name"]).strip().lower())[:60]
+            if _WORN_RX.search(name) and not re.search(r"hat|cap|bag|pouch|bomb", name):
+                continue                     # clothing stays on the body
+            kind = "eyewear" if re.search(r"glasses|goggles|monocle|spectacles", name) else "prop"
+            attach = str(it.get("attach") or "").lower().strip()
+            if attach not in ATTACH_POINTS:
+                attach = _attach_for(name, description or "", out["body"])
+            same = next((x for x in out["items"] if x["name"] == name), None)
+            if same is not None:              # two smoke bombs: one prop, attached twice
+                if attach != same["attach"] and attach not in same.setdefault("also", []):
+                    same["also"].append(attach)
+                continue
+            out["items"].append({"name": name, "kind": kind, "attach": attach,
+                                 "under": str(it.get("under") or "the plain body")[:120]})
+    if not out["items"]:
+        out["items"] = plan_from_words(description, out["body"])
+    return out
+
+
+def make_plan(sheet_path: str, description: Optional[str], expected_legs: Optional[int], llm) -> tuple:
+    """-> (plan, note)"""
+    hint = body_plan(description, expected_legs)
+    data, note = None, None
+    if llm is not None:
+        try:
+            from mesh3d import _img_part
+            about = f"It is {description.rstrip('. ')}. " if description else ""
+            data = llm(PLAN_SYSTEM, [_img_part(Path(sheet_path), 1536),
+                                     {"type": "text", "text": PLAN_ASK.format(about=about)}], 1500, 0.0)
+        except Exception as exc:  # noqa: BLE001
+            note = f"the vision model gave no item list ({str(exc)[:80]}): the description's words were used"
+    elif description:
+        note = "no vision model: the items come from the description's words"
+    plan = normalise_plan(data, description, hint)
+    if expected_legs == 4:
+        plan["body"] = "quadruped"
+    return plan, note
+
+
+def body_description(description: Optional[str], off: list) -> Optional[str]:
+    """The description without the items taken off ("..., black sunglasses, black studded leather vest" -> "...,
+    black studded leather vest"): the body's own checks must not look for them."""
+    if not description:
+        return description
+    colours = {"black", "white", "brown", "red", "blue", "green", "yellow", "purple", "pink", "orange", "grey", "gray",
+               "gold", "golden", "silver", "dark", "light", "small", "big", "large", "little", "metal", "with", "and"}
+    keys = {w.rstrip("s") for n in off for w in re.findall(r"[a-z]+", n.lower()) if len(w) > 3 and w not in colours}
+    keep = [c for c in re.split(r"\s*,\s*", description)
+            if not any(re.search(rf"\b{re.escape(k)}s?\b", c, re.I) for k in keys)]
+    return ", ".join(keep) or description
+
+
+# ---------------------------------------------------------------- checks with the vision model
+CHECK_SYSTEM = "You check pictures made for 3D modelling. Answer only with JSON."
+
+
+def still_visible(png: str, names: list, llm) -> Optional[list]:
+    """Which of the named items the picture still shows; None when the vision model gives no answer."""
+    if llm is None or not names:
+        return None
+    from mesh3d import _img_part
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(Path(png), 1024), {"type": "text", "text": (
+            "Which of these items can you still see anywhere in the picture: " + "; ".join(names) + "? Count an item "
+            "only when it is clearly there. Answer: {\"visible\": [the items you can see, named as in the list]}")}],
+            400, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: removal check gave no answer (%s)", exc)
+        return None
+    seen = [str(x).lower() for x in (data or {}).get("visible") or []]
+    return [n for n in names if any(n == s or n in s or s in n or n.split()[-1] in s for s in seen)]
+
+
+def same_pose(ref_png: str, png: str, view: str, body: str, llm) -> Optional[bool]:
+    """Does the drawn view show the same character as the clean picture, in the same kind of stance?"""
+    if llm is None:
+        return None
+    from mesh3d import _img_part
+    stance = {"quadruped": "standing on all four legs", "bird": "standing on two legs",
+              "biped": "standing upright on two legs"}[body]
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(Path(ref_png), 768), _img_part(Path(png), 768), {"type": "text", "text": (
+            f"Picture 1 is a character; picture 2 should be the same character seen from {'behind' if view == 'back' else 'the ' + view}, "
+            f"{stance}, in the same pose as picture 1. Is picture 2 the same character, {stance}, in that pose (no "
+            "raised paws or arms, no other stance)? Answer: {\"same\": true or false}")}], 60, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: view check gave no answer (%s)", exc)
+        return None
+    v = (data or {}).get("same")
+    return bool(v) if isinstance(v, bool) else None
+
+
+def prop_only(png: str, name: str, llm) -> Optional[bool]:
+    if llm is None:
+        return None
+    from mesh3d import _img_part
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(Path(png), 768), {"type": "text", "text": (
+            f"Does this picture show only {name} on its own, whole, with no animal, person or character and no other "
+            "objects? Answer: {\"only\": true or false}")}], 60, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: prop check gave no answer (%s)", exc)
+        return None
+    v = (data or {}).get("only")
+    return bool(v) if isinstance(v, bool) else None
+
+
+def prop_boxes(png: str, names: list, llm) -> dict:
+    """{name: [l, t, r, b] fractions} of each item in picture A, and "_body" for the whole character."""
+    import numpy as np
+    from PIL import Image
+    out: dict = {}
+    try:
+        from texproject import _drawing_mask
+        m = _drawing_mask(np.asarray(Image.open(png).convert("RGB").resize((512, 512))))
+        ys, xs = np.nonzero(m)
+        if len(xs):
+            out["_body"] = [xs.min() / 512, ys.min() / 512, (xs.max() + 1) / 512, (ys.max() + 1) / 512]
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: outline of picture A failed (%s)", exc)
+    if llm is None or not names:
+        return out
+    try:
+        import partcheck
+        got = partcheck.ask_parts({"front": png}, {n: 1 for n in names}, llm) or {}
+        for n, boxes in (got.get("front") or {}).items():
+            if boxes:
+                out[n] = boxes[0]
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: prop boxes gave no answer (%s)", exc)
+    return out
+
+
+def _crop_ref(png: str, box: list, stem: str) -> Optional[str]:
+    """The item's box in picture A, grown by a quarter, on white, as an upload reference for Klein."""
+    try:
+        from PIL import Image
+        im = Image.open(png).convert("RGB")
+        w, h = im.size
+        l, t, r, b = box
+        gx, gy = (r - l) * 0.25, (b - t) * 0.25
+        l, t, r, b = max(0, l - gx) * w, max(0, t - gy) * h, min(1, r + gx) * w, min(1, b + gy) * h
+        if r - l < 16 or b - t < 16:
+            return None
+        c = im.crop((int(l), int(t), int(r), int(b)))
+        side = max(c.size)
+        sq = Image.new("RGB", (side, side), (255, 255, 255))
+        sq.paste(c, ((side - c.size[0]) // 2, (side - c.size[1]) // 2))
+        name = re.sub(r"[^a-z0-9_]+", "_", stem.lower())[:60] + "_crop.png"
+        sq.resize((768, 768), Image.LANCZOS).save(S.UPLOAD_DIR / name)
+        return "upload:" + name
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: crop failed (%s)", exc)
+        return None
+
+
+# ---------------------------------------------------------------- the runner
+def _llm():
+    try:
+        import producer
+        if not getattr(S, "PROMPT_LLM_URL", None):
+            return None
+        return producer._llm_json
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _join(names: list) -> str:
+    names = [f"the {n}" if not n.startswith("the ") else n for n in names]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def run_parts(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    prod = dict(job.get("prod") or {})
+    lib, nm, seed = job["library"], job["name"], int(p.get("seed") or 0)
+    notes: list = list(p.get("view_notes") or [])
+    files: dict = {}
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+
+    def child(key: str, tool: str, **kwargs) -> str:
+        if not prod.get(key):
+            prod[key] = S.create_child(jid, S.capture_job(tool, **kwargs))
+            kids = list((S._get(jid) or {}).get("children") or [])
+            S._update(jid, prod=prod, children=kids + [prod[key]])
+        return prod[key]
+
+    def run(key: str, tool: str, label: str, **kwargs) -> tuple:
+        cj = child(key, tool, **kwargs)
+        cjob = S.run_child(client, cj, label)
+        if (S._get(jid) or {}).get("status") == "cancelled":
+            raise S.JobCancelled()
+        return cj, cjob
+
+    def png_of(cjob: dict) -> Optional[str]:
+        u = (cjob.get("files") or {}).get("png")
+        return str(S._url_to_path(u)) if u else None
+
+    def edit(key: str, label: str, prompt: str, images: list, s: int) -> tuple:
+        S._update(jid, progress=label)
+        cj, cjob = run(key, "edit_image", label, prompt=prompt, images=images[:4], library=lib, aspect_ratio="1:1",
+                       megapixels=1.0, seed=s, enhance_prompt=False, name=f"{nm}_{key}")
+        return cj, png_of(cjob)
+
+    llm = _llm()
+    sheet = p["sheet_ref"]                       # the sheet (or the framed views side by side) as Klein's reference
+    description = p.get("description") or ""
+    # 1. the plan
+    if prod.get("plan"):
+        plan = prod["plan"]
+    else:
+        S._update(jid, progress="listing the items to build as separate parts (vision model)")
+        # 5.40.1: from the character's own views, not the whole sheet (the King's sheet gave a backpack and a pipe
+        # from its other drawings)
+        plan, pnote = make_plan(p.get("views_path") or p["sheet_path"], description, p.get("expected_legs"), llm)
+        if pnote:
+            notes.append(pnote)
+        prod["plan"] = plan
+        S._update(jid, prod=prod)
+    body = plan["body"]
+    animal = plan.get("animal") or "animal"
+    items = plan["items"]
+    off = [it["name"] for it in items]
+    anchor_view = "left" if body == "quadruped" else "front"
+    vtext = VIEW_TEXT["left4"].format(animal=animal) if body == "quadruped" else \
+        VIEW_TEXT["front_bird"] if body == "bird" else VIEW_TEXT["front"]
+    # 2. picture A: one clean reference picture with the items on
+    a_cj, a_png = edit("ref_a", "drawing the reference picture with the items on (FLUX Klein)",
+                       REF_A.format(view=vtext) + CLEAN, [sheet], seed)
+    files["reference_png"] = (S._get(a_cj).get("files") or {}).get("png")
+    if off and a_png and not prod.get("checked_a"):
+        seen = still_visible(a_png, off, llm)  # an item the reference picture doesn't show is not built
+        if seen is not None and set(seen) != set(off):
+            gone = [n for n in off if n not in seen]
+            notes.append(f"left out of the plan: {_join(gone)} (not in the reference picture)")
+            items = [it for it in items if it["name"] in seen]
+            off = [it["name"] for it in items]
+            plan["items"] = items
+        prod["checked_a"] = True
+        prod["plan"] = plan
+        S._update(jid, prod=prod)
+    # 3. picture B: the items taken off, checked. Each try starts from A (5.40.0 chained up to 4 edits on Capo:
+    # every edit greyed and blurred the picture further); the best try is kept, and an item no try takes off stays
+    # on the body (it is not built a second time as a prop)
+    b_cj, b_png = a_cj, a_png
+    removed_note = []
+    if off:
+        under = "; ".join(f"{it['under']} where the {it['name']} was" for it in items)
+        tries = []
+        b_cj, b_png = edit("ref_b", f"taking off {len(off)} item(s) (FLUX Klein)",
+                           REMOVE.format(items=_join(off), under=under), [a_cj], seed)
+        left = still_visible(b_png, off, llm) if b_png else None
+        tries.append((len(left or []), 0, b_cj, b_png, left))
+        if left:
+            stress = REMOVE.format(items=_join(off), under=under) + (
+                f" Make sure {_join(left)} {'are' if len(left) > 1 else 'is'} gone completely.")
+            cj2, png2 = edit("ref_b_2", f"taking off {len(off)} item(s) again (FLUX Klein)", stress, [a_cj],
+                             seed + SEED_STEP)
+            left2 = still_visible(png2, off, llm) if png2 else None
+            tries.append((len(left2 if left2 is not None else off), 1, cj2, png2, left2))
+        _, _, b_cj, b_png, left = min(tries, key=lambda t: (t[0], t[1]))
+        if left:
+            under_l = "; ".join(next(i for i in items if i["name"] == n)["under"] for n in left)
+            cj3, png3 = edit("ref_b_3", f"taking off {_join(left)} (FLUX Klein)",
+                             REMOVE.format(items=_join(left), under=under_l), [b_cj], seed + 2 * SEED_STEP)
+            left3 = still_visible(png3, left, llm) if png3 else None
+            if left3 is not None and len(left3) < len(left):
+                b_cj, b_png, left = cj3, png3, left3
+        if left:
+            removed_note.append(f"{_join(left)} could not be taken off the clean picture: "
+                                f"{'they stay' if len(left) > 1 else 'it stays'} on the body and "
+                                f"{'are' if len(left) > 1 else 'is'} not built separately")
+            items = [it for it in items if it["name"] not in left]
+            off = [it["name"] for it in items]
+        elif left is None and llm is None:
+            removed_note.append("the removals were not checked (no vision model)")
+    files["body_png"] = (S._get(b_cj).get("files") or {}).get("png")
+    # 4. the other views of the clean body, from B with the sheet as reference
+    views = {anchor_view: b_cj}
+    without = f": no {_join(off).replace('the ', '')}" if off else ""
+    for v in ("front", "left", "back"):
+        if v == anchor_view:
+            continue
+        vt = (VIEW_TEXT["front4"] if v == "front" else VIEW_TEXT["back4"].format(animal=animal)) \
+            if body == "quadruped" else VIEW_TEXT[v]
+        cj, cpng = edit(f"view_{v}", f"drawing the clean {v} view (FLUX Klein)",
+                        OTHER_VIEW.format(view=vt, without=without), [b_cj, sheet], seed + 7)
+        good = same_pose(b_png, cpng, v, body, llm) if (b_png and cpng) else None
+        if good is False:                     # e.g. a four-legged bear drawn upright from behind: draw it again
+            cj, cpng = edit(f"view_{v}_2", f"drawing the clean {v} view again (FLUX Klein)",
+                            OTHER_VIEW.format(view=vt, without=without), [b_cj, sheet], seed + 57)
+            good = same_pose(b_png, cpng, v, body, llm) if cpng else False
+            if good is False:
+                notes.append(f"the clean {v} view came out in another pose twice: the body is built without it")
+                continue
+        if off and cpng:
+            left = still_visible(cpng, off, llm)
+            if left:
+                cj, cpng = edit(f"view_{v}_rm", f"taking {len(left)} item(s) off the {v} view",
+                                REMOVE.format(items=_join(left), under="; ".join(
+                                    next(i for i in items if i["name"] == n)["under"] for n in left)), [cj], seed + 9)
+        views[v] = cj
+        files[f"{v}_view_png"] = (S._get(cj).get("files") or {}).get("png")
+    # 5. the body
+    S._update(jid, progress="building the body from the clean views")
+    body_desc = body_description(description, off)
+    # the clean views are drawn from one picture, so they agree: all of them shape the body (the King's tail came
+    # out thin and hidden behind the cape from front + back alone)
+    _, bjob = run("body", "generate_3d_model", "the body", views=views, library=lib, route="single",
+                  shape_views=["all"],
+                  description=body_desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_body",
+                  game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
+                  keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
+                  texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
+                  fix_pose=False)
+    bfiles = dict(bjob.get("files") or {})
+    body_glb = S._url_to_path(bfiles["glb"])
+    notes += [f"body: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
+    # 6. eyewear on the face (glasses.py, procedural); what it can't build becomes a prop like the others
+    out_glb = Path(body_glb).with_name(Path(body_glb).stem.replace("_body", "") + "_parts.glb")
+    import shutil
+    shutil.copyfile(body_glb, out_glb)
+    eyewear = [it for it in items if it["kind"] == "eyewear"]
+    eyewear_built: list = []
+    if eyewear and a_png:
+        try:
+            import glasses
+            front_ref = a_png
+            if anchor_view != "front" and views.get("front"):
+                cj, front_ref = edit("eyewear_ref", "putting the eyewear back on the front view",
+                                     WEAR_BACK.format(items=_join([e["name"] for e in eyewear]),
+                                                      them="them" if len(eyewear) > 1 else "it"),
+                                     [views["front"], sheet], seed + 13)
+            r = glasses.build_eyewear(out_glb, front_ref, description=description, clean_body=True)
+            if r.get("parts"):
+                eyewear_built = list(r.get("kinds") or [])
+            if r.get("note"):
+                notes.append(r["note"])
+            elif r.get("skipped"):
+                notes.append(f"glasses.py built no eyewear ({r['skipped']}): it is built as a prop instead")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: eyewear failed: %s", jid, exc)
+    def _covered(it) -> bool:
+        n = it["name"]
+        kinds = " ".join(eyewear_built)
+        return bool(kinds) and (("monocle" in n and "monocle" in kinds) or
+                                ("monocle" not in n and re.search(r"glasses|goggles|spectacles", n) and
+                                 re.search(r"glasses|goggles", kinds)))
+    # 7. the props: each drawn on its own (from picture A, then the sheet, then a crop of picture A) and built small
+    props = [it for it in items if it["kind"] == "prop" or (it["kind"] == "eyewear" and not _covered(it))]
+    boxes = prop_boxes(a_png, [it["name"] for it in props], llm) if (props and a_png) else {}
+    built = []
+    for k, it in enumerate(props):
+        name = it["name"]
+        tag = re.sub(r"[^a-z0-9]+", "_", name)[:30].strip("_") or f"prop{k}"
+        cj, ppng = edit(f"prop_{tag}", f"drawing the {name} on its own (FLUX Klein)",
+                        KEEP_ONLY.format(prop=f"the {name}", where="picture"), [a_cj], seed + 31 * (k + 1))
+        ok = prop_only(ppng, name, llm) if ppng else False
+        if ok is False:
+            cj, ppng = edit(f"prop_{tag}_2", f"drawing the {name} on its own, from the sheet",
+                            KEEP_ONLY.format(prop=f"the {name}", where="character sheet"), [sheet],
+                            seed + 31 * (k + 1) + 5)
+            ok = prop_only(ppng, name, llm) if ppng else False
+        if ok is False and boxes.get(name) and a_png:
+            crop = _crop_ref(a_png, boxes[name], f"{nm}_{tag}")     # the item close up: little character left
+            if crop:
+                cj, ppng = edit(f"prop_{tag}_3", f"drawing the {name} on its own, from a close-up",
+                                KEEP_ONLY.format(prop=f"the {name}", where="picture"), [crop],
+                                seed + 31 * (k + 1) + 9)
+                ok = prop_only(ppng, name, llm) if ppng else False
+        if ok is False:
+            notes.append(f"the {name} could not be drawn on its own (the picture model kept drawing the character): "
+                         "it was left off")
+            continue
+        files[f"prop_{tag}_png"] = (S._get(cj).get("files") or {}).get("png")
+        S._update(jid, progress=f"building the {name} ({k + 1} of {len(props)})")
+        try:
+            _, pjob = run(f"mesh_{tag}", "generate_3d_model", f"the {name}", image=cj, library=lib, route="single",
+                          description=f"a {name}, a single object", expected_legs=0, seed=seed, name=f"{nm}_{tag}",
+                          game_faces=PROP_FACES, texture=p["texture"], texture_size=1024, keep_detail=False,
+                          refiner="none", qa=False, part_check=False, leg_retry=False,
+                          texture_model=p.get("texture_model_arg") or "auto")
+        except RuntimeError as exc:
+            notes.append(f"the {name} failed to build ({str(exc)[:160]}): it was left off")
+            continue
+        pglb = S._url_to_path((pjob.get("files") or {})["glb"])
+        files[f"glb_prop_{tag}"] = (pjob.get("files") or {})["glb"]
+        box, bb = boxes.get(name), boxes.get("_body")
+        rel = None
+        if box and bb and bb[3] - bb[1] > 0.05:
+            rel = (box[3] - box[1]) / (bb[3] - bb[1])
+        for j, at in enumerate([it["attach"]] + list(it.get("also") or [])):
+            built.append({"glb": str(pglb), "name": tag if j == 0 else f"{tag}_{j + 1}", "attach": at,
+                          "rel_height": rel,
+                          "kind": ("hat" if at == "head_top" else "held" if at.startswith("hand")
+                                   else "back" if at.startswith("back") else "worn_side")})
+    parts_info = {"body": "body", "plan": plan, "props": []}
+    if built:
+        S._update(jid, progress="attaching the props")
+        try:
+            import attach
+            r = attach.assemble(str(out_glb), built, str(out_glb), body)
+            notes += list(r.get("notes") or [])
+            parts_info["props"] = r.get("placed") or []
+            for sk in r.get("skipped") or []:
+                notes.append(f"not attached: {sk}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: assembly failed: %s", jid, exc)
+            notes.append(f"the props could not be attached ({str(exc)[:120]}); they are in the glb_prop_* files")
+    S._update(jid, progress="drawing the review views of the assembled model")
+    try:                                          # the body's own review saw it without its props: draw them all
+        import shutil
+        import tempfile
+        work = Path(tempfile.mkdtemp(prefix="parts_"))
+        rv = S.mesh_tools.review_renders(out_glb, work / "review", work / "review_tiles")
+        rsheet = out_glb.with_name(out_glb.stem + "_review.png")
+        shutil.copyfile(rv["sheet"], rsheet)
+        files["review_png"] = S._url(rsheet)
+        ang = S.mesh_tools.angles_sheet(out_glb, work, out_glb.with_name(out_glb.stem + "_angles.png"))
+        if ang:
+            files["angles_png"] = S._url(ang)
+        shutil.rmtree(work, ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: review views of the assembled model failed: %s", jid, exc)
+    pj = out_glb.with_suffix(".parts.json")
+    pj.write_text(json.dumps(parts_info, indent=1))
+    files["glb"] = S._url(out_glb)
+    files["glb_body"] = bfiles.get("glb")
+    files["parts_json"] = S._url(pj)
+    for k in ("glb_hi3d", "review_png", "angles_png", "views_png"):
+        if bfiles.get(k):
+            files[f"body_{k}"] = bfiles[k]
+    notes = [f"parts route: {len(built)} prop(s) built separately and attached ("
+             + ", ".join(f"{b['name']} at {b['attach']}" for b in built) + ")" if built else
+             "parts route: no props to build separately"] + \
+            ([f"eyewear built on the body: {', '.join(eyewear_built)}"] if eyewear_built else []) + \
+            removed_note + notes
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
+              warning=bjob.get("warning"), model=bjob.get("model"))
+    log.info("job %s done: parts route, body %s, %d prop(s)", jid, prod.get("body"), len(built))
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.LOCAL_RUNNERS["mesh3d_parts"] = run_parts
+    S.RUN_TIMEOUTS["mesh3d_parts"] = max(S.JOB_TIMEOUT, 6 * 3600)

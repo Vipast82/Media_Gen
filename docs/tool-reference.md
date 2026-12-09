@@ -940,12 +940,20 @@ Order of a build: read the sheet, redraw the anchor if needed (wings, a mid-stri
 Paint clean-up (5.38.2), run after UltraTex on every build, each step reported in the job's notes when it changed something:
 - white background that UltraTex baked onto the model through a gap in a drawing (the far leg seen between the near legs) is replaced by Hi3D's colours;
 - a patch of fine detail on a surface that the drawings show plain (a vent, a label, a panel) is repainted plain;
-- a model that is the same on both sides gets the side drawing, mirrored, as the reference for its other flank, so both flanks are painted alike;
+- a model that is the same on both sides gets the side drawing, mirrored, as the reference for its other flank, so both flanks are painted alike (5.39.0: not when the description names a one-sided part such as a monocle, satchel or briefcase);
 - colours are pulled back to the drawings' (5.38.1);
 - the colour map is reduced per UV island and one-texel pale or dark rims along the seams are mended, so no lines show along texture seams.
 - small marks painted where no drawing sees the surface (a logo-like squiggle on a cape's back) take the colour round them; long lines such as a trim, strong colour changes and patterns that run on into the seen surface stay (5.38.6);
 - open glasses rims get a lens (5.38.5; 5.38.7: it shows the tint and the eyes painted behind it): where the front view shows an opening in a loop of thin geometry and the front drawing shows a solid, tinted lens there, a lens surface is added inside the rim (on `glb` and `glb_hi3d`); see-through glasses (an eye behind a monocle) stay open;
 - a side or back drawing's paint is kept only where its view looks at the surface squarely (5.38.7); slanted surfaces take the shape model's own paint, which UltraTex's slanted views had decorated (a logo on a cape's back).
+
+Parts route (5.40.0, the default for a character from a sheet or views; `route="single"` for one mesh): FLUX Klein redraws the sheet as one clean modelling picture (A-pose front, or the left side on all fours, white background) with the items on, takes the hats, crowns, glasses, held objects, bags, pouches, canteens, bedrolls and bombs off it (checked by the vision model), draws the clean body from the other sides, builds the body from those, draws and builds each prop on its own (2000 triangles), builds the eyewear on the face, and attaches the props at named points (head top, face, neck, chest, back, waist, hands, flanks). The `glb` holds the body and each prop as separate named meshes; `glb_body`, `glb_prop_*`, `parts_json` (attachment points, parent bones), `reference_png`, `body_png` and the view pictures come with it. Clothing that hugs the body stays on the body.
+
+Part fixes (5.39.0), after the paint, on `glb` and `glb_hi3d`, each skipped when it finds nothing clearly wrong and reported in the notes when it acts:
+- **eyes** the front drawing shows are repainted sharp from it (not behind dark lenses);
+- **eyewear** seen in the front drawing (glasses, sunglasses; half-moon reading glasses when the description names them) is rebuilt as a clean frame, lens sheets, bridge and level temple arms, and the model's own lumpy eyewear is deleted; a monocle the model has is kept. When lenses are built here, the lens caps above are skipped;
+- a **tail** that came out wrong (a thin neck and a club the drawing lacks, lying on the ground where the drawing holds it clear, or swung to one side where the back drawing has it centred) is replaced by a tube swept along the side drawing's tail, with its rings painted; only when the old tail comes off cleanly (a tail fused to a prop is left alone). Needs a side drawing.
+- `game_faces` keeps 5% (at most 1000 triangles) free for these parts on textured builds; a note says so if the parts still take the model over the budget.
 
 `media_cancel_job` now cancels every step under a job (a 3D rebuild has steps of its own) and a cancelled build no longer goes on to paint.
 

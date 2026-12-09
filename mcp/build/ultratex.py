@@ -31,6 +31,7 @@ have UVs (there is no unwrap step), which every GLB generate_3d_model saves has.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -281,7 +282,8 @@ def fit_reference(front_png, silhouette: np.ndarray, out_rgb: Path, out_mask: Pa
     return {"iou": round(iou, 3), "mirrored": mirrored, "iou_mirrored": round(iou_flip, 3), "note": note}
 
 
-def fit_extras(views: dict, silhouettes: dict, work: Path, top_sym: Optional[float] = None) -> tuple:
+def fit_extras(views: dict, silhouettes: dict, work: Path, top_sym: Optional[float] = None,
+               one_sided: Optional[str] = None) -> tuple:
     """Fit the side and back drawings to the model's silhouettes. views: {"left"/"back"/"right": png} (the model's
     own sides); silhouettes: {UltraTex view name: mask}. A drawing goes in when it matches its silhouette
     (EXTRA_MIN_IOU) and does not match clearly better mirrored (then it is drawn facing the other way and would
@@ -319,7 +321,12 @@ def fit_extras(views: dict, silhouettes: dict, work: Path, top_sym: Optional[flo
         cam_o = side_cam[other]
         sym = min(_mirror_iou(silhouettes.get("front")), _mirror_iou(silhouettes.get("back")),
                   1.0 if top_sym is None else top_sym)      # top_sym: a tail curled to one side behind the body
-        if not views.get(other) and silhouettes.get(cam_o) is not None and sym >= MIRROR_SYM:
+        if one_sided:
+            # 5.39.0: an outline can be symmetric while the paint is not (the Elephant's monocle, mirrored onto his
+            # other eye): a one-sided part in the description keeps the other flank on Hi3D's paint
+            notes.append(f"the {d} drawing is not mirrored for the {other} side: the description has a one-sided "
+                         f"part ({one_sided})")
+        elif not views.get(other) and silhouettes.get(cam_o) is not None and sym >= MIRROR_SYM:
             try:
                 flipped = work / f"mirrored_{d}.png"
                 Image.open(views[d]).transpose(Image.FLIP_LEFT_RIGHT).save(flipped)
@@ -337,6 +344,15 @@ def fit_extras(views: dict, silhouettes: dict, work: Path, top_sym: Optional[flo
 
 
 MIRROR_SYM = 0.93      # outline match, mirrored, above which a model counts as the same on both sides
+ONE_SIDED = re.compile(r"\b(monocle|eye ?patch|eyepatch|one (?:earring|glove|sleeve|strap|pauldron|shoulder pad)|"
+                       r"satchel|briefcase|holster|sash|scabbard|quiver|shoulder bag|messenger bag|sling|"
+                       r"(?:left|right)[- ](?:hand|arm|eye|ear|side|hip|shoulder|leg|paw|wing))\b", re.I)
+
+
+def one_sided_part(description: Optional[str]) -> Optional[str]:
+    """The first part in the description that sits on one side only (a monocle, a satchel, "left eye"), or None."""
+    m = ONE_SIDED.search(description or "")
+    return m.group(0).lower() if m else None
 
 
 def _top_symmetry(glb_path) -> Optional[float]:
@@ -373,7 +389,7 @@ def _mirror_iou(a, b=None) -> float:
 # ------------------------------------------------------------------ hook
 
 def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8", texture_size: Optional[int] = None,
-          seed: int = 0, views: Optional[dict] = None) -> dict:
+          seed: int = 0, views: Optional[dict] = None, description: Optional[str] = None) -> dict:
     """Repaint glb_path with UltraTex from front_png (the framed front view) and save the result to out_glb.
     views: the other drawings by the model's own side ({"left": png, "back": png, "right": png}); each that matches
     the model from that side goes in as an extra reference. Two ComfyUI steps: the silhouettes, then the paint.
@@ -401,7 +417,8 @@ def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8",
             png = S._take(shots[i], work / f"silhouette_{name}.png")
             sils[name] = np.asarray(Image.open(png).convert("L")) >= 128
         fit = fit_reference(front_png, sils["front"], work / "reference.png", work / "reference_mask.png")
-        extra, extra_fit, notes = fit_extras(views or {}, sils, work, top_sym=_top_symmetry(glb_path))
+        extra, extra_fit, notes = fit_extras(views or {}, sils, work, top_sym=_top_symmetry(glb_path),
+                                             one_sided=one_sided_part(description))
         names = {"mesh": mesh_name,
                  "reference": S._comfy_upload(client, work / "reference.png", f"mcp_{jid}_ut_ref.png", jid),
                  "reference_mask": S._comfy_upload(client, work / "reference_mask.png", f"mcp_{jid}_ut_refmask.png", jid),

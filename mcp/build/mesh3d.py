@@ -430,7 +430,11 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
         else:
             n("60", "DecimateMesh", mesh=mesh, target_face_count=BAKE_SOURCE_FACES, placement_mode="midpoint")
             high = ["60", 0]
-        n("61", "DecimateMesh", mesh=src, target_face_count=int(p["game_faces"]), placement_mode="midpoint")
+        # room for the parts added after the paint (5.39.0): eyewear, lens plates and a rebuilt tail add up to ~1000
+        # triangles, and 5.38.7's lens surfaces took the Bear to 21 300, over Roblox's 20 000 MeshPart limit
+        budget = int(p["game_faces"])
+        target = budget - min(PARTS_RESERVE_MAX, int(budget * PARTS_RESERVE)) if p.get("texture") else budget
+        n("61", "DecimateMesh", mesh=src, target_face_count=target, placement_mode="midpoint")
         n("62", "MeshSmoothNormals", mesh=["61", 0], crease_angle=180.0)
         # padding 3: with 1 texel the two sides of a seam bled into each other (a seam through a pupil on 5 of 8 eyes)
         n("63", "UnwrapMesh", mesh=["62", 0], segmenter="pec", resolution=tex, padding=3, weld_distance=0.0002)
@@ -542,6 +546,85 @@ def _free_quietly() -> None:
         log.warning("could not free ComfyUI's memory: %s", exc)
 
 
+def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> list:
+    """The part fixes after the paint (5.39.0), on the painted game model and its Hi3D copy: the eyes repainted from the
+    front drawing (eyes.py), the eyewear rebuilt as clean geometry (glasses.py; else the 5.38.5 lens caps), and a tail
+    that went wrong rebuilt along the side drawing's tail (tailfix.py). Each step is skipped on its own when it finds
+    nothing or fails. Any change drops the review made before it. -> notes; a lens note first, prefixed "lens:"."""
+    import texproject
+    ins = p.get("inputs") or {}
+    front = ins.get("image")
+    side = ins.get("view_left") if ins.get("view_left") and Path(ins["view_left"]).is_file() else None
+    back = ins.get("view_back") if ins.get("view_back") and Path(ins["view_back"]).is_file() else None
+    desc = str(p.get("description") or "")
+    lens, out = None, []
+    S._update(jid, progress="fixing the eyes, eyewear and tail")
+    for key in ("glb", "glb_hi3d"):
+        if key not in files:
+            continue
+        g = Path(S._url_to_path(files[key]))
+        changed, said = False, []
+        try:
+            import eyes
+            r = eyes.repaint_eyes(g, front, side_drawing=side)
+            log.info("job %s: eyes on %s: %s", jid, key, r.get("note") or r.get("skipped"))
+            if r.get("eyes"):
+                changed = True
+                said.append(r.get("note"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: eye repaint failed on %s: %s", jid, key, exc)
+        wear_lenses = False
+        try:
+            import glasses
+            r = glasses.build_eyewear(g, front, side_drawing=side, description=desc)
+            log.info("job %s: eyewear on %s: %s", jid, key, r.get("note") or r.get("skipped"))
+            if r.get("parts"):
+                changed = True
+                wear_lenses = bool(r.get("lenses"))
+                said.append(r.get("note"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: eyewear step failed on %s: %s", jid, key, exc)
+        if not wear_lenses:          # 5.38.5: open glasses rims get a lens where the drawing shows a solid, tinted one
+            try:
+                r = texproject.cap_lenses(g, front)
+                if r.get("lenses"):
+                    changed = True
+                if key == "glb" and r.get("note"):
+                    lens = r.get("note")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: lens step failed on %s: %s", jid, key, exc)
+        if not side:
+            log.info("job %s: tail on %s: no side drawing (%s)", jid, key, ins.get("view_left"))
+        else:
+            try:
+                import tailfix
+                r = tailfix.rebuild_tail(g, side, front_drawing=front, back_drawing=back, description=desc)
+                log.info("job %s: tail on %s: %s", jid, key, r.get("note") or r.get("skipped"))
+                if r.get("rebuilt"):
+                    changed = True
+                    said.append(r.get("note"))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: tail step failed on %s: %s", jid, key, exc)
+        if changed:
+            sizes[key] = g.stat().st_size
+            reviewed.pop(str(g), None)
+            reviewed.pop("_sheet_" + str(g), None)
+        if key == "glb":
+            out = [n_ for n_ in said if n_]
+            if changed and p.get("game_faces"):
+                try:
+                    import trimesh
+                    sc = trimesh.load(str(g), force="scene")
+                    tris = sum(len(m.faces) for m in sc.geometry.values())
+                    if tris > int(p["game_faces"]):
+                        out.append(f"the added parts took the game model to {tris} triangles, over the "
+                                   f"{int(p['game_faces'])} asked for: decimate it a little before a Roblox import")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("job %s: triangle count failed: %s", jid, exc)
+    return (["lens:" + lens] if lens else []) + out
+
+
+
 def finish_mesh3d(jid: str, entry: dict) -> None:
     job = S._get(jid)
     items = S._outputs(entry, "3d")
@@ -624,25 +707,14 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: matte material on %s failed: %s", jid, key, exc)
     lens_note = None
-    # a retry build that its parent paints with UltraTex afterwards gets its lenses then, not now
+    parts_notes: list = []
+    # a retry build that its parent paints with UltraTex afterwards gets its lenses and parts then, not now
     repainted_later = bool(job.get("parent")) and p.get("texture_model") == "hi3d" and p.get("paint_views") is False
     if main_role == "game" and p.get("texture") and not p.get("paint_later") and not repainted_later \
             and (p.get("inputs") or {}).get("image"):
-        # 5.38.5: open glasses rims get a lens where the front drawing shows a solid, tinted one
-        import texproject
-        for key in ("glb", "glb_hi3d"):
-            if key not in files:
-                continue
-            try:
-                lr = texproject.cap_lenses(S._url_to_path(files[key]), (p.get("inputs") or {}).get("image"))
-                if key == "glb" and (lr.get("lenses") or lr.get("note")):
-                    lens_note = lr.get("note")
-                    if lr.get("lenses"):
-                        reviewed.pop(str(S._url_to_path(files["glb"])), None)
-                        reviewed.pop("_sheet_" + str(S._url_to_path(files["glb"])), None)
-                sizes[key] = Path(S._url_to_path(files[key])).stat().st_size
-            except Exception as exc:  # noqa: BLE001
-                log.warning("job %s: lens step failed on %s: %s", jid, key, exc)
+        parts_notes = _fix_parts(jid, p, files, sizes, reviewed)
+        lens_note = parts_notes.pop(0) if parts_notes and parts_notes[0] and parts_notes[0].startswith("lens:") else None
+        lens_note = lens_note[5:] if lens_note else None
     if ut_done or paint_note:                  # a review made before the paint (the retry's) no longer shows the model
         kept_ = str(S._url_to_path(files["glb"]))
         reviewed.pop(kept_, None)
@@ -718,6 +790,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         notes.append(paint_note)
     if lens_note:
         notes.append(lens_note)
+    notes.extend(n_ for n_ in parts_notes if n_)
     if contacts_note:
         notes.append(contacts_note)
     if qa_note:
@@ -878,7 +951,8 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
             ins = p.get("inputs") or {}
             others = {v: ins.get(f"view_{v}") for v in ("left", "back", "right") if ins.get(f"view_{v}")}
             res = ultratex.paint(c, jid, hi3d, front, glb_path, variant=p.get("ultratex_variant") or "int8",
-                                 texture_size=p.get("texture_size"), seed=int(p.get("seed") or 0), views=others)
+                                 texture_size=p.get("texture_size"), seed=int(p.get("seed") or 0), views=others,
+                                 description=p.get("description"))
     except S.JobCancelled:
         hi3d.unlink(missing_ok=True)
         raise
@@ -1668,6 +1742,7 @@ Q3_PROMPT = ("The image{n} show one character from the {which}. Draw this same c
              "background, even soft studio light, no shadow on the ground, nothing else in the picture.")
 SHAPE_EXTRA_WEIGHT = 0.5   # weight of each drawing that shapes the model with the anchor (the anchor counts 1)
 SHAPE_EXTRA_UNTIL = 0.6    # ... over this first share of each stage's steps
+PARTS_RESERVE, PARTS_RESERVE_MAX = 0.05, 1000   # share of game_faces (at most this many) kept free for the parts
 TEXTURE_STEPS, TEXTURE_CFG = 24, 2.0   # TRELLIS.2's own colour pass (5.38.6, was 12 steps at cfg 1: no guidance from
 #                                        the picture, and it invented a logo on the King's unseen cape back)
 SAMPLING_STEPS = {"standard": (12, 20, 12),   # structure, shape 512, shape at the full resolution
@@ -1957,6 +2032,35 @@ def check_facing(framed: dict, notes: list, side_view: str = "auto", character: 
                      f"part doubled at the far end, build again with side_view=\"faces_{other}\"")
 
 
+def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, expected_legs, seed, refiner,
+                  game_faces, texture, texture_size, qa, texture_model) -> str:
+    """route "parts" (5.40.0, parts3d.py): clean 3D-ready pictures first, the body and each prop built separately."""
+    from PIL import Image
+    order = [v for v in ("front", "left", "back", "right") if v in framed]
+    tile = 768
+    im = Image.new("RGB", (tile * len(order), tile), (255, 255, 255))
+    for i, v in enumerate(order):
+        im.paste(Image.open(framed[v]).convert("RGB").resize((tile, tile), Image.LANCZOS), (i * tile, 0))
+    views_path = str(S.UPLOAD_DIR / ("parts_" + __import__("uuid").uuid4().hex[:8] + "_views.png"))
+    im.save(views_path)
+    if sheet:                                 # Klein reads the whole sheet; the item list only the character's views
+        sheet_ref, sheet_path = sheet, S._media(sheet, "image", "sheet")
+    else:                                     # separate views: side by side, as Klein's reference
+        sheet_path = views_path
+        sheet_ref = "upload:" + Path(sheet_path).name
+    params = {"sheet_ref": sheet_ref, "sheet_path": sheet_path, "views_path": views_path, "description": description,
+              "expected_legs": expected_legs, "seed": S._seed(seed), "refiner_arg": refiner,
+              "game_faces": int(game_faces or 20000), "texture": bool(texture),
+              "texture_size": int(texture_size or 1024), "qa": bool(qa), "texture_model_arg": texture_model,
+              "view_notes": [n for n in notes if not str(n).startswith("views read from the sheet")] + [
+                  n for n in notes if str(n).startswith("views read from the sheet")][:1]}
+    return S.submit(tool="generate_3d_model", workflow="mesh3d_parts", kind="model3d", library=lib,
+                    name=S.slug(name or "model3d", "model3d"), params=params,
+                    model_label="parts route: FLUX Klein reference pictures + TRELLIS.2 body and props",
+                    eta="about 5 minutes for the pictures, 10-15 minutes for the body, 3-5 minutes per prop")
+
+
+
 def run_mesh3d_fix(client, jid: str) -> None:
     """fix_views: each asked view is redrawn by FLUX 3 Klein Edit (a child edit_image job), then the model is built from
     all views (a child generate_3d_model job with views=). Child jobs resume after a restart."""
@@ -2131,6 +2235,15 @@ Pixal3D's multi-view model builds one shape that matches all of them (the back a
 guessed); poses, expressions and other drawings on the sheet are left out. side_view: which way the SIDE drawing faces,
 "auto" (default), "faces_left" or "faces_right". With "auto" the vision model checks which way the head points,
 since an outline guess fails on tall tails and shells; a side used the wrong way round builds a head at both ends.
+route: with a sheet or views of a CHARACTER, "auto" (default) and "parts" build it the game-artist way (5.40.0):
+FLUX Klein first redraws the sheet as clean 3D-modelling pictures (one full-body reference in a neutral pose on
+white; the same picture with every hat, crown, held object, bag, pouch, canteen, bedroll and pair of glasses taken off;
+the clean body from the other sides), the body is built from the clean pictures, each prop is drawn on its own and
+built as its own small model (2000 triangles), glasses are rebuilt on the face, and the props are attached at named
+points (head top, hands, waist, back, flanks). The result glb has the body and each prop as separate meshes, plus
+glb_body, glb_prop_*, parts_json (attachment points and parent bones for the rig) and the pictures it built from.
+Clothing that hugs the body (vests, capes, scarves, bandanas, belts) stays on the body. "single" builds one mesh from
+the drawings as before 5.40. Objects and props from a sheet (object=...) always build as one.
 description: optional, one line saying what the subject is and how many of each part it has, e.g. "a stylised
 wolf standing on four legs, one bushy tail, blue bandana". The 3D models read pictures only, so this guides the
 redraws (turnaround, fix_views) and the checks of the finished model. Counts and ground-contact wording are taken
@@ -2296,6 +2409,8 @@ def register(server) -> None:
     S.LOCAL_RUNNERS["mesh3d_d3d"] = run_mesh3d_d3d
     S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
     S.LOCAL_RUNNERS["mesh3d_fix"] = run_mesh3d_fix
+    import parts3d
+    parts3d.register(server)
     S.LOCAL_RUNNERS["mesh3d_flat"] = run_mesh3d_flat
     S.LOCAL_RUNNERS["mesh3d"] = run_mesh3d_safe
     S.LIGHT_WORKFLOWS.add("mesh3d_flat")
@@ -2353,6 +2468,7 @@ def register(server) -> None:
         shaded_render: bool = False,
         seed: Optional[int] = None,
         name: Optional[str] = None,
+        route: Literal["auto", "parts", "single"] = "auto",
     ) -> str:
         lib = S._check_library(library)
         game_faces = int(game_faces or 0)
@@ -2559,6 +2675,22 @@ def register(server) -> None:
                                  "the paint would bake it on as orange lines")
             except Exception as exc:  # noqa: BLE001
                 log.warning("outline glow check skipped: %s", exc)
+            if route not in ("auto", "parts", "single"):
+                raise ValueError('route must be "auto", "parts" or "single"')
+            # "auto" picks the parts route only for a request from outside: a pipeline's own rebuild of one step
+            # (a retry, a redraw, the parts route's body) is captured and builds as asked
+            nested = bool(getattr(getattr(S, "_CAPTURE", None), "on", False))
+            use_parts = route == "parts" or (
+                route == "auto" and not nested and method == "generate" and not turnaround and not fix_views
+                and not (sheet and object) and is_character(description, expected_legs))
+            if use_parts:
+                if method != "generate" or turnaround or fix_views:
+                    raise ValueError('route="parts" builds from the clean pictures it draws itself: leave out '
+                                     "method, turnaround and fix_views")
+                return _submit_parts(framed, notes, sheet=sheet, lib=lib, name=name or (src_stem if sheet else None),
+                                     description=description, expected_legs=expected_legs, seed=seed,
+                                     refiner=refiner, game_faces=game_faces, texture=texture,
+                                     texture_size=texture_size, qa=qa, texture_model=texture_model)
             if method in ("extrude", "lathe") and fix_views:     # redraw first (a wall out), then build from those
                 notes.append(f"the views are redrawn first as asked, then the prop is built from them ({method})")
                 return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),

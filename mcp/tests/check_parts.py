@@ -1,0 +1,155 @@
+"""parts3d (5.40.0): the plan (vision answer checked, description fallback), the body description, and the runner's
+order of steps with stand-in children (no GPU, no vision model)."""
+import json
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "build"))
+import parts3d as P  # noqa: E402
+
+# body plan from the description
+assert P.body_plan("a stylised brown bear standing on four legs, black sunglasses", None) == "quadruped"
+assert P.body_plan("a stylised hawk standing on two legs with talons, two folded wings", 2) == "bird"
+assert P.body_plan("an upright raccoon king on two legs, two arms", 2) == "biped"
+
+# the description's words
+d = ("an upright raccoon on two legs, two arms, one ringed tail, black fedora, sunglasses, pinstripe vest, holds brown "
+     "candy sack, purple smoke bombs on belt")
+got = {i["name"]: (i["kind"], i["attach"]) for i in P.plan_from_words(d, "biped")}
+assert got == {"black fedora": ("prop", "head_top"), "sunglasses": ("eyewear", "face_front"),
+               "candy sack": ("prop", "hand_right"), "smoke bombs": ("prop", "waist_right")}, got
+got = {i["name"] for i in P.plan_from_words("a turtle on four legs, red bedroll, yellow canteen, bucket and pouch",
+                                            "quadruped")}
+assert got == {"red bedroll", "yellow canteen", "bucket", "pouch"}, got
+
+# the vision model's plan, checked
+plan = P.normalise_plan({"body": "quadruped", "animal": "bear", "items": [
+    {"name": "Black Sunglasses", "kind": "prop", "attach": "eyes", "under": "the eyes"},
+    {"name": "black studded leather vest", "kind": "prop", "attach": "chest_front"},      # clothing stays on
+    {"name": "red bedroll", "kind": "prop", "attach": "back_top", "under": "the plain shell"}]},
+    "a bear", "biped")
+assert plan["body"] == "quadruped" and plan["animal"] == "bear"
+assert [(i["name"], i["kind"], i["attach"]) for i in plan["items"]] == [
+    ("black sunglasses", "eyewear", "face_front"), ("red bedroll", "prop", "back_top")], plan
+assert P.normalise_plan(None, "a raccoon with a gold crown", "biped")["items"][0]["attach"] == "head_top"
+# the same item twice (a smoke bomb on each hip): one prop, attached at both points
+two = P.normalise_plan({"body": "biped", "items": [{"name": "purple smoke bomb", "attach": "waist_right"},
+                                                   {"name": "purple smoke bomb", "attach": "waist_left"}]}, "", "biped")
+assert len(two["items"]) == 1 and two["items"][0]["attach"] == "waist_right" and two["items"][0]["also"] == ["waist_left"]
+# the vision model's names don't match the description's words exactly
+assert P.body_description("a raccoon, black fedora, pinstripe vest", ["black fedora hat"]) == "a raccoon, pinstripe vest"
+
+# the body's description without the items taken off
+bd = P.body_description("a stylised brown bear standing on four legs, one tiny tail, black sunglasses, black studded "
+                        "leather vest", ["black sunglasses"])
+assert bd == "a stylised brown bear standing on four legs, one tiny tail, black studded leather vest", bd
+assert P.body_description(d, ["black fedora", "sunglasses", "candy sack", "smoke bombs"]) == \
+    "an upright raccoon on two legs, two arms, one ringed tail, pinstripe vest", P.body_description(
+        d, ["black fedora", "sunglasses", "candy sack", "smoke bombs"])
+
+# the runner with stand-in children: order of steps, references passed on, files of the result
+from PIL import Image  # noqa: E402
+
+tmp = Path(tempfile.mkdtemp())
+OUT = tmp / "game"
+OUT.mkdir()
+jobs: dict = {}
+calls: list = []
+
+
+def _png(name):
+    p = OUT / f"{name}.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(p)
+    return f"/files/game/{p.name}"
+
+
+def _glb(name):
+    import trimesh
+    p = OUT / f"{name}.glb"
+    trimesh.creation.box((0.5, 1.0, 0.3)).export(p)
+    return f"/files/game/{p.name}"
+
+
+class _Cancel(Exception):
+    pass
+
+
+def capture_job(tool, **kw):
+    return {"tool": tool, "kw": kw}
+
+
+def create_child(parent, job):
+    cid = f"{len(jobs):012x}"
+    jobs[cid] = {"id": cid, "status": "queued", "tool": job["tool"], "kw": job["kw"], "files": {}}
+    return cid
+
+
+def run_child(client, cid, label):
+    j = jobs[cid]
+    calls.append((j["tool"], j["kw"].get("name"), j["kw"].get("images") or j["kw"].get("views") or j["kw"].get("image")))
+    if j["tool"] == "edit_image":
+        j["files"] = {"png": _png(j["kw"]["name"])}
+    else:
+        j["files"] = {"glb": _glb(j["kw"]["name"]), "review_png": _png(j["kw"]["name"] + "_review")}
+        j["notes"] = ["built"]
+    j["status"] = "done"
+    return j
+
+
+parent = {"id": "p" * 12, "status": "queued", "library": "game", "name": "capo", "params": {
+    "sheet_ref": "upload:abc_sheet.png", "sheet_path": str(tmp / "sheet.png"), "description": d, "expected_legs": 2,
+    "seed": 5, "game_faces": 20000, "texture": True, "texture_size": 1024, "qa": True, "view_notes": ["views read"]}}
+Image.new("RGB", (64, 64), (255, 255, 255)).save(tmp / "sheet.png")
+jobs[parent["id"]] = parent
+
+
+def _get(j):
+    return jobs.get(j)
+
+
+def _update(j, **kw):
+    jobs[j].update(kw)
+
+
+S = types.SimpleNamespace(_get=_get, _update=_update, now=lambda: "now", create_child=create_child,
+                          capture_job=capture_job, run_child=run_child, JobCancelled=_Cancel, PROMPT_LLM_URL=None,
+                          _url_to_path=lambda u: OUT / u.split("/")[-1], _url=lambda p: f"/files/game/{Path(p).name}",
+                          LOCAL_RUNNERS={}, RUN_TIMEOUTS={}, JOB_TIMEOUT=3600)
+P.register(S)
+assert "mesh3d_parts" in S.LOCAL_RUNNERS
+sys.modules["attach"] = types.SimpleNamespace(assemble=lambda body, parts, out, plan: {
+    "placed": [{"name": x["name"], "attach": x["attach"]} for x in parts], "notes": ["attached"], "skipped": []})
+P.run_parts(None, parent["id"])
+done = jobs[parent["id"]]
+assert done["status"] == "done", done
+tools = [c[0] for c in calls]
+names = [c[1] for c in calls]
+# A (items on), B (items off), the front is the anchor, then left and back drawn from B, the body, then each prop
+assert names[:5] == ["capo_ref_a", "capo_ref_b", "capo_view_left", "capo_view_back", "capo_body"], names
+assert calls[1][2] == [jobs[parent["id"]]["prod"]["ref_a"]], calls[1]          # B is edited from A
+assert calls[2][2][0] == jobs[parent["id"]]["prod"]["ref_b"]                   # the other views are drawn from B
+body_views = calls[4][2]
+assert set(body_views) == {"front", "left", "back"} and body_views["front"] == jobs[parent["id"]]["prod"]["ref_b"]
+body_kw = jobs[jobs[parent["id"]]["prod"]["body"]]["kw"]
+assert body_kw["route"] == "single" and "sack" not in body_kw["description"] and "fedora" not in body_kw["description"]
+props = [n for n in names if n.startswith("capo_prop_")]
+meshes = [n for n in names if n.startswith("capo_") and n not in names[:5] and not n.startswith("capo_prop_")]
+# the sunglasses: glasses.py finds none on the stand-in picture, so they are built as a prop like the others
+assert props == ["capo_prop_black_fedora", "capo_prop_sunglasses", "capo_prop_candy_sack", "capo_prop_smoke_bombs"], props
+assert meshes == ["capo_black_fedora", "capo_sunglasses", "capo_candy_sack", "capo_smoke_bombs"], meshes
+prop_kw = jobs[jobs[parent["id"]]["prod"]["mesh_candy_sack"]]["kw"]
+assert prop_kw["game_faces"] == P.PROP_FACES and prop_kw["route"] == "single" and prop_kw["expected_legs"] == 0
+f = done["files"]
+assert f["glb"].endswith("_parts.glb") and f["glb_body"] and f["parts_json"] and f["reference_png"] and f["body_png"]
+assert {"glb_prop_black_fedora", "glb_prop_candy_sack", "glb_prop_smoke_bombs"} <= set(f), f
+pj = json.loads((OUT / f["parts_json"].split("/")[-1]).read_text())
+assert [x["name"] for x in pj["props"]] == ["black_fedora", "sunglasses", "candy_sack", "smoke_bombs"], pj
+assert done["notes"][0].startswith("parts route: 4 prop(s)"), done["notes"][:3]
+# a second run resumes: no new children
+n0 = len(jobs)
+jobs[parent["id"]]["status"] = "queued"
+P.run_parts(None, parent["id"])
+assert len(jobs) == n0, "children were made again on resume"
+print("parts ok")

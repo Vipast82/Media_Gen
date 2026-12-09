@@ -93,6 +93,11 @@ def main() -> None:
         fitted, ious, notes = ultratex.fit_extras({"left": str(left)}, both, tmp, top_sym=0.6)
         assert set(fitted) == {"right"}, "a model lopsided from above keeps Hi3D on the undrawn flank"
         assert ultratex._mirror_iou(sym) > 0.99 and ultratex._mirror_iou(lop) < 0.9 and ultratex._mirror_iou(None) == 0
+        # 5.39.0: a one-sided part in the description (the Elephant's monocle) is not mirrored onto the other side
+        fitted, ious, notes = ultratex.fit_extras({"left": str(left)}, both, tmp, one_sided="monocle")
+        assert set(fitted) == {"right"} and any("one-sided" in n for n in notes), (fitted, notes)
+        assert ultratex.one_sided_part("a stylised elephant, small top hat, gold monocle") == "monocle"
+        assert ultratex.one_sided_part("a bear in a vest and sunglasses") is None
 
         # matte material
         glb = Path(sys.argv[1]) if len(sys.argv) > 1 else None

@@ -1,5 +1,107 @@
 # Changelog
 
+## 5.40.2 (2026-12-09)
+From Capo's 5.40.0 build (hat built and seated well; arms apart; but no tail, a dagger he doesn't carry, the sack and
+bombs left off, no sunglasses, a greyed body picture):
+- Taking items off: each try starts from the reference picture (chained edits greyed and blurred it four times
+  over); a second try stresses what the first left; the better one is kept, then one targeted edit at most. An
+  item that won't come off stays on the body and is not built a second time.
+- A prop that won't draw on its own from the reference picture or the sheet is tried once more from a close-up crop
+  of the reference picture (Capo's sack failed both).
+- Eyewear glasses.py can't find in the reference picture (Capo's small sunglasses) is built as a prop and seated on
+  the face, like the others.
+- The same item twice (a smoke bomb on each hip) is drawn and built once and attached at both points.
+- The body's description drops the taken-off items by any of their words ("black fedora hat" vs "black fedora"): the
+  body's own check looked for the fedora and called the build bad.
+(5.40.1, sent and not installed, is included.)
+
+## 5.40.1 (2026-12-09)
+From the first 5.40.0 builds on the GPU (Bear: clean pictures, glasses on the face, painted brows, "good"; King: a clean
+body with the crown attached on his head):
+- The item list is read from the character's own views, not the whole sheet: the King's sheet gave a backpack and a
+  pipe from its other drawings, and a backpack was built and strapped to his back. Each listed item must also show
+  in the reference picture, or it is left out.
+- All the clean views shape the body together (they are drawn from one picture, so they agree): from front + back
+  alone the King's tail came out thin and hidden behind the cape.
+- The back view of a four-legged character is drawn "on all fours" (the Bear's was drawn standing upright and
+  waving), and every drawn view is checked by the vision model for the same character in the same stance, drawn
+  once more if not, and left out after a second miss.
+
+## 5.40.0 (2026-12-09)
+**The parts route: characters are built the way a game artist builds them.** Two days of rounds showed the same
+cause behind most faults: the shape model was fed the sheet's drawings as they are (props on, views that disagree,
+poses that hide limbs), and every prop was fused into one mesh with the body (doubled canteens and briefcases, Capo's
+sack fused with his tail, lumpy glasses, ears growing out of a hat). PixelArtistry's low-poly character pipeline, and
+the commercial ones, start from one clean modelling picture (full body, straight view, neutral A-pose, empty hands,
+plain background, no props) and build each prop on its own. generate_3d_model with a sheet or views of a character
+now does that by default (route "auto"/"parts"; route="single" for the old one-mesh build), as one job
+(parts3d.py, workflow mesh3d_parts):
+1. **Plan**: the vision model lists the items to build separately (hats, crowns, glasses, held objects, bags, pouches,
+   canteens, bedrolls, bombs, weapons; clothing that hugs the body stays on) with where each attaches and what is
+   underneath; the description's words when it can't.
+2. **Reference picture** (FLUX Klein, from the whole sheet): the character once, front view in an A-pose (birds with
+   wings spread; four legs: the left side, on all fours), white background, flat light, items on.
+3. **Clean picture**: the items taken off that picture, checked by the vision model and taken off again one by one
+   while any remain.
+4. **The other views** of the clean body (front / left / back), drawn from the clean picture with the sheet as a
+   reference, checked the same way.
+5. **The body** is built from the clean views (TRELLIS.2, the 5.38-5.39 paint, eyes and checks).
+6. **Each prop** is drawn alone ("keep only the X"), checked, and built as its own 2000-triangle model.
+7. **Eyewear** (glasses, sunglasses, goggles, half-glasses, monocles) is built on the face by glasses.py from the
+   reference picture.
+8. **Assembly** (attach.py): attachment points found on the body (head top, face, neck, chest, back, back top, waist
+   front/back/left/right, hands, flanks), each prop scaled from the reference picture, seated against the surface
+   (no gap, not swallowed, hats above the eyes, held props hanging from the hand above the ground), one GLB with the
+   body and each prop as separate named meshes; glb_body, glb_prop_*, parts_json (attachment points and parent
+   bones), reference_png, body_png and the view pictures come with it.
+Tested on the GPU before building: the clean-picture prompts on 9 sheets (the King, Hawk, Elephant, Weasel and Bear
+come out clean; removal leftovers on Capo and the Turtle are what the checks and repeat removals are for), and the
+King and Hawk bodies built from a clean front picture (the King's body clean from every side: arms apart for the rig,
+gold trim all round the cape, no drumstick tail, clean eyes).
+- glasses.build_eyewear(clean_body=True) builds a monocle too and deletes nothing on a body drawn without eyewear.
+- attach.py casts rays without rtree or embree (not in the server image).
+- A pipeline's own rebuild (a retry, the parts route's body) never takes the parts route itself.
+
+## 5.39.1 (2026-12-08)
+From the 5.39.0 builds (seed 20261208, each reviewed from 22 views): Bear B (dark lenses with the eyes faint, a
+straight frame, black bridge; the best Bear yet), Elephant C close to B (one monocle, matte eyes), King C (half-
+glasses rebuilt, sharp eyes from the front; the tail step did not act on the server though it rebuilds the same
+file here), Capo D (shaping from the side drawing too changed nothing: not made a default).
+- **Eyewear** (glasses.py): temple arms run back level along the head and stop at the ear (they ended in the air
+  beside the neck); the old frame's corner stubs, lens sheet and slivers are deleted too, and the holes are closed in
+  the fur colour beside them; the frame comes forward where the snout stood through a lens corner; half-moon reading
+  glasses are thin silver wire half-moons with clear lenses (they were thick off-white hexagons).
+- **Why a part step skipped is logged** for every build (eyes, eyewear, tail), to find why the King's tail was left.
+
+## 5.39.0 (2026-12-08)
+The parts the shape model keeps getting wrong are now rebuilt after the paint, each as a separate, conservative
+step that leaves the model alone when it finds nothing clearly wrong (mesh3d._fix_parts, on the game model and its
+Hi3D copy, before the 16-view review, which then sees the fixed model).
+- **Eyes repainted from the front drawing** (eyes.py): each eye the drawing shows (white sclera ringed by darker
+  paint, a dark iris) is found on the model's front view and its texels repainted sharp from the drawing, shifted
+  at most 20% of an eye's width to where the model's eye is. Skipped behind dark lenses. On the King's builds the
+  smeared, chrome-looking eyes become the drawn ones.
+- **Eyewear rebuilt as clean geometry** (glasses.py): glasses, sunglasses and half-moon reading glasses seen in the
+  front drawing are rebuilt as a thin frame, a lens sheet per lens (in the frame plane, showing the drawing's own
+  lens: dark sunglasses keep the eyes faint behind them), a bridge on the snout and level temple arms along the
+  side of the head; the model's own lumpy eyewear (thin pieces standing off the face in that footprint, and the old
+  temple stubs) is deleted. Half-glasses need the words in the description ("half-moon glasses", "reading glasses").
+  A monocle the model already has is kept as it is. Adds 240-460 triangles, removes 110-1200. When it builds
+  lenses, the 5.38.5 lens caps are skipped.
+- **A wrong tail rebuilt from the side drawing** (tailfix.py): a tail with a thin neck and a club the drawing does
+  not have (the King's drumstick), lying on the ground where the drawing holds it clear, or swung to one side where
+  the back drawing has it centred is cut off, its hole capped, and replaced by a tube swept along the drawn tail,
+  its rings painted into a free strip of the colour map. It only acts when the old tail comes off cleanly and the
+  drawn tail is no fatter than 1.8x the old one; a tuft the drawing shows, a tail fused to a prop (Capo's sack) or a
+  tail that is merely a different outline is left alone (Capo, Weasel and Elephant checked: unchanged).
+- **Triangle room for the parts**: the game model is decimated to game_faces less 5% (at most 1000) when it is
+  textured, so the parts stay inside the budget (5.38.7's lens surfaces took the Bear to 21 300, over Roblox's
+  20 000 MeshPart limit); a note says so if the parts still go over.
+- **A one-sided part is not mirrored** (ultratex.fit_extras): a model whose outline is the same on both sides took
+  the side drawing, mirrored, as the other flank's reference, which painted the Elephant's monocle onto both eyes.
+  A one-sided part in the description (monocle, eye patch, satchel, briefcase, holster, sash, "left eye"...) now
+  keeps the other flank on Hi3D's paint.
+
 ## 5.38.8 (2026-12-08)
 From the 5.38.7 builds (same seed): the King's cape back is plain from every view (reviewed C for his tail,
 half-glasses and eyes, unchanged); the Bear's eyes now show through his lenses (B), but the tint came out twice as
