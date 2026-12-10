@@ -188,6 +188,16 @@ def main() -> None:
         if not c.get("outline_dropped") or back > 1e-3:
             ok = False
             print("FAIL a measured item the vision model scores 50 kept its outline:", c, back)
+        # ... but an outline found by the item's own colours stays (5.41.6: the Turtle's bucket, scored 0 as drawn)
+        hat_pic = d / "hat_pic.png"
+        draw_prop(Ph.mesh, (20, 20, 20), hat_pic)
+        res = F.assemble_checked(body, [dict(hat, picture=hat_pic)], d / "x2.glb", "biped", a_png=d / "a.png",
+                                 b_png=d / "b.png", view="front", llm=llm_bad, render=render, tries=3)
+        c = res["checked"]["fedora"]
+        near = np.linalg.norm((np.array(res["placed"][0]["centre"]) - F._centre(Ph, true_h))[:2]) / H
+        if c.get("outline_dropped") or near > 0.03:
+            ok = False
+            print("FAIL a colour-matched outline dropped on a low vision score:", c, round(near, 3))
         # ------------------------------------------------------------------ Capo: two bombs, an unbuilt sack
         bomb_r = {"glb": props["bomb"], "name": "bomb", "attach": "waist_right", "kind": "worn_side",
                   "label": "smoke bomb", "rel_height": 0.12}

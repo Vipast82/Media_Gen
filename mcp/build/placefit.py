@@ -60,6 +60,7 @@ REACH = 0.3             # with no box, an outline is given to an item only this 
                         # where the rules placed it (Capo's 5.40.2 sack, taken off the picture but not built, went to
                         # his sunglasses and pulled them to his hip)
 SCALE_RANGE = (0.4, 3.0)  # the fitted size stays within this of the rule placement's (the Turtle's canteen: 3x the rules' size)
+NEAREST_MAX = 0.08      # a prop still floating after that moves toward the body's nearest point, at most this far
 FRONT_SHARE = 0.35      # eyewear: the front share of its depth that is seated on the face (lenses, rims)
 FACE_SEAT_MAX = 0.12    # ... and how far (share of the body's height) it may move back onto the face
 DISTRUST = 55           # the vision model scoring a measured-right item under this (50 = "clearly misplaced"): the
@@ -484,6 +485,21 @@ def _seat(B, P, M, n, kind: str) -> np.ndarray:
         if k > lim:
             M2 = A._move(M, mv * (lim / k))
         M = M2
+    if A._metrics(B, P, M)["gap"] > A.GAP_OK * H:
+        # still floating: the gap is not along the normal (the Turtle's bucket, at the picture's place behind the shell
+        # rim, floated off its back edge): toward the body's nearest point, at most NEAREST_MAX of its height
+        W = A._apply(M, P.surf)
+        dd, jj = B.kd.query(W)
+        i = int(np.argmin(dd))
+        d = W[i] - B.sp[jj[i]]
+        if np.linalg.norm(d) > 1e-9:
+            depth = float(np.ptp(W @ A._unit(d)))
+            M2 = A._seat_along(B, P, M, d, -A.OVERLAP_SHARE * min(depth, 0.1 * H), 0.3 * H)
+            mv = M2[:3, 3] - M[:3, 3]
+            k = np.linalg.norm(mv)
+            if k > NEAREST_MAX * H:
+                M2 = A._move(M, mv * (NEAREST_MAX * H / k))
+            M = M2
     if A._metrics(B, P, M)["swallowed"] > A.SWALLOW_MAX:
         M = A._unswallow(B, P, M, n, A.SWALLOW_GOAL, 0.05 * H)
     return M
@@ -799,6 +815,7 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
         for it in items:
             if it["name"] in byc:
                 targets[it["name"]] = byc[it["name"]]
+                it["by_colour"] = True
             elif it["name"] in targets:
                 # no colour match (or no picture): its outline without the pixels other items' colours claim
                 rest = targets[it["name"]] & ~claimed
@@ -885,7 +902,11 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
                     tm = targets.get(nm)
                     v = (verdict or {}).get(it["label"])
                     meas_ok = (st.get("acc") or 0.0) >= ACCEPT
-                    if tm is not None and meas_ok and v is not None and v["match"] < DISTRUST:
+                    # an outline found by the item's own colours is not dropped on the vision model's word: it scored
+                    # the Turtle's 5.41.4 bucket 0 and the Weasel's briefcase 50, both sitting as drawn, and back on
+                    # the rules they ended at the turtle's head and under the weasel's belly
+                    if tm is not None and meas_ok and v is not None and v["match"] < DISTRUST and \
+                            not it.get("by_colour"):
                         # measured right, seen wrong: the outline it was fitted to is not this item. Back to the
                         # rule placement, and from here on the vision model's corrections
                         targets.pop(nm, None)

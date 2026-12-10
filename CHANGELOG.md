@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.41.6 (2026-12-10)
+From the Turtle's and the Weasel's 5.41.4 builds: the bucket ended at the turtle's head and the briefcase under the
+weasel's belly, though both had been found in the picture (by their colours, inside the vision model's own boxes).
+- An outline found by the item's own colours is no longer dropped on the vision model's word. It scored the bucket
+  0/100 and the briefcase 50/100 where both sat as drawn, and the 5.41.3 rule (under 55 overrules the measurement)
+  sent them back to the rule placement. The rule now holds only for outlines found without colour (Capo's 5.41.2
+  smoke bomb on his sack's outline). A low score still turns the item or moves it nearer or further.
+- A prop still floating after it is pushed along its attach normal moves toward the body's nearest point, at most 8 %
+  of the body's height (the bucket, at the picture's place behind the shell rim, hung in the air).
+- On the 5.41.4 files with the server's boxes and the same vision scores: the Turtle's four items as drawn (96-100 %,
+  the bucket on the shell's rear rim), the briefcase at the weasel's side (96 %); the other test characters
+  unchanged. New test: a colour-found outline kept on a low vision score.
+
 ## 5.41.5 (2026-12-10)
 From Capo's 5.41.4 build (hat 100 %, vision 100; sunglasses 96 % on his eyes; his body right; but one smoke bomb
 placed by the rules and the candy sack missing):
