@@ -60,7 +60,10 @@ REACH = 0.3             # with no box, an outline is given to an item only this 
 SCALE_RANGE = (0.4, 3.0)  # the fitted size stays within this of the rule placement's (the Turtle's canteen: 3x the rules' size)
 FRONT_SHARE = 0.35      # eyewear: the front share of its depth that is seated on the face (lenses, rims)
 FACE_SEAT_MAX = 0.12    # ... and how far (share of the body's height) it may move back onto the face
-DISTRUST = 50           # the vision model scoring a measured-right item under this: the measured outline is wrong
+DISTRUST = 55           # the vision model scoring a measured-right item under this (50 = "clearly misplaced"): the
+                        # measured outline is wrong (5.41.2 used 50 with "<": Capo's two smoke bombs, scored 50, kept
+                        # the sack's outline and grew to the size of his head)
+SCALE_RANGE_REL = (0.6, 1.6)  # ... and within this when the rules already sized it from its box in the picture
 STEP = {"slight": 0.02, "some": 0.05, "a lot": 0.12}    # vision model moves, share of the body's height
 GROW = {"slight": 1.08, "some": 1.18, "a lot": 1.4}     # vision model size changes
 NEAR = {"left": {"flank_right": "flank_left", "waist_right": "waist_left", "hand_right": "hand_left"},
@@ -76,7 +79,7 @@ def _load(png, res: int = RES) -> np.ndarray:
 
 
 def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: Optional[dict] = None,
-               res: int = RES, reach: Optional[float] = None) -> dict:
+               res: int = RES, reach: Optional[float] = None, keep: Optional[dict] = None) -> dict:
     """{name: bool mask (res x res)} of each item in picture A: where A and B differ, split into blobs, each blob given
     to the item whose box holds most of it (boxes: {name: [l, t, r, b] fractions}), else to the item whose guessed
     centre (guess: {name: (x, y) pixels}) is nearest. Items with no blob are left out."""
@@ -90,6 +93,8 @@ def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: O
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     n, lab, stats, cents = cv2.connectedComponentsWithStats(m, 8)
+    if keep is not None:
+        keep["diff"] = m > 0                          # every pixel where A and B differ
     out: dict = {}
     boxes = {k: v for k, v in (boxes or {}).items() if k in names and v}
     grown = {}
@@ -331,7 +336,8 @@ def _fit_once(B, fr, it: dict, others: list, body_h: float, target: np.ndarray) 
         f = float(np.clip(m["ratio"], 0.6, 1.6))
         if "M0" in it:
             now = float(np.cbrt(abs(np.linalg.det(M[:3, :3])) / abs(np.linalg.det(it["M0"][:3, :3]))))
-            f = float(np.clip(now * f, *SCALE_RANGE)) / now
+            rng = SCALE_RANGE_REL if it["part"].get("rel_height") else SCALE_RANGE
+            f = float(np.clip(now * f, *rng)) / now
         if abs(f - 1) > 0.03:
             M = _scaled(P, M, f)
         M = A._move(M, fr.world(m["d"]))
@@ -439,6 +445,8 @@ def apply_vision(B, fr: Frame, it: dict, v: dict) -> list:
     dirs = {"left": -fr.right, "right": fr.right, "up": -fr.down, "down": fr.down,
             "toward": _toward_cam(fr), "away": -_toward_cam(fr)}
     for d, amt in v.get("move") or []:
+        if it["kind"] == "face" and amt == "a lot":      # Capo's 5.41.2 sunglasses wandered "a lot" up, left, down
+            amt = "some"
         M = A._move(M, np.asarray(dirs[d], float) * STEP[amt] * H)
         did.append(f"moved {d} ({amt})")
     sz = v.get("size") or "same"
@@ -527,6 +535,43 @@ def _replace(B, pts, info, it: dict, att: str, notes: list) -> None:
     it.update(part=part, M=res.pop("matrix"), res=res, normal=np.array(pts[att]["normal"], float))
 
 
+def _is_box(v) -> bool:
+    return isinstance(v, (list, tuple)) and len(v) == 4 and all(isinstance(x, (int, float)) for x in v)
+
+
+def _assign_boxes(items: list, boxes: dict, guess: dict) -> dict:
+    """{item name: box} from the vision model's boxes by item words. An item placed at several points (a smoke bomb on
+    each hip) gets one box each from boxes["_all"][words], matched to its placements by distance (either side); with
+    fewer boxes than placements the rest get none and are matched by outline."""
+    from scipy.optimize import linear_sum_assignment
+    every = dict(boxes.get("_all") or {})
+    by_label: dict = {}
+    for it in items:
+        by_label.setdefault(it["label"], []).append(it)
+    out = {}
+    for label, its in by_label.items():
+        cand = []
+        for key in (label, its[0]["name"], its[0]["name"].replace("_", " ")):
+            got = every.get(key) or ([boxes[key]] if _is_box(boxes.get(key)) else [])
+            cand = [b for b in got if _is_box(b)]
+            if cand:
+                break
+        if not cand:
+            continue
+        if len(its) == 1:
+            out[its[0]["name"]] = cand[0]
+            continue
+        cost = np.zeros((len(cand), len(its)))
+        for i, b in enumerate(cand):
+            cx, cy = (b[0] + b[2]) / 2 * RES, (b[1] + b[3]) / 2 * RES
+            for j, it in enumerate(its):
+                cost[i, j] = min(math.hypot(cx - g[0], cy - g[1]) for g in guess.get(it["name"]) or [(cx, cy)])
+        rows, cols = linear_sum_assignment(cost)
+        for i, j in zip(rows, cols):
+            out[its[j]["name"]] = cand[i]
+    return out
+
+
 def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries, checked, notes, body_glb,
                 progress=None):
     body_h = float(np.ptp(np.nonzero(visible(B, [], fr)[0])[0])) or 1.0
@@ -540,15 +585,41 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
         guess[it["name"]] = [(float(x), float(y), a)]
         if axis_px is not None and any(it["part"]["attach"] in pair for pair in SIDE_PAIRS):
             guess[it["name"]].append((2 * axis_px - float(x), float(y), a))     # drawn on the other side
-    box_by = {}
-    for it in items:
-        for key in (it["label"], it["name"], it["name"].replace("_", " ")):
-            if boxes and boxes.get(key):
-                box_by[it["name"]] = boxes[key]
-                break
+    box_by = _assign_boxes(items, boxes or {}, guess)
+    # the boxes of planned items that were not built (Capo's sack ran out of memory) still claim their pixels: the
+    # sack's outline, touching a smoke bomb's, went to the bomb and blew it up to the size of his head
+    labels = {it["label"] for it in items} | {it["name"] for it in items}
+    others = {f"_other_{k}": v for k, v in (boxes or {}).items()
+              if not str(k).startswith("_") and k not in labels and _is_box(v)}
+    box_by.update(others)
     bm = visible(B, [], fr)[0]
     body_size = float(max(np.ptp(np.nonzero(bm)[0]), np.ptp(np.nonzero(bm)[1])))   # a long, low weasel side-on
-    targets = item_masks(a_png, b_png, [it["name"] for it in items], box_by, guess, reach=REACH * body_size)
+    kept: dict = {}
+    targets = item_masks(a_png, b_png, [it["name"] for it in items] + list(others), box_by, guess,
+                         reach=REACH * body_size, keep=kept)
+    for k in others:
+        targets.pop(k, None)
+    # eyewear with no outline of its own: the difference pixels at its height across the face that no other item
+    # claims (its outline merged with the hat's, or its box missing)
+    diff = kept.get("diff")
+    if diff is not None:
+        taken = np.zeros_like(diff)
+        for v in targets.values():
+            taken |= v
+        for it in items:
+            if it["kind"] != "face" or it["name"] in targets:
+                continue
+            V = A._apply(it["M"], it["P"].surf)
+            xy = fr.px(V)
+            (x0, y0), (x1, y1) = xy.min(axis=0), xy.max(axis=0)
+            h, w = y1 - y0, x1 - x0
+            band = np.zeros_like(diff)
+            band[int(max(0, y0 - 0.5 * h)):int(min(RES, y1 + 0.5 * h)),
+                 int(max(0, x0 - 0.15 * w)):int(min(RES, x1 + 0.15 * w))] = True
+            cand = diff & band & ~taken
+            if cand.sum() >= MIN_ITEM * RES * RES:
+                targets[it["name"]] = cand
+                notes.append(f"{it['name']}: its outline taken from the picture's difference at its height")
     for it in items:
         it["M0"] = it["M"].copy()
     # eyewear from the front sits centred on the face: its outline is made symmetric about the body's middle (only

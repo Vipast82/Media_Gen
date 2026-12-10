@@ -9,8 +9,11 @@ has them, which is not where the rules put them.
   flank_left and fitted
 - the vision model (stub), for an item with no outline in the picture (A = B): "move up, some" (match 60) on the
   first look, 95 on the second: moved up 5 % of the body's height once, then accepted; 2 tries
-- the vision model scoring a measured-right item 20: the outline it was fitted to is dropped (outline_dropped) and the
-  item goes back to the rule placement
+- the vision model scoring a measured-right item 50 ("clearly misplaced"): the outline it was fitted to is dropped
+  (outline_dropped) and the item goes back to the rule placement
+- Capo's 5.41.2 build: a smoke bomb on each hip (one item placed twice, its two boxes in boxes["_all"]) and a sack
+  that failed to build, drawn touching the right-hand bomb: the sack's box keeps its pixels, each bomb gets its own
+  box, and each ends within 25 % of its drawn size (they grew to the size of his head)
 - no pictures: the same as attach.assemble, with a note that the placement was not checked
 
 Run: python3 mcp/tests/check_placefit.py"""
@@ -31,6 +34,22 @@ import texproject as T  # noqa: E402
 from check_attach import make_biped, make_props, make_quad  # noqa: E402
 
 BODY_RGB, WHITE = (150, 105, 70), (255, 255, 255)
+
+
+def frame_of(body_mesh, view: str, s: float = 700.0):
+    right, down, _ = T._basis(view)
+    bxy = np.stack([body_mesh.vertices @ right, body_mesh.vertices @ down], axis=1)
+    lo, hi = bxy.min(axis=0), bxy.max(axis=0)
+    return right, down, np.array([512.0, 512.0]) - s * (lo + hi) / 2, s
+
+
+def box_of(body_mesh, mesh, M, view: str) -> list:
+    """The prop's box in the picture, as fractions (what the vision model would give)."""
+    right, down, t, s = frame_of(body_mesh, view)
+    V = A._apply(M, mesh.vertices)
+    xy = np.stack([V @ right, V @ down], axis=1) * s + t
+    (x0, y0), (x1, y1) = xy.min(axis=0), xy.max(axis=0)
+    return [x0 / 1024, y0 / 1024, x1 / 1024, y1 / 1024]
 
 
 def draw(body_mesh, props: list, view: str, out: Path, s: float = 700.0) -> Path:
@@ -145,14 +164,40 @@ def main() -> None:
             print("FAIL vision correction not applied once then accepted:", c, dy / H)
 
         def llm_bad(system, content, max_tokens, temperature):
-            return {"items": [{"name": "fedora", "match": 20, "move": [], "size": "same", "turn": "same"}]}
+            return {"items": [{"name": "fedora", "match": 50, "move": [], "size": "same", "turn": "same"}]}
         res = F.assemble_checked(body, [hat], d / "x.glb", "biped", a_png=d / "a.png", b_png=d / "b.png",
                                  view="front", llm=llm_bad, render=render, tries=3)
         c = res["checked"]["fedora"]
         back = np.linalg.norm(np.array(res["placed"][0]["centre"]) - F._centre(Ph, Mh))
         if not c.get("outline_dropped") or back > 1e-3:
             ok = False
-            print("FAIL a measured item the vision model scores 20 kept its outline:", c, back)
+            print("FAIL a measured item the vision model scores 50 kept its outline:", c, back)
+        # ------------------------------------------------------------------ Capo: two bombs, an unbuilt sack
+        bomb_r = {"glb": props["bomb"], "name": "bomb", "attach": "waist_right", "kind": "worn_side",
+                  "label": "smoke bomb", "rel_height": 0.12}
+        bomb_l = dict(bomb_r, name="bomb_2", attach="waist_left")
+        Mr, Pb = rule_matrix(body, "biped", bomb_r)
+        Ml, _ = rule_matrix(body, "biped", bomb_l)
+        tr = A._move(Mr, [-0.02 * H, -0.03 * H, 0.0])
+        tl = A._move(Ml, [0.02 * H, -0.03 * H, 0.0])
+        Msk, Psk = rule_matrix(body, "biped", {"glb": props["sack"], "name": "sack", "attach": "hand_right",
+                                               "kind": "held", "rel_height": 0.45})
+        # the sack hangs from the right hand, big, touching the right-hand bomb
+        Msk = A._move(Msk, (F._centre(Pb, tr) - F._centre(Psk, Msk)) * np.array([0.6, 0.6, 0.0]))
+        draw(m, [(Pb.mesh, tr, (120, 40, 160)), (Pb.mesh, tl, (120, 40, 160)), (Psk.mesh, Msk, (140, 90, 40))],
+             "front", d / "ca.png")
+        draw(m, [], "front", d / "cb.png")
+        bx = {"smoke bomb": box_of(m, Pb.mesh, tl, "front"), "sack": box_of(m, Psk.mesh, Msk, "front"),
+              "_all": {"smoke bomb": [box_of(m, Pb.mesh, tl, "front"), box_of(m, Pb.mesh, tr, "front")]}}
+        res = F.assemble_checked(body, [bomb_r, bomb_l], d / "c.glb", "biped", a_png=d / "ca.png",
+                                 b_png=d / "cb.png", view="front", boxes=bx)
+        want = float(np.cbrt(abs(np.linalg.det(tr[:3, :3]))))
+        for r in res["placed"]:
+            f = r["scale"] / want
+            if not 0.75 < f < 1.25:
+                ok = False
+                print("FAIL a smoke bomb took the sack's outline (size vs drawn):", r["name"], round(f, 2),
+                      res["checked"].get(r["name"]))
         # ------------------------------------------------------------------ no pictures
         res = F.assemble_checked(body, [hat], d / "n.glb", "biped")
         if not any("not checked" in n for n in res["notes"]) or res["checked"]:

@@ -289,8 +289,9 @@ def prop_only(png: str, name: str, llm) -> Optional[bool]:
     return bool(v) if isinstance(v, bool) else None
 
 
-def prop_boxes(png: str, names: list, llm) -> dict:
-    """{name: [l, t, r, b] fractions} of each item in picture A, and "_body" for the whole character."""
+def prop_boxes(png: str, names: list, llm, counts: Optional[dict] = None) -> dict:
+    """{name: [l, t, r, b] fractions} of each item in picture A (its first box), "_body" for the whole character, and
+    "_all": {name: [every box found]} (an item drawn twice, Capo's smoke bomb on each hip, has two)."""
     import numpy as np
     from PIL import Image
     out: dict = {}
@@ -306,10 +307,11 @@ def prop_boxes(png: str, names: list, llm) -> dict:
         return out
     try:
         import partcheck
-        got = partcheck.ask_parts({"front": png}, {n: 1 for n in names}, llm) or {}
+        got = partcheck.ask_parts({"front": png}, {n: (counts or {}).get(n, 1) for n in names}, llm) or {}
         for n, boxes in (got.get("front") or {}).items():
             if boxes:
                 out[n] = boxes[0]
+                out.setdefault("_all", {})[n] = list(boxes)
     except Exception as exc:  # noqa: BLE001
         log.info("parts: prop boxes gave no answer (%s)", exc)
     return out
@@ -356,8 +358,9 @@ def _render_view(glb, png, view: str):
         shutil.rmtree(work, ignore_errors=True)
 
 
-BODY_FIT_MIN = 0.65     # outline match (IoU) of the body with the clean picture it was built from, under which it
-                        # is built again (good bodies 0.68-0.92 on the 5.40.x test set; the stocky Weasel 0.52)
+BODY_FIT_MIN = 0.72     # outline match (IoU) of the body with the clean picture it was built from, under which it
+                        # is built again (good bodies 0.74-0.92 on the test set; the stocky 5.40.4 Weasel 0.52, the
+                        # 5.41.2 Capo with an arm bent onto his chest 0.67)
 
 
 def body_fit(glb, png, view: str):
@@ -599,7 +602,8 @@ def run_parts(client, jid: str) -> None:
                                  re.search(r"glasses|goggles", kinds)))
     # 7. the props: each drawn on its own (from picture A, then the sheet, then a crop of picture A) and built small
     props = [it for it in items if it["kind"] == "prop" or (it["kind"] == "eyewear" and not _covered(it))]
-    boxes = prop_boxes(a_png, [it["name"] for it in props], llm) if (props and a_png) else {}
+    boxes = prop_boxes(a_png, [it["name"] for it in props], llm,
+                       counts={it["name"]: 1 + len(it.get("also") or []) for it in props}) if (props and a_png) else {}
     built = []
     for k, it in enumerate(props):
         name = it["name"]
@@ -647,7 +651,7 @@ def run_parts(client, jid: str) -> None:
                           "kind": ("hat" if at == "head_top" else "face" if at == "face_front"
                                    else "held" if at.startswith("hand")
                                    else "back" if at.startswith("back") else "worn_side")})
-    parts_info = {"body": "body", "plan": plan, "props": []}
+    parts_info = {"body": "body", "plan": plan, "props": [], "boxes": boxes}   # boxes: to trace a placement
     if built:
         S._update(jid, progress="attaching the props")
         try:

@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.41.3 (2026-12-10)
+From Capo's 5.41.2 build (hat 98 %, vision 100; but both smoke bombs grown to the size of his head, the sunglasses
+too wide, an arm bent onto his chest):
+- Items that failed to build keep their boxes: their pixels in the picture are not given to another item. Capo's
+  sack ran the GPU out of memory, and its outline, touching a smoke bomb's, went to the bomb and grew it 3x.
+- An item placed at two points (a smoke bomb on each hip) gets one box per placement from the vision model (it is asked
+  for as many as there are), matched by distance; before, both used the first box.
+- The vision model's score of 50 ("clearly misplaced") now overrules the measurement (the cut-off was "under 50").
+- An item the rules already sized from its box in the picture is fitted within 0.6-1.6x of that size (else 0.4-3x).
+- Eyewear with no outline of its own takes the picture's difference pixels at its height that no other item
+  claims; the vision model's moves for eyewear are capped at "some" (Capo's wandered "a lot" up, left and down).
+- The body is built again from the clean picture when it matches it under 0.72 (was 0.65): Capo's bent arm matched
+  0.67, his good builds 0.86; good bodies on the test set are 0.74-0.92 (the Gecko 0.68 gets a second try).
+- parts_json keeps the vision model's item boxes ("boxes"), to trace a placement.
+- On Capo's 5.41.2 files: bombs back to hip size at the hips, sunglasses on his eyes, every item 96-98 %; the other
+  seven test characters unchanged (96-100 %, the Gecko's sunglasses 90 %).
+(5.41.2 installed; 5.41.3 replaces it.)
+
 ## 5.41.2 (2026-12-09)
 From the 5.40.4 Weasel: its body came out short and stocky, nothing like its long clean picture (the same picture
 the earlier build made a good weasel from).
