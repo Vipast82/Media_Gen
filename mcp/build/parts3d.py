@@ -607,6 +607,7 @@ def run_parts(client, jid: str) -> None:
                        counts={it["name"]: 1 + len(it.get("also") or []) for it in props},
                        view=anchor_view) if (props and a_png) else {}
     built = []
+    unbuilt_pics = {}
     for k, it in enumerate(props):
         name = it["name"]
         tag = re.sub(r"[^a-z0-9]+", "_", name)[:30].strip("_") or f"prop{k}"
@@ -631,16 +632,30 @@ def run_parts(client, jid: str) -> None:
             continue
         files[f"prop_{tag}_png"] = (S._get(cj).get("files") or {}).get("png")
         S._update(jid, progress=f"building the {name} ({k + 1} of {len(props)})")
+        prop_kw = dict(image=cj, library=lib, route="single", description=f"a {name}, a single object",
+                       expected_legs=0, seed=seed, name=f"{nm}_{tag}", game_faces=PROP_FACES, texture=p["texture"],
+                       texture_size=1024, keep_detail=False,
+                       detail="512",   # Capo's sack ran the GPU out of memory twice at 1024; 2000 triangles need no more
+                       refiner="none", qa=False, part_check=False, leg_retry=False,
+                       texture_model=p.get("texture_model_arg") or "auto")
         try:
-            _, pjob = run(f"mesh_{tag}", "generate_3d_model", f"the {name}", image=cj, library=lib, route="single",
-                          description=f"a {name}, a single object", expected_legs=0, seed=seed, name=f"{nm}_{tag}",
-                          game_faces=PROP_FACES, texture=p["texture"], texture_size=1024, keep_detail=False,
-                          detail="512",   # Capo's sack ran the GPU out of memory twice at 1024; 2000 triangles need no more
-                          refiner="none", qa=False, part_check=False, leg_retry=False,
-                          texture_model=p.get("texture_model_arg") or "auto")
+            _, pjob = run(f"mesh_{tag}", "generate_3d_model", f"the {name}", **prop_kw)
         except RuntimeError as exc:
-            notes.append(f"the {name} failed to build ({str(exc)[:160]}): it was left off")
-            continue
+            pjob = None
+            if "out of memory" in str(exc):
+                # 5.41.5: another seed, as the error itself advises (Capo's candy sack, at 512 already, ran out of
+                # memory in 5.41.2 and 5.41.4; a different shape of the same sack may fit)
+                try:
+                    _, pjob = run(f"mesh_{tag}_2", "generate_3d_model", f"the {name}, again with another seed",
+                                  **dict(prop_kw, seed=seed + 1000, texture_size=512))
+                    notes.append(f"the {name} ran the GPU out of memory: built again with another seed")
+                except RuntimeError as exc2:
+                    exc = exc2
+            if pjob is None:
+                notes.append(f"the {name} failed to build ({str(exc)[:160]}): it was left off")
+                if ppng:     # its colours still claim its place in the picture, near where it hangs (placefit)
+                    unbuilt_pics[name] = {"picture": ppng, "attach": [it["attach"]] + list(it.get("also") or [])}
+                continue
         pglb = S._url_to_path((pjob.get("files") or {})["glb"])
         files[f"glb_prop_{tag}"] = (pjob.get("files") or {})["glb"]
         box, bb = boxes.get(name), boxes.get("_body")
@@ -663,7 +678,7 @@ def run_parts(client, jid: str) -> None:
             r = placefit.assemble_checked(
                 str(out_glb), built, str(out_glb), body, a_png=a_png, b_png=b_png if b_png != a_png else None,
                 boxes=boxes, view=anchor_view, llm=llm, render=_render_view,
-                labels={b["name"]: b["label"] for b in built},
+                labels={b["name"]: b["label"] for b in built}, unbuilt_pictures=unbuilt_pics,
                 progress=lambda msg: S._update(jid, progress=msg))
             notes += [n for n in (r.get("notes") or []) if not str(n).startswith("point ")]
             parts_info["props"] = r.get("placed") or []

@@ -86,9 +86,15 @@ def create_child(parent, job):
     return cid
 
 
+OOM = set()        # names whose 3D build runs the GPU out of memory
+
+
 def run_child(client, cid, label):
     j = jobs[cid]
     calls.append((j["tool"], j["kw"].get("name"), j["kw"].get("images") or j["kw"].get("views") or j["kw"].get("image")))
+    if j["kw"].get("name") in OOM:
+        j["status"] = "failed"
+        raise RuntimeError("the GPU ran out of memory twice, also after freeing everything")
     if j["tool"] == "edit_image":
         j["files"] = {"png": _png(j["kw"]["name"])}
     else:
@@ -165,6 +171,38 @@ n0 = len(jobs)
 jobs[parent["id"]]["status"] = "queued"
 P.run_parts(None, parent["id"])
 assert len(jobs) == n0, "children were made again on resume"
+
+# 5.41.5: a prop that runs the GPU out of memory is built again with another seed; one that fails both times is left
+# off, and its own picture and attach points go to placefit so its colours keep its place in the picture
+P.body_fit = lambda glb, png, view: None
+for both in (False, True):
+    pid = ("o" if both else "n") * 12
+    jobs[pid] = {"id": pid, "status": "queued", "library": "game", "name": "capo", "params": dict(parent["params"])}
+    calls.clear()
+    placed_kw.clear()
+
+    def run_child_oom(client, cid, label, _both=both):
+        kw = jobs[cid]["kw"]
+        if kw.get("name") == "capo_candy_sack" and (_both or kw.get("seed") == parent["params"]["seed"]):
+            calls.append((jobs[cid]["tool"], kw.get("name"), kw.get("image")))
+            jobs[cid]["status"] = "failed"
+            raise RuntimeError("the GPU ran out of memory twice, also after freeing everything")
+        return run_child(client, cid, label)
+    S.run_child = run_child_oom
+    P.run_parts(None, pid)
+    S.run_child = run_child
+    dj = jobs[pid]
+    said = " ".join(dj["notes"])
+    retry = [c for c in calls if c[1] == "capo_candy_sack" and c[0] == "generate_3d_model"]
+    assert len(retry) == 2, (both, retry)
+    if not both:
+        assert "built again with another seed" in said and "candy_sack" in " ".join(dj["files"]), dj["notes"]
+        assert not placed_kw.get("unbuilt_pictures"), placed_kw.get("unbuilt_pictures")
+    else:
+        assert "failed to build" in said, dj["notes"]
+        un = placed_kw.get("unbuilt_pictures") or {}
+        assert "candy sack" in un and un["candy sack"]["attach"] and un["candy sack"]["picture"], un
+OOM.clear()
 
 # 5.41.2: a body that matches its clean picture's outline badly is built again from that picture alone, and the
 # better one kept (the 5.40.4 Weasel, 0.52); a good one (0.80) is not

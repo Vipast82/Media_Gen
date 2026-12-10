@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.41.5 (2026-12-10)
+From Capo's 5.41.4 build (hat 100 %, vision 100; sunglasses 96 % on his eyes; his body right; but one smoke bomb
+placed by the rules and the candy sack missing):
+- A prop that runs the GPU out of memory is built again once with another seed (and a 512 texture), as the error
+  advises: the candy sack ran out of memory on 5.41.2 and 5.41.4, at 512 detail already.
+- A prop that still fails keeps its place in the picture: its own picture's colours claim the pixels near its attach
+  points (and the mirrored ones from the front), so they are not taken for another item. With no boxes from the vision
+  model this time, the sack's purple and pink candies were taken for a smoke bomb; claimed anywhere in the picture,
+  the sack's browns took part of the hat.
+- On Capo's 5.41.4 files: hat 100 %, sunglasses 96 % on his eyes, both smoke bombs small at the belt (95 %).
+  The other test characters unchanged. New test (parts route): the out-of-memory retry, and the failed prop's
+  picture and attach points passed to the placement check.
+
 ## 5.41.4 (2026-12-10)
 From the Turtle's 5.41.2 build (bedroll, canteen and bucket found no outline; the canteen tiny, the bucket on the
 far side), traced to boxes the vision model drew off the items. Shifted boxes on the same pictures blew the bedroll

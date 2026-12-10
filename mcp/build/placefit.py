@@ -217,7 +217,8 @@ def palette(png, k: int = 3) -> Optional[np.ndarray]:
 
 
 def colour_targets(a_png, diff: np.ndarray, pals: dict, guess: dict, boxes: dict, reach: float,
-                   unbuilt: Optional[dict] = None, face_items: tuple = ()) -> dict:
+                   unbuilt: Optional[dict] = None, face_items: tuple = (), claim_only: tuple = (),
+                   claim_at: Optional[dict] = None) -> dict:
     """{name: mask} of each item with colours (pals: {name: palette}) among the pixels where A and B differ: each pixel
     goes to the item whose colours are nearest (within CMATCH). Items of nearly the same colour (a hat and sunglasses
     both black, a smoke bomb on each hip) share their pixels, split by outline: one piece each, matched to where each
@@ -233,6 +234,12 @@ def colour_targets(a_png, diff: np.ndarray, pals: dict, guess: dict, boxes: dict
     ys, xs = np.nonzero(diff)
     lab = _lab(a[ys, xs])
     dist = np.stack([np.min(np.linalg.norm(lab[:, None, :] - pals[n][None, :, :], axis=2), axis=1) for n in names])
+    for i, n in enumerate(names):
+        if n in claim_only:                  # a failed build claims only near its attach points (none: nowhere)
+            near = np.zeros(len(xs), bool)
+            for (px_, py_) in (claim_at or {}).get(n) or []:
+                near |= np.hypot(xs - px_, ys - py_) <= reach
+            dist[i, ~near] = np.inf
     best = dist.argmin(0)
     bd = dist[best, np.arange(len(best))]
     ok = bd < CMATCH
@@ -248,13 +255,15 @@ def colour_targets(a_png, diff: np.ndarray, pals: dict, guess: dict, boxes: dict
         m[ys[sel], xs[sel]] = True
         m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         raw[n] = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)) > 0
-    # groups of nearly the same colour
-    groups, seen = [], set()
+    # groups of nearly the same colour (items that only claim pixels, failed builds, take no part: their pixels are
+    # simply no one's)
+    groups, seen = [], set(claim_only)
     for n in names:
         if n in seen:
             continue
         g = [n] + [o for o in names if o != n and o not in seen and
                    float(np.linalg.norm(pals[n][0] - pals[o][0])) < SAME_COLOUR]
+        g = [o for o in g if o not in claim_only]
         seen.update(g)
         groups.append(g)
     out = {}
@@ -626,7 +635,8 @@ def apply_vision(B, fr: Frame, it: dict, v: dict) -> list:
 # ---------------------------------------------------------------- the loop
 def assemble_checked(body_glb, parts: list, out_glb, plan: str, a_png=None, b_png=None, boxes: Optional[dict] = None,
                      view: str = "front", llm=None, render: Optional[Callable] = None, tries: int = TRIES,
-                     labels: Optional[dict] = None, progress: Optional[Callable] = None) -> dict:
+                     labels: Optional[dict] = None, progress: Optional[Callable] = None,
+                     unbuilt_pictures: Optional[dict] = None) -> dict:
     """attach.assemble, then the placement check and fix (module text). parts: as attach.assemble; labels: {part name:
     the item's words for the vision model} (default the name). render(glb, png_out, view) draws the colour view for
     the vision model (None: no vision check). -> attach.assemble's result plus "checked": {name: {acc, iou, vision,
@@ -665,7 +675,7 @@ def assemble_checked(body_glb, parts: list, out_glb, plan: str, a_png=None, b_pn
         fr = None if llm is None or render is None else fr
     if fr is not None:
         _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries, checked, notes, body_glb,
-                    progress)
+                    progress, unbuilt_pictures or {})
     merge = [(it["name"], it["part"]["glb"], it["M"]) for it in items]
     node_names = A._merge(body_glb, merge, out_glb)
     placed, rows = [], []
@@ -732,7 +742,7 @@ def _assign_boxes(items: list, boxes: dict, guess: dict) -> dict:
 
 
 def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries, checked, notes, body_glb,
-                progress=None):
+                progress=None, unbuilt_pictures: Optional[dict] = None):
     body_h = float(np.ptp(np.nonzero(visible(B, [], fr)[0])[0])) or 1.0
     # targets: the items' outlines in picture A
     # each item's rule placement, projected (hidden or not: a far-side item lands where its near-side twin would)
@@ -761,9 +771,28 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
     # 5.41.4: by colour first, from each prop's own picture; the outline/box matching above stays for items without
     # one (or whose colours found nothing)
     pals = {it["name"]: palette(it["part"]["picture"]) for it in items if it["part"].get("picture")}
+    # items that failed to build still claim their pixels by their own colours (Capo's 5.41.4 candy sack, out of
+    # memory and with no box, had its purple and pink candies taken for a smoke bomb)
+    claim, claim_at = {}, {}
+    for k, v in (unbuilt_pictures or {}).items():
+        pic, atts = (v.get("picture"), v.get("attach") or []) if isinstance(v, dict) else (v, [])
+        pl = palette(pic) if pic else None
+        if pl is None:
+            continue
+        claim[f"_other_{k}"] = pl
+        at = []
+        for a in atts:                       # only near where it would hang (its browns took Capo's hat otherwise)
+            if a in pts:
+                x, y = fr.px(np.array([pts[a]["pos"]], float))[0]
+                at.append((float(x), float(y)))
+                if fr.view == "front":
+                    at.append((2 * float(fr.px(np.array([[float(info.get("axis_x", 0.0)), 0.0, 0.0]]))[0, 0]) - x,
+                               float(y)))
+        claim_at[f"_other_{k}"] = at
     if pals and kept.get("diff") is not None:
-        byc = colour_targets(a_png, kept["diff"], pals, guess, box_by, REACH * body_size, others,
-                             face_items=tuple(it["name"] for it in items if it["kind"] == "face"))
+        byc = colour_targets(a_png, kept["diff"], {**pals, **claim}, guess, box_by, REACH * body_size, others,
+                             face_items=tuple(it["name"] for it in items if it["kind"] == "face"),
+                             claim_only=tuple(claim), claim_at=claim_at)
         claimed = np.zeros(kept["diff"].shape, bool)
         for v in byc.values():
             claimed |= v
