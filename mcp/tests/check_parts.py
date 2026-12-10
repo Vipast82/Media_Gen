@@ -159,9 +159,34 @@ assert done["notes"][0].startswith("parts route: 4 prop(s)"), done["notes"][:3]
 # 5.41.0: the props are placed against picture A (the front anchor here), measured against picture B
 assert placed_kw["a_png"] and placed_kw["view"] == "front" and callable(placed_kw["render"]), placed_kw
 assert placed_kw["labels"]["candy_sack"] == "candy sack", placed_kw["labels"]
+assert "capo_body2" not in names, names      # the stand-in pictures can't be measured: no second body build
 # a second run resumes: no new children
 n0 = len(jobs)
 jobs[parent["id"]]["status"] = "queued"
 P.run_parts(None, parent["id"])
 assert len(jobs) == n0, "children were made again on resume"
+
+# 5.41.2: a body that matches its clean picture's outline badly is built again from that picture alone, and the
+# better one kept (the 5.40.4 Weasel, 0.52); a good one (0.80) is not
+for first, second, rebuilt in ((0.52, 0.81, True), (0.52, 0.40, False), (0.80, None, False)):
+    P.body_fit = lambda glb, png, view, _f=first, _s=second: _s if "body2" in str(glb) else _f
+    pid = f"q{int(first * 100)}{int((second or 0) * 100)}".ljust(12, "0")
+    jobs[pid] = {"id": pid, "status": "queued", "library": "game", "name": "weasel", "params": dict(
+        parent["params"], description="a weasel on four legs, one long tail, maroon briefcase", expected_legs=4)}
+    calls.clear()
+    P.run_parts(None, pid)
+    dj = jobs[pid]
+    names2 = [c[1] for c in calls]
+    assert dj["status"] == "done", dj
+    assert ("weasel_body2" in names2) == (first < P.BODY_FIT_MIN), (first, names2)
+    used = jobs[dj["prod"]["body_2"]]["files"]["glb"] if rebuilt else jobs[dj["prod"]["body"]]["files"]["glb"]
+    assert dj["files"]["glb_body"] == used, (first, second, dj["files"]["glb_body"], used)
+    said = " ".join(dj["notes"])
+    assert ("built again from the clean picture alone" in said) == rebuilt, dj["notes"]
+    if first < P.BODY_FIT_MIN and not rebuilt:
+        assert "so the first is kept" in said, dj["notes"]
+    body2 = [c for c in calls if c[1] == "weasel_body2"]
+    if body2:
+        kw = jobs[dj["prod"]["body_2"]]["kw"]
+        assert kw["shape_views"] == ["none"] and kw["seed"] == parent["params"]["seed"] + 1, kw
 print("parts ok")

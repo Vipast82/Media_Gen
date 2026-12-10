@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.41.2 (2026-12-09)
+From the 5.40.4 Weasel: its body came out short and stocky, nothing like its long clean picture (the same picture
+the earlier build made a good weasel from).
+- The parts route checks the body against the clean picture it was built from (outline match from that side).
+  Shaped by all the drawn views at once, the 3D model sometimes makes a body none of them shows: the Weasel matched
+  0.52, where good bodies on the test set match 0.68-0.92. Under 0.65 the body is built again from the clean picture
+  alone (the other views still used for paint and proportions) and the better match is kept; the notes give both.
+(5.41.1, sent and not installed, is included.)
+
 ## 5.41.1 (2026-12-09)
 From Capo's 5.40.4 build (the rules put his sunglasses on his hat brim), checked with 5.41.0's placement:
 - Outlines with no box from the vision model are matched to items one to one, by distance and size together; only

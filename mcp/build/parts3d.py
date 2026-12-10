@@ -356,6 +356,26 @@ def _render_view(glb, png, view: str):
         shutil.rmtree(work, ignore_errors=True)
 
 
+BODY_FIT_MIN = 0.65     # outline match (IoU) of the body with the clean picture it was built from, under which it
+                        # is built again (good bodies 0.68-0.92 on the 5.40.x test set; the stocky Weasel 0.52)
+
+
+def body_fit(glb, png, view: str):
+    """The body's outline against the clean picture's, from the picture's side (IoU), or None."""
+    if not (glb and png):
+        return None
+    try:
+        import numpy as np
+        import texproject
+        from PIL import Image
+        if texproject._drawing_mask(np.asarray(Image.open(png).convert("RGB").resize((256, 256)))).sum() < 300:
+            return None                             # nothing drawn to measure against
+        return float(texproject.orientation_scores(Path(glb), {view: str(png)}, yaws=[0.0])[0.0])
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: body outline check failed (%s)", exc)
+        return None
+
+
 def _llm():
     try:
         import producer
@@ -511,16 +531,41 @@ def run_parts(client, jid: str) -> None:
     body_desc = body_description(description, off)
     # the clean views are drawn from one picture, so they agree: all of them shape the body (the King's tail came
     # out thin and hidden behind the cape from front + back alone)
-    _, bjob = run("body", "generate_3d_model", "the body", views=views, library=lib, route="single",
-                  shape_views=["all"],
-                  wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them again
-                  description=body_desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_body",
-                  game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
-                  keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
-                  texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
-                  fix_pose=False)
+    body_kw = dict(views=views, library=lib, route="single", shape_views=["all"],
+                   wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them
+                   description=body_desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_body",
+                   game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
+                   keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
+                   texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
+                   fix_pose=False)
+    _, bjob = run("body", "generate_3d_model", "the body", **body_kw)
     bfiles = dict(bjob.get("files") or {})
     body_glb = S._url_to_path(bfiles["glb"])
+    # 5.41.2: the body is checked against the clean picture it was built from. Shaped by all the drawn views at once,
+    # TRELLIS.2 sometimes makes a body none of them shows (the 5.40.4 Weasel: short and stocky, its side outline
+    # matching the clean picture 0.52 where the earlier build matched 0.82; good bodies 0.68-0.92). Under
+    # BODY_FIT_MIN it is built again from the clean picture alone and the better one kept
+    fit = body_fit(body_glb, b_png, anchor_view)
+    if fit is not None and fit < BODY_FIT_MIN:
+        S._update(jid, progress=f"the body matches the clean picture only {fit:.2f}: building it again from that "
+                                "picture alone")
+        try:
+            _, bjob2 = run("body_2", "generate_3d_model", "the body again, from the clean picture alone",
+                           **dict(body_kw, shape_views=["none"], seed=seed + 1, name=f"{nm}_body2"))
+            b2 = dict(bjob2.get("files") or {})
+            fit2 = body_fit(S._url_to_path(b2["glb"]), b_png, anchor_view) if b2.get("glb") else None
+        except RuntimeError as exc:
+            bjob2, b2, fit2 = None, {}, None
+            notes.append(f"the second body build failed ({str(exc)[:120]})")
+        if fit2 is not None and fit2 > fit:
+            notes.append(f"the first body matched the clean picture's outline only {fit:.2f} (built from all the "
+                         f"views): built again from the clean picture alone, {fit2:.2f}, and that one is used")
+            bjob, bfiles, body_glb = bjob2, b2, S._url_to_path(b2["glb"])
+        elif fit2 is not None:
+            notes.append(f"the body matches the clean picture's outline only {fit:.2f}; a second build from that "
+                         f"picture alone matched {fit2:.2f}, so the first is kept: check its shape")
+    elif fit is not None:
+        notes.append(f"body: matches the clean picture's outline {fit:.2f}")
     notes += [f"body: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
     # 6. eyewear on the face (glasses.py, procedural); what it can't build becomes a prop like the others
     out_glb = Path(body_glb).with_name(Path(body_glb).stem.replace("_body", "") + "_parts.glb")
