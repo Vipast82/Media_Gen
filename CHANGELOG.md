@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.41.1 (2026-12-09)
+From Capo's 5.40.4 build (the rules put his sunglasses on his hat brim), checked with 5.41.0's placement:
+- Outlines with no box from the vision model are matched to items one to one, by distance and size together; only
+  small leftover pieces (one lens of a pair of glasses) join the nearest item. Matched by distance alone, the
+  sunglasses (placed on the brim) took the hat's outline and the hat got none.
+- Eyewear seen from the front: its outline is made symmetric about the face's middle before fitting (only one lens of
+  Capo's thin round glasses showed in the picture difference, and the fit pulled the glasses to that eye).
+- Both Capo builds now: hat 99-100 %, sunglasses 98-100 %, centred on his eyes at the drawn size.
+(5.41.0, sent and not installed, is included.)
+
 ## 5.41.0 (2026-12-09)
 Props are placed where the reference picture shows them, checked, and corrected (placefit.py). 5.40.x placed each prop
 by rules for its kind that never looked at the picture, and every miss was a rule guessing wrong (Capo's chest-wide

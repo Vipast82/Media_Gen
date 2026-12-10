@@ -98,6 +98,7 @@ def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: O
         grown[nm] = (int(max(0, l - gx) * res), int(max(0, t - gy) * res), int(min(1, r + gx) * res),
                      int(min(1, bt + gy) * res))
     yy, xx = np.mgrid[0:res, 0:res]
+    loose = []
     for c in range(1, n):
         area = stats[c, cv2.CC_STAT_AREA]
         if area < 0.0002 * res * res:
@@ -129,24 +130,50 @@ def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: O
                 if part.any():
                     out[nm] = out.get(nm, np.zeros_like(comp)) | part
             continue
-        if best is None and guess:
-            # nearest by distance and size: the rule placement's outline (centre x, y and area in pixels) against
-            # the blob's (Capo's hat outline went to his sunglasses when only the distance counted)
+        if best is None:
+            loose.append(c)
+            continue
+        out[best] = out.get(best, np.zeros_like(comp)) | comp
+    # blobs no box claims, given by the rule placements (guess: {name: [(x, y, area), ...]}, a left/right item
+    # with both sides): first one blob per item, matched one to one by distance and size together (the rules put
+    # Capo's 5.40.4 sunglasses on his hat brim: matched by distance alone they took the hat's outline and left the
+    # hat none), then each smaller leftover piece (a lens of a pair of glasses) to the nearest item within reach
+    free = [nm for nm in names if nm not in boxes and nm in (guess or {})]
+    if loose and free:
+        from scipy.optimize import linear_sum_assignment
+        BIG = 1e6
+        cost = np.full((len(loose), len(free)), BIG)
+        dist = np.full((len(loose), len(free)), np.inf)
+        for i, c in enumerate(loose):
             cx, cy = cents[c]
-            near = []
-            for nm, gs in guess.items():
-                if nm not in names or nm in boxes:
-                    continue
-                for g in (gs if isinstance(gs, list) else [gs]):   # an item of a left/right pair: both sides
-                    dist = math.hypot(cx - g[0], cy - g[1])
-                    if reach is not None and dist > reach:
+            area = stats[c, cv2.CC_STAT_AREA]
+            for j, nm in enumerate(free):
+                gs = guess[nm]
+                for g in (gs if isinstance(gs, list) else [gs]):
+                    dd = math.hypot(cx - g[0], cy - g[1])
+                    dist[i, j] = min(dist[i, j], dd)
+                    if reach is not None and dd > reach:
                         continue
                     size = abs(math.log(max(area, 1) / max(g[2] if len(g) > 2 else area, 1)))
-                    near.append((dist / max(reach or res, 1.0) + 0.25 * size, nm))
-            if near:
-                best = min(near)[1]
-        if best is not None:
-            out[best] = out.get(best, np.zeros_like(comp)) | comp
+                    cost[i, j] = min(cost[i, j], dd / max(reach or res, 1.0) + 0.25 * size)
+        rows, cols = linear_sum_assignment(cost)
+        primary = {}
+        for i, j in zip(rows, cols):
+            if cost[i, j] < BIG:
+                primary[i] = j
+                nm = free[j]
+                out[nm] = out.get(nm, np.zeros(lab.shape, bool)) | (lab == loose[i])
+        for i, c in enumerate(loose):
+            if i in primary:
+                continue
+            area = stats[c, cv2.CC_STAT_AREA]
+            ok = [j for j in range(len(free)) if (reach is None or dist[i, j] <= reach) and
+                  any(area <= 0.5 * (g[2] if len(g) > 2 else area * 4) for g in (
+                      guess[free[j]] if isinstance(guess[free[j]], list) else [guess[free[j]]]))]
+            if ok:
+                j = min(ok, key=lambda j_: dist[i, j_])
+                nm = free[j]
+                out[nm] = out.get(nm, np.zeros(lab.shape, bool)) | (lab == c)
     import cv2 as _cv
     for nm in list(out):
         if out[nm].sum() < MIN_ITEM * res * res:
@@ -524,6 +551,20 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
     targets = item_masks(a_png, b_png, [it["name"] for it in items], box_by, guess, reach=REACH * body_size)
     for it in items:
         it["M0"] = it["M"].copy()
+    # eyewear from the front sits centred on the face: its outline is made symmetric about the body's middle (only
+    # one lens of Capo's thin round glasses differed between his 5.40.4 pictures, and the fit pulled them to one eye)
+    if fr.view == "front" and axis_px is not None:
+        ax = int(round(axis_px))
+        for it in items:
+            tm = targets.get(it["name"])
+            if tm is None or it["kind"] != "face":
+                continue
+            mir = np.zeros_like(tm)
+            ys, xs = np.nonzero(tm)
+            xm = 2 * ax - xs
+            ok = (xm >= 0) & (xm < tm.shape[1])
+            mir[ys[ok], xm[ok]] = True
+            targets[it["name"]] = tm | mir
     # sides: an item the picture shows on the near side (or, from the front, on the picture's left or right)
     for it in items:
         tm = targets.get(it["name"])
