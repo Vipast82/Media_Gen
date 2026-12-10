@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.41.0 (2026-12-09)
+Props are placed where the reference picture shows them, checked, and corrected (placefit.py). 5.40.x placed each prop
+by rules for its kind that never looked at the picture, and every miss was a rule guessing wrong (Capo's chest-wide
+sunglasses, the Turtle's bedroll standing on its dome and its satchel and bucket on the far side, the Weasel's
+briefcase on its spine, the Hawk's goggles floating above its head).
+- The target: each item's outline in reference picture A, where A (items on) and picture B (items taken off, drawn
+  from A, so the two line up) differ; each outline goes to the item whose box the vision model found it in (or, with
+  no box, the nearest item of a similar size; a left/right item looks on both sides).
+- The body is laid onto picture B's outline, so the picture's pixels are places on the model. Each prop is moved
+  and scaled until its outline in a render (the body hiding what it covers) sits on the picture's, then seated
+  against the body (glasses by their lenses, so their side arms don't hold them off the face). The first correction
+  also tries each prop turned a quarter, half and three quarters. An item drawn on the side the picture shows but
+  planned for the far side, or (from the front) in the other hand or hip, is moved there.
+- The local vision model compares a render of the model from the picture's side with picture A each try, and scores
+  and corrects each item (nearer or further, turned; for an item with no outline, also its place and size). An item
+  it scores under 50 while the measurement says it is right was fitted to the wrong outline: back to the rule
+  placement and the vision model's corrections from there.
+- Up to 5 tries; it stops when every item is at 95 % placement accuracy (within 5 % of the body's size of where the
+  picture has it, within 10 % of its size) and the vision model scores it 90 or more. Each item keeps its best try.
+  The notes and parts_json give each item's accuracy, vision score and tries.
+- On seven earlier builds (King, Capo, Turtle, Weasel, Hawk, Vulture, Gecko; measurement only, no vision model):
+  every prop 96-100 % after 2-3 tries except the Gecko's sunglasses (90 %, on its eyes as drawn); the rule placement
+  had them at 0-93 %.
+- New test: mcp/tests/check_placefit.py. (5.40.5, sent and not installed, is included.)
+
 ## 5.40.5 (2026-12-09)
 From the first 5.40.4 build (the Bear): its body came out facing backwards. Its face was where the tail should be,
 the sunglasses sat on its rump, and the front drawing's paint went on its back.

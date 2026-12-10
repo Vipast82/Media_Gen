@@ -119,8 +119,16 @@ S = types.SimpleNamespace(_get=_get, _update=_update, now=lambda: "now", create_
                           LOCAL_RUNNERS={}, RUN_TIMEOUTS={}, JOB_TIMEOUT=3600)
 P.register(S)
 assert "mesh3d_parts" in S.LOCAL_RUNNERS
-sys.modules["attach"] = types.SimpleNamespace(assemble=lambda body, parts, out, plan: {
-    "placed": [{"name": x["name"], "attach": x["attach"]} for x in parts], "notes": ["attached"], "skipped": []})
+placed_kw = {}
+
+
+def _checked(body, parts, out, plan, **kw):
+    placed_kw.update(kw)
+    return {"placed": [{"name": x["name"], "attach": x["attach"]} for x in parts], "notes": ["attached"],
+            "skipped": []}
+
+
+sys.modules["placefit"] = types.SimpleNamespace(assemble_checked=_checked)
 P.run_parts(None, parent["id"])
 done = jobs[parent["id"]]
 assert done["status"] == "done", done
@@ -148,6 +156,9 @@ assert {"glb_prop_black_fedora", "glb_prop_candy_sack", "glb_prop_smoke_bombs"} 
 pj = json.loads((OUT / f["parts_json"].split("/")[-1]).read_text())
 assert [x["name"] for x in pj["props"]] == ["black_fedora", "sunglasses", "candy_sack", "smoke_bombs"], pj
 assert done["notes"][0].startswith("parts route: 4 prop(s)"), done["notes"][:3]
+# 5.41.0: the props are placed against picture A (the front anchor here), measured against picture B
+assert placed_kw["a_png"] and placed_kw["view"] == "front" and callable(placed_kw["render"]), placed_kw
+assert placed_kw["labels"]["candy_sack"] == "candy sack", placed_kw["labels"]
 # a second run resumes: no new children
 n0 = len(jobs)
 jobs[parent["id"]]["status"] = "queued"

@@ -1,0 +1,651 @@
+"""Placement check and fix for the parts route (5.41.0): every prop is placed where reference picture A shows it,
+checked by measurement and by the local vision model, and corrected, up to TRIES times.
+
+5.40.x placed each prop by rules for its kind (a hat 1.05 x the head's width, a worn item 15 % of the body's height,
+turned out along the surface ...) that never looked at the picture. Every miss was a rule guessing wrong: Capo's
+chest-wide sunglasses, the Turtle's bedroll floating on its dome and its satchel and bucket put on the far side, the
+Weasel's briefcase on its spine. Picture A shows where each item is, how big it is and which side it is on. Here:
+
+  1. the target: each item's outline in picture A is where A (items on) and picture B (the same picture with the items
+     taken off, drawn from A by an edit, so the two line up) differ. Each difference blob is given to the item whose
+     box (the vision model's, prop_boxes) holds most of it, or, with no boxes, to the item placed nearest.
+  2. the frame: the body is laid onto picture B's outline (texproject._fit_view: scale and offset), so a pixel of the
+     picture is a place on the model in the picture's plane. Depth (toward the camera) the picture can't give: the
+     prop is seated against the body along it, as the rules did.
+  3. the rule placement (attach._place) is the start. An item drawn on the side the picture shows, but planned for the
+     far side (the Turtle's satchel and bucket), is moved to the near side first; in a front view, left or right is
+     where the picture has it.
+  4. each try: the props are moved in the picture's plane and scaled until their outlines in a render of the model
+     (the body hides what it covers, as in the picture) sit on the items' outlines in A; then seated against the body
+     (touching, not floating, not swallowed). The first try also tries each prop turned a quarter, half and three
+     quarters (a briefcase facing the wrong way). The placement accuracy per item:
+        min(1 - centre offset / body height, 1 - |size ratio - 1| / 2)
+     so 95 % is within 5 % of the body's height of where the picture has it and within 10 % of its size.
+  5. the vision model sees picture A and a render of the assembled model from the same side, and says per item
+     whether it sits in the same place, size and turn (a score 0-100), and if not, which way to move, scale or turn
+     it. Its corrections are applied on the next try to items the measurement can't place (no outline in A, or the
+     measurement already says right but the vision model does not).
+  6. it stops when every item is at ACCEPT accuracy and the vision model scores it VISION_OK or more (or there is no
+     vision model), or after TRIES tries; each item keeps its best try. The notes give each item's accuracy, the
+     vision model's score and the number of tries.
+
+numpy + scipy + trimesh + opencv; the colour render (mesh_tools.review_renders) and the vision model are passed in."""
+from __future__ import annotations
+
+import logging
+import math
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+
+import attach as A
+
+log = logging.getLogger("media-gen")
+
+TRIES = 5               # checks at most (the first is the rule placement, each later one a corrected placement)
+ACCEPT = 0.95           # placement accuracy an item needs (see the module text)
+VISION_OK = 90          # the vision model's score an item needs
+RES = 1024              # silhouette render size (texproject.RES)
+DIFF = 40.0             # colour distance (RGB, after a 5-px blur) where A and B differ: an item
+MIN_ITEM = 0.002        # an item outline smaller than this share of the picture is not used for measuring
+FRAME_OK = 0.6          # the body must match picture B's outline at least this well (IoU) to measure in its frame
+SEAT_MAX = 0.05         # seating against the body moves a prop at most this share of the body's height
+TURN_GAIN = 0.08        # a quarter/half turn is kept when it matches the item's outline this much better (IoU)
+REACH = 0.3             # with no box, an outline is given to an item only this near (share of the body's height) to
+                        # where the rules placed it (Capo's 5.40.2 sack, taken off the picture but not built, went to
+                        # his sunglasses and pulled them to his hip)
+SCALE_RANGE = (0.4, 3.0)  # the fitted size stays within this of the rule placement's (the Turtle's canteen: 3x the rules' size)
+FRONT_SHARE = 0.35      # eyewear: the front share of its depth that is seated on the face (lenses, rims)
+FACE_SEAT_MAX = 0.12    # ... and how far (share of the body's height) it may move back onto the face
+DISTRUST = 50           # the vision model scoring a measured-right item under this: the measured outline is wrong
+STEP = {"slight": 0.02, "some": 0.05, "a lot": 0.12}    # vision model moves, share of the body's height
+GROW = {"slight": 1.08, "some": 1.18, "a lot": 1.4}     # vision model size changes
+NEAR = {"left": {"flank_right": "flank_left", "waist_right": "waist_left", "hand_right": "hand_left"},
+        "right": {"flank_left": "flank_right", "waist_left": "waist_right", "hand_left": "hand_right"}}
+SIDE_PAIRS = (("hand_left", "hand_right"), ("waist_left", "waist_right"), ("flank_left", "flank_right"))
+CHECK_SYSTEM = "You check 3D models against their reference drawings. Answer only with JSON."
+
+
+# ---------------------------------------------------------------- pictures
+def _load(png, res: int = RES) -> np.ndarray:
+    from PIL import Image
+    return np.asarray(Image.open(png).convert("RGB").resize((res, res), Image.LANCZOS))
+
+
+def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: Optional[dict] = None,
+               res: int = RES, reach: Optional[float] = None) -> dict:
+    """{name: bool mask (res x res)} of each item in picture A: where A and B differ, split into blobs, each blob given
+    to the item whose box holds most of it (boxes: {name: [l, t, r, b] fractions}), else to the item whose guessed
+    centre (guess: {name: (x, y) pixels}) is nearest. Items with no blob are left out."""
+    import cv2
+    from texproject import _drawing_mask
+    a, b = _load(a_png, res), _load(b_png, res)
+    ma = _drawing_mask(a)
+    d = np.linalg.norm(cv2.GaussianBlur(a.astype(np.float32), (5, 5), 0) -
+                       cv2.GaussianBlur(b.astype(np.float32), (5, 5), 0), axis=2)
+    m = ((d > DIFF) & ma).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, stats, cents = cv2.connectedComponentsWithStats(m, 8)
+    out: dict = {}
+    boxes = {k: v for k, v in (boxes or {}).items() if k in names and v}
+    grown = {}
+    for nm, (l, t, r, bt) in boxes.items():
+        gx, gy = 0.1 * (r - l), 0.1 * (bt - t)
+        grown[nm] = (int(max(0, l - gx) * res), int(max(0, t - gy) * res), int(min(1, r + gx) * res),
+                     int(min(1, bt + gy) * res))
+    yy, xx = np.mgrid[0:res, 0:res]
+    for c in range(1, n):
+        area = stats[c, cv2.CC_STAT_AREA]
+        if area < 0.0002 * res * res:
+            continue
+        comp = lab == c
+        best, share = None, 0.3
+        shares = {}
+        for nm, (x0, y0, x1, y1) in grown.items():
+            s = float(comp[y0:y1, x0:x1].sum()) / area
+            shares[nm] = s
+            if s > share:
+                best, share = nm, s
+        many = [nm for nm, s in shares.items() if s >= 0.15]
+        if len(many) > 1:
+            # one blob over several items' boxes (the Turtle's bedroll and canteen touch): split it, each pixel to
+            # the box holding it, a pixel in two boxes to the nearer box centre
+            cost = np.full(comp.shape, np.inf)
+            owner = np.full(comp.shape, -1)
+            for k_, nm in enumerate(many):
+                x0, y0, x1, y1 = grown[nm]
+                inside = np.zeros_like(comp)
+                inside[y0:y1, x0:x1] = True
+                dist = np.hypot(xx - (x0 + x1) / 2, yy - (y0 + y1) / 2) / max(x1 - x0, y1 - y0, 1)
+                dist = np.where(inside, dist, dist + 10.0)
+                better = comp & (dist < cost)
+                cost[better], owner[better] = dist[better], k_
+            for k_, nm in enumerate(many):
+                part = comp & (owner == k_) & (cost < 10.0)
+                if part.any():
+                    out[nm] = out.get(nm, np.zeros_like(comp)) | part
+            continue
+        if best is None and guess:
+            # nearest by distance and size: the rule placement's outline (centre x, y and area in pixels) against
+            # the blob's (Capo's hat outline went to his sunglasses when only the distance counted)
+            cx, cy = cents[c]
+            near = []
+            for nm, gs in guess.items():
+                if nm not in names or nm in boxes:
+                    continue
+                for g in (gs if isinstance(gs, list) else [gs]):   # an item of a left/right pair: both sides
+                    dist = math.hypot(cx - g[0], cy - g[1])
+                    if reach is not None and dist > reach:
+                        continue
+                    size = abs(math.log(max(area, 1) / max(g[2] if len(g) > 2 else area, 1)))
+                    near.append((dist / max(reach or res, 1.0) + 0.25 * size, nm))
+            if near:
+                best = min(near)[1]
+        if best is not None:
+            out[best] = out.get(best, np.zeros_like(comp)) | comp
+    import cv2 as _cv
+    for nm in list(out):
+        if out[nm].sum() < MIN_ITEM * res * res:
+            del out[nm]
+            continue
+        # holes inside an item (a hat's band the same colour on both pictures) belong to it
+        f = out[nm].astype(np.uint8)
+        cnts, _ = _cv.findContours(f, _cv.RETR_EXTERNAL, _cv.CHAIN_APPROX_SIMPLE)
+        _cv.drawContours(f, cnts, -1, 1, thickness=-1)
+        out[nm] = f > 0
+    return out
+
+
+# ---------------------------------------------------------------- the frame and the renders
+class Frame:
+    """The camera of picture A: view (front/left/...), and pixels = (V . right, V . down) * s + t."""
+
+    def __init__(self, view: str, s: float, t: np.ndarray, iou: float):
+        import texproject as T
+        self.view = view
+        self.right, self.down, self.toward = T._basis(view)
+        self.s, self.t, self.iou = float(s), np.asarray(t, float), float(iou)
+
+    def px(self, V: np.ndarray) -> np.ndarray:
+        return np.stack([V @ self.right, V @ self.down], axis=1) * self.s + self.t
+
+    def depth(self, V: np.ndarray) -> np.ndarray:
+        return -(V @ self.toward)
+
+    def world(self, dxy) -> np.ndarray:
+        """A move in pixels -> a move in the picture's plane, model units."""
+        return (float(dxy[0]) * self.right + float(dxy[1]) * self.down) / self.s
+
+
+def fit_frame(B: "A.Body", b_png, view: str) -> Optional[Frame]:
+    import texproject as T
+    from texproject import _drawing_mask
+    V, F = B.mesh.vertices, B.mesh.faces
+    right, down, toward = T._basis(view)
+    tgt = _drawing_mask(_load(b_png, RES))
+    fit = T._fit_view(np.stack([V @ right, V @ down], axis=1), -(V @ toward), F, tgt)
+    if not fit:
+        return None
+    return Frame(view, fit[0], fit[1], fit[2])
+
+
+def visible(B: "A.Body", props: list, fr: Frame) -> tuple:
+    """Render the body and the props (P, M) together: (body mask, [each prop's visible mask])."""
+    import texproject as T
+    Vs, Fs, starts = [B.mesh.vertices], [B.mesh.faces], [0]
+    off, fcount = len(B.mesh.vertices), len(B.mesh.faces)
+    for P, M in props:
+        Vs.append(A._apply(M, P.mesh.vertices))
+        Fs.append(P.mesh.faces + off)
+        starts.append(fcount)
+        off += len(P.mesh.vertices)
+        fcount += len(P.mesh.faces)
+    V, F = np.vstack(Vs), np.vstack(Fs)
+    ids = T._render(fr.px(V), fr.depth(V), F, RES)[0]
+    starts.append(fcount)
+    body = (ids >= 0) & (ids < starts[1])
+    return body, [(ids >= starts[k + 1]) & (ids < starts[k + 2]) for k in range(len(props))]
+
+
+def measure(pm: np.ndarray, im: np.ndarray, body_h: float) -> dict:
+    """The model's visible outline of an item against the picture's: centre offset (target - model, pixels), size
+    ratio (picture / model), IoU, accuracy."""
+    if pm.sum() < 20:
+        return {"acc": 0.0, "iou": 0.0, "d": None, "ratio": None, "hidden": True}
+    y1, x1 = np.nonzero(pm)
+    y2, x2 = np.nonzero(im)
+    c1, c2 = np.array([x1.mean(), y1.mean()]), np.array([x2.mean(), y2.mean()])
+    h1, w1 = np.ptp(y1) + 1, np.ptp(x1) + 1
+    h2, w2 = np.ptp(y2) + 1, np.ptp(x2) + 1
+    ratio = float(np.median([h2 / h1, w2 / w1, math.sqrt(len(x2) / len(x1))]))
+    d = c2 - c1
+    pos = 1.0 - float(np.linalg.norm(d)) / max(body_h, 1.0)
+    size = 1.0 - 0.5 * abs(ratio - 1.0)
+    inter, union = float((pm & im).sum()), float((pm | im).sum())
+    return {"acc": round(max(0.0, min(pos, size)), 3), "pos": round(pos, 3), "size": round(size, 3),
+            "iou": round(inter / max(union, 1.0), 3), "d": d, "ratio": ratio, "hidden": False}
+
+
+# ---------------------------------------------------------------- moving a prop
+def _centre(P, M) -> np.ndarray:
+    W = A._apply(M, P.surf)
+    return 0.5 * (W.min(axis=0) + W.max(axis=0))
+
+
+def _scaled(P, M, f: float) -> np.ndarray:
+    c = _centre(P, M)
+    S = np.eye(4)
+    S[:3, :3] *= f
+    S[:3, 3] = c - f * c
+    return S @ M
+
+
+def _turned(P, M, deg: float) -> np.ndarray:
+    c = _centre(P, M)
+    R = np.eye(4)
+    R[:3, :3] = A._rot_y(deg)
+    T1, T2 = np.eye(4), np.eye(4)
+    T1[:3, 3], T2[:3, 3] = -c, c
+    return T2 @ R @ T1 @ M
+
+
+class _Front:
+    """Eyewear seen by its front only: the lenses and rims (the front FRONT_SHARE of its depth along n). Its side arms
+    run back along the head and touched the cheeks first, holding Capo's sunglasses off his face."""
+
+    def __init__(self, P, M, n):
+        W = A._apply(M, P.surf) @ n
+        keep = W >= W.max() - FRONT_SHARE * float(np.ptp(W))
+        self.surf = P.surf[keep]
+        Wv = A._apply(M, P.vol) @ n
+        self.vol = P.vol[Wv >= Wv.max() - FRONT_SHARE * float(np.ptp(Wv))]
+        if len(self.vol) < 10:
+            self.vol = self.surf
+
+
+def _seat(B, P, M, n, kind: str) -> np.ndarray:
+    """Touching the body, not floating, not swallowed: along the attach point's normal (up for a hat), at most
+    SEAT_MAX of the body's height. Eyewear is seated by its front (_Front)."""
+    H = B.H
+    n = np.array([0.0, 1.0, 0.0]) if kind == "hat" else A._unit(n)
+    if kind == "face":
+        P = _Front(P, M, n)
+    met = A._metrics(B, P, M)
+    if met["gap"] > A.GAP_OK * H:
+        depth = float(np.ptp(A._apply(M, P.surf) @ n))
+        M2 = A._seat_along(B, P, M, n, -A.OVERLAP_SHARE * depth, 0.3 * H)
+        mv = M2[:3, 3] - M[:3, 3]
+        k = np.linalg.norm(mv)
+        lim = (FACE_SEAT_MAX if kind == "face" else SEAT_MAX) * H
+        if k > lim:
+            M2 = A._move(M, mv * (lim / k))
+        M = M2
+    if A._metrics(B, P, M)["swallowed"] > A.SWALLOW_MAX:
+        M = A._unswallow(B, P, M, n, A.SWALLOW_GOAL, 0.05 * H)
+    return M
+
+
+def _fit_once(B, fr, it: dict, others: list, body_h: float, target: np.ndarray) -> dict:
+    """One measured correction of one item: move its outline's centre onto the picture's, scale it to the picture's
+    size, seat it. -> its new measurement."""
+    P, M = it["P"], it["M"]
+    for _ in range(3):
+        _, vis = visible(B, others + [(P, M)], fr)
+        m = measure(vis[-1], target, body_h)
+        if m["hidden"]:                  # inside the body or behind it: out toward the camera first
+            M = A._move(M, -fr.toward * 0.0 + _toward_cam(fr) * 0.05 * B.H)
+            continue
+        if m["acc"] >= ACCEPT and m["pos"] >= ACCEPT:
+            break
+        f = float(np.clip(m["ratio"], 0.6, 1.6))
+        if "M0" in it:
+            now = float(np.cbrt(abs(np.linalg.det(M[:3, :3])) / abs(np.linalg.det(it["M0"][:3, :3]))))
+            f = float(np.clip(now * f, *SCALE_RANGE)) / now
+        if abs(f - 1) > 0.03:
+            M = _scaled(P, M, f)
+        M = A._move(M, fr.world(m["d"]))
+        M = _seat(B, P, M, it["normal"], it["kind"])
+    it["M"] = M
+    _, vis = visible(B, others + [(P, M)], fr)
+    return measure(vis[-1], target, body_h)
+
+
+def _area(P, M, fr: Frame) -> float:
+    """The prop's own outline area (pixels) in the picture's frame, nothing in front of it."""
+    import texproject as T
+    V = A._apply(M, P.mesh.vertices)
+    return float((T._render(fr.px(V), fr.depth(V), P.mesh.faces, RES)[0] >= 0).sum())
+
+
+def _toward_cam(fr: Frame) -> np.ndarray:
+    return np.asarray(fr.toward, float)
+
+
+def _try_turns(B, fr, it: dict, others: list, body_h: float, target: np.ndarray) -> Optional[float]:
+    """First try only: the prop turned a quarter, a half and three quarters about its upright axis, each fitted; the
+    best by IoU is kept when clearly better. -> the turn kept (degrees) or None."""
+    if it["kind"] in ("face", "hat"):
+        return None
+    base = dict(it)
+    m0 = _fit_once(B, fr, base, others, body_h, target)
+    best = (m0["iou"], 0.0, base["M"])
+    for deg in (90.0, 180.0, 270.0):
+        cand = dict(it, M=_turned(it["P"], it["M"], deg))
+        m = _fit_once(B, fr, cand, others, body_h, target)
+        if m["iou"] > best[0] + TURN_GAIN:
+            best = (m["iou"], deg, cand["M"])
+    it["M"] = best[2]
+    return best[1] or None
+
+
+# ---------------------------------------------------------------- the vision model
+def _crop(png, out: Path, bg=None) -> Path:
+    from PIL import Image
+    from texproject import _drawing_mask
+    im = Image.open(png).convert("RGB")
+    a = np.asarray(im)
+    m = _drawing_mask(a)
+    ys, xs = np.nonzero(m)
+    if len(xs):
+        g = int(0.06 * max(np.ptp(xs), np.ptp(ys)))
+        im = im.crop((max(0, xs.min() - g), max(0, ys.min() - g), min(a.shape[1], xs.max() + g),
+                      min(a.shape[0], ys.max() + g)))
+    side = max(im.size)
+    sq = Image.new("RGB", (side, side), (255, 255, 255) if bg is None else bg)
+    sq.paste(im, ((side - im.size[0]) // 2, (side - im.size[1]) // 2))
+    sq.resize((768, 768), Image.LANCZOS).save(out)
+    return out
+
+
+def vision_check(a_png, render_png, names: list, llm, work: Path) -> Optional[dict]:
+    """{name: {"match": 0-100, "move": [(direction, amount)], "size": ..., "turn": ...}} from the vision model, or
+    None. Directions are the picture's: left, right, up, down; toward (the viewer), away."""
+    if llm is None or not names:
+        return None
+    from mesh3d import _img_part
+    ca, cr = _crop(a_png, work / "check_a.png"), _crop(render_png, work / "check_model.png")
+    listed = "; ".join(names)
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(ca, 768), _img_part(cr, 768), {"type": "text", "text": (
+            "Picture 1 is a character's reference drawing. Picture 2 is its 3D model, seen from the same side. "
+            f"Check these items on the model: {listed}. For each, compare it in picture 2 with the same item in "
+            "picture 1: is it on the same part of the body, at the same height and side, the same size relative to "
+            "the character, and turned the same way? Give match: 100 when it sits exactly as drawn, 90 when only a "
+            "little off, 50 when clearly misplaced, 0 when missing or on the wrong part of the body. When it is off, "
+            "say how to fix it, using directions in the picture (left, right, up, down; toward = closer to the "
+            "viewer, away = further from the viewer): move (a list of [direction, amount], amount one of \"slight\", "
+            "\"some\", \"a lot\"), size (\"same\", \"bigger\", \"smaller\", \"much bigger\", \"much smaller\") and turn "
+            "(\"same\", \"left\", \"right\", \"around\" for facing the wrong way). Answer: {\"items\": [{\"name\": "
+            "\"...\", \"match\": 0-100, \"move\": [[\"up\", \"slight\"]], \"size\": \"same\", \"turn\": \"same\"}]}")}],
+            900, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("placefit: vision check gave no answer (%s)", exc)
+        return None
+    out = {}
+    for row in (data or {}).get("items") or []:
+        nm = str(row.get("name") or "").lower()
+        hit = next((n for n in names if n.lower() == nm or n.lower() in nm or nm in n.lower()), None)
+        if hit is None:
+            continue
+        try:
+            match = int(float(row.get("match")))
+        except (TypeError, ValueError):
+            continue
+        moves = []
+        for mv in row.get("move") or []:
+            if isinstance(mv, (list, tuple)) and len(mv) >= 2 and str(mv[0]).lower() in (
+                    "left", "right", "up", "down", "toward", "away"):
+                moves.append((str(mv[0]).lower(), str(mv[1]).lower() if str(mv[1]).lower() in STEP else "some"))
+        out[hit] = {"match": max(0, min(100, match)), "move": moves, "size": str(row.get("size") or "same").lower(),
+                    "turn": str(row.get("turn") or "same").lower()}
+    return out or None
+
+
+def apply_vision(B, fr: Frame, it: dict, v: dict) -> list:
+    """The vision model's corrections on one item. -> what was done (words)."""
+    P, M, H = it["P"], it["M"], B.H
+    did = []
+    dirs = {"left": -fr.right, "right": fr.right, "up": -fr.down, "down": fr.down,
+            "toward": _toward_cam(fr), "away": -_toward_cam(fr)}
+    for d, amt in v.get("move") or []:
+        M = A._move(M, np.asarray(dirs[d], float) * STEP[amt] * H)
+        did.append(f"moved {d} ({amt})")
+    sz = v.get("size") or "same"
+    f = {"bigger": GROW["some"], "much bigger": GROW["a lot"], "smaller": 1 / GROW["some"],
+         "much smaller": 1 / GROW["a lot"]}.get(sz)
+    if f:
+        M = _scaled(P, M, f)
+        did.append(f"made {sz}")
+    turn = v.get("turn") or "same"
+    deg = {"left": 30.0, "right": -30.0, "around": 180.0}.get(turn)
+    if deg:
+        M = _turned(P, M, deg)
+        did.append(f"turned {turn}")
+    it["M"] = _seat(B, P, M, it["normal"], it["kind"])
+    return did
+
+
+# ---------------------------------------------------------------- the loop
+def assemble_checked(body_glb, parts: list, out_glb, plan: str, a_png=None, b_png=None, boxes: Optional[dict] = None,
+                     view: str = "front", llm=None, render: Optional[Callable] = None, tries: int = TRIES,
+                     labels: Optional[dict] = None, progress: Optional[Callable] = None) -> dict:
+    """attach.assemble, then the placement check and fix (module text). parts: as attach.assemble; labels: {part name:
+    the item's words for the vision model} (default the name). render(glb, png_out, view) draws the colour view for
+    the vision model (None: no vision check). -> attach.assemble's result plus "checked": {name: {acc, iou, vision,
+    tries, turned, side}} and notes."""
+    labels = labels or {}
+    B, pts, fail, info = A._analyse(body_glb, plan)
+    notes = [f"point {k}: {v}" for k, v in fail.items()]
+    items, skipped = [], []
+    names = set()
+    for part in parts:
+        name = str(part.get("name") or Path(part.get("glb", "prop")).stem)
+        base, k = name, 2
+        while name in names:
+            name, k = f"{base}_{k}", k + 1
+        names.add(name)
+        part = dict(part, name=name)
+        if part.get("attach") not in pts:
+            skipped.append({"name": name, "why": f"attach point {part.get('attach')!r} not found on this body"})
+            continue
+        try:
+            P = A.Prop(part["glb"])
+        except Exception as exc:  # noqa: BLE001
+            skipped.append({"name": name, "why": f"prop GLB unreadable: {exc}"})
+            continue
+        res = A._place(B, P, part, pts, info, notes)
+        items.append({"name": name, "part": part, "P": P, "M": res.pop("matrix"), "res": res,
+                      "kind": res["kind"], "normal": np.array(pts[part["attach"]]["normal"], float),
+                      "label": labels.get(name) or name.replace("_", " ")})
+    checked: dict = {}
+    fr = fit_frame(B, b_png, view) if (a_png and b_png and items) else None
+    if items and fr is None:
+        notes.append("placement not checked against the picture (no clean picture to measure in)")
+    elif fr is not None and fr.iou < FRAME_OK:
+        notes.append(f"placement not measured against the picture: the body matches the clean picture's outline only "
+                     f"{fr.iou:.2f} (needs {FRAME_OK})")
+        fr = None if llm is None or render is None else fr
+    if fr is not None:
+        _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries, checked, notes, body_glb,
+                    progress)
+    merge = [(it["name"], it["part"]["glb"], it["M"]) for it in items]
+    node_names = A._merge(body_glb, merge, out_glb)
+    placed, rows = [], []
+    for it in items:
+        r = dict(it["res"])
+        met = A._metrics(B, it["P"], it["M"])
+        W = A._apply(it["M"], it["P"].surf)
+        r.update({"attach": it["part"]["attach"], "scale": A._r(float(np.cbrt(abs(np.linalg.det(it["M"][:3, :3])))), 5),
+                  "position": A._r(it["M"][:3, 3]), "centre": A._r(0.5 * (W.min(axis=0) + W.max(axis=0))),
+                  "bounds": [A._r(W.min(axis=0)), A._r(W.max(axis=0))], "gap": A._r(met["gap"], 5),
+                  "overlap": A._r(met["overlap"], 5), "swallowed": A._r(met["swallowed"], 3),
+                  "touching": bool(met["gap"] <= A.GAP_OK * B.H), "glb": str(it["part"]["glb"]),
+                  "bone": A.BONES[B.plan].get(it["part"]["attach"], r.get("bone")),
+                  "node": node_names.get(it["name"], it["name"]), "check": checked.get(it["name"])})
+        placed.append(r)
+        rows.append({k: r.get(k) for k in ("name", "node", "attach", "kind", "bone", "position", "centre", "scale",
+                                           "rotate_y", "check")})
+    return {"placed": placed, "notes": notes, "skipped": skipped, "parts": rows, "points": pts, "info": info,
+            "checked": checked, "out": str(out_glb)}
+
+
+def _replace(B, pts, info, it: dict, att: str, notes: list) -> None:
+    part = dict(it["part"], attach=att, kind=it["part"].get("kind") if not str(it["part"].get("kind", "")).startswith(
+        ("worn", "held")) else it["part"]["kind"])
+    res = A._place(B, it["P"], part, pts, info, notes)
+    it.update(part=part, M=res.pop("matrix"), res=res, normal=np.array(pts[att]["normal"], float))
+
+
+def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries, checked, notes, body_glb,
+                progress=None):
+    body_h = float(np.ptp(np.nonzero(visible(B, [], fr)[0])[0])) or 1.0
+    # targets: the items' outlines in picture A
+    # each item's rule placement, projected (hidden or not: a far-side item lands where its near-side twin would)
+    guess = {}
+    axis_px = float(fr.px(np.array([[float(info.get("axis_x", 0.0)), 0.0, 0.0]]))[0, 0]) if fr.view == "front" else None
+    for it in items:
+        x, y = fr.px(_centre(it["P"], it["M"])[None])[0]
+        a = _area(it["P"], it["M"], fr)
+        guess[it["name"]] = [(float(x), float(y), a)]
+        if axis_px is not None and any(it["part"]["attach"] in pair for pair in SIDE_PAIRS):
+            guess[it["name"]].append((2 * axis_px - float(x), float(y), a))     # drawn on the other side
+    box_by = {}
+    for it in items:
+        for key in (it["label"], it["name"], it["name"].replace("_", " ")):
+            if boxes and boxes.get(key):
+                box_by[it["name"]] = boxes[key]
+                break
+    bm = visible(B, [], fr)[0]
+    body_size = float(max(np.ptp(np.nonzero(bm)[0]), np.ptp(np.nonzero(bm)[1])))   # a long, low weasel side-on
+    targets = item_masks(a_png, b_png, [it["name"] for it in items], box_by, guess, reach=REACH * body_size)
+    for it in items:
+        it["M0"] = it["M"].copy()
+    # sides: an item the picture shows on the near side (or, from the front, on the picture's left or right)
+    for it in items:
+        tm = targets.get(it["name"])
+        att = it["part"]["attach"]
+        if tm is None:
+            continue
+        new = None
+        if fr.view in NEAR and att in NEAR[fr.view]:
+            new = NEAR[fr.view][att]
+        elif fr.view == "front" and axis_px is not None:
+            xs = np.nonzero(tm)[1]
+            char_left = float(xs.mean()) > axis_px          # picture right = the character's left (+X)
+            for l_, r_ in SIDE_PAIRS:
+                if att in (l_, r_):
+                    want = l_ if char_left else r_
+                    if want != att:
+                        new = want
+        if new and new in pts:
+            notes.append(f"{it['name']}: moved from {att} to {new} (the picture shows it on that side)")
+            _replace(B, pts, info, it, new, notes)
+            it["side"] = new
+    best: dict = {}
+    verdict = None
+    work = Path(tempfile.mkdtemp(prefix="placefit_"))
+    try:
+        for t in range(tries):
+            if progress:
+                try:
+                    progress(f"checking where the props sit against the reference picture (try {t + 1} of {tries})")
+                except Exception:  # noqa: BLE001
+                    pass
+            # correct (from the second try on; the first measures the rule placement)
+            if t > 0:
+                for k, it in enumerate(items):
+                    nm = it["name"]
+                    st = best.get(nm, {}).get("last") or {}
+                    if st.get("done"):
+                        continue
+                    others = [(o["P"], o["M"]) for o in items if o is not it]
+                    tm = targets.get(nm)
+                    v = (verdict or {}).get(it["label"])
+                    meas_ok = (st.get("acc") or 0.0) >= ACCEPT
+                    if tm is not None and meas_ok and v is not None and v["match"] < DISTRUST:
+                        # measured right, seen wrong: the outline it was fitted to is not this item. Back to the
+                        # rule placement, and from here on the vision model's corrections
+                        targets.pop(nm, None)
+                        tm = None
+                        it["M"] = it["M0"].copy()
+                        it["distrusted"] = True
+                        best.pop(nm, None)
+                        continue
+                    if tm is not None and not meas_ok:
+                        if t == 1:
+                            turn = _try_turns(B, fr, it, others, body_h, tm)
+                            if turn:
+                                it["turned"] = turn
+                        _fit_once(B, fr, it, others, body_h, tm)
+                    elif v is not None and v["match"] < VISION_OK:
+                        if tm is not None:
+                            # measured right in the picture's plane: from the vision model only what a flat
+                            # picture can't tell, nearer or further and the turn
+                            v = dict(v, move=[mv for mv in v["move"] if mv[0] in ("toward", "away")], size="same")
+                        did = apply_vision(B, fr, it, v)
+                        if did:
+                            it.setdefault("vision_fixes", []).extend(did)
+            # measure
+            _, vis = visible(B, [(it["P"], it["M"]) for it in items], fr)
+            meas = {it["name"]: (measure(vm, targets[it["name"]], body_h) if it["name"] in targets else None)
+                    for it, vm in zip(items, vis)}
+            verdict = None
+            if llm is not None and render is not None:
+                try:
+                    tmp = work / f"try{t}.glb"
+                    A._merge(body_glb, [(it["name"], it["part"]["glb"], it["M"]) for it in items], tmp)
+                    png = render(tmp, work / f"try{t}.png", fr.view)
+                    verdict = vision_check(a_png, png, [it["label"] for it in items], llm, work) if png else None
+                except Exception as exc:  # noqa: BLE001
+                    log.info("placefit: render for the vision check failed (%s)", exc)
+            all_done = True
+            for it in items:
+                nm = it["name"]
+                m = meas[nm]
+                v = (verdict or {}).get(it["label"])
+                acc = m["acc"] if m else None
+                vis_ok = v is None or v["match"] >= VISION_OK
+                # nothing to check it by (no outline, no vision model): kept as the rules placed it
+                done = (acc is None or acc >= ACCEPT) and vis_ok
+                score = (acc if acc is not None else 0.5) + (v["match"] / 100.0 if v else 0.5)
+                row = {"acc": acc, "iou": m["iou"] if m else None, "vision": v["match"] if v else None,
+                       "tries": t + 1, "done": done}
+                b = best.get(nm)
+                if b is None or score > b["score"] + 1e-6:
+                    best[nm] = {"score": score, "M": it["M"].copy(), "row": row, "last": row}
+                else:
+                    b["last"] = row
+                if not done:
+                    all_done = False
+            if all_done:
+                break
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    for it in items:
+        b = best.get(it["name"])
+        if not b:
+            continue
+        it["M"] = b["M"]
+        row = dict(b["row"], tries=(b["last"] or b["row"])["tries"])
+        if it.get("turned"):
+            row["turned"] = it["turned"]
+        if it.get("side"):
+            row["side"] = it["side"]
+        if it.get("distrusted"):
+            row["outline_dropped"] = True
+        if it.get("vision_fixes"):
+            row["vision_fixes"] = it["vision_fixes"][:8]
+        checked[it["name"]] = row
+        if row["acc"] is None and row["vision"] is None:
+            notes.append(f"{it['name']}: placed by the rules (no outline in the picture to measure it by, and no "
+                         "vision model check)")
+            continue
+        acc = f"{row['acc']:.0%}" if row["acc"] is not None else "not measurable (no outline in the picture)"
+        vis_ = f", vision model {row['vision']}/100" if row["vision"] is not None else ""
+        verdict_ = "as drawn" if row["done"] else "closest of the tries, check it"
+        notes.append(f"{it['name']}: placement {acc}{vis_} after {row['tries']} tr{'y' if row['tries'] == 1 else 'ies'}"
+                     f" ({verdict_})")

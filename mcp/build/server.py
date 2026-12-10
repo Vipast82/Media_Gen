@@ -55,7 +55,7 @@ except ImportError:  # pragma: no cover
     freevram = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.40.5"
+SERVER_VERSION = "5.41.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")

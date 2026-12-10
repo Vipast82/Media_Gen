@@ -339,6 +339,23 @@ def _crop_ref(png: str, box: list, stem: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------- the runner
+VIEW_AZ = {"front": 0, "left": 90, "back": 180, "right": 270}
+
+
+def _render_view(glb, png, view: str):
+    """The assembled model in colour from picture A's side, for the vision model's placement check."""
+    import shutil
+    import tempfile
+    work = Path(tempfile.mkdtemp(prefix="parts_check_"))
+    try:
+        r = S.mesh_tools.review_renders(Path(glb), work / "w", work / "t", size=768, render_size=1024,
+                                        views=[(view, VIEW_AZ.get(view, 0), 90, None)])
+        shutil.copyfile(r["tiles"][0][1], png)
+        return png
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _llm():
     try:
         import producer
@@ -581,7 +598,7 @@ def run_parts(client, jid: str) -> None:
             rel = (box[3] - box[1]) / (bb[3] - bb[1])
         for j, at in enumerate([it["attach"]] + list(it.get("also") or [])):
             built.append({"glb": str(pglb), "name": tag if j == 0 else f"{tag}_{j + 1}", "attach": at,
-                          "rel_height": rel,
+                          "rel_height": rel, "label": name,
                           "kind": ("hat" if at == "head_top" else "face" if at == "face_front"
                                    else "held" if at.startswith("hand")
                                    else "back" if at.startswith("back") else "worn_side")})
@@ -589,9 +606,15 @@ def run_parts(client, jid: str) -> None:
     if built:
         S._update(jid, progress="attaching the props")
         try:
-            import attach
-            r = attach.assemble(str(out_glb), built, str(out_glb), body)
-            notes += list(r.get("notes") or [])
+            # 5.41.0: placed by the rules, then checked against picture A (measured, and by the vision model) and
+            # corrected, up to placefit.TRIES times (placefit.py)
+            import placefit
+            r = placefit.assemble_checked(
+                str(out_glb), built, str(out_glb), body, a_png=a_png, b_png=b_png if b_png != a_png else None,
+                boxes=boxes, view=anchor_view, llm=llm, render=_render_view,
+                labels={b["name"]: b["label"] for b in built},
+                progress=lambda msg: S._update(jid, progress=msg))
+            notes += [n for n in (r.get("notes") or []) if not str(n).startswith("point ")]
             parts_info["props"] = r.get("placed") or []
             for sk in r.get("skipped") or []:
                 notes.append(f"not attached: {sk}")
