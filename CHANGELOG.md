@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.41.4 (2026-12-10)
+From the Turtle's 5.41.2 build (bedroll, canteen and bucket found no outline; the canteen tiny, the bucket on the
+far side), traced to boxes the vision model drew off the items. Shifted boxes on the same pictures blew the bedroll
+up to the size of the shell: the boxes can't be what tells the items apart.
+- Items are found in the picture by colour: each prop's own picture (the one it was built from) gives its colours,
+  and each pixel where the pictures with and without the items differ goes to the item whose colours it matches.
+  Touching outlines (the Turtle's bedroll, canteen and pouch; Capo's sack and smoke bomb) come apart, and a box drawn
+  off its item no longer moves it. Items of the same colour (a black hat and black sunglasses, a smoke bomb on each
+  hip) are told apart by outline and placement; eyewear only takes outlines near the face (a dark patch at Capo's
+  hip took his sunglasses); the only item of its colour takes its biggest piece.
+- The vision model is asked for the boxes with the picture labelled as the side it shows (a four-legged character's
+  side picture was labelled "FRONT"); an item whose box holds no outline is matched like one without a box.
+- Orientation: an outline whose height-to-width is off the picture's has its quarter, half and three-quarter turns
+  tried, compared by shape with the centres laid on each other (the Turtle's bedroll lay across its shell, round end
+  to the camera, where the picture has it lying along).
+- On the test files: every item 95-100 % (the Gecko's sunglasses 90 %, on its eyes as drawn), the Turtle's four
+  items as drawn even with every box shifted off its item. New tests: by colour with boxes off the items.
+
 ## 5.41.3 (2026-12-10)
 From Capo's 5.41.2 build (hat 98 %, vision 100; but both smoke bombs grown to the size of his head, the sunglasses
 too wide, an arm bent onto his chest):

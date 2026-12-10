@@ -14,6 +14,9 @@ has them, which is not where the rules put them.
 - Capo's 5.41.2 build: a smoke bomb on each hip (one item placed twice, its two boxes in boxes["_all"]) and a sack
   that failed to build, drawn touching the right-hand bomb: the sack's box keeps its pixels, each bomb gets its own
   box, and each ends within 25 % of its drawn size (they grew to the size of his head)
+- the same with each prop's own picture (its colours) and every box drawn well off its item (the Turtle's 5.41.2 boxes):
+  the items are told apart by colour, and each still ends within 25 % of its drawn size and 4 % of the body's height
+  of its drawn place
 - no pictures: the same as attach.assemble, with a note that the placement was not checked
 
 Run: python3 mcp/tests/check_placefit.py"""
@@ -70,6 +73,19 @@ def draw(body_mesh, props: list, view: str, out: Path, s: float = 700.0) -> Path
     ids = T._render(xy * s + t, -(V @ toward), Fc, 1024)[0]
     img = np.full((1024, 1024, 3), WHITE, np.uint8)
     img[ids >= 0] = C[ids[ids >= 0]]
+    Image.fromarray(img).save(out)
+    return out
+
+
+def draw_prop(mesh, col, out: Path) -> Path:
+    """A prop's own picture (as KEEP_ONLY draws it): the prop alone, its colour, on white."""
+    V = mesh.vertices
+    xy = np.stack([V[:, 0], -V[:, 1]], axis=1)
+    lo, hi = xy.min(axis=0), xy.max(axis=0)
+    s = 600.0 / float((hi - lo).max())
+    ids = T._render((xy - lo) * s + 200, -V[:, 2], mesh.faces, 1024)[0]
+    img = np.full((1024, 1024, 3), WHITE, np.uint8)
+    img[ids >= 0] = col
     Image.fromarray(img).save(out)
     return out
 
@@ -197,6 +213,21 @@ def main() -> None:
             if not 0.75 < f < 1.25:
                 ok = False
                 print("FAIL a smoke bomb took the sack's outline (size vs drawn):", r["name"], round(f, 2),
+                      res["checked"].get(r["name"]))
+        # by colour, with every box off its item and no box for the sack
+        pic = d / "bomb_pic.png"
+        draw_prop(Pb.mesh, (120, 40, 160), pic)
+        off = lambda b: [min(1, b[0] + 0.15), min(1, b[1] + 0.2), min(1, b[2] + 0.15), min(1, b[3] + 0.2)]
+        bx2 = {"smoke bomb": off(bx["smoke bomb"]), "_all": {"smoke bomb": [off(b) for b in bx["_all"]["smoke bomb"]]}}
+        res = F.assemble_checked(body, [dict(bomb_r, picture=pic), dict(bomb_l, picture=pic)], d / "c2.glb", "biped",
+                                 a_png=d / "ca.png", b_png=d / "cb.png", view="front", boxes=bx2)
+        truth = {"bomb": F._centre(Pb, tr), "bomb_2": F._centre(Pb, tl)}
+        for r in res["placed"]:
+            f = r["scale"] / want
+            off_by = float(np.linalg.norm((truth[r["name"]] - np.array(r["centre"]))[:2])) / H
+            if not 0.75 < f < 1.25 or off_by > 0.04:
+                ok = False
+                print("FAIL by colour with boxes off the items:", r["name"], round(f, 2), round(off_by, 3),
                       res["checked"].get(r["name"]))
         # ------------------------------------------------------------------ no pictures
         res = F.assemble_checked(body, [hat], d / "n.glb", "biped")

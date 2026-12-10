@@ -53,6 +53,8 @@ DIFF = 40.0             # colour distance (RGB, after a 5-px blur) where A and B
 MIN_ITEM = 0.002        # an item outline smaller than this share of the picture is not used for measuring
 FRAME_OK = 0.6          # the body must match picture B's outline at least this well (IoU) to measure in its frame
 SEAT_MAX = 0.05         # seating against the body moves a prop at most this share of the body's height
+SHAPE_OK = 0.8          # an outline this far off the picture's in height-to-width (the bedroll lying across, not
+                        # along) has the quarter, half and three-quarter turns tried on the first correction
 TURN_GAIN = 0.08        # a quarter/half turn is kept when it matches the item's outline this much better (IoU)
 REACH = 0.3             # with no box, an outline is given to an item only this near (share of the body's height) to
                         # where the rules placed it (Capo's 5.40.2 sack, taken off the picture but not built, went to
@@ -63,6 +65,8 @@ FACE_SEAT_MAX = 0.12    # ... and how far (share of the body's height) it may mo
 DISTRUST = 55           # the vision model scoring a measured-right item under this (50 = "clearly misplaced"): the
                         # measured outline is wrong (5.41.2 used 50 with "<": Capo's two smoke bombs, scored 50, kept
                         # the sack's outline and grew to the size of his head)
+CMATCH = 26.0           # colour distance (Lab) under which a difference pixel counts as an item's colour
+SAME_COLOUR = 18.0      # items whose main colours are this close are told apart by outline, not colour
 SCALE_RANGE_REL = (0.6, 1.6)  # ... and within this when the rules already sized it from its box in the picture
 STEP = {"slight": 0.02, "some": 0.05, "a lot": 0.12}    # vision model moves, share of the body's height
 GROW = {"slight": 1.08, "some": 1.18, "a lot": 1.4}     # vision model size changes
@@ -143,7 +147,9 @@ def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: O
     # with both sides): first one blob per item, matched one to one by distance and size together (the rules put
     # Capo's 5.40.4 sunglasses on his hat brim: matched by distance alone they took the hat's outline and left the
     # hat none), then each smaller leftover piece (a lens of a pair of glasses) to the nearest item within reach
-    free = [nm for nm in names if nm not in boxes and nm in (guess or {})]
+    # an item whose box held no outline (a box drawn off the item: the Turtle's 5.41.2 bedroll, canteen and bucket)
+    # is matched like an item without one
+    free = [nm for nm in names if nm not in out and nm in (guess or {})]
     if loose and free:
         from scipy.optimize import linear_sum_assignment
         BIG = 1e6
@@ -189,6 +195,148 @@ def item_masks(a_png, b_png, names: list, boxes: Optional[dict] = None, guess: O
         cnts, _ = _cv.findContours(f, _cv.RETR_EXTERNAL, _cv.CHAIN_APPROX_SIMPLE)
         _cv.drawContours(f, cnts, -1, 1, thickness=-1)
         out[nm] = f > 0
+    return out
+
+
+def palette(png, k: int = 3) -> Optional[np.ndarray]:
+    """An item's colours (Lab, main first) from its own picture (the prop drawn alone on white), or None."""
+    try:
+        from texproject import _drawing_mask, _kmeans, _lab
+        img = _load(png, 256)
+        m = _drawing_mask(img)
+        if m.sum() < 200:
+            return None
+        lab = _lab(img[m].astype(np.float32))
+        c, lb = _kmeans(lab, k)
+        share = np.bincount(lb, minlength=len(c)) / len(lb)
+        keep = [i for i in np.argsort(-share) if share[i] >= 0.08]
+        return np.asarray(c)[keep]
+    except Exception as exc:  # noqa: BLE001
+        log.info("placefit: no colours from %s (%s)", png, exc)
+        return None
+
+
+def colour_targets(a_png, diff: np.ndarray, pals: dict, guess: dict, boxes: dict, reach: float,
+                   unbuilt: Optional[dict] = None, face_items: tuple = ()) -> dict:
+    """{name: mask} of each item with colours (pals: {name: palette}) among the pixels where A and B differ: each pixel
+    goes to the item whose colours are nearest (within CMATCH). Items of nearly the same colour (a hat and sunglasses
+    both black, a smoke bomb on each hip) share their pixels, split by outline: one piece each, matched to where each
+    was placed (and its box, when the box agrees). Outlines touching each other (the Turtle's bedroll, canteen and
+    pouch; Capo's sack and smoke bomb) come apart by colour, and a box drawn off its item does not move it."""
+    import cv2
+    from scipy.optimize import linear_sum_assignment
+    from texproject import _lab
+    names = [n for n, pl in pals.items() if pl is not None and len(pl)]
+    if not names or diff is None:
+        return {}
+    a = cv2.GaussianBlur(_load(a_png, RES).astype(np.float32), (5, 5), 0)
+    ys, xs = np.nonzero(diff)
+    lab = _lab(a[ys, xs])
+    dist = np.stack([np.min(np.linalg.norm(lab[:, None, :] - pals[n][None, :, :], axis=2), axis=1) for n in names])
+    best = dist.argmin(0)
+    bd = dist[best, np.arange(len(best))]
+    ok = bd < CMATCH
+    # pixels in the box of a planned item that was not built belong to it unless they clearly match a built one
+    for b in (unbuilt or {}).values():
+        x0, y0, x1, y1 = (np.array(b) * RES).astype(int)
+        inside = (xs >= x0) & (xs < x1) & (ys >= y0) & (ys < y1)
+        ok &= ~(inside & (bd >= 0.5 * CMATCH))
+    raw = {}
+    for i, n in enumerate(names):
+        m = np.zeros(diff.shape, bool)
+        sel = ok & (best == i)
+        m[ys[sel], xs[sel]] = True
+        m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        raw[n] = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)) > 0
+    # groups of nearly the same colour
+    groups, seen = [], set()
+    for n in names:
+        if n in seen:
+            continue
+        g = [n] + [o for o in names if o != n and o not in seen and
+                   float(np.linalg.norm(pals[n][0] - pals[o][0])) < SAME_COLOUR]
+        seen.update(g)
+        groups.append(g)
+    out = {}
+    min_area = MIN_ITEM * RES * RES
+    for g in groups:
+        u = np.zeros(diff.shape, bool)
+        for n in g:
+            u |= raw[n]
+        cnt, lbl, st, ce = cv2.connectedComponentsWithStats(u.astype(np.uint8), 8)
+        comps = [c for c in range(1, cnt) if st[c, cv2.CC_STAT_AREA] >= 0.3 * min_area]
+        if not comps:
+            continue
+        if len(g) == 1:
+            # the only item of its colour: its biggest piece, a little less for being far from where the rules put
+            # it (the Turtle's pouch, put small on its far flank by the rules, lost to brown scraps near that spot)
+            n = g[0]
+            gs = guess.get(n) or []
+
+            def worth(c):
+                dd = min((math.hypot(ce[c][0] - q[0], ce[c][1] - q[1]) for q in gs), default=0.0)
+                if dd > (0.5 * reach if n in face_items else 2 * reach):
+                    return -1.0
+                return float(st[c, cv2.CC_STAT_AREA]) * math.exp(-dd / max(2 * reach, 1.0))
+            top = max(comps, key=worth)
+            if worth(top) < 0:
+                continue
+            m = lbl == top
+            cx, cy = ce[top]
+            for c in comps:
+                if c != top and math.hypot(ce[c][0] - cx, ce[c][1] - cy) <= 0.5 * reach:
+                    m |= lbl == c
+            out[n] = m
+            continue
+        cost = np.full((len(comps), len(g)), 1e6)
+        for i, c in enumerate(comps):
+            cx, cy = ce[c]
+            area = st[c, cv2.CC_STAT_AREA]
+            for j, n in enumerate(g):
+                gs = guess.get(n) or []
+                dd = min((math.hypot(cx - q[0], cy - q[1]) for q in gs), default=0.0)
+                # eyewear stays on the face: a dark patch at Capo's hip (where his sack was taken off) took his
+                # black sunglasses, the same colour group as his hat
+                if gs and dd > (0.5 * reach if n in face_items else 2 * reach):
+                    continue
+                size = min((abs(math.log(max(area, 1) / max(q[2], 1))) for q in gs if len(q) > 2), default=0.0)
+                c_ = dd / max(reach, 1.0) + 0.25 * size
+                b = boxes.get(n)
+                if _is_box(b):
+                    x0, y0, x1, y1 = (np.array(b) * RES).astype(int)
+                    if x0 <= cx <= x1 and y0 <= cy <= y1:
+                        c_ -= 0.3
+                cost[i, j] = c_
+        rows, cols = linear_sum_assignment(cost)
+        primary = {}
+        for i, j in zip(rows, cols):
+            if cost[i, j] < 1e6:
+                primary[i] = j
+                out[g[j]] = out.get(g[j], np.zeros(diff.shape, bool)) | (lbl == comps[i])
+        # smaller pieces near an item's main piece join it (the lenses and bridge of a pair of glasses)
+        for i, c in enumerate(comps):
+            if i in primary:
+                continue
+            cx, cy = ce[c]
+            near = []
+            for n in g:
+                if n not in out:
+                    continue
+                py, px = np.nonzero(out[n])
+                d = math.hypot(cx - px.mean(), cy - py.mean())
+                if d <= 0.5 * reach and st[c, cv2.CC_STAT_AREA] <= out[n].sum():
+                    near.append((d, n))
+            if near:
+                n = min(near)[1]
+                out[n] |= lbl == c
+    for n in list(out):
+        if out[n].sum() < min_area:
+            del out[n]
+            continue
+        f = out[n].astype(np.uint8)
+        cnts, _ = cv2.findContours(f, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(f, cnts, -1, 1, thickness=-1)
+        out[n] = f > 0
     return out
 
 
@@ -257,8 +405,19 @@ def measure(pm: np.ndarray, im: np.ndarray, body_h: float) -> dict:
     d = c2 - c1
     pos = 1.0 - float(np.linalg.norm(d)) / max(body_h, 1.0)
     size = 1.0 - 0.5 * abs(ratio - 1.0)
+    # shape: the outline's height-to-width against the picture's (the Turtle's bedroll lying across its shell, round
+    # end to the camera, scored 100 % on place and size where the picture has it lying along)
+    shape = 1.0 - 0.5 * abs(math.log((h1 / w1) / (h2 / w2)))
     inter, union = float((pm & im).sum()), float((pm | im).sum())
+    # the outlines' overlap with their centres laid on each other: how alike their shapes are, whatever the offset
+    # (the turn search compares turns by it: a bedroll lying along but a little off to one side lost to one lying
+    # across, its round end on the target, by plain overlap)
+    import cv2
+    sh = cv2.warpAffine(pm.astype(np.uint8), np.float32([[1, 0, d[0]], [0, 1, d[1]]]), (pm.shape[1], pm.shape[0]),
+                        flags=cv2.INTER_NEAREST) > 0
+    ali = float((sh & im).sum()) / max(float((sh | im).sum()), 1.0)
     return {"acc": round(max(0.0, min(pos, size)), 3), "pos": round(pos, 3), "size": round(size, 3),
+            "shape": round(shape, 3), "aligned": round(ali, 3),
             "iou": round(inter / max(union, 1.0), 3), "d": d, "ratio": ratio, "hidden": False}
 
 
@@ -365,12 +524,12 @@ def _try_turns(B, fr, it: dict, others: list, body_h: float, target: np.ndarray)
         return None
     base = dict(it)
     m0 = _fit_once(B, fr, base, others, body_h, target)
-    best = (m0["iou"], 0.0, base["M"])
+    best = (m0.get("aligned", m0["iou"]), 0.0, base["M"])
     for deg in (90.0, 180.0, 270.0):
         cand = dict(it, M=_turned(it["P"], it["M"], deg))
         m = _fit_once(B, fr, cand, others, body_h, target)
-        if m["iou"] > best[0] + TURN_GAIN:
-            best = (m["iou"], deg, cand["M"])
+        if m.get("aligned", m["iou"]) > best[0] + TURN_GAIN:
+            best = (m.get("aligned", m["iou"]), deg, cand["M"])
     it["M"] = best[2]
     return best[1] or None
 
@@ -599,6 +758,25 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
                          reach=REACH * body_size, keep=kept)
     for k in others:
         targets.pop(k, None)
+    # 5.41.4: by colour first, from each prop's own picture; the outline/box matching above stays for items without
+    # one (or whose colours found nothing)
+    pals = {it["name"]: palette(it["part"]["picture"]) for it in items if it["part"].get("picture")}
+    if pals and kept.get("diff") is not None:
+        byc = colour_targets(a_png, kept["diff"], pals, guess, box_by, REACH * body_size, others,
+                             face_items=tuple(it["name"] for it in items if it["kind"] == "face"))
+        claimed = np.zeros(kept["diff"].shape, bool)
+        for v in byc.values():
+            claimed |= v
+        for it in items:
+            if it["name"] in byc:
+                targets[it["name"]] = byc[it["name"]]
+            elif it["name"] in targets:
+                # no colour match (or no picture): its outline without the pixels other items' colours claim
+                rest = targets[it["name"]] & ~claimed
+                if rest.sum() >= MIN_ITEM * RES * RES:
+                    targets[it["name"]] = rest
+                else:
+                    del targets[it["name"]]
     # eyewear with no outline of its own: the difference pixels at its height across the face that no other item
     # claims (its outline merged with the hat's, or its box missing)
     diff = kept.get("diff")
@@ -687,7 +865,8 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
                         it["distrusted"] = True
                         best.pop(nm, None)
                         continue
-                    if tm is not None and not meas_ok:
+                    shape_off = (st.get("shape") or 1.0) < SHAPE_OK
+                    if tm is not None and (not meas_ok or (t == 1 and shape_off)):
                         if t == 1:
                             turn = _try_turns(B, fr, it, others, body_h, tm)
                             if turn:
@@ -725,7 +904,7 @@ def _check_loop(B, pts, info, fr, items, a_png, b_png, boxes, llm, render, tries
                 done = (acc is None or acc >= ACCEPT) and vis_ok
                 score = (acc if acc is not None else 0.5) + (v["match"] / 100.0 if v else 0.5)
                 row = {"acc": acc, "iou": m["iou"] if m else None, "vision": v["match"] if v else None,
-                       "tries": t + 1, "done": done}
+                       "tries": t + 1, "done": done, "shape": m.get("shape") if m else None}
                 b = best.get(nm)
                 if b is None or score > b["score"] + 1e-6:
                     best[nm] = {"score": score, "M": it["M"].copy(), "row": row, "last": row}

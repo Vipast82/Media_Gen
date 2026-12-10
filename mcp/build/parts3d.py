@@ -289,7 +289,7 @@ def prop_only(png: str, name: str, llm) -> Optional[bool]:
     return bool(v) if isinstance(v, bool) else None
 
 
-def prop_boxes(png: str, names: list, llm, counts: Optional[dict] = None) -> dict:
+def prop_boxes(png: str, names: list, llm, counts: Optional[dict] = None, view: str = "front") -> dict:
     """{name: [l, t, r, b] fractions} of each item in picture A (its first box), "_body" for the whole character, and
     "_all": {name: [every box found]} (an item drawn twice, Capo's smoke bomb on each hip, has two)."""
     import numpy as np
@@ -307,8 +307,9 @@ def prop_boxes(png: str, names: list, llm, counts: Optional[dict] = None) -> dic
         return out
     try:
         import partcheck
-        got = partcheck.ask_parts({"front": png}, {n: (counts or {}).get(n, 1) for n in names}, llm) or {}
-        for n, boxes in (got.get("front") or {}).items():
+        # labelled as the side it shows (5.41.2 called a four-legged character's side picture "FRONT")
+        got = partcheck.ask_parts({view: png}, {n: (counts or {}).get(n, 1) for n in names}, llm) or {}
+        for n, boxes in (got.get(view) or {}).items():
             if boxes:
                 out[n] = boxes[0]
                 out.setdefault("_all", {})[n] = list(boxes)
@@ -603,7 +604,8 @@ def run_parts(client, jid: str) -> None:
     # 7. the props: each drawn on its own (from picture A, then the sheet, then a crop of picture A) and built small
     props = [it for it in items if it["kind"] == "prop" or (it["kind"] == "eyewear" and not _covered(it))]
     boxes = prop_boxes(a_png, [it["name"] for it in props], llm,
-                       counts={it["name"]: 1 + len(it.get("also") or []) for it in props}) if (props and a_png) else {}
+                       counts={it["name"]: 1 + len(it.get("also") or []) for it in props},
+                       view=anchor_view) if (props and a_png) else {}
     built = []
     for k, it in enumerate(props):
         name = it["name"]
@@ -647,7 +649,7 @@ def run_parts(client, jid: str) -> None:
             rel = (box[3] - box[1]) / (bb[3] - bb[1])
         for j, at in enumerate([it["attach"]] + list(it.get("also") or [])):
             built.append({"glb": str(pglb), "name": tag if j == 0 else f"{tag}_{j + 1}", "attach": at,
-                          "rel_height": rel, "label": name,
+                          "rel_height": rel, "label": name, "picture": ppng,     # its colours, for placefit
                           "kind": ("hat" if at == "head_top" else "face" if at == "face_front"
                                    else "held" if at.startswith("hand")
                                    else "back" if at.startswith("back") else "worn_side")})
