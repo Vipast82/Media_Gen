@@ -417,7 +417,8 @@ def summary() -> str:
             f"{c.get('ok', 0)} ok, {c.get('warn', 0)} with models missing, {c.get('error', 0)} broken, "
             f"{c.get('skipped', 0)} not installed")
     if c.get("newer"):
-        waiting = sorted({"RelayVSR" if r.get("workflow") == "relayvsr_video" else "UltraTex"
+        names = {"relayvsr_video": "RelayVSR", "ideogram": "Ideogram 4.6"}
+        waiting = sorted({names.get(r.get("workflow"), "UltraTex")
                           for r in d.get("results") or [] if r["status"] == "newer"})
         line += f", {c['newer']} waiting for a newer ComfyUI ({', '.join(waiting)})"
     ch = d.get("comfyui_changed") or {}
