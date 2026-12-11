@@ -20,6 +20,7 @@ DECODE_INPUTS = {
     "VAEDecode": "samples",
     "VAEDecodeTiled": "samples",
     "VAEDecodeAudio": "samples",
+    "VAEDecodeAudioTiled": "samples",
     "LTXVAudioVAEDecode": "samples",
     "VSRDecode": "samples",
     "VaeDecodeStructureTrellis2": "samples",

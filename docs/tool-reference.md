@@ -192,6 +192,8 @@ Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed f
 - `temperature`: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
 - `library`: "game" (default) or "personal" (e.g. a song for a music video).
 - `seed`: optional, for reproducible results. name: optional short file name.
+- `engine` (5.43.0): "ace" (default, ACE-Step 1.5 XL), "minimax" (MiniMax Music 3: the strongest songs; 4-8 minutes per song, up to 240 s) or "yue2" (YuE2 3B: writes a score, then sings it; up to 360 s). For minimax and yue2 put tempo, key, language and vocal type in the caption; bpm and key are added to it when given; quality, temperature and time\_signature apply to ace only.
+- `cover_of` (yue2 only): a song whose melody the new song follows, with your lyrics and the caption's style (YuE2 Music Cover), e.g. for parody songs.
 
 | Parameter | Type | Default | Allowed / notes |
 | --- | --- | --- | --- |
@@ -209,6 +211,8 @@ Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed f
 | `library` | enum | `"game"` | `game`, `personal` |
 | `seed` | integer (optional) | none |  |
 | `name` | string (optional) | none |  |
+| `engine` | enum | `"ace"` | `ace`, `minimax`, `yue2` |
+| `cover_of` | string (optional) | none | audio reference; yue2 only |
 
 #### generate\_bgm
 
@@ -386,7 +390,7 @@ Create an image from a text prompt: concept art, game icons, textures, UI graphi
 | --- | --- | --- | --- |
 | `prompt` | string | **required** |  |
 | `library` | enum | **required** | `game`, `personal` |
-| `model` | enum | `"klein"` | `klein`, `krea` |
+| `model` | enum | `"klein"` | `klein`, `krea`, `qwen` (Qwen-Image 2.1 Turbo), `qwen_hq` (Qwen-Image 2.1, 25 steps), `ideogram` (Ideogram 4.6, lettering; ComfyUI 0.48+) |
 | `aspect_ratio` | string | `"1:1"` | `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`, `21:9` |
 | `megapixels` | number | `1.0` | 0.25-2.0 |
 | `enhance_prompt` | boolean | `true` |  |
@@ -400,7 +404,7 @@ Create an image from a text prompt: concept art, game icons, textures, UI graphi
 
 #### edit\_image
 
-Edit an image, or combine up to 4 reference images, with FLUX 3 Klein (instruction based).
+Edit an image, or combine reference images (instruction based): FLUX 3 Klein (default), Qwen-Image 2.1 (up to 10 references, best at keeping a character the same) or Ideogram 4.6 (lettering and design; keeps the rest of the picture exactly; ComfyUI 0.48+).
 
 - `prompt`: say what to change and what to keep, e.g. "Change the jacket to red leather, keep the face and pose" / "Put the character from the first image into the forest from the second image, same art style" / "Make the person from the reference photo a medieval knight in a castle courtyard, keep their exact face". Refer to references as "the first image", "the second image", ...
 - `images`: list of 1-4 image references (the first one is the main image).
@@ -413,7 +417,8 @@ Edit an image, or combine up to 4 reference images, with FLUX 3 Klein (instructi
 | Parameter | Type | Default | Allowed / notes |
 | --- | --- | --- | --- |
 | `prompt` | string | **required** |  |
-| `images` | list of string | **required** | 1-4 image references |
+| `images` | list of string | **required** | 1-4 image references (1-10 with qwen) |
+| `model` | enum | `"klein"` | `klein`, `qwen`, `qwen_hq`, `ideogram` |
 | `library` | enum | **required** | `game`, `personal` |
 | `aspect_ratio` | string (optional) | none (follow first image) | same values as generate\_image |
 | `megapixels` | number | `1.0` | 0.25-2.0 |
@@ -425,7 +430,7 @@ Edit an image, or combine up to 4 reference images, with FLUX 3 Klein (instructi
 
 #### remove\_background
 
-Remove the background of an image (BiRefNet) and save it as a PNG with transparency. Good for game icons, sprites, character cut-outs and UI art.
+Remove the background of an image (BiRefNet; BiRefNet v2 with cleaner edges on ComfyUI 0.48+ once its file is installed) and save it as a PNG with transparency. Good for game icons, sprites, character cut-outs and UI art.
 
 - `image`: one image reference.
 
@@ -473,6 +478,7 @@ Parameters:
 - `enhance_prompt`: rewrite the prompt with the official LTX prompt guide before rendering. Done by the server's local LLM (seconds) when one is configured - then it is on by default. Without one it falls back to LTX's own Gemma 12B, which adds about 10 minutes on this card, so it is off by default. Either way, a detailed prompt helps.
 - `negative_prompt`: optional, things to avoid.
 - `variations`: 1-4. Rendering takes about 3-5 minutes per 5 s clip (plus \~1 minute to load the model the first time).
+- `engine` (5.43.0): "auto", "ltx2.5", "ltx2.3" or "infinitetalk". InfiniteTalk (Wan 2.1 14B, 480p) turns a picture and an audio track into a singing or speaking performance of any length, up to 10 minutes in one job (a whole song): it renders 81-frame windows at 25 fps, each continuing from the last 9 frames of the one before, and keeps the original audio as the soundtrack. Roughly 1-2 minutes of rendering per second of video; a restart resumes after the last finished window.
 
 | Parameter | Type | Default | Allowed / notes |
 | --- | --- | --- | --- |
@@ -489,6 +495,7 @@ Parameters:
 | `variations` | integer | `1` | 1-4 |
 | `seed` | integer (optional) | none |  |
 | `name` | string (optional) | none |  |
+| `engine` | enum | `"auto"` | `auto`, `ltx2.5`, `ltx2.3`, `infinitetalk` (image + audio, any length, 480p) |
 
 #### interpolate\_video
 

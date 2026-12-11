@@ -169,26 +169,42 @@ def needs(tool: str, args: dict) -> Optional[dict]:
     notes: list[str] = []
     nodes: list[str] = []
     if tool == "generate_image":
-        req.append("krea_style" if a.get("style_reference") else "krea" if a.get("model") == "krea" else "klein")
+        m = a.get("model")
+        req.append("krea_style" if a.get("style_reference") else "krea" if m == "krea" else
+                   "qwen21_turbo" if m == "qwen" else "qwen21" if m == "qwen_hq" else
+                   "ideogram46" if m == "ideogram" else "klein")
         if _b(a, "transparent_background"):
             req.append("birefnet")
+            opt.append("birefnet2")
     elif tool == "edit_image":
-        req.append("klein")
+        m = a.get("model")
+        req.append("qwen21_turbo" if m == "qwen" else "qwen21" if m == "qwen_hq" else
+                   "ideogram46" if m == "ideogram" else "klein")
     elif tool == "remove_background":
         req.append("birefnet")
+        opt.append("birefnet2")
+        notes.append("BiRefNet v2 (cleaner edges) is used by itself on ComfyUI 0.48+ once installed.")
     elif tool == "upscale_image":
         req.append("seedvr2_3b" if a.get("model") == "3b" else "seedvr2_7b")
     elif tool == "interpolate_video":
         req.append("film")
     elif tool == "generate_music":
-        req.append("ace_high" if a.get("quality") == "high" else "ace_fast")
+        eng = a.get("engine") or "ace"
+        if eng == "minimax":
+            req.append("minimax_music3")
+        elif eng == "yue2":
+            req.append("yue2_cover" if a.get("cover_of") else "yue2")
+        else:
+            req.append("ace_high" if a.get("quality") == "high" else "ace_fast")
     elif tool == "generate_bgm":
         req.append("sa3_small" if a.get("model") == "small" else "sa3_medium")
     elif tool == "generate_sfx":
         req.append("sa3_small" if (a.get("model") or getattr(S, "SFX_DEFAULT_MODEL", "medium")) == "small" else "sa3_medium")
     elif tool == "generate_video":
         eng = a.get("engine") or "auto"
-        if a.get("audio") or eng == "ltx2.3":
+        if eng == "infinitetalk":
+            req.append("infinitetalk")
+        elif a.get("audio") or eng == "ltx2.3":
             req.append("ltx23")
         else:
             req.append("ltx25")

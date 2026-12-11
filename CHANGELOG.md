@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.43.0 (2026-12-11)
+The December model refresh (project doc media-gen-model-refresh-2026-12): new engines from ComfyUI's own templates,
+everything treated as private.
+- generate_image `model`: "qwen" (Qwen-Image 2.1 Turbo, 8 steps), "qwen_hq" (Qwen-Image 2.1, 25 steps) and
+  "ideogram" (Ideogram 4.6 Dev, readable lettering; refused with a clear message on ComfyUI older than 0.48).
+- edit_image `model`: "qwen" / "qwen_hq" (Qwen-Image 2.1 Edit, up to 10 reference pictures) and "ideogram"
+  (Ideogram 4.6 Edit with Snapback, which restores what the instruction did not change).
+- Cut-outs (remove_background, transparent_background, icon sets, sprites) use BiRefNet v2 by themselves once its
+  file is installed and ComfyUI is 0.48+; BiRefNet v1 otherwise.
+- generate_music `engine`: "minimax" (MiniMax Music 3, up to 240 s) and "yue2" (YuE2 3B, up to 360 s), plus
+  `cover_of` for YuE2 Music Cover (a new song on the melody of a given one).
+- generate_video `engine="infinitetalk"`: a picture and an audio track become a singing or speaking performance of
+  any length up to 10 minutes (Wan 2.1 14B + InfiniteTalk, 480p, 25 fps), in 81-frame windows that continue from the
+  last 9 frames of the one before; each window is a child job, so a restart resumes after the last finished one.
+- The model manager, the forms' "download the missing files" and the update check know the new files; the graph
+  check covers the new graphs (Ideogram is marked "needs ComfyUI 0.48" until then).
+- The free-VRAM step now also runs before tiled audio decodes (MiniMax Music 3).
+- Tool descriptions no longer say "personal library only" for Breeze, LeVo and the parody tools (COMMERCIAL_LIMITS has
+  been off by default: every model works in every library).
+- ComfyUI 0.48.2: all 42 built-in graphs validate against it (docs/COMFYUI_UPGRADE_0482.md).
+- New test: check_engines26.py (routing, graphs, inputs, requirements, and a dry run of the InfiniteTalk runner).
+
 ## 5.42.1 (2026-12-11)
 From the Elephant's 5.41.6 kit build (its top hat 78 %, drawn at a third of the size the head fit gives it):
 - A hat whose box size in the picture the head fit overrules is now fitted to the picture with the wide size range

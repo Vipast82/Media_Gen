@@ -108,6 +108,17 @@ def cases(m: dict) -> list[tuple[str, str, dict]]:
         ("speech (Breeze)", "generate_speech", dict(text="Hello there.", engine="breeze", voice_description="calm voice", library=per)),
         ("3D model (TRELLIS.2 + Hi3D)", "generate_3d_model", dict(image=m["image"], library=lib)),
         ("3D model (Pixal3D)", "generate_3d_model", dict(image=m["image"], model="pixal3d", library=lib)),
+        ("picture (Qwen-Image 2.1 Turbo)", "generate_image", dict(prompt="a red fox", model="qwen", library=lib)),
+        ("picture (Qwen-Image 2.1)", "generate_image", dict(prompt="a red fox", model="qwen_hq", library=lib)),
+        ("edit (Qwen-Image 2.1, 3 pictures)", "edit_image", dict(prompt="put the first in the second", model="qwen",
+                                                              images=[m["image"]] * 3, library=lib)),
+        ("song (MiniMax Music 3)", "generate_music", dict(caption="upbeat pop", lyrics="[verse]\nla la la", duration_seconds=30,
+                                                         engine="minimax", library=lib)),
+        ("song (YuE2)", "generate_music", dict(caption="English, female vocal, pop", lyrics="[verse]\nla la la",
+                                              duration_seconds=30, engine="yue2", library=lib)),
+        ("song cover (YuE2 Music Cover)", "generate_music", dict(caption="English, male vocal, jazz", lyrics="[verse]\nla la",
+                                                                duration_seconds=30, engine="yue2", cover_of=m["audio"],
+                                                                library=lib)),
     ]
 
 
@@ -140,6 +151,14 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
         if "relayvsr_video" in S.BUILDERS:
             out += [("upscale video (RelayVSR 2x)", "relayvsr_video", {"scale": 2, "seed": 1}, {"video": "wfcheck_video.mp4"}),
                     ("upscale video (RelayVSR 4x)", "relayvsr_video", {"scale": 4, "seed": 1}, {"video": "wfcheck_video.mp4"})]
+    if "ideogram" in S.BUILDERS:          # engines26: Ideogram 4.6 (ComfyUI 0.48+), InfiniteTalk windows
+        out += [("picture (Ideogram 4.6)", "ideogram", {"prompt": "a poster that says HELLO", "aspect": "2:3",
+                                                        "megapixels": 1.0, "seed": 1, "enhance": True}, {}),
+                ("edit (Ideogram 4.6)", "ideogram", {"prompt": "make it night", "seed": 1, "enhance": True},
+                 {"image0": "wfcheck_image.png"}),
+                ("performance window (InfiniteTalk)", "infinitetalk", {"prompt": "she sings", "length": 81, "seed": 1},
+                 {"image": "wfcheck_image.png", "audio": "wfcheck_audio.wav",
+                  **{f"prev{i}": "wfcheck_image.png" for i in range(9)}})]
     if "ultratex" in S.BUILDERS:          # optional UltraTex paint stage (ultratex.py)
         mesh = {"mesh": "wfcheck_model.glb"}
         out += [("UltraTex front silhouette", "ultratex_frame", {}, mesh),
@@ -156,7 +175,9 @@ NEWER_ONLY = {"relayvsr_video": "needs a newer ComfyUI (0.46 or later has the Re
                                 "SeedVR2 until then",
               "ultratex": "needs ComfyUI 0.46 or later (built-in UltraTex nodes); generate_3d_model paints with Hi3D "
                           "until then",
-              "ultratex_frame": "needs ComfyUI 0.46 or later (Render Mesh); only used by the UltraTex paint"}
+              "ultratex_frame": "needs ComfyUI 0.46 or later (Render Mesh); only used by the UltraTex paint",
+              "ideogram": "needs ComfyUI 0.48 or later (Ideogram 4.6 nodes); generate_image refuses model "
+                          "\"ideogram\" until then"}
 
 
 # ------------------------------------------------------------------ validation against /object_info

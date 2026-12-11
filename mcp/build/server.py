@@ -55,7 +55,7 @@ except ImportError:  # pragma: no cover
     freevram = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.42.1"
+SERVER_VERSION = "5.43.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -424,7 +424,7 @@ def build_sa3(p: dict, prefix: str, names: dict) -> dict:
 
 def _cutout(g: dict, image_link: list) -> list:
     """Append BiRefNet background removal to an image output; returns the RGBA image link."""
-    g["950"] = {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": "birefnet.safetensors"}}
+    g["950"] = {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": _birefnet_file()}}
     g["951"] = {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["950", 0], "image": image_link}}
     g["952"] = {"class_type": "InvertMask", "inputs": {"mask": ["951", 0]}}
     g["953"] = {"class_type": "JoinImageWithAlpha", "inputs": {"image": image_link, "alpha": ["952", 0]}}
@@ -503,9 +503,30 @@ def build_krea_style(p: dict, prefix: str, names: dict) -> dict:
     return g
 
 
+def _birefnet_file() -> str:
+    """BiRefNet v2 when it is installed and ComfyUI is 0.48+ (engines26), BiRefNet v1 otherwise."""
+    try:
+        return engines26.birefnet_file() if engines26 else "birefnet.safetensors"
+    except Exception:  # noqa: BLE001
+        return "birefnet.safetensors"
+
+
+def _need_comfy(key: str, what: str) -> None:
+    """Refuse an engine the running ComfyUI is too old for (engines26.MIN_COMFY), before anything is queued."""
+    need = (getattr(engines26, "MIN_COMFY", {}) if engines26 else {}).get(key)
+    if engines26 is None:
+        raise ValueError(f"{what} is not available in this build")
+    if need and not install_check_off() and not engines26.comfy_at_least(need):
+        raise ValueError(f"{what} needs ComfyUI {'.'.join(map(str, need))} or newer on the media server; tell the "
+                         "user to update ComfyUI (docs/COMFYUI_UPGRADE_0482.md), or use another model. Nothing was queued.")
+
+
 def build_birefnet(p: dict, prefix: str, names: dict) -> dict:
     g = load_workflow("birefnet.json")
     g["17"]["inputs"]["image"] = names["image"]
+    for node in g.values():
+        if node.get("class_type") == "LoadBackgroundRemovalModel":
+            node["inputs"]["bg_removal_name"] = _birefnet_file()
     g["9"]["inputs"]["filename_prefix"] = prefix
     return g
 
@@ -3647,6 +3668,13 @@ variations: 1-4 (default 1). Use more than 1 only when the user asks for options
 temperature: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
 library: "game" (default) or "personal" (e.g. a song for a music video).
 seed: optional, for reproducible results. name: optional short file name.
+engine: "ace" (default; ACE-Step 1.5 XL - fast, follows bpm/key/time signature), "minimax" (MiniMax Music 3 - the
+  strongest songs: production, vocals and long-form structure; about 4-8 minutes per song, up to 240 s) or "yue2"
+  (YuE2 3B - writes a score first, then sings it; up to 360 s). For minimax and yue2 put tempo, key, language and
+  vocal type in the caption ("English, warm female vocal, indie pop, 96 BPM, piano"); bpm/key/time_signature/
+  quality/temperature only apply to ace.
+cover_of: yue2 only - a song (upload:, job_id or URL) whose MELODY the new song follows, with your lyrics and the
+  caption's style (YuE2 Music Cover). Good for parody songs and re-styling a tune.
 
 """+REMOTE_NOTE
 
@@ -3703,9 +3731,16 @@ def generate_music(
     library: str = "game",
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    engine: Literal["ace", "minimax", "yue2"] = "ace",
+    cover_of: Optional[str] = None,
 ) -> str:
     caption = _check_text("caption", caption, 512)
     lyrics = _check_text("lyrics", lyrics, 4096, required=False)
+    if cover_of and engine != "yue2":
+        raise ValueError('cover_of works with engine="yue2" only')
+    if engine in ("minimax", "yue2"):
+        return _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations,
+                               library, seed, name)
     dropped = bool(instrumental) and bool(lyrics) and lyrics.strip().lower() != "[instrumental]"
     if instrumental is None:
         instrumental = not lyrics
@@ -3744,6 +3779,32 @@ def generate_music(
         reply += ("\nNOTE: instrumental=true, so the lyrics were NOT used and this is an instrumental. For a sung song, "
                   "call generate_music again without instrumental (or with instrumental=false).")
     return reply
+
+
+def _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations, library,
+                    seed, name) -> str:
+    """generate_music with MiniMax Music 3 or YuE2 (engines26)."""
+    if engines26 is None:
+        raise ValueError(f"engine {engine!r} is not available in this build")
+    most = engines26.MINIMAX_MAX_SECONDS if engine == "minimax" else engines26.YUE2_MAX_SECONDS
+    duration = round(_check_range("duration_seconds", duration_seconds, 10, most), 1)
+    sung = bool(lyrics) and not instrumental
+    style = caption
+    extra = [x for x in ((f"{int(bpm)} BPM" if bpm and not re.search(r"\bbpm\b", caption, re.I) else ""),
+                         (key if key and key.lower() not in caption.lower() else "")) if x]
+    if extra:
+        style = f"{caption}, {', '.join(extra)}"
+    params = {"caption": style, "style": style, "lyrics": lyrics if sung else "[Instrumental]",
+              "duration": duration, "seed": _seed(seed), "post": {"normalize": True}}
+    if engine == "minimax":
+        workflow, label, eta = "minimax_music", "MiniMax Music 3", "about 4-8 minutes per song"
+    else:
+        workflow, label, eta = "yue2", "YuE2", "about 3-8 minutes per song"
+        if cover_of:
+            params["inputs"] = {"cover": _media(cover_of, "audio", "cover_of")}
+            label = "YuE2 Music Cover"
+    return submit(tool="generate_music", workflow=workflow, kind="music", library=_check_library(library),
+                  name=slug(name or caption), params=params, model_label=label, variations=variations, eta=eta)
 
 
 SA3_PROMPT_GUIDE = """Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Write one or two dense,
@@ -3857,8 +3918,10 @@ For a comic, comic strip, panels or speech bubbles use create_comic (real letter
 prompt: describe subject, setting, composition, lighting, style and medium. For game assets say what it is and the
   look, e.g. "Game inventory icon of a glowing blue health potion in a round glass flask, cel-shaded, thick dark
   outline, centered on a plain background". Text in quotes is rendered as lettering.
-model: "klein" (default; FLUX 3 Klein - best prompt following, lettering and photoreal) or "krea" (Krea 2 Turbo -
-  stronger artistic/illustrative looks).
+model: "klein" (default; FLUX 3 Klein - best prompt following, lettering and photoreal), "krea" (Krea 2 Turbo -
+  stronger artistic/illustrative looks), "qwen" (Qwen-Image 2.1 Turbo, 8 steps - top open model for detail, scenes
+  and long prompts), "qwen_hq" (Qwen-Image 2.1, 25 steps, slower and a little finer) or "ideogram" (Ideogram 4.6 -
+  best for readable text: posters, logos, signs, game UI; needs ComfyUI 0.48).
 aspect_ratio: "1:1" (default), "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9".
 megapixels: 0.25-2.0 (default 1.0, about 1024x1024). Use upscale_image for larger results.
 enhance_prompt: let a language model expand the prompt first (default true; turn off for exact wording).
@@ -3880,7 +3943,7 @@ def _image_common(aspect_ratio: str, megapixels: float) -> tuple[str, float]:
 def generate_image(
     prompt: str,
     library: str,
-    model: Literal["klein", "krea"] = "klein",
+    model: Literal["klein", "krea", "qwen", "qwen_hq", "ideogram"] = "klein",
     aspect_ratio: str = "1:1",
     megapixels: float = 1.0,
     enhance_prompt: bool = True,
@@ -3903,6 +3966,12 @@ def generate_image(
     elif model == "krea":
         params["sketch"] = bool(sketch_style)
         workflow, label = "krea_t2i", "Krea 2 Turbo"
+    elif model in ("qwen", "qwen_hq"):
+        params["variant"] = "base" if model == "qwen_hq" else "turbo"
+        workflow, label = "qwen21_t2i", "Qwen-Image 2.1" + ("" if model == "qwen_hq" else " Turbo")
+    elif model == "ideogram":
+        _need_comfy("ideogram46", "Ideogram 4.6")
+        workflow, label = "ideogram", "Ideogram 4.6 Dev"
     else:
         workflow, label = "klein_t2i", "FLUX 3 Klein (distilled)"
     if transparent_background:
@@ -3912,13 +3981,16 @@ def generate_image(
                   eta="about 40-90 seconds per image (the first one after other models takes longer)")
 
 
-DOC_EDIT_IMAGE = """Edit an image, or combine up to 4 reference images, with FLUX 3 Klein (instruction based).
+DOC_EDIT_IMAGE = """Edit an image, or combine reference images (instruction based).
 
 prompt: say what to change and what to keep, e.g. "Change the jacket to red leather, keep the face and pose" /
   "Put the character from the first image into the forest from the second image, same art style" /
   "Make the person from the reference photo a medieval knight in a castle courtyard, keep their exact face".
   Refer to references as "the first image", "the second image", ...
-images: list of 1-4 image references (the first one is the main image).
+images: list of image references (the first one is the main image): 1-4 for klein and ideogram, 1-10 for qwen.
+model: "klein" (default; FLUX 3 Klein Edit), "qwen" (Qwen-Image 2.1 Turbo Edit - top open edit model, up to 10
+  references, strongest at keeping a character the same), "qwen_hq" (Qwen-Image 2.1 Edit, 25 steps) or "ideogram"
+  (Ideogram 4.6 Edit - changes lettering and design, keeps the rest of the picture exactly; needs ComfyUI 0.48).
 aspect_ratio: leave empty to keep the first image's shape, or "1:1", "16:9", "9:16", "4:3", ... to change it.
 megapixels: 0.25-2.0 (default 1.0).
 enhance_prompt: a vision-language model rewrites the instruction while looking at the images (default true).
@@ -3932,6 +4004,7 @@ def edit_image(
     prompt: str,
     images: list[str],
     library: str,
+    model: Literal["klein", "qwen", "qwen_hq", "ideogram"] = "klein",
     aspect_ratio: Optional[str] = None,
     megapixels: float = 1.0,
     enhance_prompt: bool = True,
@@ -3943,8 +4016,9 @@ def edit_image(
     prompt = _check_text("prompt", prompt, 4000)
     if isinstance(images, str):
         images = [images]
-    if not 1 <= len(images or []) <= 4:
-        raise ValueError("images must hold 1 to 4 image references")
+    most = 10 if model in ("qwen", "qwen_hq") else 4
+    if not 1 <= len(images or []) <= most:
+        raise ValueError(f"images must hold 1 to {most} image references for model {model!r}")
     if aspect_ratio:
         aspect_ratio, mp = _image_common(aspect_ratio, megapixels)
     else:
@@ -3952,8 +4026,15 @@ def edit_image(
     inputs = {f"image{i}": _media(ref, "image", f"images[{i}]") for i, ref in enumerate(images)}
     params = {"prompt": prompt, "aspect": aspect_ratio or None, "megapixels": mp, "enhance": bool(enhance_prompt),
               "cutout": bool(transparent_background), "seed": _seed(seed), "inputs": inputs}
-    label = "FLUX 3 Klein Edit (distilled)" + (" + BiRefNet" if transparent_background else "")
-    return submit(tool="edit_image", workflow="klein_edit", kind="image", library=_check_library(library),
+    workflow, label = "klein_edit", "FLUX 3 Klein Edit (distilled)"
+    if model in ("qwen", "qwen_hq"):
+        params["variant"] = "base" if model == "qwen_hq" else "turbo"
+        workflow, label = "qwen21_edit", "Qwen-Image 2.1 Edit" + ("" if model == "qwen_hq" else " (Turbo)")
+    elif model == "ideogram":
+        _need_comfy("ideogram46", "Ideogram 4.6")
+        workflow, label = "ideogram", "Ideogram 4.6 Dev Edit"
+    label += " + BiRefNet" if transparent_background else ""
+    return submit(tool="edit_image", workflow=workflow, kind="image", library=_check_library(library),
                   name=slug(name or prompt, "edit"), params=params, model_label=label, variations=variations,
                   eta="about 40-90 seconds per image")
 
@@ -4019,7 +4100,10 @@ enhance_prompt: rewrite the prompt with the official LTX prompt guide before ren
   LLM (seconds) when one is configured - then it is on by default. Without one it falls back to LTX's own Gemma 12B,
   which adds about 10 minutes on this card, so it is off by default. Either way, a detailed prompt helps.
 negative_prompt: optional, things to avoid.
-engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 for lip-sync), ltx2.5 or ltx2.3.
+engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 for lip-sync), ltx2.5, ltx2.3, or
+  "infinitetalk" (InfiniteTalk on Wan 2.1 14B: image + audio -> a singing or speaking performance of ANY length, up to
+  10 minutes in one go, e.g. a whole song; 480p; roughly 1-2 minutes of rendering per second of video. The audio is
+  not regenerated: the original track is the soundtrack).
 variations: 1-4 (default 1; more only when asked). About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
@@ -4039,9 +4123,12 @@ def generate_video(
     variations: int = 1,
     seed: Optional[int] = None,
     name: Optional[str] = None,
-    engine: Literal["auto", "ltx2.5", "ltx2.3"] = "auto",
+    engine: Literal["auto", "ltx2.5", "ltx2.3", "infinitetalk"] = "auto",
 ) -> str:
     prompt = _check_text("prompt", prompt, 4000)
+    if engine == "infinitetalk":
+        return _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, duration_seconds, resolution,
+                                    seed, name)
     duration = round(_check_range("duration_seconds", duration_seconds, 2.0, LONG_MAX_SECONDS), 2)
     long = duration > LTX_MAX_SECONDS
     if long and audio:
@@ -4082,6 +4169,34 @@ def generate_video(
         return long_submit(job, duration, variations)
     return submit(**job, variations=variations,
                   eta="about 3-6 minutes per clip at 720p (longer for the first clip after other models)")
+
+
+IT_MAX_SECONDS = 600
+
+
+def _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, duration_seconds, resolution, seed,
+                         name) -> str:
+    """generate_video engine="infinitetalk": a performance of any length (up to IT_MAX_SECONDS) from one picture and
+    an audio track, rendered in 81-frame windows that continue from each other (engines26.run_it_long)."""
+    if engines26 is None:
+        raise ValueError("InfiniteTalk is not available in this build")
+    if not (image and audio):
+        raise ValueError('engine="infinitetalk" needs an image (the performer) and audio (the song or speech)')
+    resolution = {"720p": "480p", "720p_vertical": "480p_vertical"}.get(resolution, resolution)   # it renders at 480p
+    if resolution not in engines26.IT_SIZES:
+        raise ValueError(f"InfiniteTalk renders at 480p: resolution must be one of {', '.join(engines26.IT_SIZES)}")
+    inputs = {"image": _media(image, "image", "image"), "audio": _media(audio, "audio", "audio")}
+    alen = float(_probe(inputs["audio"]).get("duration") or 0)
+    start = round(_check_range("audio_start_seconds", audio_start_seconds, 0, max(0.0, alen - 1.0)), 3)
+    most = min(IT_MAX_SECONDS, max(2.0, alen - start))
+    duration = round(_check_range("duration_seconds", duration_seconds, 2.0, most), 2)
+    params = {"prompt": prompt, "duration": duration, "audio_start": start, "resolution": resolution,
+              "seed": _seed(seed), "inputs": inputs}
+    mins = max(1, round(duration * 1.3 / 60))
+    return submit(tool="generate_video", workflow="it_long", kind="video", library=_check_library(library),
+                  name=slug(name or prompt, "performance"), params=params,
+                  model_label="InfiniteTalk (Wan 2.1 14B, 480p)",
+                  eta=f"about {mins}-{mins * 2} minutes (roughly 1-2 minutes of rendering per second of video)")
 
 
 @mcp.tool(description="""Make a video smoother by generating in-between frames (FILM frame interpolation).
@@ -4302,7 +4417,8 @@ def create_music_video(
 # ---------------------------------------------------------------- voice tools
 
 VOICE_NOTE = ("Voices: engine 'voxcpm' (VoxCPM2, Apache-2.0, 30 languages, game or personal) or 'breeze' (Breeze TTS 2, "
-              "English/Chinese only, NON-commercial: personal library only). Registered voices belong to one library; "
+              "English/Chinese only; non-commercial weights, fine in every library while the server's COMMERCIAL_LIMITS is off). "
+              "Registered voices belong to one library; "
               "game lines can only use game voices. Only register voices for the game that you own or designed.")
 
 
@@ -4566,9 +4682,8 @@ def list_voices(library: Optional[str] = None) -> str:
 
 
 DOC_SONG_PERSONAL = """Write-and-sing songs with LeVo 2 (Tencent SongGeneration 2): strong vocals and full arrangements,
-up to 4.5 minutes. The LeVo 2 weights are licensed for research/education, not commercial use: library defaults to
-personal; the game library works too while the server's COMMERCIAL_LIMITS is off (an in-house game that makes no money),
-and the job notes say so.
+up to 4.5 minutes. Every library works (the LeVo 2 weights are research/education licensed; the server's
+COMMERCIAL_LIMITS is off by default, as everything here is private). Library defaults to personal.
 
 lyrics: the words, with section tags on their own lines: [Intro], [Verse], [Pre-Chorus], [Chorus], [Bridge],
   [Instrumental]/[Solo]/[Break], [Outro]. Short lines, one sung phrase per line. (LeVo's own format
@@ -4697,7 +4812,7 @@ def analyze_song(song: str, language: Literal["English", "Mandarin", "Cantonese"
     lyrics: optional, the song's real words if known. They don't replace what is heard (the lines come from the
       notes and the recognised words), but the result then says how many of the real words were recognised, so an
       unclear vocal is caught before writing new words. A song made with generate_music brings its own lyrics.
-    Personal library only. Then use generate_parody_song with this job_id.
+    Any library (personal by default). Then use generate_parody_song with this job_id.
     """
     _singer_check()
     path = _media(song, "audio", "song")
@@ -4765,7 +4880,7 @@ def generate_parody_song(
     tune: 0-1 pitch correction after singing (0.3-0.6 natural, 1 = hard auto-tune).
     legato: close tiny gaps inside phrases. polish: de-ess, compress, warmer reverb.
     word_check: speech recognition checks each new line and re-sings unclear ones (up to retries extra takes, 0-4).
-    Gives the full mix (flac/mp3/ogg) and the new vocal on its own. Personal library only. The result can be the
+    Gives the full mix (flac/mp3/ogg) and the new vocal on its own. Any library (personal by default). The result can be the
     song for create_music_video.
     """
     _singer_check()
@@ -5577,6 +5692,15 @@ try:
 except ImportError as exc:
     ultratex = None
     log.warning("ultratex.py not loaded (%s); generate_3d_model's texture_model=\"ultratex\" is off", exc)
+
+# ---------------------------------------------------------------- December 2026 engines (engines26.py)
+try:
+    import engines26  # noqa: E402
+    engines26.register(sys.modules[__name__])
+except ImportError as exc:
+    engines26 = None
+    log.warning("engines26.py not loaded (%s); Qwen-Image 2.1, Ideogram 4.6, MiniMax Music 3, YuE2 and InfiniteTalk "
+                "are off", exc)
 
 # ---------------------------------------------------------------- playthrough reviews (playthrough.py, pt_*.py)
 try:
