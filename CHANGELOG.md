@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.42.0 (2026-12-11)
+Build modes for 3D characters (the plan in media-gen-3d-build-modes-plan): a dependable good-enough model for the game
+beta first, the separate-parts kit for a human to finish later.
+- New `assembly` option on generate_3d_model (parts route). "merged", now the default: one model built from the clean
+  full-body reference picture with every item on, and the other views drawn from that picture, so hats, held objects,
+  bags and glasses are part of the mesh. No item removal, no separate props, no placement step: about 15-20 minutes
+  and none of the placement failures. The plan, the reference picture, the pose checks of the views and the outline
+  check of the model (rebuilt from the picture alone under 0.72) work as before.
+- "kit": the 5.40-5.41 parts route as it was (body and each item as named parts, glb_body, glb_prop_*, parts_json and
+  the placement report), for fine-tuning in Blender.
+- "both": the kit, then the merged model from the same reference picture as `glb_merged` (a failure of the merged
+  model leaves the kit complete).
+- A job queued before 5.42.0 (no assembly in it) finishes as the kit it was asked as.
+- Tests: merged and both (which pictures each draws from, what is built, the files); a job without assembly builds
+  the kit.
+
 ## 5.41.7 (2026-12-11)
 - Fix: the out-of-memory retry for a prop (5.41.5) asked for a 512 texture, which generate_3d_model refuses
   ("texture_size must be 1024, 2048 or 4096"), and that error failed the whole build (Capo's 5.41.6 build, on his

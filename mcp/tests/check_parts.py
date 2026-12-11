@@ -110,7 +110,7 @@ def run_child(client, cid, label):
 
 parent = {"id": "p" * 12, "status": "queued", "library": "game", "name": "capo", "params": {
     "sheet_ref": "upload:abc_sheet.png", "sheet_path": str(tmp / "sheet.png"), "description": d, "expected_legs": 2,
-    "seed": 5, "game_faces": 20000, "texture": True, "texture_size": 1024, "qa": True, "view_notes": ["views read"]}}
+    "seed": 5, "game_faces": 20000, "texture": True, "texture_size": 1024, "qa": True, "view_notes": ["views read"]}}       # no assembly: a job from before 5.42.0, the kit
 Image.new("RGB", (64, 64), (255, 255, 255)).save(tmp / "sheet.png")
 jobs[parent["id"]] = parent
 
@@ -231,4 +231,34 @@ for first, second, rebuilt in ((0.52, 0.81, True), (0.52, 0.40, False), (0.80, N
     if body2:
         kw = jobs[dj["prod"]["body_2"]]["kw"]
         assert kw["shape_views"] == ["none"] and kw["seed"] == parent["params"]["seed"] + 1, kw
+
+# 5.42.0: assembly "merged" (the tool's default) builds one model from picture A with the items on: nothing is taken off,
+# the views are drawn from A, no props and no placement
+P.body_fit = lambda glb, png, view: None
+for mode in ("merged", "both"):
+    pid = f"m{mode}".ljust(12, "0")
+    prm = dict(parent["params"], assembly=mode)
+    jobs[pid] = {"id": pid, "status": "queued", "library": "game", "name": "capo", "params": prm}
+    calls.clear()
+    placed_kw.clear()
+    P.run_parts(None, pid)
+    dj = jobs[pid]
+    assert dj["status"] == "done", dj
+    nm3 = [c[1] for c in calls]
+    if mode != "both":
+        assert nm3 == ["capo_ref_a", "capo_view_left", "capo_view_back", "capo_body"], nm3
+        assert calls[1][2][0] == dj["prod"]["ref_a"]                  # the views are drawn from A
+        bk = jobs[dj["prod"]["body"]]["kw"]
+        assert set(bk["views"]) == {"front", "left", "back"} and bk["views"]["front"] == dj["prod"]["ref_a"]
+        assert "sack" in bk["description"] and "fedora" in bk["description"], bk["description"]
+        assert dj["files"]["glb"] == jobs[dj["prod"]["body"]]["files"]["glb"] and "parts_json" not in dj["files"]
+        assert dj["notes"][0].startswith("merged: one model"), dj["notes"][:2]
+        assert not placed_kw, "merged mode placed props"
+    else:
+        assert nm3[:2] == ["capo_ref_a", "capo_ref_b"] and "capo_body" in nm3 and placed_kw, nm3
+        assert nm3[-3:] == ["capo_m_view_left", "capo_m_view_back", "capo_merged"], nm3
+        mk = jobs[dj["prod"]["merged"]]["kw"]
+        assert mk["views"]["front"] == dj["prod"]["ref_a"] and "sack" in mk["description"], mk
+        assert dj["files"]["glb"].endswith("_parts.glb") and dj["files"]["glb_merged"] and dj["files"]["parts_json"]
+        assert dj["notes"][0].startswith("parts route: 4 prop(s)"), dj["notes"][:2]
 print("parts ok")

@@ -430,6 +430,12 @@ def run_parts(client, jid: str) -> None:
         return cj, png_of(cjob)
 
     llm = _llm()
+    # 5.42.0: how the items end up. "merged" (the default): one model built from the clean reference picture with the
+    # items on, fused into the mesh (no removal, no separate props, no placement: the robust way to B-grade assets).
+    # "kit": the clean body and each item built separately and put together (named parts for a human to fine-tune).
+    # "both": the kit, and the merged model as glb_merged
+    # A job queued before 5.42.0 has no assembly and was asked as the kit (new requests always carry one)
+    assembly = p.get("assembly") or "kit"
     sheet = p["sheet_ref"]                       # the sheet (or the framed views side by side) as Klein's reference
     description = p.get("description") or ""
     # 1. the plan
@@ -446,7 +452,7 @@ def run_parts(client, jid: str) -> None:
         S._update(jid, prod=prod)
     body = plan["body"]
     animal = plan.get("animal") or "animal"
-    items = plan["items"]
+    items = plan["items"] if assembly != "merged" else []        # merged: everything stays on
     off = [it["name"] for it in items]
     anchor_view = "left" if body == "quadruped" else "front"
     vtext = VIEW_TEXT["left4"].format(animal=animal) if body == "quadruped" else \
@@ -503,73 +509,92 @@ def run_parts(client, jid: str) -> None:
             removed_note.append("the removals were not checked (no vision model)")
     files["body_png"] = (S._get(b_cj).get("files") or {}).get("png")
     # 4. the other views of the clean body, from B with the sheet as reference
-    views = {anchor_view: b_cj}
-    without = f": no {_join(off).replace('the ', '')}" if off else ""
-    for v in ("front", "left", "back"):
-        if v == anchor_view:
-            continue
-        vt = (VIEW_TEXT["front4"] if v == "front" else VIEW_TEXT["back4"].format(animal=animal)) \
-            if body == "quadruped" else VIEW_TEXT[v]
-        cj, cpng = edit(f"view_{v}", f"drawing the clean {v} view (FLUX Klein)",
-                        OTHER_VIEW.format(view=vt, without=without), [b_cj, sheet], seed + 7)
-        good = same_pose(b_png, cpng, v, body, llm) if (b_png and cpng) else None
-        if good is False:                     # e.g. a four-legged bear drawn upright from behind: draw it again
-            cj, cpng = edit(f"view_{v}_2", f"drawing the clean {v} view again (FLUX Klein)",
-                            OTHER_VIEW.format(view=vt, without=without), [b_cj, sheet], seed + 57)
-            good = same_pose(b_png, cpng, v, body, llm) if cpng else False
-            if good is False and v != "front":
-                notes.append(f"the clean {v} view came out in another pose twice: the body is built without it")
+    def draw_views(base_cj, base_png, off, items, pre: str = "") -> dict:
+        got = {anchor_view: base_cj}
+        without = f": no {_join(off).replace('the ', '')}" if off else ""
+        for v in ("front", "left", "back"):
+            if v == anchor_view:
                 continue
-            if good is False:                 # the build needs a front picture (the Elephant failed without one)
-                notes.append("the clean front view came out in another pose twice: the second one is used anyway")
-        if off and cpng:
-            left = still_visible(cpng, off, llm)
-            if left:
-                cj, cpng = edit(f"view_{v}_rm", f"taking {len(left)} item(s) off the {v} view",
-                                REMOVE.format(items=_join(left), under="; ".join(
-                                    next(i for i in items if i["name"] == n)["under"] for n in left)), [cj], seed + 9)
-        views[v] = cj
-        files[f"{v}_view_png"] = (S._get(cj).get("files") or {}).get("png")
+            vt = (VIEW_TEXT["front4"] if v == "front" else VIEW_TEXT["back4"].format(animal=animal)) \
+                if body == "quadruped" else VIEW_TEXT[v]
+            what = "clean " if off else ""
+            cj, cpng = edit(f"{pre}view_{v}", f"drawing the {what}{v} view (FLUX Klein)",
+                            OTHER_VIEW.format(view=vt, without=without), [base_cj, sheet], seed + 7)
+            good = same_pose(base_png, cpng, v, body, llm) if (base_png and cpng) else None
+            if good is False:                     # e.g. a four-legged bear drawn upright from behind: draw it again
+                cj, cpng = edit(f"{pre}view_{v}_2", f"drawing the {what}{v} view again (FLUX Klein)",
+                                OTHER_VIEW.format(view=vt, without=without), [base_cj, sheet], seed + 57)
+                good = same_pose(base_png, cpng, v, body, llm) if cpng else False
+                if good is False and v != "front":
+                    notes.append(f"the {what}{v} view came out in another pose twice: the model is built without it")
+                    continue
+                if good is False:                 # the build needs a front picture (the Elephant failed without one)
+                    notes.append(f"the {what}front view came out in another pose twice: the second one is used anyway")
+            if off and cpng:
+                left = still_visible(cpng, off, llm)
+                if left:
+                    cj, cpng = edit(f"{pre}view_{v}_rm", f"taking {len(left)} item(s) off the {v} view",
+                                    REMOVE.format(items=_join(left), under="; ".join(
+                                        next(i for i in items if i["name"] == n)["under"] for n in left)), [cj],
+                                    seed + 9)
+            got[v] = cj
+            files[f"{pre}{v}_view_png"] = (S._get(cj).get("files") or {}).get("png")
+        return got
+    views = draw_views(b_cj, b_png, off, items)
     # 5. the body
-    S._update(jid, progress="building the body from the clean views")
+    S._update(jid, progress="building the model from the views" if assembly == "merged" else
+              "building the body from the clean views")
     body_desc = body_description(description, off)
     # the clean views are drawn from one picture, so they agree: all of them shape the body (the King's tail came
     # out thin and hidden behind the cape from front + back alone)
-    body_kw = dict(views=views, library=lib, route="single", shape_views=["all"],
-                   wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them
-                   description=body_desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_body",
-                   game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
-                   keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
-                   texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
-                   fix_pose=False)
-    _, bjob = run("body", "generate_3d_model", "the body", **body_kw)
-    bfiles = dict(bjob.get("files") or {})
-    body_glb = S._url_to_path(bfiles["glb"])
-    # 5.41.2: the body is checked against the clean picture it was built from. Shaped by all the drawn views at once,
-    # TRELLIS.2 sometimes makes a body none of them shows (the 5.40.4 Weasel: short and stocky, its side outline
-    # matching the clean picture 0.52 where the earlier build matched 0.82; good bodies 0.68-0.92). Under
-    # BODY_FIT_MIN it is built again from the clean picture alone and the better one kept
-    fit = body_fit(body_glb, b_png, anchor_view)
-    if fit is not None and fit < BODY_FIT_MIN:
-        S._update(jid, progress=f"the body matches the clean picture only {fit:.2f}: building it again from that "
-                                "picture alone")
-        try:
-            _, bjob2 = run("body_2", "generate_3d_model", "the body again, from the clean picture alone",
-                           **dict(body_kw, shape_views=["none"], seed=seed + 1, name=f"{nm}_body2"))
-            b2 = dict(bjob2.get("files") or {})
-            fit2 = body_fit(S._url_to_path(b2["glb"]), b_png, anchor_view) if b2.get("glb") else None
-        except RuntimeError as exc:
-            bjob2, b2, fit2 = None, {}, None
-            notes.append(f"the second body build failed ({str(exc)[:120]})")
-        if fit2 is not None and fit2 > fit:
-            notes.append(f"the first body matched the clean picture's outline only {fit:.2f} (built from all the "
-                         f"views): built again from the clean picture alone, {fit2:.2f}, and that one is used")
-            bjob, bfiles, body_glb = bjob2, b2, S._url_to_path(b2["glb"])
-        elif fit2 is not None:
-            notes.append(f"the body matches the clean picture's outline only {fit:.2f}; a second build from that "
-                         f"picture alone matched {fit2:.2f}, so the first is kept: check its shape")
-    elif fit is not None:
-        notes.append(f"body: matches the clean picture's outline {fit:.2f}")
+    def build(views: dict, desc: str, ref_png, key: str, what: str) -> tuple:
+        """The model from the drawn views, checked against the clean picture it was built from (5.41.2): under
+        BODY_FIT_MIN built again from that picture alone and the better one kept. -> (job, files, glb path)."""
+        kw = dict(views=views, library=lib, route="single", shape_views=["all"],
+                  wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them
+                  description=desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_{key}",
+                  game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
+                  keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
+                  texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
+                  fix_pose=False)
+        _, bj = run(key, "generate_3d_model", f"the {what}", **kw)
+        bf = dict(bj.get("files") or {})
+        glb = S._url_to_path(bf["glb"])
+        fit = body_fit(glb, ref_png, anchor_view)
+        if fit is not None and fit < BODY_FIT_MIN:
+            S._update(jid, progress=f"the {what} matches the clean picture only {fit:.2f}: building it again from "
+                                    "that picture alone")
+            try:
+                _, bj2 = run(f"{key}_2", "generate_3d_model", f"the {what} again, from the clean picture alone",
+                             **dict(kw, shape_views=["none"], seed=seed + 1, name=f"{nm}_{key}2"))
+                b2 = dict(bj2.get("files") or {})
+                fit2 = body_fit(S._url_to_path(b2["glb"]), ref_png, anchor_view) if b2.get("glb") else None
+            except RuntimeError as exc:
+                bj2, b2, fit2 = None, {}, None
+                notes.append(f"the second {what} build failed ({str(exc)[:120]})")
+            if fit2 is not None and fit2 > fit:
+                notes.append(f"the first {what} matched the clean picture's outline only {fit:.2f} (built from all "
+                             f"the views): built again from the clean picture alone, {fit2:.2f}, and that one is used")
+                bj, bf, glb = bj2, b2, S._url_to_path(b2["glb"])
+            elif fit2 is not None:
+                notes.append(f"the {what} matches the clean picture's outline only {fit:.2f}; a second build from that "
+                             f"picture alone matched {fit2:.2f}, so the first is kept: check its shape")
+        elif fit is not None:
+            notes.append(f"{what}: matches the clean picture's outline {fit:.2f}")
+        return bj, bf, glb
+
+    bjob, bfiles, body_glb = build(views, body_desc, b_png, "body", "body" if assembly != "merged" else "model")
+    if assembly == "merged":
+        # one model, the items on: done (the body's own review views and files are the model's)
+        files.update({k: v for k, v in bfiles.items() if k not in files})
+        files["glb"] = bfiles.get("glb")
+        notes = ["merged: one model built from the clean reference picture with the items on (assembly=\"kit\" builds "
+                 "the items as separate parts)"] + notes + \
+                [f"model: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
+        S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
+                  warning=bjob.get("warning"), model=bjob.get("model"))
+        log.info("job %s done: parts route, merged model %s", jid, prod.get("body"))
+        return
     notes += [f"body: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
     # 6. eyewear on the face (glasses.py, procedural); what it can't build becomes a prop like the others
     out_glb = Path(body_glb).with_name(Path(body_glb).stem.replace("_body", "") + "_parts.glb")
@@ -711,6 +736,17 @@ def run_parts(client, jid: str) -> None:
     for k in ("glb_hi3d", "review_png", "angles_png", "views_png"):
         if bfiles.get(k):
             files[f"body_{k}"] = bfiles[k]
+    if assembly == "both" and a_png:
+        try:
+            S._update(jid, progress="drawing the views with the items on, for the merged model")
+            aviews = draw_views(a_cj, a_png, [], [], pre="m_")
+            mjob, mfiles, mglb = build(aviews, description, a_png, "merged", "merged model")
+            files["glb_merged"] = mfiles.get("glb")
+            if mfiles.get("review_png"):
+                files["merged_review_png"] = mfiles["review_png"]
+        except Exception as exc:  # noqa: BLE001 - the kit is already done: the merged model is extra
+            log.warning("job %s: merged model failed: %s", jid, exc)
+            notes.append(f"the merged model failed ({str(exc)[:120]}); the kit is complete")
     notes = [f"parts route: {len(built)} prop(s) built separately and attached ("
              + ", ".join(f"{b['name']} at {b['attach']}" for b in built) + ")" if built else
              "parts route: no props to build separately"] + \

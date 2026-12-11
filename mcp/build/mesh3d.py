@@ -2057,8 +2057,9 @@ def check_facing(framed: dict, notes: list, side_view: str = "auto", character: 
 
 
 def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, expected_legs, seed, refiner,
-                  game_faces, texture, texture_size, qa, texture_model) -> str:
-    """route "parts" (5.40.0, parts3d.py): clean 3D-ready pictures first, the body and each prop built separately."""
+                  game_faces, texture, texture_size, qa, texture_model, assembly="merged") -> str:
+    """route "parts" (5.40.0, parts3d.py): clean 3D-ready pictures first; assembly "merged" builds one model from them
+    with the items on, "kit" the body and each prop separately, "both" the two."""
     from PIL import Image
     order = [v for v in ("front", "left", "back", "right") if v in framed]
     tile = 768
@@ -2076,12 +2077,16 @@ def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, e
               "expected_legs": expected_legs, "seed": S._seed(seed), "refiner_arg": refiner,
               "game_faces": int(game_faces or 20000), "texture": bool(texture),
               "texture_size": int(texture_size or 1024), "qa": bool(qa), "texture_model_arg": texture_model,
+              "assembly": assembly,
               "view_notes": [n for n in notes if not str(n).startswith("views read from the sheet")] + [
                   n for n in notes if str(n).startswith("views read from the sheet")][:1]}
     return S.submit(tool="generate_3d_model", workflow="mesh3d_parts", kind="model3d", library=lib,
                     name=S.slug(name or "model3d", "model3d"), params=params,
-                    model_label="parts route: FLUX Klein reference pictures + TRELLIS.2 body and props",
-                    eta="about 5 minutes for the pictures, 10-15 minutes for the body, 3-5 minutes per prop")
+                    model_label="parts route: FLUX Klein reference pictures + TRELLIS.2 " + (
+                        "model" if assembly == "merged" else "body and props"),
+                    eta="about 3 minutes for the pictures and 10-15 minutes for the model" if assembly == "merged" else
+                    "about 5 minutes for the pictures, 10-15 minutes for the body, 3-5 minutes per prop" + (
+                        ", then 10-15 minutes for the merged model" if assembly == "both" else ""))
 
 
 
@@ -2259,7 +2264,8 @@ Pixal3D's multi-view model builds one shape that matches all of them (the back a
 guessed); poses, expressions and other drawings on the sheet are left out. side_view: which way the SIDE drawing faces,
 "auto" (default), "faces_left" or "faces_right". With "auto" the vision model checks which way the head points,
 since an outline guess fails on tall tails and shells; a side used the wrong way round builds a head at both ends.
-route: with a sheet or views of a CHARACTER, "auto" (default) and "parts" build it the game-artist way (5.40.0):
+route: with a sheet or views of a CHARACTER, "auto" (default) and "parts" build it the game-artist way (5.40.0; with
+assembly="kit", see assembly below for the default):
 FLUX Klein first redraws the sheet as clean 3D-modelling pictures (one full-body reference in a neutral pose on
 white; the same picture with every hat, crown, held object, bag, pouch, canteen, bedroll and pair of glasses taken off;
 the clean body from the other sides), the body is built from the clean pictures, each prop is drawn on its own and
@@ -2268,6 +2274,11 @@ points (head top, hands, waist, back, flanks). The result glb has the body and e
 glb_body, glb_prop_*, parts_json (attachment points and parent bones for the rig) and the pictures it built from.
 Clothing that hugs the body (vests, capes, scarves, bandanas, belts) stays on the body. "single" builds one mesh from
 the drawings as before 5.40. Objects and props from a sheet (object=...) always build as one.
+assembly: (parts route, 5.42.0) how the items end up. "merged" (default): ONE model built from the clean full-body
+reference picture with every item on (the views drawn from it), so hats, held objects and bags are fused into the mesh;
+no removal, no separate props, no placement: the dependable way to a good-enough game model. "kit": the body and each
+item built separately and put together as named parts (glb_body, glb_prop_*, parts_json, a placement report), for a
+human to fine-tune in Blender. "both": the kit, plus the merged model as glb_merged.
 description: optional, one line saying what the subject is and how many of each part it has, e.g. "a stylised
 wolf standing on four legs, one bushy tail, blue bandana". The 3D models read pictures only, so this guides the
 redraws (turnaround, fix_views) and the checks of the finished model. Counts and ground-contact wording are taken
@@ -2493,6 +2504,7 @@ def register(server) -> None:
         seed: Optional[int] = None,
         name: Optional[str] = None,
         route: Literal["auto", "parts", "single"] = "auto",
+        assembly: Literal["merged", "kit", "both"] = "merged",
     ) -> str:
         lib = S._check_library(library)
         game_faces = int(game_faces or 0)
@@ -2701,6 +2713,8 @@ def register(server) -> None:
                 log.warning("outline glow check skipped: %s", exc)
             if route not in ("auto", "parts", "single"):
                 raise ValueError('route must be "auto", "parts" or "single"')
+            if assembly not in ("merged", "kit", "both"):
+                raise ValueError('assembly must be "merged", "kit" or "both"')
             # "auto" picks the parts route only for a request from outside: a pipeline's own rebuild of one step
             # (a retry, a redraw, the parts route's body) is captured and builds as asked
             nested = bool(getattr(getattr(S, "_CAPTURE", None), "on", False))
@@ -2714,7 +2728,8 @@ def register(server) -> None:
                 return _submit_parts(framed, notes, sheet=sheet, lib=lib, name=name or (src_stem if sheet else None),
                                      description=description, expected_legs=expected_legs, seed=seed,
                                      refiner=refiner, game_faces=game_faces, texture=texture,
-                                     texture_size=texture_size, qa=qa, texture_model=texture_model)
+                                     texture_size=texture_size, qa=qa, texture_model=texture_model,
+                                     assembly=assembly)
             if method in ("extrude", "lathe") and fix_views:     # redraw first (a wall out), then build from those
                 notes.append(f"the views are redrawn first as asked, then the prop is built from them ({method})")
                 return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),
