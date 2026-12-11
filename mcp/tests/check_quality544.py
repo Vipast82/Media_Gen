@@ -84,8 +84,8 @@ import re  # noqa: E402
 assert re.search(P.GUARD_PATTERN, "A calm forest theme with soft flute") and not re.search(P.GUARD_PATTERN, "  ok ")
 assert not re.search(P.GUARD_PATTERN, "")
 
-# the polished graphs still validate against ComfyUI 0.47.3's node list, when it is here
-oi_path = Path(os.environ.get("OI473", "/tmp/claude-0/oi473.json"))
+# the polished graphs still validate against a ComfyUI object_info dump (OI473=path/to/object_info.json)
+oi_path = Path(os.environ.get("OI473", "") or "/nonexistent")
 if oi_path.is_file():
     import wfcheck
     oi = json.loads(oi_path.read_text())
