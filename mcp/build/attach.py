@@ -991,6 +991,7 @@ def _place(B: Body, P: Prop, part: dict, pts: dict, info: dict, notes: list) -> 
             M = _move(M, [0, floor_y - low, 0])
             notes.append(f"{name}: lifted {floor_y - low:.4f} to keep its front edge above the eyes")
         out["scale_reason"] = why
+        out["rel_used"] = why.startswith("rel_height")     # placefit: sized from the picture's box, or not
         out["head_width"] = _r(head_w)
         out["opening_world"] = _r(ow * float(np.cbrt(abs(np.linalg.det(M[:3, :3])))))
         out["eye_y"] = _r(eye_y)

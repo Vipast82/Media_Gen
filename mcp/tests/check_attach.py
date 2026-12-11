@@ -323,6 +323,11 @@ def main():
         hb = hat["bounds"]
         assert 0.3 < hb[1][0] - hb[0][0] < 0.6, hb                # brim (5/3 of the opening) round a 0.3 wide head
         assert abs(hat["opening_world"] - A.HAT_FIT * hat["head_width"]) < 0.01 or "rel_height" in hat["scale_reason"]
+        assert hat["rel_used"] is False, hat                       # no rel_height: sized by the head fit
+        # 5.42.1: a rel_height the head fit overrules is reported, so placefit fits the size with the wide range
+        r2 = A.assemble(body, [{"glb": props["fedora"], "name": "fedora", "attach": "head_top", "kind": "hat",
+                                "rel_height": 0.02}], d / "biped_rel.glb", "biped")
+        assert r2["placed"][0]["rel_used"] is False and "disagree" in " ".join(r2["notes"]), r2["placed"][0]
         for name, k in (("sack", "hand_right"), ("briefcase", "hand_left")):
             r = P[name]
             hand = np.array(pts[k]["pos"])

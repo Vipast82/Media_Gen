@@ -520,7 +520,10 @@ def _fit_once(B, fr, it: dict, others: list, body_h: float, target: np.ndarray) 
         f = float(np.clip(m["ratio"], 0.6, 1.6))
         if "M0" in it:
             now = float(np.cbrt(abs(np.linalg.det(M[:3, :3])) / abs(np.linalg.det(it["M0"][:3, :3]))))
-            rng = SCALE_RANGE_REL if it["part"].get("rel_height") else SCALE_RANGE
+            # 5.42.1: the narrow range only when the rules sized it from its box; a hat whose box size the head
+            # fit overruled (the Elephant's 5.41.6 top hat, drawn at a third of the head fit) gets the wide one
+            rng = SCALE_RANGE_REL if (it["part"].get("rel_height") and it["res"].get("rel_used", True)) \
+                else SCALE_RANGE
             f = float(np.clip(now * f, *rng)) / now
         if abs(f - 1) > 0.03:
             M = _scaled(P, M, f)

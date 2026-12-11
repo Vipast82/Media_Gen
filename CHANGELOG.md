@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.42.1 (2026-12-11)
+From the Elephant's 5.41.6 kit build (its top hat 78 %, drawn at a third of the size the head fit gives it):
+- A hat whose box size in the picture the head fit overrules is now fitted to the picture with the wide size range
+  (0.4-3x), not the narrow one meant for a size already taken from the box (0.6-1.6x): the top hat could not shrink
+  past 0.6x. Offline on the 5.41.6 files: 78 % -> 94 %. attach.py reports which size it used (rel_used).
+
 ## 5.42.0 (2026-12-11)
 Build modes for 3D characters (the plan in media-gen-3d-build-modes-plan): a dependable good-enough model for the game
 beta first, the separate-parts kit for a human to finish later.
