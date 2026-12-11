@@ -164,7 +164,7 @@ Accepted file types: images `.png .jpg .jpeg .webp .bmp`; audio `.flac .wav .mp3
 
 **Outputs.** Files go to `<your outputs folder>/<game|personal>/<type>/` and are served under `/files/<game|personal>/<type>/`. The type folders are `music`, `bgm`, `sfx`, `speech`, `image`, `video` and `music_video`. Each file has a JSON sidecar with its prompt, model and seed.
 
-- **Audio:** a lossless `.flac` master plus loudness-levelled `.ogg` and `.mp3` copies. For the game library, use the `.ogg` or `.mp3` in Roblox. Game speech is levelled to -18 LUFS.
+- **Audio:** a lossless `.flac` master plus loudness-levelled `.ogg` and `.mp3` copies. For the game library, use the `.ogg` or `.mp3` in Roblox. Levels of the copies (5.44.0): speech -18 LUFS, songs -14 LUFS (-16 in the game library), background music -17 LUFS, all with a -1 dBTP ceiling; sound effects are peak-normalised to -1 dBFS. `generate_bgm` with `loop=true` adds `loop_ogg` / `loop_flac`: a seamless loop cut on a bar line with an equal-power crossfade at the seam.
 - **Images:** `.png`, RGBA when the background was removed.
 - **Video:** `.mp4` (H.264 + AAC).
 - **Music videos** also keep each shot's clip and keyframe in a folder next to the final MP4.
@@ -192,7 +192,7 @@ Compose a song or music track with ACE-Step 1.5 XL (can sing lyrics). Licensed f
 - `temperature`: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
 - `library`: "game" (default) or "personal" (e.g. a song for a music video).
 - `seed`: optional, for reproducible results. name: optional short file name.
-- `engine` (5.43.0): "ace" (default, ACE-Step 1.5 XL), "minimax" (MiniMax Music 3: the strongest songs; 4-8 minutes per song, up to 240 s) or "yue2" (YuE2 3B: writes a score, then sings it; up to 360 s). For minimax and yue2 put tempo, key, language and vocal type in the caption; bpm and key are added to it when given; quality, temperature and time\_signature apply to ace only.
+- `engine` (5.43.0): "ace" (default, ACE-Step 1.5 XL), "minimax" (MiniMax Music 3: the strongest songs; 4-8 minutes per song, up to 240 s) or "yue2" (YuE2 3B: writes a score, then sings it; up to 360 s). For minimax and yue2 put tempo, key, language and vocal type in the caption; bpm and key are added to it when given; quality, temperature and time\_signature apply to ace only. Since 5.44.0 each engine gets the caption in its own trained shape: ACE-Step sees it without BPM / key / time-signature words (those go to its own inputs; "in 3/4" sets time\_signature), MiniMax gets the three-part caption its docs ask for (Global Metadata with BPM and key / Vocal Details / Arrangement; a caption already written that way is kept) and YuE2 a short tag list of about 200 characters.
 - `cover_of` (yue2 only): a song whose melody the new song follows, with your lyrics and the caption's style (YuE2 Music Cover), e.g. for parody songs.
 
 | Parameter | Type | Default | Allowed / notes |
@@ -222,6 +222,7 @@ Background music, loops and stems with Stable Audio 3.0 Medium (instrumental onl
 - `category`: "Music" = full arrangement (default). "Instrument" = one instrument or a small group, for loops and stems, e.g. "Marimba and vibraphone percussive loop with resonant wooden and metallic tones".
 - `duration_seconds`: 1-374. Full tracks sound best at about 120-190 s; very short music tends to come out loop-like and very long (5-6 min) drifts from the prompt. Loops: 6-20 s. Stems: 20-180 s.
 - `bpm`: optional tempo, added to the prompt the way the model was trained.
+- `loop` (5.44.0): also make a seamless game loop (`loop_ogg`, `loop_flac`): cut on a bar line near `duration_seconds` and crossfaded at the seam with equal power, so it repeats with no click or gap. Uses `bpm` (100 when not given).
 - `expand_prompt`: let a small language model enrich the prompt first. Default: automatic (on for prompts under 12 words, off for detailed prompts).
 - `variations`: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 - `library`: "game" (default) or "personal" (e.g. a soundtrack for a personal video).
@@ -239,6 +240,7 @@ Stable Audio 3 is instrumental only (no vocals or lyrics; English prompts). Writ
 | `library` | enum | `"game"` | `game`, `personal` |
 | `seed` | integer (optional) | none |  |
 | `name` | string (optional) | none |  |
+| `loop` | boolean | `false` | seamless loop files as well (5.44.0) |
 
 #### generate\_sfx
 
@@ -390,7 +392,7 @@ Create an image from a text prompt: concept art, game icons, textures, UI graphi
 | --- | --- | --- | --- |
 | `prompt` | string | **required** |  |
 | `library` | enum | **required** | `game`, `personal` |
-| `model` | enum | `"klein"` | `klein`, `krea`, `qwen` (Qwen-Image 2.1 Turbo), `qwen_hq` (Qwen-Image 2.1, 25 steps), `ideogram` (Ideogram 4.6, lettering; ComfyUI 0.48+) |
+| `model` | enum | `"klein"` | `klein`, `krea`, `qwen` (Qwen-Image 2.1 Turbo), `qwen_hq` (Qwen-Image 2.1, 35 steps), `ideogram` (Ideogram 4.6, lettering; ComfyUI 0.48+) |
 | `aspect_ratio` | string | `"1:1"` | `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`, `21:9` |
 | `megapixels` | number | `1.0` | 0.25-2.0 |
 | `enhance_prompt` | boolean | `true` |  |

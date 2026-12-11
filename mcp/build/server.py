@@ -53,9 +53,13 @@ try:
     import freevram  # unload VRAM before the big decodes (freevram.py)
 except ImportError:  # pragma: no cover
     freevram = None
+try:
+    import polish  # per-model quality settings applied to every graph (polish.py)
+except ImportError:  # pragma: no cover
+    polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.43.0"
+SERVER_VERSION = "5.44.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -359,10 +363,32 @@ def _set_save(graph: dict, node: str, prefix: str) -> None:
     s.pop("format.quality", None)
 
 
+_ACE_META = [
+    r"\b(?:at|around|about|~)?\s*\d{2,3}\s*(?:bpm|beats per minute)\b",
+    r"\b(?:in\s+(?:the\s+)?)?(?:key\s+of\s+)?[A-G](?:#|b|\u266f|\u266d|\s+sharp|\s+flat)?\s*(?:major|minor|maj|min)\b(?:\s+key)?",
+    r"\b(?:in\s+)?(?:time\s+signature\s+)?[2-7]\s*/\s*[48](?:\s+time)?\b",
+    r"\btempo\s*[:=]?\s*\d{2,3}\b",
+]
+
+
+def ace_caption(caption: str) -> str:
+    """ACE-Step 1.5 reads BPM, key and time signature from their own inputs; the same facts left in the caption
+    (tags) fight the planner and blur the style. Take them out of the text the model sees; the values were already
+    read into the metadata by generate_music."""
+    text = caption or ""
+    for pat in _ACE_META:
+        text = re.sub(pat, " ", text, flags=re.I)
+    text = re.sub(r"\s+([,.;])", r"\1", text)
+    text = re.sub(r"([,;])\s*(?=[,;.]|$)", "", text)
+    text = re.sub(r"^[\s,;.]+|[\s,;]+$", "", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text or caption
+
+
 def build_ace(p: dict, prefix: str, names: dict) -> dict:
     g = load_workflow(ACE_FILE)
     t = g["94"]["inputs"]
-    t["tags"] = p["caption"]
+    t["tags"] = ace_caption(p["caption"])
     t["lyrics"] = p["lyrics"]
     t["duration"] = float(p["duration"])          # must equal the latent length: the planner writes duration x 5 codes
     t["bpm"] = int(p["bpm"])                      # ComfyUI has no "auto": these always reach the planner
@@ -1372,11 +1398,25 @@ def _quality_warning(levels: dict) -> Optional[str]:
     return None
 
 
-MUSIC_LUFS = float(os.environ.get("MUSIC_TARGET_LUFS", "-16"))
+# loudness targets (5.44.0, from the research pass): songs -14 LUFS (YouTube / streaming reference), music made for
+# the game -16, background music beds -17 (sits under dialogue and SFX), all at -1 dBTP true peak
+MUSIC_LUFS = float(os.environ.get("MUSIC_TARGET_LUFS", "-14"))
+MUSIC_GAME_LUFS = float(os.environ.get("MUSIC_GAME_TARGET_LUFS", "-16"))
+BGM_LUFS = float(os.environ.get("BGM_TARGET_LUFS", "-17"))
+TRUE_PEAK_DB = float(os.environ.get("TRUE_PEAK_DB", "-1"))
 SFX_PEAK_DB = float(os.environ.get("SFX_TARGET_PEAK_DB", "-1"))
 
 
-def _game_ready(master: Path, kind: str, normalize: bool, trim: bool) -> tuple[Path, list[str]]:
+def _loudness_target(kind: str, library: Optional[str]) -> float:
+    if kind == "speech":
+        return SPEECH_LUFS
+    if kind == "bgm":
+        return BGM_LUFS
+    return MUSIC_GAME_LUFS if library == "game" else MUSIC_LUFS
+
+
+def _game_ready(master: Path, kind: str, normalize: bool, trim: bool,
+                library: Optional[str] = None) -> tuple[Path, list[str]]:
     """Make a processed WAV for the OGG/MP3 game copies. The FLAC master is never changed.
     Music/BGM: two-pass EBU R128 loudness normalisation. Speech and anything under a few seconds: one measured
     gain to the loudness target (two-pass loudnorm can return an almost empty file for clips that short).
@@ -1413,8 +1453,8 @@ def _game_ready(master: Path, kind: str, normalize: bool, trim: bool) -> tuple[P
                     src = out
                     steps.append(f"peak-normalised to {SFX_PEAK_DB:g} dBFS ({gain:+g} dB)")
         else:
-            lufs = SPEECH_LUFS if kind == "speech" else MUSIC_LUFS
-            target = f"I={lufs:g}:TP=-1.5:LRA=11"
+            lufs = _loudness_target(kind, library)
+            target = f"I={lufs:g}:TP={TRUE_PEAK_DB:g}:LRA=11"
             probe = _ffmpeg("-i", str(src), "-af", f"loudnorm={target}:print_format=json", "-f", "null", "-")
             m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr)
             st = json.loads(m.group(0)) if m else {}
@@ -1433,7 +1473,7 @@ def _game_ready(master: Path, kind: str, normalize: bool, trim: bool) -> tuple[P
                 except (TypeError, ValueError):
                     measured = peak_tp = None
                 if measured is not None and measured > -70:
-                    gain = round(min(lufs - measured, -1.5 - peak_tp), 2)     # never past -1.5 dBTP
+                    gain = round(min(lufs - measured, TRUE_PEAK_DB - peak_tp), 2)     # never past the true-peak ceiling
                     if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", f"volume={gain}dB", "-ar", "48000",
                                str(out)).returncode == 0 and kept(out, "loudness gain", 0.9 * base / full if full else 0.9):
                         src = out
@@ -1734,9 +1774,20 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
     return str(path)
 
 
+LTX_DRIVE_PEAK_DB = float(os.environ.get("LTX_DRIVE_PEAK_DB", "-4"))
+
+
 def _pad_audio(src: str, dest: Path) -> Path:
-    """WAV copy with silence appended, so LTX never runs out of audio at the end of a song."""
-    _ffmpeg_ok("-i", src, "-af", f"apad=pad_dur={AUDIO_PAD_SECONDS}", "-ar", "48000", "-ac", "2", str(dest), what="audio padding")
+    """The audio LTX-2.3 lip-syncs to: mono at 24 kHz (what its audio VAE was trained on; it resamples anything else
+    and copies mono to both channels itself), peaks set to about -4 dBFS (quiet or clipped drive audio weakens the
+    mouth movement), and silence appended so LTX never runs out of audio at the end of a song. Only the drive copy:
+    the finished video gets the original audio back."""
+    peak = _levels(Path(src)).get("max_volume")
+    gain = 0.0
+    if peak is not None and peak > -90:
+        gain = round(max(-12.0, min(18.0, LTX_DRIVE_PEAK_DB - peak)), 2)
+    af = (f"volume={gain}dB," if abs(gain) >= 0.5 else "") + f"apad=pad_dur={AUDIO_PAD_SECONDS}"
+    _ffmpeg_ok("-i", src, "-af", af, "-ar", "24000", "-ac", "1", str(dest), what="audio padding")
     return dest
 
 
@@ -2014,6 +2065,7 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
             _comfy_free(client)
         if fam:
             _ltx_loaded["family"] = fam
+        _polish_graph(client, jid, graph)
         _free_before_decode(client, jid, graph)
         resp = client.post("/prompt", json={"prompt": graph, "client_id": CLIENT_ID})
         if resp.status_code != 200:
@@ -2047,6 +2099,36 @@ def free_node_installed(client: httpx.Client) -> bool:
             _free_node["ok"] = False
         _free_node["at"] = time.time()
     return _free_node["ok"]
+
+
+_node_cache: dict = {}
+
+
+def comfy_has_node(client: httpx.Client, cls: str) -> bool:
+    """Whether ComfyUI has a node class; each answer is kept for 5 minutes."""
+    hit = _node_cache.get(cls)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    try:
+        r = client.get(f"/object_info/{cls}", timeout=10)
+        ok = r.status_code == 200 and cls in (r.json() or {})
+    except Exception:  # noqa: BLE001
+        ok = False
+    _node_cache[cls] = (time.time(), ok)
+    return ok
+
+
+def _polish_graph(client: httpx.Client, jid: str, graph: dict) -> None:
+    """Per-model quality settings (polish.py): video VAEs in bf16, SeedVR2 colour correction."""
+    if polish is None:
+        return
+    try:
+        notes = polish.polish(graph, lambda c: comfy_has_node(client, c))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: quality settings not applied: %s", jid, exc)
+        return
+    if notes:
+        log.info("job %s: %s", jid, "; ".join(notes))
 
 
 def _free_before_decode(client: httpx.Client, jid: str, graph: dict) -> None:
@@ -2159,6 +2241,42 @@ def _take(item: dict, dest: Path) -> Path:
     return dest
 
 
+def loop_plan(seconds: float, bpm: float, beats_per_bar: int = 4, room: float = 3.0) -> tuple[float, float]:
+    """(loop length, crossfade) for a seamless game loop: a whole number of bars near `seconds`, and an equal-power
+    crossfade of half a bar (at most 2 s) taken from the audio just after the loop point; `room` is how much audio
+    there is after `seconds`."""
+    bar = 60.0 / float(bpm) * int(beats_per_bar)
+    xf = min(bar / 2, 2.0)
+    n = max(1, round(seconds / bar))
+    while n > 1 and n * bar + xf > seconds + room:
+        n -= 1
+    return round(n * bar, 4), round(xf, 4)
+
+
+def make_loop(src: Path, out: Path, length: float, xfade: float, sr: int = 48000) -> Path:
+    """Cut `length` seconds (a bar boundary) and fold the `xfade` seconds that follow back over the start with an
+    equal-power crossfade (sin/cos), so the file repeats without a click or a gap. Written as FLAC."""
+    import numpy as np
+    raw = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-i", str(src), "-f", "f32le",
+                          "-ac", "2", "-ar", str(sr), "-"], capture_output=True, timeout=600)
+    if raw.returncode != 0:
+        raise RuntimeError("loop: could not decode the audio")
+    a = np.frombuffer(raw.stdout, dtype=np.float32).reshape(-1, 2).copy()
+    ln, xs = int(round(length * sr)), int(round(xfade * sr))
+    if len(a) < ln + xs:
+        raise RuntimeError(f"loop: needs {length + xfade:.2f} s of audio, got {len(a) / sr:.2f} s")
+    head, tail = a[:ln].copy(), a[ln:ln + xs]
+    t = np.linspace(0.0, 1.0, xs, dtype=np.float32)[:, None]
+    head[:xs] = head[:xs] * np.sin(t * np.pi / 2) + tail * np.cos(t * np.pi / 2)
+    head = np.clip(head, -1.0, 1.0)
+    res = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-f", "f32le", "-ac", "2",
+                          "-ar", str(sr), "-i", "-", "-c:a", "flac", str(out)], input=head.tobytes(),
+                         capture_output=True, timeout=600)
+    if res.returncode != 0:
+        raise RuntimeError("loop: could not write " + out.name)
+    return out
+
+
 # ---------------------------------------------------------------- finishers
 
 
@@ -2172,6 +2290,17 @@ def finish_audio(jid: str, entry: dict) -> None:
     master = _take(audio[0], dest_dir / f"{base}.flac")
 
     pad, wanted = job["params"].get("tail_pad", 0), job["params"].get("duration")
+    loop_cfg = (job["params"].get("post") or {}).get("loop")
+    loop_master, loop_len = None, 0.0
+    if loop_cfg:                                 # from the untrimmed render: the crossfade needs the audio after the cut
+        try:
+            length, xf = loop_plan(float(wanted or loop_cfg["seconds"]), float(loop_cfg["bpm"]),
+                                   int(loop_cfg.get("beats_per_bar") or 4), room=max(0.0, float(pad or 0) * 0.6))
+            loop_master = make_loop(master, dest_dir / f"{base}_loop.flac", length, xf)
+            loop_len = length
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: loop not made: %s", jid, exc)
+            loop_master = None
     if pad and wanted:  # drop the generation padding: back to the requested length, 0.1 s fade to avoid a click
         fade = min(0.1, wanted / 10)
         tmp = master.with_suffix(".trim.flac")
@@ -2187,7 +2316,8 @@ def finish_audio(jid: str, entry: dict) -> None:
     warning = _quality_warning(levels)
 
     post = job["params"].get("post", {})
-    game_src, steps = _game_ready(master, job["kind"], post.get("normalize", True), post.get("trim_silence", True))
+    game_src, steps = _game_ready(master, job["kind"], post.get("normalize", True), post.get("trim_silence", True),
+                                  job.get("library"))
     files = {"flac": _url(master)}
     for ext in ("ogg", "mp3"):
         out = dest_dir / f"{base}.{ext}"
@@ -2197,6 +2327,15 @@ def finish_audio(jid: str, entry: dict) -> None:
             log.warning("%s conversion failed for %s", ext, jid)
     for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
         tmp.unlink(missing_ok=True)
+    if loop_master is not None and loop_master.is_file():
+        files["loop_flac"] = _url(loop_master)
+        lsrc, _ = _game_ready(loop_master, job["kind"], post.get("normalize", True), False, job.get("library"))
+        lout = dest_dir / f"{base}_loop.ogg"
+        if _game_copy(lsrc, lout, "ogg", loop_master):
+            files["loop_ogg"] = _url(lout)
+        for tmp in (loop_master.with_suffix(".work.wav"), loop_master.with_suffix(".norm.wav")):
+            tmp.unlink(missing_ok=True)
+        steps = steps + [f"seamless loop: {loop_len:g} s (whole bars at {loop_cfg['bpm']} BPM, equal-power crossfade at the seam), OGG"]
 
     _sidecar(master, job, levels=levels, game_copy_processing=steps, warning=warning)
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, processing=steps)
@@ -3753,6 +3892,9 @@ def generate_music(
         bpm = int(m.group(1)) if m else 100
     if not 30 <= int(bpm) <= 300:
         raise ValueError("bpm must be between 30 and 300")
+    if not time_signature:                       # "a waltz in 3/4" in the caption: the caption itself is cleaned in build_ace
+        m = re.search(r"\b([2346])\s*/\s*([48])\b", caption)
+        time_signature = m.group(0).replace(" ", "") if m else None
     ts = ACE_TIME_SIGNATURES.get(str(time_signature or "4").strip())
     if ts is None:
         raise ValueError('time_signature must be "4/4", "3/4", "6/8" or "2/4"')
@@ -3789,13 +3931,15 @@ def _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm
     most = engines26.MINIMAX_MAX_SECONDS if engine == "minimax" else engines26.YUE2_MAX_SECONDS
     duration = round(_check_range("duration_seconds", duration_seconds, 10, most), 1)
     sung = bool(lyrics) and not instrumental
-    style = caption
-    extra = [x for x in ((f"{int(bpm)} BPM" if bpm and not re.search(r"\bbpm\b", caption, re.I) else ""),
-                         (key if key and key.lower() not in caption.lower() else "")) if x]
-    if extra:
-        style = f"{caption}, {', '.join(extra)}"
-    params = {"caption": style, "style": style, "lyrics": lyrics if sung else "[Instrumental]",
-              "duration": duration, "seed": _seed(seed), "post": {"normalize": True}}
+    if bpm is not None and not 30 <= int(bpm) <= 300:
+        raise ValueError("bpm must be between 30 and 300")
+    if bpm is None:
+        m = re.search(r"\b(\d{2,3})\s*bpm\b", caption, re.I)
+        bpm = int(m.group(1)) if m else None
+    # each engine gets the caption in the shape it was trained on (engines26.minimax_caption / yue2_style)
+    params = {"caption": caption, "style": engines26.yue2_style(caption, bpm, key, sung),
+              "lyrics": lyrics if sung else "[Instrumental]", "bpm": int(bpm) if bpm else None, "key": key or None,
+              "sung": sung, "duration": duration, "seed": _seed(seed), "post": {"normalize": True}}
     if engine == "minimax":
         workflow, label, eta = "minimax_music", "MiniMax Music 3", "about 4-8 minutes per song"
     else:
@@ -3820,6 +3964,8 @@ category: "Music" = full arrangement (default). "Instrument" = one instrument or
 duration_seconds: 1-374. Full tracks sound best at about 120-190 s; very short music tends to come out loop-like and
   very long (5-6 min) drifts from the prompt. Loops: 6-20 s. Stems: 20-180 s.
 bpm: optional tempo, added to the prompt the way the model was trained.
+loop: also make a seamless game loop (files loop_ogg / loop_flac): cut on a bar line near duration_seconds and
+  crossfaded at the seam (equal power), so it repeats with no click or gap. Uses bpm (100 when not given).
 expand_prompt: let a small language model enrich the prompt first. Default: automatic (on for prompts under 12 words,
   off for detailed prompts).
 variations: 1-4 versions with different seeds (default 1; more only when the user asks for options).
@@ -3862,9 +4008,14 @@ def generate_bgm(
     library: str = "game",
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    loop: bool = False,
 ) -> str:
+    if loop and bpm is None:
+        bpm = 100                                # the loop is cut on bar lines, so the tempo has to be known
     params = _sa3_params(prompt, category, duration_seconds, "medium", expand_prompt, bpm, seed, "bgm")
     params["post"] = {"normalize": True}
+    if loop:
+        params["post"]["loop"] = {"bpm": int(bpm), "beats_per_bar": 4, "seconds": params["duration"]}
     return submit(tool="generate_bgm", workflow="sa3", kind="bgm", library=_check_library(library), name=slug(name or prompt),
                   params=params, model_label="Stable Audio 3.0 Medium", variations=variations)
 
@@ -3920,7 +4071,7 @@ prompt: describe subject, setting, composition, lighting, style and medium. For 
   outline, centered on a plain background". Text in quotes is rendered as lettering.
 model: "klein" (default; FLUX 3 Klein - best prompt following, lettering and photoreal), "krea" (Krea 2 Turbo -
   stronger artistic/illustrative looks), "qwen" (Qwen-Image 2.1 Turbo, 8 steps - top open model for detail, scenes
-  and long prompts), "qwen_hq" (Qwen-Image 2.1, 25 steps, slower and a little finer) or "ideogram" (Ideogram 4.6 -
+  and long prompts), "qwen_hq" (Qwen-Image 2.1, 35 steps, slower and a little finer) or "ideogram" (Ideogram 4.6 -
   best for readable text: posters, logos, signs, game UI; needs ComfyUI 0.48).
 aspect_ratio: "1:1" (default), "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9".
 megapixels: 0.25-2.0 (default 1.0, about 1024x1024). Use upscale_image for larger results.
@@ -3989,7 +4140,7 @@ prompt: say what to change and what to keep, e.g. "Change the jacket to red leat
   Refer to references as "the first image", "the second image", ...
 images: list of image references (the first one is the main image): 1-4 for klein and ideogram, 1-10 for qwen.
 model: "klein" (default; FLUX 3 Klein Edit), "qwen" (Qwen-Image 2.1 Turbo Edit - top open edit model, up to 10
-  references, strongest at keeping a character the same), "qwen_hq" (Qwen-Image 2.1 Edit, 25 steps) or "ideogram"
+  references, strongest at keeping a character the same), "qwen_hq" (Qwen-Image 2.1 Edit, 35 steps) or "ideogram"
   (Ideogram 4.6 Edit - changes lettering and design, keeps the rest of the picture exactly; needs ComfyUI 0.48).
 aspect_ratio: leave empty to keep the first image's shape, or "1:1", "16:9", "9:16", "4:3", ... to change it.
 megapixels: 0.25-2.0 (default 1.0).

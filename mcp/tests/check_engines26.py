@@ -83,8 +83,9 @@ E.comfy_at_least = lambda need: True
 # music
 j = cap("generate_music", caption="lofi hip hop", lyrics="[Verse]\nla", engine="minimax", duration_seconds=90, bpm=80,
         library="game")
-assert j["workflow"] == "minimax_music" and "80 BPM" in j["params"]["caption"], j["params"]
+assert j["workflow"] == "minimax_music" and j["params"]["bpm"] == 80, j["params"]
 g = S.BUILDERS["minimax_music"](j["params"], "x", {})
+assert "80 BPM" in g["13"]["inputs"]["caption"] and g["13"]["inputs"]["caption"].startswith("Global Metadata:")
 assert g["13"]["inputs"]["max_duration"] == 90 and g["35"]["inputs"]["format"] == "flac"
 try:
     cap("generate_music", caption="x", engine="minimax", duration_seconds=300, library="game")

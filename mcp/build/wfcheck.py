@@ -318,7 +318,9 @@ def validate(graph: dict, oi: dict) -> dict:
 
 def _check(graph: dict, oi: dict) -> dict:
     """Validate the graph media-mcp would send: with the MediaGenFreeVRAM steps when ComfyUI has that node and
-    FREE_BEFORE_DECODE is on (the same rule as the submit in server.py)."""
+    FREE_BEFORE_DECODE is on, and with the quality settings of polish.py (the same rules as the submit in server.py)."""
+    pol = getattr(S, "polish", None)
+    notes = pol.polish(graph, lambda c: c in oi) if pol is not None else []
     fv = getattr(S, "freevram", None)
     added = 0
     if fv is not None and fv.enabled() and fv.NODE in oi:
@@ -326,6 +328,8 @@ def _check(graph: dict, oi: dict) -> dict:
     out = validate(graph, oi)
     if added:
         out["free_vram_steps"] = added
+    if notes:
+        out["quality"] = notes
     return out
 
 

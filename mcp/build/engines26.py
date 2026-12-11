@@ -26,7 +26,9 @@ QWEN21 = {"base": "qwen_image_2.1_int8_convrot.safetensors", "turbo": "qwen_imag
 QWEN21_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
 QWEN21_VAE = "qwen_image_2.1_vae_bf16.safetensors"
 QWEN21_TURBO_SIGMAS = "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
-QWEN21_BASE_STEPS = 25
+# base ("qwen_hq") steps: the template's 25 is the whole-frame minimum; Comfy's guide says hands settle by about 30
+# and 25 -> 40 removes the "fizzle" in fine detail, so finals run 35 (QWEN21_HQ_STEPS overrides, 20-50)
+QWEN21_BASE_STEPS = max(20, min(50, int(__import__("os").environ.get("QWEN21_HQ_STEPS", "35") or 35)))
 QWEN21_MAX_REFS = 10
 
 IDEOGRAM46 = "ideogram_4.6_int8_convrot.safetensors"
@@ -261,6 +263,86 @@ def build_ideogram(p: dict, prefix: str, names: dict) -> dict:
     return dict(g)
 
 
+# ------------------------------------------------------------------ captions in each music model's own shape
+_VOCAL_WORDS = ("vocal", "voice", "singer", "sung", "sing", "rap", "harmon", "choir", "falsetto", "male", "female",
+                "duet", "chant", "croon", "belt", "whisper", "ad-lib", "adlib", "autotune", "auto-tune")
+_ARR_WORDS = ("guitar", "piano", "drum", "bass", "synth", "string", "pad", "horn", "brass", "percussion", "beat", "808",
+              "flute", "violin", "cello", "organ", "sax", "trumpet", "kick", "snare", "hi-hat", "hihat", "arpeggi",
+              "groove", "reverb", "orchestra", "keys", "rhodes", "ukulele", "banjo", "harp", "marimba", "bell",
+              "clap", "riff", "chord", "layer", "texture", "stereo", "delay", "distort", "sidechain", "plucks")
+
+
+def _phrases(caption: str) -> list[str]:
+    import re
+    return [x.strip(" .") for x in re.split(r"[,;\n]+", caption or "") if x.strip(" .")]
+
+
+def minimax_caption(caption: str, bpm: Optional[int] = None, key: Optional[str] = None, sung: bool = True) -> str:
+    """MiniMax Music 3 follows a three-part caption best (Comfy docs): Global Metadata (genre, BPM, key, mood,
+    production), Vocal Details and Arrangement, with BPM and key inside the text. A caption already written that
+    way is kept; a plain one is sorted into the three parts phrase by phrase."""
+    import re
+    text = (caption or "").strip()
+    if re.search(r"global\s+metadata\s*:", text, re.I):
+        return text
+    glob, vocal, arr = [], [], []
+    for i, ph in enumerate(_phrases(text)):
+        low = ph.lower()
+        if i == 0 and not any(w in low for w in _VOCAL_WORDS):
+            glob.append(ph)                      # the first phrase is nearly always the genre
+        elif any(w in low for w in _VOCAL_WORDS):
+            vocal.append(ph)
+        elif any(w in low for w in _ARR_WORDS):
+            arr.append(ph)
+        else:
+            glob.append(ph)
+    if bpm and not re.search(r"\bbpm\b", text, re.I):
+        glob.append(f"{int(bpm)} BPM")
+    if key and key.lower() not in text.lower():
+        glob.append(f"key of {key}")
+    if not sung:
+        vocal = ["no vocals, instrumental only"]
+    elif not vocal:
+        vocal = ["clear lead vocal that suits the genre, intelligible words"]
+    if not arr:
+        arr = ["full arrangement that suits the genre, clean modern mix"]
+    return (f"Global Metadata: {', '.join(glob) or 'song'}.\n"
+            f"Vocal Details: {', '.join(vocal)}.\n"
+            f"Arrangement: {', '.join(arr)}.")
+
+
+YUE2_STYLE_MAX = 200                         # YuE follows a short tag list; long prose prompts drift
+
+
+def yue2_style(caption: str, bpm: Optional[int] = None, key: Optional[str] = None, sung: bool = True) -> str:
+    """YuE2 style tags: short genre / instrument / mood / vocal tags, comma separated, about 200 characters at most."""
+    import re
+    tags = []
+    for ph in _phrases(caption):
+        ph = re.sub(r"\s+", " ", ph)
+        if len(ph) > 40:                         # a sentence: keep its first few words as a tag
+            words = ph.split()[:5]
+            while len(words) > 1 and words[-1].lower() in ("a", "an", "the", "of", "with", "and", "through", "in",
+                                                            "to", "on", "for", "at", "by"):
+                words.pop()
+            ph = " ".join(words)
+        if ph.lower() not in (t.lower() for t in tags):
+            tags.append(ph)
+    if bpm and not any("bpm" in t.lower() for t in tags):
+        tags.append(f"{int(bpm)} BPM")
+    if key and not any(key.lower() in t.lower() for t in tags):
+        tags.append(key)
+    if not sung and not any("instrumental" in t.lower() for t in tags):
+        tags.append("instrumental")
+    out = ""
+    for t in tags:
+        nxt = f"{out}, {t}" if out else t
+        if len(nxt) > YUE2_STYLE_MAX:
+            break
+        out = nxt
+    return out or (caption or "")[:YUE2_STYLE_MAX]
+
+
 # ------------------------------------------------------------------ MiniMax Music 3
 def build_minimax_music(p: dict, prefix: str, names: dict) -> dict:
     g = _G()
@@ -268,7 +350,8 @@ def build_minimax_music(p: dict, prefix: str, names: dict) -> dict:
     g.n("3", "CLIPLoader", clip_name=MINIMAX_TE, type="minimax", device="default")
     g.n("6", "UNETLoader", unet_name=MINIMAX_DIT, weight_dtype="default")
     g.n("7", "VAELoader", vae_name=MINIMAX_VAE)
-    g.n("13", "MiniMaxMusic3TextEncode", clip=["3", 0], caption=p["caption"], lyrics=p["lyrics"], seed=seed,
+    g.n("13", "MiniMaxMusic3TextEncode", clip=["3", 0],
+        caption=minimax_caption(p["caption"], p.get("bpm"), p.get("key"), p.get("sung", True)), lyrics=p["lyrics"], seed=seed,
         max_duration=float(p["duration"]), cfg_scale=1.7, top_k=50)
     g.n("10", "ConditioningZeroOut", conditioning=["13", 0])
     g.n("15", "EmptyMiniMaxMusic3LatentAudio", seconds=["13", 1], batch_size=1)
@@ -352,6 +435,81 @@ def build_infinitetalk(p: dict, prefix: str, names: dict) -> dict:
     return dict(g)
 
 
+# ------------------------------------------------------------------ InfiniteTalk quality helpers (5.44.0)
+IT_COLOR_ANCHOR = __import__("os").environ.get("IT_COLOR_ANCHOR", "1").strip().lower() not in ("0", "off", "false", "no")
+IT_VOCAL_STEM = __import__("os").environ.get("IT_VOCAL_STEM", "auto").strip().lower()     # auto | on | off
+IT_VOCAL_STEM_MIN_SECONDS = 15.0
+
+
+def lab_stats(paths: list) -> Optional[tuple]:
+    """Mean and spread of each CIELAB channel over a set of frames (every 4th frame is enough)."""
+    import cv2
+    import numpy as np
+    acc = []
+    for f in paths[::4] or paths:
+        img = cv2.imread(str(f), cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+        acc.append(lab[:: max(1, len(lab) // 40000)])
+    if not acc:
+        return None
+    allp = np.concatenate(acc)
+    return allp.mean(0), allp.std(0) + 1e-3
+
+
+def anchor_colors(paths: list, target: tuple, strength: float = 1.0) -> Optional[str]:
+    """Pull one window's frames back to the colours of the first window (one transform for the whole window, so
+    nothing flickers inside it). Long InfiniteTalk runs drift warm/saturated because every window starts from the
+    re-encoded last frames of the one before; correcting each window before it hands its frames on stops the drift
+    from adding up. Small changes only: the spread ratio is held to 0.85-1.15 and the shift to 12 Lab units."""
+    import cv2
+    import numpy as np
+    have = lab_stats(paths)
+    if not have or not target:
+        return None
+    mean, std = have
+    tmean, tstd = target
+    ratio = np.clip(tstd / std, 0.85, 1.15)
+    shift = np.clip(tmean - mean, -12, 12)
+    if float(np.abs(shift).max()) < 0.75 and float(np.abs(ratio - 1).max()) < 0.02:
+        return None
+    for f in paths:
+        img = cv2.imread(str(f), cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        fixed = (lab - mean) * (1 + (ratio - 1) * strength) + mean + shift * strength
+        out = cv2.cvtColor(np.clip(fixed, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+        cv2.imwrite(str(f), out)
+    return f"shift L{shift[0]:+.1f} a{shift[1]:+.1f} b{shift[2]:+.1f}"
+
+
+def want_vocal_stem(duration: float) -> bool:
+    if IT_VOCAL_STEM in ("off", "0", "false", "no") or not getattr(S, "SINGER_URL", ""):
+        return False
+    return IT_VOCAL_STEM in ("on", "1", "true", "yes") or duration >= IT_VOCAL_STEM_MIN_SECONDS
+
+
+def vocal_drive(client, jid: str, segment: Path) -> Optional[Path]:
+    """The vocals of the performance's audio (singer service, Mel-Band RoFormer), so wav2vec hears only the voice:
+    drums and bass in the mix otherwise move the mouth on the beat. The original mix stays the soundtrack."""
+    import reuse
+    job = S._get(jid) or {}
+    try:
+        cid = reuse._child(jid, "vocals", "separate_stems", song=reuse._as_upload(segment, f"{jid}_it_drive.wav"),
+                           library=job.get("library") or "personal", name=(job.get("name") or "performance") + "_drive")
+        sj = reuse._run(client, jid, cid, "the vocal split for lip-sync")
+        voc = reuse._file(sj, "vocals_dry_flac") or reuse._file(sj, "vocals_flac")
+        if voc and Path(voc).is_file():
+            return Path(voc)
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: vocal split for InfiniteTalk failed, driving with the full mix: %s", jid, exc)
+    return None
+
+
 # ------------------------------------------------------------------ InfiniteTalk (the whole performance)
 def it_windows(frames: int) -> list[int]:
     """Window lengths (4k+1 frames each, as the node wants) that cover `frames` new frames: the first window gives
@@ -390,9 +548,27 @@ def run_it_long(client, jid: str) -> None:
     work.mkdir(parents=True, exist_ok=True)
     image = p["inputs"]["image"]
     audio = work / "audio.wav"
+    notes_extra: list[str] = []
     if not audio.is_file():
-        S._ffmpeg_ok("-ss", f"{float(p.get('audio_start') or 0):.3f}", "-t", f"{float(p['duration']):.3f}",
-                     "-i", p["inputs"]["audio"], "-ac", "1", "-ar", "16000", str(audio), what="cutting the audio")
+        drive_src = p["inputs"]["audio"]
+        start = float(p.get("audio_start") or 0)
+        if want_vocal_stem(float(p["duration"])):
+            S._update(jid, progress="splitting off the vocals to drive the lip-sync")
+            seg = work / "segment.wav"
+            S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{float(p['duration']) + 0.5:.3f}", "-i", p["inputs"]["audio"],
+                         "-ar", "44100", "-ac", "2", str(seg), what="cutting the song")
+            voc = vocal_drive(client, jid, seg)
+            if voc:
+                drive_src, start = str(voc), 0.0
+                prod = dict((S._get(jid) or {}).get("prod") or {})
+        S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{float(p['duration']):.3f}",
+                     "-i", drive_src, "-ac", "1", "-ar", "16000", str(audio), what="cutting the audio")
+        if drive_src != p["inputs"]["audio"]:
+            S._update(jid, it_drive="vocals")
+    if (S._get(jid) or {}).get("it_drive") == "vocals":
+        notes_extra.append("the lip-sync was driven by the vocals alone (split from the mix); the soundtrack is the "
+                           "original mix")
+    target = None
     total = max(5, round(float(p["duration"]) * IT_FPS))
     wins = it_windows(total)
     frames: list[str] = []
@@ -423,6 +599,19 @@ def run_it_long(client, jid: str) -> None:
         got = list(cj.get("frames") or [])
         if not got or not all(Path(f).is_file() for f in got):
             raise RuntimeError(f"window {k + 1} left no frames")
+        if IT_COLOR_ANCHOR:
+            try:
+                if k == 0:
+                    target = lab_stats(got)
+                else:
+                    target = target or lab_stats(frames[:IT_WINDOW])
+                    if not (cj.get("color_anchored")):
+                        if anchor_colors(got, target):
+                            anchored = int((S._get(jid) or {}).get("it_anchored") or 0) + 1
+                            S._update(jid, it_anchored=anchored)
+                        S._update(prod[key], color_anchored=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: colour anchoring of window %d skipped: %s", jid, k + 1, exc)
         frames += got
     frames = frames[:total]
     S._update(jid, progress="joining the windows with the audio")
@@ -439,7 +628,10 @@ def run_it_long(client, jid: str) -> None:
                  what="joining the windows")
     info = S._probe(out)
     notes = [f"InfiniteTalk: {len(wins)} window(s) at 25 fps, each continuing from the last {IT_MOTION} frames of the "
-             f"one before; the original audio is the soundtrack"]
+             f"one before; the original audio is the soundtrack"] + notes_extra
+    if (S._get(jid) or {}).get("it_anchored"):
+        notes.append(f"colours held to the first window's (corrected {S._get(jid)['it_anchored']} window(s) that "
+                     "had drifted)")
     S._sidecar(out, S._get(jid), video=info)
     for key, cid in prod.items():               # the windows' frames are in the video now
         if key.startswith("win") and isinstance(cid, str):

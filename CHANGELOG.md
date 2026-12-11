@@ -1,5 +1,43 @@
 # Changelog
 
+## 5.44.0 (2026-12-11)
+The quality pass from the December research report (Media Gen pipeline best practices): per-model settings that
+the official guides recommend and the templates left at their defaults. No new downloads, no YAML change.
+- New polish.py, applied to every ComfyUI graph right before it is queued (and in the graph check):
+  - Video VAEs (LTX-2.5, LTX-2.3, Wan 2.1 incl. InfiniteTalk) decode in bf16 through ComfyUI's VAEComputeDtype node;
+    the picture VAEs keep the global --fp32-vae. The video VAEs were released in bf16; in fp32 their tiled decodes
+    took about twice the VRAM and time. `VAE_VIDEO_DTYPE=default` turns it off.
+  - SeedVR2 (upscale_image, upscale_video) colour correction "lab" instead of "none": the upscaled picture keeps the
+    original's colours. `SEEDVR2_COLOR` = lab / wavelet / adain / none.
+  - Empty-prompt guard: each in-graph prompt enhancer (Klein, Krea, Stable Audio, LTX-2.3's Gemma) that returns under
+    20 characters falls back to the prompt as written instead of rendering an empty prompt. `PROMPT_GUARD=0` off.
+  - Only nodes ComfyUI has are used (0.47.3 and 0.48.2 both have them), so an older ComfyUI never fails a job.
+- Music captions in each model's own shape:
+  - ACE-Step: BPM, key and time-signature words are taken out of the caption the model sees (they already go to its
+    own inputs and fought the planner); "in 3/4" in the caption now sets time_signature.
+  - MiniMax Music 3: the three-part caption from its docs (Global Metadata with BPM and key / Vocal Details /
+    Arrangement), sorted phrase by phrase from a plain caption; a caption already written that way is kept.
+  - YuE2: a short tag list of about 200 characters (long prose prompts drift).
+- qwen_hq (Qwen-Image 2.1 base) renders at 35 steps instead of 25: Comfy's guide says hands settle by about 30 and
+  25 -> 40 removes the "fizzle" in fine detail. `QWEN21_HQ_STEPS` (20-50) overrides.
+- InfiniteTalk performances:
+  - Colour anchoring: each window after the first is pulled back to the first window's colours (one CIELAB transform
+    per window, small changes only) before its last frames seed the next window, so long runs no longer drift warm.
+    `IT_COLOR_ANCHOR=0` off.
+  - Vocal drive: for audio of 15 s or more (songs) the singer service splits off the vocals and wav2vec hears only
+    the voice, so drums and bass no longer move the mouth on the beat; the original mix stays the soundtrack.
+    `IT_VOCAL_STEM` = auto / on / off. Falls back to the full mix if the split fails.
+- LTX-2.3 lip-sync drive audio (generate_video with audio, music-video performance shots): mono 24 kHz with peaks at
+  about -4 dBFS, as the model was trained; the finished video still gets the original audio.
+- Loudness of the game copies: songs -14 LUFS (streaming reference; -16 in the game library), background music
+  -17 LUFS, speech -18 LUFS as before, true-peak ceiling -1 dBTP (was -1.5). `MUSIC_TARGET_LUFS`,
+  `MUSIC_GAME_TARGET_LUFS`, `BGM_TARGET_LUFS`, `TRUE_PEAK_DB`.
+- generate_bgm `loop`: a seamless game loop as well (loop_ogg, loop_flac), cut on a bar line near the asked length
+  with an equal-power crossfade folded over the seam (uses bpm, 100 when not given).
+- docs/HARDWARE_X299.md: what the move to the i9-10900X / quad-channel / PCIe 3.0 x8 board speeds up, what stays,
+  and what to test after it. The int8 and scaled-fp8 files are not widened by --bf16-unet (checked in ComfyUI 0.48.2).
+- New test: check_quality544.py.
+
 ## 5.43.0 (2026-12-11)
 The December model refresh (project doc media-gen-model-refresh-2026-12): new engines from ComfyUI's own templates,
 everything treated as private.
