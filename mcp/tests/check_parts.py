@@ -91,6 +91,10 @@ OOM = set()        # names whose 3D build runs the GPU out of memory
 
 def run_child(client, cid, label):
     j = jobs[cid]
+    # the tool's own argument checks (5.41.5's retry asked for texture_size 512 and failed Capo's whole build)
+    if j["tool"] == "generate_3d_model" and j["kw"].get("texture_size") not in (None, 1024, 2048, 4096):
+        j["status"] = "failed"
+        raise ValueError("texture_size must be 1024, 2048 or 4096")
     calls.append((j["tool"], j["kw"].get("name"), j["kw"].get("images") or j["kw"].get("views") or j["kw"].get("image")))
     if j["kw"].get("name") in OOM:
         j["status"] = "failed"

@@ -644,12 +644,13 @@ def run_parts(client, jid: str) -> None:
             pjob = None
             if "out of memory" in str(exc):
                 # 5.41.5: another seed, as the error itself advises (Capo's candy sack, at 512 already, ran out of
-                # memory in 5.41.2 and 5.41.4; a different shape of the same sack may fit)
+                # memory in 5.41.2 and 5.41.4; a different shape of the same sack may fit). 5.41.7: same texture
+                # size (5.41.5 asked for 512, which the tool refuses, and that failed Capo's whole build)
                 try:
                     _, pjob = run(f"mesh_{tag}_2", "generate_3d_model", f"the {name}, again with another seed",
-                                  **dict(prop_kw, seed=seed + 1000, texture_size=512))
+                                  **dict(prop_kw, seed=seed + 1000))
                     notes.append(f"the {name} ran the GPU out of memory: built again with another seed")
-                except RuntimeError as exc2:
+                except Exception as exc2:  # noqa: BLE001 - any failure here leaves the prop off, never the job
                     exc = exc2
             if pjob is None:
                 notes.append(f"the {name} failed to build ({str(exc)[:160]}): it was left off")

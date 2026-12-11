@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.41.7 (2026-12-11)
+- Fix: the out-of-memory retry for a prop (5.41.5) asked for a 512 texture, which generate_3d_model refuses
+  ("texture_size must be 1024, 2048 or 4096"), and that error failed the whole build (Capo's 5.41.6 build, on his
+  candy sack). The retry keeps the prop's texture size, and any failure of it now leaves only that prop off.
+- The parts-route test's stand-in now applies the tool's texture-size check (it failed on 5.41.6, passes now).
+
 ## 5.41.6 (2026-12-10)
 From the Turtle's and the Weasel's 5.41.4 builds: the bucket ended at the turtle's head and the briefcase under the
 weasel's belly, though both had been found in the picture (by their colours, inside the vision model's own boxes).
