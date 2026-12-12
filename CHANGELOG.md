@@ -16,6 +16,9 @@
 - Kit mode eyewear and masks: after seating, side arms that reach past the back of the head are shortened to 90 %
   of the head's depth (the prop squashed front to back, the lenses kept where they sit). 5.45.4 run: Capo's
   sunglasses' side arms were far too long.
+- Background removal (remove_background and cutout pictures) puts back a dark outline that BiRefNet cut off: dark
+  pixels joined to the cut-out's edge, within about 4 % of the picture's size, on a light background only
+  (OUTLINE_KEEP=0 turns it off). 5.45.4 run: the potion icon lost its thick black line.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the

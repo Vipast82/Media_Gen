@@ -2582,6 +2582,52 @@ def _master_peak_safe(jid: str, master: Path) -> None:
         log.info("job %s: master peak check skipped: %s", jid, exc)
 
 
+OUTLINE_KEEP = os.environ.get("OUTLINE_KEEP", "1").strip().lower() not in ("0", "off", "false", "no")
+OUTLINE_DARK = 80          # luminance (0-255) under which an edge pixel counts as outline ink
+OUTLINE_MAX_GROW = 0.5     # an outline adds at most this share of the cut-out's area (more: the background is dark)
+
+
+def keep_outline(path) -> Optional[str]:
+    """5.45.8: BiRefNet cuts off the thick dark outline of icons and stickers (5.45.4 run: the potion lost its black
+    line). Dark pixels joined to the cut-out's edge, within about 4 % of the picture's size, are put back, on a
+    light background only. Rewrites the PNG in place; returns a note when it changed anything."""
+    if not OUTLINE_KEEP:
+        return None
+    try:
+        import numpy as np
+        from PIL import Image
+        from scipy import ndimage
+        im = Image.open(path)
+        if im.mode != "RGBA":
+            return None
+        a = np.asarray(im).copy()
+        rgb, alpha = a[..., :3].astype(np.float32), a[..., 3]
+        lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+        fg = alpha > 127
+        if fg.sum() < 64 or fg.all():
+            return None
+        far = ~ndimage.binary_dilation(fg, iterations=max(4, int(0.04 * max(a.shape[:2]))))
+        if far.sum() < 64 or float(np.median(lum[far])) < 140:
+            return None                       # a dark or busy background: an outline can't be told from it
+        dark = (lum < OUTLINE_DARK) & ~fg
+        grown = fg.copy()
+        for _ in range(max(3, int(0.04 * max(a.shape[:2])))):
+            step = ndimage.binary_dilation(grown) & dark
+            if not (step & ~grown).any():
+                break
+            grown |= step
+        added = grown & ~fg
+        n = int(added.sum())
+        if n < 16 or n > OUTLINE_MAX_GROW * fg.sum():
+            return None
+        a[..., 3] = np.where(added, 255, alpha)
+        Image.fromarray(a, "RGBA").save(path)
+        return f"kept the dark outline the background removal cut off ({n} px)"
+    except Exception as exc:  # noqa: BLE001
+        log.info("outline keep skipped for %s: %s", path, exc)
+        return None
+
+
 def finish_image(jid: str, entry: dict) -> None:
     job = _get(jid)
     images = _outputs(entry, "images")
@@ -2593,6 +2639,12 @@ def finish_image(jid: str, entry: dict) -> None:
     for i, item in enumerate(images):
         out = _take(item, dest_dir / (f"{base}.png" if i == 0 else f"{base}_{i + 1}.png"))
         files["png" if i == 0 else f"png{i + 1}"] = _url(out)
+    if job.get("tool") == "remove_background" or (job.get("params") or {}).get("cutout"):
+        for k in list(files):
+            note = keep_outline(_url_to_path(files[k]))
+            if note:
+                job.setdefault("params", {}).setdefault("notes", []).append(note)
+                _update(jid, params=job["params"])
     info = _probe(dest_dir / f"{base}.png")
     enhanced = _enhanced_prompts(entry)
     _sidecar(dest_dir / f"{base}.png", job, size=[info.get("width"), info.get("height")], enhanced_prompt=enhanced[-1:] or None)

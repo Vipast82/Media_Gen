@@ -84,3 +84,26 @@ check(gb[1][2] > 0.16, "the lenses sit in front of the face")
 bb = next(v for k, v in bounds.items() if "bomb" in k.lower())
 check(float(np.max(bb[1] - bb[0])) < 0.35 * 1.94, "the smoke bomb is not torso-sized")
 print(f"check_5458b: {ok} checks passed")
+
+# background removal keeps an icon's dark outline (server.keep_outline)
+import server as S
+from PIL import ImageDraw
+im = Image.new("RGB", (256, 256), (245, 245, 245))
+dr = ImageDraw.Draw(im)
+dr.ellipse((48, 48, 208, 208), fill=(20, 20, 20))         # thick black outline ring
+dr.ellipse((60, 60, 196, 196), fill=(90, 60, 200))        # purple potion body
+alpha = Image.new("L", (256, 256), 0)
+ImageDraw.Draw(alpha).ellipse((60, 60, 196, 196), fill=255)    # what BiRefNet kept: no outline
+rgba = im.copy()
+rgba.putalpha(alpha)
+rgba.save(tmp / "cut.png")
+note = S.keep_outline(tmp / "cut.png")
+a2 = np.asarray(Image.open(tmp / "cut.png"))[..., 3]
+check(note and a2[128, 52] == 255 and a2[10, 10] == 0, "outline put back, background stays clear")
+im = Image.new("RGB", (256, 256), (15, 15, 15))
+ImageDraw.Draw(im).ellipse((60, 60, 196, 196), fill=(90, 60, 200))
+rgba = im.copy()
+rgba.putalpha(alpha)
+rgba.save(tmp / "cut2.png")
+check(S.keep_outline(tmp / "cut2.png") is None, "dark background: left alone")
+print(f"check_5458b (with outlines): {ok} checks passed")
