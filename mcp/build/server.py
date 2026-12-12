@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.45.3"
+SERVER_VERSION = "5.45.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2180,6 +2180,7 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
             _comfy_free(client)
         if fam:
             _ltx_loaded["family"] = fam
+        _ram_guard(client, jid)
         _polish_graph(client, jid, graph)
         _free_before_decode(client, jid, graph)
         resp = client.post("/prompt", json={"prompt": graph, "client_id": CLIENT_ID})
@@ -2200,6 +2201,25 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
     if is_private(job.get("library")):
         _comfy_forget(client, jid, pid)
     return entry
+
+
+COMFY_MIN_FREE_RAM_GB = float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "10"))
+
+
+def _ram_guard(client: httpx.Client, jid: str) -> None:
+    """Before a prompt: when the box has less than COMFY_MIN_FREE_RAM_GB of RAM available (ComfyUI keeps every model
+    it loaded in RAM, and Strata shares the box), release ComfyUI's models first. 5.45.3 test: with 1.5 GB free a
+    20 s short film took over 80 minutes, the clips crawling while memory was swapped."""
+    if COMFY_MIN_FREE_RAM_GB <= 0:
+        return
+    try:
+        free = float(client.get("/system_stats", timeout=10).json()["system"]["ram_free"]) / 1e9
+    except Exception:  # noqa: BLE001
+        return
+    if free < COMFY_MIN_FREE_RAM_GB:
+        log.info("job %s: only %.1f GB of RAM available; releasing ComfyUI's models before the next step", jid, free)
+        _comfy_free(client)
+        _ltx_loaded["family"] = None
 
 
 _free_node = {"at": 0.0, "ok": False}
@@ -3104,7 +3124,16 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
         singer_name = _comfy_upload(client, p["inputs"]["singer"], f"mcp_{jid}_singer{Path(p['inputs']['singer']).suffix.lower()}")
     song_name = None
     if any(s["type"] == "performance" for s in shots):
-        padded = _pad_audio(p["inputs"]["song"], UPLOAD_DIR / f"{jid}_song_padded.wav")
+        # 5.45.3: the lip-sync is driven by the vocals alone when the singer service can split them, so drums and bass
+        # don't move the mouth on the beat (as InfiniteTalk does since 5.44); the full mix stays the soundtrack
+        drive = p["inputs"]["song"]
+        if engines26 is not None and getattr(engines26, "MV_VOCAL_STEM", True) and SINGER_URL:
+            progress("splitting off the vocals to drive the lip-sync")
+            voc = engines26.vocal_drive(client, jid, Path(drive))
+            if voc:
+                drive = str(voc)
+                _update(jid, mv_drive="vocals")
+        padded = _pad_audio(drive, UPLOAD_DIR / f"{jid}_song_padded.wav")
         song_name = _comfy_upload(client, padded, f"mcp_{jid}_song.wav")
 
     # 1) every keyframe first (Klein), so the 22B video model is loaded once for all the clips
@@ -3196,7 +3225,10 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
         files[f"shot{i + 1:02d}_mp4"] = _url(Path(steps[i]["clip"]))
         files[f"shot{i + 1:02d}_keyframe"] = _url(Path(steps[i]["keyframe"]))
     _sidecar(out, job, video=info, shots_folder=str(folder))
-    _update(jid, status="done", finished=now(), files=files, video=info, progress=None, steps=steps)
+    mv_notes = (["the performance shots lip-sync to the vocals alone (split from the song); the soundtrack is the full "
+                 "mix"] if (_get(jid) or {}).get("mv_drive") == "vocals" else [])
+    _update(jid, status="done", finished=now(), files=files, video=info, progress=None, steps=steps,
+            **({"notes": mv_notes} if mv_notes else {}))
     log.info("job %s music video done: %s", jid, out.name)
 
 
@@ -3536,8 +3568,31 @@ Write one prompt per clip. Rules:
 RULE_LINEAnswer with JSON only: {{"clips": ["prompt for clip 1", "prompt for clip 2"]}} with exactly {n} prompts."""
 
 
-def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float = 0.5) -> dict:
-    """One JSON object from the prompt LLM. content is text, or a list of OpenAI content parts (text + image)."""
+def parse_llm_json(out: str) -> dict:
+    """The JSON object in an LLM answer, repairing the slips local models make (5.45.3: a podcast failed on a missing
+    comma): code fences, trailing commas, smart quotes, a missing comma between values on separate lines."""
+    out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
+    m = re.search(r"\{.*\}", out, re.S)
+    if not m:
+        raise ValueError("no JSON object in the answer")
+    text = m.group(0)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    def repair(t):
+        t = re.sub(r",\s*([}\]])", r"\1", t)                                       # trailing commas
+        t = re.sub(r'(["}\]\d]|true|false|null)(\s*\n\s*)(["{\[])', r"\1,\2\3", t)  # missing comma at a line break
+        return re.sub(r'([}\]])(\s*)([{\[])', r"\1,\2\3", t)                        # "} {" -> "}, {"
+    try:
+        return json.loads(repair(text))
+    except json.JSONDecodeError:                  # smart quotes used as the JSON's own quotes: the last resort
+        return json.loads(repair(text.replace("\u201c", '"').replace("\u201d", '"')))
+
+
+def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float = 0.5, _retry: bool = True) -> dict:
+    """One JSON object from the prompt LLM. content is text, or a list of OpenAI content parts (text + image).
+    An answer that isn't valid JSON even after repair is asked for once more, cooler."""
     body = {"model": PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
     try:
@@ -3549,11 +3604,14 @@ def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float =
     if resp.status_code != 200:
         raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:160]}")
     out = resp.json()["choices"][0]["message"].get("content") or ""
-    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
-    m = re.search(r"\{.*\}", out, re.S)
-    if not m:
-        raise RuntimeError("the prompt LLM did not answer with JSON")
-    return json.loads(m.group(0))
+    try:
+        return parse_llm_json(out)
+    except ValueError as exc:                     # JSONDecodeError is a ValueError
+        if _retry:
+            log.info("prompt LLM answer was not valid JSON (%s); asking once more", str(exc)[:80])
+            return _llm_json(system + "\nAnswer with one valid JSON object only: double quotes, commas between "
+                             "items, no comments.", content, max_tokens, min(temperature, 0.3), _retry=False)
+        raise RuntimeError("the prompt LLM did not answer with valid JSON") from exc
 
 
 class PlanRefused(ValueError):
@@ -4811,7 +4869,23 @@ def _resolve_voice(voice: str, library: str, engine: str, reference_text: Option
     if engine == "breeze" and not out["transcript"]:
         raise ValueError(f"{label}: Breeze cloning needs the exact transcript of the reference clip. Register the voice "
                          "with register_voice (it transcribes automatically) or pass reference_text.")
+    if engine == "drama" and not out["transcript"]:
+        # Drama 3 prompts with the whole clip and Qwen3-ASR transcribes it: a long one-off clip costs VRAM and time,
+        # and the pack's own loader stops at 20 s. Use the first DRAMA_REF_SECONDS (5.45.3).
+        try:
+            dur = float(_probe(out["path"]).get("duration") or 0)
+        except Exception:  # noqa: BLE001
+            dur = 0.0
+        if dur > DRAMA_REF_SECONDS + 1:
+            cut = UPLOAD_DIR / f"{Path(out['path']).stem}_first{int(DRAMA_REF_SECONDS)}s.wav"
+            if not cut.is_file():
+                _ffmpeg_ok("-i", out["path"], "-t", f"{DRAMA_REF_SECONDS:g}", "-af", "afade=t=out:st="
+                           f"{DRAMA_REF_SECONDS - 0.3:g}:d=0.3", str(cut), what="trimming the reference clip")
+            out = dict(out, path=str(cut))
     return out
+
+
+DRAMA_REF_SECONDS = float(os.environ.get("DRAMA_REF_SECONDS", "20"))
 
 
 def _check_engine(engine: str, library: str) -> None:

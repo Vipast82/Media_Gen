@@ -758,11 +758,26 @@ def run_paint(client, jid: str) -> None:
     from scipy import ndimage
     soft = np.clip(ndimage.gaussian_filter(mask, max(1.0, p["feather"] / 2)), 0, 1)
     soft = np.maximum(soft, (mask > 0.5) * 1.0)
-    gw, gh = _fit16(canvas_w, canvas_h)
+    # 5.45.3: a small area is painted on a close-up crop (the area plus context, brought up to about 1 MP) and put
+    # back, so the model works at full detail and the prompt is about what is in the crop: a "small yellow butterfly"
+    # in a quarter of the picture came back as more leaves when painted at the whole picture's scale
+    box = (0, 0, canvas_w, canvas_h)
+    ys, xs = np.nonzero(soft > 0.02)
+    if not any(ex.values()) and len(xs):
+        bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+        if (bx1 - bx0) * (by1 - by0) < 0.45 * canvas_w * canvas_h:
+            side = max(bx1 - bx0, by1 - by0)
+            pad = max(int(side * 0.6), 96)
+            cx0, cy0 = max(0, bx0 - pad), max(0, by0 - pad)
+            cx1, cy1 = min(canvas_w, bx1 + pad), min(canvas_h, by1 + pad)
+            box = (int(cx0), int(cy0), int(cx1), int(cy1))
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    up = min(4.0, max(1.0, (1024 * 1024 / max(1, bw * bh)) ** 0.5)) if box != (0, 0, canvas_w, canvas_h) else 1.0
+    gw, gh = _fit16(int(bw * up), int(bh * up))
     gin = work / "paint_in.png"
-    base_img.resize((gw, gh), Image.LANCZOS).save(gin)
+    base_img.crop(box).resize((gw, gh), Image.LANCZOS).save(gin)
     gm = work / "paint_mask.png"
-    Image.fromarray((soft * 255).astype(np.uint8)).resize((gw, gh), Image.BILINEAR).save(gm)
+    Image.fromarray((soft * 255).astype(np.uint8)).crop(box).resize((gw, gh), Image.BILINEAR).save(gm)
     ga = __import__("sys").modules.get("gameassets")
     if ga is None:
         raise RuntimeError("the masked-repaint graph (gameassets.py) is not loaded")
@@ -773,7 +788,8 @@ def run_paint(client, jid: str) -> None:
         got = ga._comfy_step(client, jid, f"paint{v}", ga.build_klein_inpaint,
                              {"prompt": p["prompt"], "seed": p["seed"] + v, "denoise": float(p["strength"])},
                              {"image": gin, "mask": gm})
-        gen = Image.open(got).convert("RGB").resize((canvas_w, canvas_h), Image.LANCZOS)
+        gen = base_img.copy()
+        gen.paste(Image.open(got).convert("RGB").resize((bw, bh), Image.LANCZOS), box[:2])
         # outside the mask the original pixels stay exactly as they were
         m3 = soft[..., None]
         final = (np.asarray(gen, dtype=np.float32) * m3 + np.asarray(base_img, dtype=np.float32) * (1 - m3))

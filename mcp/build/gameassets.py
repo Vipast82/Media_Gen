@@ -514,11 +514,58 @@ def run_icon_set(client, jid: str) -> None:
 # ================================================================== sprite sheets
 SPRITE_BASE = ("{p}. One full-body character for a 2D game sprite, the whole character in frame from head to feet, "
                "seen from the side, standing, clear silhouette, plain flat light grey background, no text, no shadow.")
-SPRITE_POSE = ("The same character as in the first image, with exactly the same design, colours, proportions, outfit "
-               "and art style: {pose}. Full body, the whole character in frame from head to feet, the same camera "
-               "angle and the same size as in the first image, plain flat light grey background, nothing else in the "
-               "picture, no text.")
+SPRITE_POSE = ("Change the character's pose to: {pose}. Keep the same character as in the first image, with exactly "
+               "the same design, colours, proportions, outfit and art style; only the pose and the limbs change. Full "
+               "body, the whole character in frame from head to feet, side view, plain flat light grey background, "
+               "nothing else in the picture, no text.")
+SPRITE_POSE_AGAIN = ("Redraw the character in a clearly different pose: {pose}. The arms, legs and body must be visibly "
+                     "posed for this action, not standing still. Same character design, colours, outfit and art style "
+                     "as the first image. Full body, side view, plain flat light grey background, no text.")
+# one-word poses are too vague for an edit model, which then keeps the reference pose (5.45.3 test: idle, walk, jump
+# and wave all came back as the same standing drawing)
+POSE_WORDS = {
+    "idle": "standing relaxed, weight on one leg, arms loose at the sides",
+    "walk": "mid-stride walking, one leg forward and one back, arms swinging opposite to the legs",
+    "run": "running fast, body leaning forward, one knee high, arms pumping",
+    "jump": "jumping in the air, both feet off the ground, knees tucked up, arms raised",
+    "fall": "falling, arms flailing up, legs apart",
+    "wave": "waving hello with one arm raised high above the head, hand open",
+    "attack": "attacking, lunging forward with one arm swung out in a strike",
+    "hurt": "hurt, recoiling backwards, eyes squeezed shut, arms up defensively",
+    "crouch": "crouching low, knees deeply bent, body close to the ground",
+    "climb": "climbing, both arms reaching up, one knee raised",
+    "sit": "sitting on the ground, legs out in front",
+    "sleep": "lying down asleep, curled up, eyes closed",
+    "celebrate": "celebrating, both arms thrown up in the air, mouth open in a cheer",
+    "dance": "dancing, one leg kicked out, arms out to the sides",
+    "shoot": "aiming forward with both arms stretched out in front",
+    "block": "blocking, both arms raised in front of the face",
+    "death": "knocked out, lying flat on the back, eyes as crosses",
+    "talk": "talking, one hand raised as if explaining, mouth open",
+}
+
+
+def pose_text(pose: str) -> str:
+    key = pose.strip().lower().rstrip(".")
+    return POSE_WORDS.get(key) or POSE_WORDS.get(key.rstrip("s")) or POSE_WORDS.get(key.removesuffix("ing")) or pose
+
+
+def _silhouette_iou(a: Image.Image, b: Image.Image, size: int = 128) -> float:
+    """How much two cut-out frames overlap once each is fitted to the same box (1.0 = the same silhouette)."""
+    def norm(im):
+        al = im.getchannel("A") if im.mode == "RGBA" else im.convert("L")
+        bb = al.getbbox() or (0, 0, im.width, im.height)
+        c = al.crop(bb)
+        k = size / max(c.size)
+        c = c.resize((max(1, int(c.width * k)), max(1, int(c.height * k))))
+        out = Image.new("L", (size, size), 0)
+        out.paste(c, ((size - c.width) // 2, size - c.height))
+        return np.asarray(out) > 127
+    x, y = norm(a), norm(b)
+    union = (x | y).sum()
+    return float((x & y).sum() / union) if union else 1.0
 FLIPBOOK = {4: 2, 16: 4, 64: 8}
+SPRITE_SAME_POSE = 0.9
 
 
 def lay_out_frames(frames: list[Image.Image], cell: int, layout: str, margin: float = 0.05
@@ -566,11 +613,32 @@ def run_sprite_sheet(client, jid: str) -> None:
         _progress(jid, f"step {k} of {steps}: drawing the character (FLUX 3 Klein)")
         ref = str(_klein_t2i(client, jid, "base", SPRITE_BASE.format(p=p["prompt"]), p["seed"]))
     shots = []
+    redone = []
+    first = None
     for i, pose in enumerate(poses):
         k += 1
         _progress(jid, f"step {k} of {steps}: pose {i + 1} of {len(poses)}: {pose[:60]}")
-        shots.append(_klein_edit(client, jid, f"pose{i}", SPRITE_POSE.format(pose=pose), [ref], p["seed"] + i,
-                                 cutout=True, aspect="1:1"))
+        shot = _klein_edit(client, jid, f"pose{i}", SPRITE_POSE.format(pose=pose_text(pose)), [ref], p["seed"] + i,
+                           cutout=True, aspect="1:1")
+        if first is None:
+            first = shot
+        elif not str(pose).strip().lower().startswith(("idle", "stand")):
+            try:      # the same silhouette as the first pose: the edit kept the reference pose; draw it once more
+                iou = _silhouette_iou(Image.open(first).convert("RGBA"), Image.open(shot).convert("RGBA"))
+            except Exception:  # noqa: BLE001
+                iou = 0.0
+            if iou > SPRITE_SAME_POSE:
+                _progress(jid, f"pose {i + 1} came out like the first one; drawing it again")
+                again = _klein_edit(client, jid, f"pose{i}b", SPRITE_POSE_AGAIN.format(pose=pose_text(pose)), [ref],
+                                    p["seed"] + 100 + i, cutout=True, aspect="1:1")
+                try:
+                    iou2 = _silhouette_iou(Image.open(first).convert("RGBA"), Image.open(again).convert("RGBA"))
+                except Exception:  # noqa: BLE001
+                    iou2 = 1.0
+                if iou2 < iou:
+                    shot = again
+                redone.append(f"{pose} ({iou:.2f} -> {min(iou, iou2):.2f})")
+        shots.append(shot)
     _progress(jid, "laying out the sheet")
     frames = [Image.open(s).convert("RGBA") for s in shots]
     cell = int(p["cell"])
@@ -616,6 +684,9 @@ def run_sprite_sheet(client, jid: str) -> None:
     if sheet.width > ATLAS or sheet.height > ATLAS:
         notes.append(f"WARNING: the sheet is larger than {ATLAS} px, so Roblox scales it down on upload; use a smaller "
                      "cell size or fewer frames per sheet.")
+    if redone:
+        notes.append("redrawn because they matched the first pose's outline (outline overlap before -> after): "
+                     + ", ".join(redone))
     notes.append("Each pose is drawn separately, so details can vary a little between frames; it suits pose sets "
                  "(idle, jump, attack) better than smooth walk cycles.")
     _records(job, files)

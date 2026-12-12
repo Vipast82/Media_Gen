@@ -378,11 +378,16 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
     n("29", "Trellis2ShapeStage", positive=["14", 0], negative=["14", 1], voxel=["26", 0])
     n("30", "KSampler", model=["28", 0], positive=["29", 0], negative=["29", 1], latent_image=["29", 2],
       seed=seed + 1, steps=st_shape, scheduler="normal", **ks)
-    n("31", "Trellis2UpsampleStage", positive=["29", 0], negative=["29", 1], shape_latent=["30", 0], vae=["25", 0],
-      target_resolution=int(p["shape_resolution"]))
-    n("32", "KSampler", model=["28", 0], positive=["31", 0], negative=["31", 1], latent_image=["31", 2],
-      seed=seed + 1, steps=st_up, scheduler="simple", **ks)
-    n("33", "VaeDecodeShapeTrellis", samples=["32", 0], vae=["25", 0])
+    if p.get("shape_512"):
+        # last resort after two out-of-memory runs (5.45.4): the 512-voxel shape decoded as it is, without the upsample
+        # to 1024 (a candy sack full of little spheres asked for 10 GB more at the 1024 decode)
+        n("33", "VaeDecodeShapeTrellis", samples=["30", 0], vae=["25", 0])
+    else:
+        n("31", "Trellis2UpsampleStage", positive=["29", 0], negative=["29", 1], shape_latent=["30", 0],
+          vae=["25", 0], target_resolution=int(p["shape_resolution"]))
+        n("32", "KSampler", model=["28", 0], positive=["31", 0], negative=["31", 1], latent_image=["31", 2],
+          seed=seed + 1, steps=st_up, scheduler="simple", **ks)
+        n("33", "VaeDecodeShapeTrellis", samples=["32", 0], vae=["25", 0])
     if p.get("keep_coarse"):
         n("34", "SaveGLB", mesh=["33", 0], filename_prefix=f"{prefix}_coarse")
 
@@ -472,7 +477,8 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
           max_distance=0.71, strength=1.0, bias=0.01)
         if p.get("texture"):
             n("70", "VAELoader", vae_name=f["texture_vae"])
-            n("71", "Trellis2TextureStage", positive=["31", 0], negative=["31", 1], shape_latent=["32", 0])
+            up = ("29", "30") if p.get("shape_512") else ("31", "32")
+            n("71", "Trellis2TextureStage", positive=[up[0], 0], negative=[up[0], 1], shape_latent=[up[1], 0])
             n("72", "KSampler", model=["10", 0], positive=["71", 0], negative=["71", 1], latent_image=["71", 2],
               seed=seed + 2, steps=TEXTURE_STEPS, cfg=TEXTURE_CFG, sampler_name="euler", scheduler="normal",
               denoise=1.0)
@@ -1535,10 +1541,29 @@ def run_mesh3d_safe(client, jid: str) -> None:
         except S.JobCancelled:
             raise
         except Exception as exc2:  # noqa: BLE001
-            if _is_oom(exc2):
+            if not _is_oom(exc2):
+                raise
+            job = S._get(jid) or {}
+            if job.get("workflow") != "mesh3d" or (job.get("params") or {}).get("shape_512"):
                 raise RuntimeError("the GPU ran out of memory twice, also after freeing everything (the shape is very "
                                    "detailed); try detail=\"512\" or another seed. " + str(exc2)[:300]) from exc2
-            raise
+            S._update(jid, progress="out of GPU memory twice: making the shape at 512 voxels", pending=None,
+                      params={**(job.get("params") or {}), "shape_512": True})
+            S._comfy_free(client)
+            S._wait_vram(client, timeout=180, slack_gb=1.0)
+            try:
+                S.run_comfy_job(client, jid)
+            except S.JobCancelled:
+                raise
+            except Exception as exc3:  # noqa: BLE001
+                if _is_oom(exc3):
+                    raise RuntimeError("the GPU ran out of memory three times, also at 512 voxels (the shape is very "
+                                       "detailed); try another seed or a simpler picture. " + str(exc3)[:300]) from exc3
+                raise
+            done = S._get(jid) or {}
+            S._update(jid, notes=list(done.get("notes") or []) + [
+                "out of GPU memory twice at 1024 voxels: the shape was made at 512 voxels (less fine detail)"])
+            return
         done = S._get(jid) or {}
         S._update(jid, notes=list(done.get("notes") or []) + [
             "the first try ran out of GPU memory; the GPU was freed and the model was made on the second try"])

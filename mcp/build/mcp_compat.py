@@ -65,6 +65,7 @@ _WRAPPERS = ("args", "arguments", "params", "parameters", "input", "kwargs", "to
 READ_ONLY = {"media_check_job", "media_list_jobs", "list_voices", "check_text", "search_library", "list_assets",
              "media_status", "list_recordings"}
 KEEP_BLANK = {("create_comic", "title")}     # "" means "none" here, not "left out"
+ENUM_ALIASES = {("stitch_videos", "transition"): {"fade": "crossfade", "dissolve": "crossfade", "none": "cut"}}
 NO_JOB = READ_ONLY | {"media_cancel_job", "register_voice"}
 DESTRUCTIVE = {"media_cancel_job"}
 
@@ -223,6 +224,7 @@ def loosen(name: str, args: Any) -> Any:
             st = v.strip()
             low = st.lower()
             if enum:
+                low = ENUM_ALIASES.get((name, k), {}).get(low, low)     # edit_video's "fade" means crossfade here
                 hit = next((e for e in enum if str(e).lower() == low), None)
                 if hit is not None:
                     out[k] = hit

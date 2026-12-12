@@ -1,5 +1,33 @@
 # Changelog
 
+## 5.45.4 (2026-12-12)
+From a full run of every pipeline (52 jobs) and 15 Roblox 3D builds on 5.45.3 (8 merged characters, 3 kit builds,
+4 gear objects). Rebuild media-mcp only; no ComfyUI change.
+- Memory: before each ComfyUI step, when the box has less than COMFY_MIN_FREE_RAM_GB (10) of RAM available,
+  ComfyUI's models are released first. With 1.5 GB free a 20 s short film took 85 minutes and 3D builds 40+.
+- Scripts from the local LLM: a JSON answer with a missing comma, trailing comma, smart quotes or code fences is
+  repaired, and an answer that still isn't valid is asked for once more (a podcast failed on a missing comma).
+- create_short_film: a shot that names a character by a short name ("Finnegan") uses the defined character
+  ("Finnegan the Fox"); before, it drew a new one from the name alone (a boy in a green jacket, a bear).
+- create_explainer_video: a scene with no graphic content shows a picture of what is said (or kinetic text) instead
+  of a title card of the narration cut off with "..." (3 of 4 scenes in the test).
+- Ideogram: with quoted lettering, only that text is lettered (it added a shop name, "EST. 1947" and an address).
+- generate_sprite_sheet: one-word poses (idle, walk, jump, wave, run, attack ...) are spelt out for the edit model,
+  the pose comes first in the instruction, and a pose whose outline matches the first one is drawn again (all four
+  poses came back as the same standing drawing).
+- paint_image: a small area is painted on a close-up crop at full detail and put back (a "small yellow butterfly"
+  in a corner came back as more leaves); everything outside the mask stays pixel for pixel.
+- Loudness: the quality check now fixes a video whose true peak is above -1 dBTP (the sound is turned down by the
+  overshoot, the picture copied) instead of only warning; studio renders get the same pass; foley "mix" uses the
+  true-peak limiter (InfiniteTalk delivered +1.6 dBTP, the music video -0.8, the foley mix -0.5).
+- create_music_video: the performance shots lip-sync to the vocals split from the song (drums no longer drive the
+  mouth); the soundtrack is still the full mix.
+- Drama 3: a one-off reference clip without a transcript is trimmed to its first 20 s (DRAMA_REF_SECONDS).
+- stitch_videos: transition "fade" (edit_video's word) means crossfade.
+- 3D: a prop whose shape runs out of GPU memory twice is made a third time at 512 voxels instead of being left off
+  (a candy sack asked for 10 GB more at the 1024 decode); the model check no longer calls items that come in pairs
+  by name (suspenders, glasses, boots, gloves ...) doubled.
+
 ## 5.45.3 (2026-12-12)
 From the live smoke test of 5.45.2 (LTX, foley straight after a video, dub_video lip_sync, Ming and Drama 3 all
 passed; the transcripts matched the text).

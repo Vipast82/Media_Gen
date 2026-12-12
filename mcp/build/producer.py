@@ -93,7 +93,7 @@ def _parts_dir(job: dict) -> Path:
     return d
 
 
-def _llm_json(system: str, user: str, max_tokens: int = 5000, temperature: float = 0.6) -> dict:
+def _llm_json(system: str, user: str, max_tokens: int = 5000, temperature: float = 0.6, _retry: bool = True) -> dict:
     import httpx
     body = {"model": S.PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
@@ -106,11 +106,13 @@ def _llm_json(system: str, user: str, max_tokens: int = 5000, temperature: float
     if resp.status_code != 200:
         raise RuntimeError(f"local LLM HTTP {resp.status_code}: {resp.text[:200]}")
     out = resp.json()["choices"][0]["message"].get("content") or ""
-    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
-    m = re.search(r"\{.*\}", out, re.S)
-    if not m:
-        raise RuntimeError("the local LLM did not answer with JSON")
-    return json.loads(m.group(0))
+    try:
+        return S.parse_llm_json(out)
+    except ValueError as exc:
+        if _retry:
+            return _llm_json(system + "\nAnswer with one valid JSON object only: double quotes, commas between "
+                             "items, no comments.", user, max_tokens, min(temperature, 0.3), _retry=False)
+        raise RuntimeError("the local LLM did not answer with valid JSON") from exc
 
 
 # ------------------------------------------------------------------ explainer planning
@@ -120,7 +122,7 @@ PLAN_RULES = """Scene fields:
   visual: "graphic" (an animated infographic slide, drawn as real text) or "image" (an AI picture; it can never show
        readable text, so describe only things, people, places, scenes).
   For "graphic", pick template and fill its fields:
-    title       title card: title (max 8 words), subtitle (optional)
+    title       title card: title (max 8 words), subtitle (optional). First scene only; never a sentence of the narration
     list        title + items ["Short point: detail", ...] (3-6 items)
     steps       title + items ["Step: detail", ...] (numbered, 3-6)
     stats       title + items ["42%: what it measures", ...] (2-4 big numbers)
@@ -227,7 +229,18 @@ def clean_scene(sc: dict, i: int, visuals: str = "mixed") -> dict:
         if tpl == "kinetic" and not out.get("text"):
             out["text"] = out.get("title") or short_line(out["say"], 10)
         if not any(out.get(k) for k in ("title", "text", "items")):
-            out["title"] = short_line(out["say"], 8) or "..."
+            # 5.45.3: a graphic with nothing to show used to become a title card of the narration cut off with "...",
+            # three times in a 4-scene explainer. After the first scene, show a picture of what is said instead (or the
+            # words as kinetic text when only graphics are allowed)
+            if i > 0 and visuals != "graphics" and out["say"]:
+                out["visual"] = "image"
+                out["prompt"] = out["say"]
+                out.pop("template", None)
+            elif i > 0 and out["say"]:
+                out["template"] = "kinetic"
+                out["text"] = short_line(out["say"], 12)
+            else:
+                out["title"] = short_line(out["say"], 8) or "..."
     if vis == "image" and not out.get("prompt"):
         out["prompt"] = out["say"] or out.get("title") or "an abstract colourful background"
     if not out["say"] and not out.get("duration"):

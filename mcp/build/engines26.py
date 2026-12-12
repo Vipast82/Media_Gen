@@ -15,6 +15,7 @@ Everything here is private use: the server's COMMERCIAL_LIMITS is off, so every 
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -235,10 +236,14 @@ def build_ideogram(p: dict, prefix: str, names: dict) -> dict:
     else:
         w, h = _size(g, "16", p)
     text = p["prompt"]
+    if re.search(r"[\"\u201c][^\"\u201d]{2,60}[\"\u201d]", text) and "no other text" not in text.lower():
+        # Magic Prompt invents shop names, dates and addresses around quoted lettering (5.45.3 test: "EST. 1947",
+        # "123 MAIN ST" on a "FRESH BREAD DAILY" poster): keep the lettering to the quoted words
+        text += " The only lettering in the picture is the quoted text: no other text, names, dates or addresses."
     if p.get("enhance", True):
         g.n("4", "LoraLoader", model=["1", 0], clip=["2", 0], lora_name=IDEOGRAM46_LORA, strength_model=0.0,
             strength_clip=1.0)
-        mp = dict(clip=["4", 1], prompt=p["prompt"], seed=int(p["seed"]), max_length=8192, temperature=0.7, top_k=20,
+        mp = dict(clip=["4", 1], prompt=text, seed=int(p["seed"]), max_length=8192, temperature=0.7, top_k=20,
                   top_p=0.8, width=w, height=h)
         if refs:
             mp["images.image1"] = ["50", 0]

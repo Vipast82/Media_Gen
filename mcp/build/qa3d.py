@@ -926,6 +926,18 @@ _NEG_RX = re.compile(r"(?i)\b(no|not|none|nothing|without|never|neither|nor|isn'
 _ORDINAL_SKIP_RX = re.compile(r"(?i)^\s*(picture|view|image|photo|pass|drawing|one\b|look)")
 _PAIR_WORDS_RX = re.compile(r"(?i)^\s*(?:[a-z-]+\s+){0,2}?(ears?|wings?|legs?|arms?|eyes?|horns?|tusks?|hands?|feet|"
                             r"foot|paws?|sides?|halves|lenses|nostrils?|cheeks?|brows?|straps?|views?|pictures?)\b")
+# items whose one name means a pair or a set: two straps of "suspenders" are one item, not a doubled one (5.45.3 test:
+# the old miner NPC was flagged for "2 suspenders where the expected has 1")
+PAIRED_ITEM_RX = re.compile(r"(?i)\b(suspenders?|braces|glasses|goggles|sunglasses|spectacles|boots?|shoes|sandals|"
+                            r"gloves?|mittens?|gauntlets?|earrings?|socks|bracers|shin ?guards?|greaves|pauldrons?|"
+                            r"shoulder ?pads?|epaulettes?|pigtails|braids|antlers|horns|headphones|earmuffs|skis|"
+                            r"crutches|pom-?poms)\b")
+
+
+def _paired_item(name: str) -> bool:
+    return bool(PAIRED_ITEM_RX.search(name or ""))
+
+
 _PAINT_RX = re.compile(r"(?i)\b(paint\w*|texture\w*|colou?r\w*|ghost\w*|chrome|metallic|mirror\w*|smear\w*|blurr?y|"
                        r"logo|number|marking|pattern|printed|decal)\b")
 _AREAS = (
@@ -1152,7 +1164,8 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
             ref_n, src = (want, "expected") if want is not None else (dcounts.get(k), "drawing")
             if k == "stubs" and m:
                 found.append({"part": k, "what": f"{m} leg(s) stop in mid-air", "views": [views.get(k, "")]})
-            elif ref_n is not None and k != "stubs" and m != ref_n:
+            elif ref_n is not None and k != "stubs" and m != ref_n and not (
+                    k in props and _paired_item(k) and ref_n == 1 and m == 2):
                 if src == "drawing" and ref_n == 0 and k not in ("heads", "faces"):
                     continue        # "0 ears / tails in the drawing" is mostly a stylised or hidden part (batch 1
                     #                 re-check: the owl's ear tufts, the bat's tail were called extra)
@@ -1184,11 +1197,13 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
     # a both-sides answer that says "doubled" stands by itself (it is one direct question, not a group's count)
     for key, word in singles:
         s = sides.get(key) or {}
+        if _paired_item(word) or _paired_item(key):
+            continue                               # a pair by name: one on each side is how it should look
         if s.get("doubled") and not any(p["part"] == key for p in found):
             found.append({"part": key, "what": f"{s.get('whole') or 2} {key} where the drawing has 1 (one on each "
                           "side: the left and the right view each show one)", "views": ["left", "right"]})
             disagree = [d for d in disagree if d != key]
-    doubled_parts = [w for k, w in singles if (sides.get(k) or {}).get("doubled")]
+    doubled_parts = [w for k, w in singles if (sides.get(k) or {}).get("doubled") and not _paired_item(w)]
     doubled_unsure = [w for k, w in singles if k in sides and sides[k].get("doubled") is None] + unanswered_doubled
 
     # free-text defects: what the vision model writes in its own words. A remark with a defect word (doubled, two,

@@ -582,15 +582,26 @@ def film_plan(p: dict) -> dict:
                 chars_new[n] = {"description": str(c.get("description") or "")[:400], "image": None,
                                 "voice_ref": None, "voice_description": str(c.get("voice_description") or "")[:300] or None}
     known = set(p["characters"]) | set(chars_new)
+
+    def alias(n):
+        """A short name in a shot ("Finnegan") for a defined character ("Finnegan the Fox"), or a defined short name
+        for a longer one: the same character, not a new one drawn from its name alone (5.45.3 test: "Finnegan" with no
+        description came out as a boy in a green jacket, "Barnaby" as a bear)."""
+        if n in known:
+            return n
+        low = n.lower()
+        hits = [k for k in known if k.lower().split()[0] == low.split()[0] and (k.lower().startswith(low + " ")
+                or low.startswith(k.lower() + " ") or k.lower().split()[0] == low)]
+        return hits[0] if len(hits) == 1 else n
     shots = []
     for i, s in enumerate(raw.get("shots") or []):
         try:
             sh = clean_shot(s, i, known)
         except ValueError:
             continue
-        sh["characters"] = list(dict.fromkeys(name_of(n) for n in sh["characters"]))
+        sh["characters"] = list(dict.fromkeys(alias(name_of(n)) for n in sh["characters"]))
         if sh.get("speaker"):
-            sh["speaker"] = name_of(sh["speaker"])
+            sh["speaker"] = alias(name_of(sh["speaker"]))
         for n in sh["characters"]:
             if n not in known:
                 chars_new[n] = {"description": "", "image": None, "voice_ref": None, "voice_description": None}

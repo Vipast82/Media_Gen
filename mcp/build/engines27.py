@@ -358,7 +358,7 @@ def run_foley(client, jid: str) -> None:
         fv = float(p.get("volume", 1.0))
         S._ffmpeg_ok("-i", src, "-i", str(level), "-filter_complex",
                      f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={ov:g},apad[a];"
-                     f"[1:a]volume={fv:g}[b];[a][b]amix=inputs=2:normalize=0:duration=shortest,alimiter=limit=0.95[o]",
+                     f"[1:a]volume={fv:g}[b];[a][b]amix=inputs=2:normalize=0:duration=shortest,{S.TP_LIMIT}[o]",
                      "-map", "0:v:0", "-map", "[o]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t",
                      f"{total:.3f}", "-movflags", "+faststart", str(out), what="mixing the sound onto the video")
         how = "mixed under the video's own sound"

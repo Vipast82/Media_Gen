@@ -876,8 +876,44 @@ def level_final(tmp: Path, out: Path, lufs: Optional[float], what: str = "final 
                 except RuntimeError as exc:
                     again.unlink(missing_ok=True)
                     S.log.warning("%s: the second levelling pass failed: %s", what, str(exc)[-200:])
+        if af:
+            _peak_guard(out, what)
         return measured
     raise err
+
+
+def _true_peak(media: Path) -> Optional[float]:
+    """True peak (dBFS, 4x oversampled) of a file's sound."""
+    r = S._ffmpeg("-hide_banner", "-nostats", "-i", str(media), "-map", "0:a:0", "-af", "ebur128=peak=true", "-f",
+                  "null", "-")
+    m = re.findall(r"Peak:\s+(-?[\d.]+|-inf) dBFS", r.stderr or "")
+    try:
+        return float(m[-1]) if m and m[-1] != "-inf" else None
+    except ValueError:
+        return None
+
+
+def _peak_guard(out: Path, what: str) -> None:
+    """The AAC encode can still overshoot the limiter by a dB or more (5.45.3 test: edit_video at -0.7 dBTP). When the
+    delivered file peaks above -1 dBTP, encode it once more with the overshoot taken off the gain."""
+    tp = _true_peak(out)
+    if tp is None or tp <= -1.0:
+        return
+    cut = round(tp + 1.3, 2)
+    again = out.with_name(out.stem + "_tp" + out.suffix)
+    try:
+        S._ffmpeg_ok("-i", str(out), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af",
+                     f"volume=-{cut}dB", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+                     "-movflags", "+faststart", str(again), what=what)
+        tp2 = _true_peak(again)
+        if tp2 is not None and tp2 < tp:
+            again.replace(out)
+            S.log.info("%s: true peak %.1f -> %.1f dBTP after the AAC encode", what, tp, tp2)
+        else:
+            again.unlink(missing_ok=True)
+    except RuntimeError as exc:
+        again.unlink(missing_ok=True)
+        S.log.warning("%s: the peak correction failed: %s", what, str(exc)[-200:])
 
 
 def _integrated(media: Path) -> Optional[float]:

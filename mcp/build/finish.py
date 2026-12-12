@@ -755,8 +755,22 @@ def run_checks(job: dict, files: dict) -> dict:
                 lvl = "ok" if abs(off) <= 2 else "warn"
                 items.append(_item("loudness", lvl, f"{scan['lufs']:.1f} LUFS (target {target:.0f})"
                                    + ("" if lvl == "ok" else " - " + ("quieter" if off < 0 else "louder") + " than other videos")))
-        if scan.get("true_peak") is not None and scan["true_peak"] > -1.0:
-            items.append(_item("peak", "warn", f"true peak {scan['true_peak']:.1f} dBFS (above -1, may distort on upload)"))
+        if scan.get("true_peak") is not None and scan["true_peak"] > -1.0 and info.get("has_audio"):
+            # 5.45.4: fixed rather than only reported. The AAC encode overshoots a limiter, and raw clips (InfiniteTalk,
+            # music videos) carry the song as it is; the sound is turned down by the overshoot, the picture is copied
+            before = scan["true_peak"]
+            after = None
+            try:
+                studio._peak_guard(video, "true-peak fix")
+                after = studio._true_peak(video)
+            except Exception as exc:  # noqa: BLE001
+                S.log.warning("job %s: true-peak fix failed: %s", job.get("id"), exc)
+            if after is not None and after <= -1.0:
+                items.append(_item("peak", "ok", f"true peak {after:.1f} dBFS (was {before:.1f}; the sound was turned "
+                                                 f"down {before - after:.1f} dB to stay under -1)"))
+            else:
+                items.append(_item("peak", "warn", f"true peak {(after if after is not None else before):.1f} dBFS "
+                                                   "(above -1, may distort on upload)"))
         black = [(a, b) for a, b in scan.get("black", []) if not (a < 0.6 and b - a < 2) and not (b > dur - 0.6 and b - a < 2)]
         if black:
             items.append(_item("black", "warn", "black picture at " + ", ".join(f"{a:.1f}-{b:.1f} s" for a, b in black[:4])))
