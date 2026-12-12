@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.45.6"
+SERVER_VERSION = "5.45.7"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3363,7 +3363,8 @@ def run_levo(client: httpx.Client, jid: str) -> None:
         for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
             tmp.unlink(missing_ok=True)
         _sidecar(master, job, levels=levels, processing=steps, warning=warning)
-        _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None)
+        _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None,
+                **({"notes": list(p.get("notes") or [])} if p.get("notes") else {}))
         try:
             lc.delete(f"/job/{jid}")
         except Exception:  # noqa: BLE001
@@ -5133,6 +5134,36 @@ def list_voices(library: Optional[str] = None) -> str:
 
 
 
+# genre words that pull LeVo 2 (this build) to a male singer whatever the gender word says (5.45.7, measured: every
+# "female ... country" take came out male, "female ... pop" female); timbre words "dark"/"alto" did the same
+LEVO_MALE_PULL = {"country": "pop", "americana": "pop", "bluegrass": "folk pop", "honky-tonk": "pop",
+                  "dark": "warm", "alto": "warm", "deep": "warm", "smoky": "warm"}
+
+
+def levo_style(style: str) -> tuple[str, str]:
+    """A female request with words that make this LeVo build sing male: swap them, keep the sound with instruments."""
+    words = [w.strip() for w in style.split(",") if w.strip()]
+    low = [w.lower() for w in words]
+    if not any(re.search(r"\bfemale\b|\bwoman\b|\bgirl\b", w) for w in low):
+        return style, ""
+    out, swapped = [], []
+    for w, lw in zip(words, low):
+        hit = next((k for k in LEVO_MALE_PULL if re.search(rf"\b{re.escape(k)}\b", lw)), None)
+        if hit:
+            swapped.append(w)
+            rep = re.sub(rf"(?i)\b{re.escape(hit)}\b", LEVO_MALE_PULL[hit], w)
+            if rep.lower() not in [o.lower() for o in out]:
+                out.append(rep)
+        else:
+            out.append(w)
+    if not swapped:
+        return style, ""
+    if any(k in " ".join(low) for k in ("country", "honky", "americana", "bluegrass")):
+        out += [x for x in ("fiddle", "steel guitar", "banjo") if x not in " ".join(low)]
+    return ", ".join(dict.fromkeys(out)), ("style: " + ", ".join(swapped) + " made LeVo 2 sing with a man's voice even "
+                                           "with \"female\"; changed to " + ", ".join(dict.fromkeys(out)))
+
+
 DOC_SONG_PERSONAL = """Write-and-sing songs with LeVo 2 (Tencent SongGeneration 2): strong vocals and full arrangements,
 up to 4.5 minutes. Every library works (the LeVo 2 weights are research/education licensed; the server's
 COMMERCIAL_LIMITS is off by default, as everything here is private). Library defaults to personal.
@@ -5173,11 +5204,12 @@ def generate_song_personal(
     if len(levo_lyrics) > 2500:
         raise ValueError("the lyrics are too long for LeVo 2 (keep them under ~1500 characters)")
     style = _check_text("style", style, 300)
+    style, style_note = levo_style(style)
     if bpm is not None:
         if not 40 <= int(bpm) <= 220:
             raise ValueError("bpm must be between 40 and 220")
         style = f"{style}, the bpm is {int(bpm)}"
-    params = {"lyrics": lyrics, "levo_lyrics": levo_lyrics, "prompt": style,
+    params = {"lyrics": lyrics, "levo_lyrics": levo_lyrics, "prompt": style, "notes": [style_note] if style_note else [],
               "duration": round(_check_range("duration_seconds", duration_seconds, 30, 270), 1),
               "model": model, "steps": int(_check_range("steps", steps, 10, 100)),
               "cfg": round(_check_range("cfg", cfg, 0.5, 5.0), 2), "seed": _seed(seed)}
@@ -5185,6 +5217,7 @@ def generate_song_personal(
                    library=_check_library(library or "personal", personal_only=True),
                    name=slug(name or style, "song"), params=params, model_label=f"LeVo 2 {model}")
     return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
+            + (style_note + "\n" if style_note else "") +
             f"LeVo 2 {model}, {params['duration']:g} s. Takes about {max(2, round(params['duration'] / 60 * 3.5 + 0.5))} minutes "
             "(measured: 60 s of song in 3.5 min on the 4060 Ti). Tell the user the job_id and STOP; "
             "call media_check_job once when the user asks.")

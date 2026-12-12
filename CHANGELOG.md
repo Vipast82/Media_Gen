@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.45.7 (2026-12-12)
+- generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the
+  timbres dark / alto / deep / smoky is rewritten (pop or warm, plus fiddle, steel guitar and banjo for the country
+  sound), because this LeVo build sang every such take with a man's voice; "female, ... pop" stays female. The
+  change is listed in the reply and the job notes.
+
 ## 5.45.6 (2026-12-12)
 - MiniMax Music 3 computes in fp16, as its weights were released (MINIMAX_COMPUTE; "default" turns it off). The
   ComfyUI flag --bf16-unet forced it to bf16, a likely part of the static.
