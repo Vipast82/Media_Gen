@@ -191,7 +191,7 @@ def short_line(text: str, n: int) -> str:
     return " ".join(cut).rstrip(",;:.") + "\u2026"
 
 
-def clean_scene(sc: dict, i: int, visuals: str = "mixed") -> dict:
+def clean_scene(sc: dict, i: int, visuals: str = "mixed", title_hint: str = "") -> dict:
     """Normalise one scene (from the LLM or the user) to {say, visual, ...}. Raises ValueError on user errors."""
     if not isinstance(sc, dict):
         raise ValueError(f"scenes[{i}] must be an object")
@@ -243,6 +243,9 @@ def clean_scene(sc: dict, i: int, visuals: str = "mixed") -> dict:
                 out["title"] = short_line(out["say"], 8) or "..."
     if vis == "image" and not out.get("prompt"):
         out["prompt"] = out["say"] or out.get("title") or "an abstract colourful background"
+    if (i == 0 and title_hint and out.get("template") == "title" and (not out.get("title") or str(out["title"])
+            .rstrip(".\u2026 ").lower() in out["say"].lower() or str(out["title"]).endswith(("...", "\u2026")))):
+        out["title"] = title_hint          # the plan's title, not the narration cut off with "..." (5.45.4 retest)
     if not out["say"] and not out.get("duration"):
         out["duration"] = 4.0
     return out
@@ -286,7 +289,8 @@ def make_plan(p: dict) -> dict:
         try:
             plan = plan_from_topic(p["topic"], p.get("notes") or "", p["length"], p["tone"], visuals, p["formats"][0])
             raw = [s for s in plan.get("scenes") or [] if isinstance(s, dict)]
-            scenes = [clean_scene(s, i, visuals) for i, s in enumerate(raw)]
+            scenes = [clean_scene(s, i, visuals, title_hint=str(p.get("title") or plan.get("title") or "")[:80])
+                      for i, s in enumerate(raw)]
             scenes = [s for s in scenes if s["say"]]
             if len(scenes) >= 2:
                 notes.append("The script was written by the local LLM: check names, facts and numbers before publishing.")
