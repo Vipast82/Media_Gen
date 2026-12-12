@@ -251,7 +251,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                     return JSONResponse({"error": str(exc)}, status_code=exc.status)
                 except Exception as exc:  # noqa: BLE001
                     S.log.exception("web console %s failed", path)
-                    return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+                    return JSONResponse({"error": f"the server hit an error ({type(exc).__name__}); details are in the "
+                                                  "media-mcp log"}, status_code=500)
                 finally:
                     if tokens:
                         _view.reset(tokens[0])
@@ -305,9 +306,36 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 # where ComfyUI's folder is on the host, only so the console's setup hints can show real paths
                 "host_comfy_dir": COMFY_HOST_DIR if ok else ""}
 
+    def _client_key(request: Request) -> str:
+        """Who is asking, for the wrong-password limits: behind the reverse proxy every request comes from the proxy's
+        address, so the proxy's X-Real-IP (which it sets itself) is used when the direct peer is a private address."""
+        peer = request.client.host if request.client else "?"
+        real = (request.headers.get("x-real-ip") or "").strip()
+        try:
+            import ipaddress
+            if real and not ipaddress.ip_address(peer).is_global:
+                return real
+        except ValueError:
+            pass
+        return peer
+
+    def _pin_guard(request: Request) -> str:
+        """PIN tries: 8 per 5 minutes per client and 40 per hour in all (a 4-digit PIN otherwise falls in minutes)."""
+        key = "p:" + _client_key(request)
+        recent = [t for t in _login_fail.get(key, []) if t > time.time() - 300]
+        everyone = [t for t in _login_fail.get("p:*", []) if t > time.time() - 3600]
+        if len(recent) >= 8 or len(everyone) >= 40:
+            raise ApiError("too many wrong PINs; wait a few minutes", 429)
+        return key
+
+    def _pin_failed(key: str) -> None:
+        now_ = time.time()
+        _login_fail[key] = [t for t in _login_fail.get(key, []) if t > now_ - 300] + [now_]
+        _login_fail["p:*"] = [t for t in _login_fail.get("p:*", []) if t > now_ - 3600] + [now_]
+
     @api("/api/login", methods=("POST",), auth=False)
     async def login(request: Request):
-        ip = request.client.host if request.client else "?"
+        ip = _client_key(request)
         recent = [t for t in _login_fail.get(ip, []) if t > time.time() - 300]
         if len(recent) >= 8:
             raise ApiError("too many wrong passwords; wait 5 minutes", 429)
@@ -410,8 +438,13 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         """Every job this request may list. Jobs of a private library that isn't the selected one are left out; while
         they wait or run they show as a nameless placeholder, so the queue and the GPU's state still add up."""
         priv = S.private_names()
-        with S._lock:
-            jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()]
+        with S._lock:                          # only a shallow copy under the lock; the deep copy runs outside it
+            jobs = [dict(j) for j in S._jobs.values()]
+        try:
+            jobs = json.loads(json.dumps(jobs))
+        except (RuntimeError, ValueError):         # a job changed mid-copy: take the slow, consistent path
+            with S._lock:
+                jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()]
         if not priv:
             return jobs
         listed = _vw()["listed"]
@@ -587,7 +620,42 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         finally:
             S.PROJECT_CTX.reset(token)
         S._update(nid, retry_of=j["id"])
+        if (not new_seed and j["status"] in ("failed", "cancelled") and isinstance(j.get("prod"), dict)
+                and j["workflow"] in CARRY_WORKFLOWS):
+            _carry_steps(j, nid)
         return nid
+
+    CARRY_WORKFLOWS = ("it_long", "foley")    # runners whose steps depend only on the job's params and seed
+
+    def _carry_steps(old: dict, nid: str) -> None:
+        """A retry with the same seed continues where the failed run stopped (5.45.2): the finished steps (windows,
+        passes, shots) move to the new job, whose runner skips them. Only steps whose files still exist move."""
+        keep, moved = {}, []
+        for key, cid in old["prod"].items():
+            c = S._get(cid) if isinstance(cid, str) else None
+            if not c or c.get("status") != "done" or c.get("parent") not in (None, old["id"]):
+                continue
+            files = list(c.get("frames") or []) + ([c["audio_file"]] if c.get("audio_file") else [])
+            if any(not Path(f).is_file() for f in files):
+                continue
+            keep[key] = cid
+            moved.append(cid)
+        if not keep:
+            return
+        with S._lock:
+            o = S._jobs.get(old["id"])
+            if o:
+                o["prod"] = {k: v for k, v in (o.get("prod") or {}).items() if k not in keep}
+                o["children"] = [c for c in o.get("children") or [] if c not in moved]
+            for cid in moved:
+                if cid in S._jobs:
+                    S._jobs[cid]["parent"] = nid
+        S._update(old["id"])
+        for cid in moved:
+            S._update(cid)
+        n = S._get(nid) or {}
+        S._update(nid, prod={**(n.get("prod") or {}), **keep}, children=list(n.get("children") or []) + moved,
+                  carried_steps=len(moved))
 
     @api("/api/jobs/{jid}/retry", methods=("POST",))
     async def job_retry(request: Request):
@@ -799,11 +867,13 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if not src or not src.is_file() or _kind_of(src) not in ("image", "video"):
             raise ApiError("not found", 404)
         out = await _thread(_make_thumb, src)
+        priv = S.is_private(S._path_library(src)) if src.is_relative_to(S.OUTPUT_ROOT) else False
+        cache = {"Cache-Control": "private, no-store" if priv else "private, max-age=604800"}
         if not out:
             if _kind_of(src) == "image":
-                return FileResponse(src)
+                return FileResponse(src, headers=S.safe_file_headers(src, cache))
             raise ApiError("no preview", 404)
-        return FileResponse(out, headers={"Cache-Control": "private, max-age=604800"})
+        return FileResponse(out, headers=cache)
 
     # ------------------------------------------------------------ files
     def _sidecar_job(path: Path) -> Optional[str]:
@@ -877,6 +947,9 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 errors.append(f"{rel}: outside the libraries")
                 continue
             if p.is_dir():
+                if len(Path(str(rel)).parts) < 3:     # a library's type folder (personal/image) is never deleted whole
+                    errors.append(f"{rel}: a whole type folder can't be deleted here")
+                    continue
                 removed += sum(1 for _ in p.rglob("*") if _.is_file())
                 shutil.rmtree(p, ignore_errors=True)
             elif p.is_file():
@@ -932,7 +1005,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         p = S.UPLOAD_DIR / name
         if not SAFE_NAME.match(name) or not p.is_file():
             raise ApiError("not found", 404)
-        return FileResponse(p)
+        return FileResponse(p, headers=S.safe_file_headers(p))
 
     @api("/api/resolve")
     async def resolve_ref(request: Request):
@@ -941,6 +1014,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         kind = q.get("kind") or "image"
         if kind not in S.MEDIA_EXT:
             raise ApiError("unknown kind")
+        if (q.get("ref") or "").strip().lower().startswith(("http://", "https://", "data:")):
+            raise ApiError("only job ids, upload: and library references can be shown here")      # a GET downloads nothing
         try:
             path = Path(await _thread(S._media, q.get("ref") or "", kind, "ref"))
         except ValueError as exc:
@@ -1320,13 +1395,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     @api("/api/private/unlock", methods=("POST",))
     async def private_unlock(request: Request):
-        ip = "p:" + (request.client.host if request.client else "?")
-        recent = [t for t in _login_fail.get(ip, []) if t > time.time() - 300]
-        if len(recent) >= 8:
-            raise ApiError("too many wrong PINs; wait 5 minutes", 429)
+        ip = _pin_guard(request)
         body = await _json(request)
         if not await _thread(_priv().check_pin, str(body.get("pin", ""))):
-            _login_fail[ip] = recent + [time.time()]
+            _pin_failed(ip)
             await asyncio.sleep(1)
             raise ApiError("wrong PIN", 401)
         _login_fail.pop(ip, None)
@@ -1344,9 +1416,11 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def private_pin(request: Request):
         """Set, change or remove the PIN (body: new, current). Changing it locks every browser again."""
         body = await _json(request)
+        key = _pin_guard(request)
         try:
             res = await _thread(_priv().change_pin, body.get("new"), body.get("current"))
         except ValueError as exc:
+            _pin_failed(key)
             await asyncio.sleep(1)
             raise ApiError(str(exc))
         resp = JSONResponse({"ok": True, **res})
@@ -1841,7 +1915,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     # ------------------------------------------------------------ docker (logs, state, restart)
     def _docker(method: str, path: str, timeout: float = 15, **kw) -> httpx.Response:
         if not Path(DOCKER_SOCK).exists():
-            raise ApiError("the Docker socket is not mounted in this container (see the YAML)", 503)
+            raise ApiError("other containers' logs and restarts are not available here; use TrueNAS Apps > media-gen", 503)
         transport = httpx.HTTPTransport(uds=DOCKER_SOCK)
         with httpx.Client(transport=transport, base_url="http://docker", timeout=timeout) as c:
             return c.request(method, path, **kw)

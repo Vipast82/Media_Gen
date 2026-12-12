@@ -307,7 +307,7 @@ def validate(graph: dict, oi: dict) -> dict:
             if isinstance(kind, str) and kind.startswith("COMFY_DYNAMICGROUP"):
                 return
             if name not in inputs:
-                if required and not opts.get("socketless") and "default" not in opts and not opts.get("lazy") is True:
+                if required and not opts.get("socketless") and not opts.get("lazy") is True:   # 0.48: defaults count too
                     problems.append(f"{cls} (node {nid}): required input '{name}' is missing")
                 return
             val = inputs[name]

@@ -410,7 +410,7 @@ def _fit_cell(im: Image.Image, cell: int, margin: float = 0.06) -> Image.Image:
     k = inner / max(im.width, im.height)
     im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     out = Image.new("RGBA", (cell, cell), (0, 0, 0, 0))
-    out.paste(im, ((cell - im.width) // 2, (cell - im.height) // 2), im)
+    out.paste(im, ((cell - im.width) // 2, (cell - im.height) // 2))     # a plain copy: im as its own mask squared the alpha
     return out
 
 
@@ -427,7 +427,7 @@ def pack_atlas(cells: list[tuple[str, Image.Image]], cell: int, sheet: int = ATL
             cols = per_row if n_here > per_row else n_here
             sheets.append(Image.new("RGBA", (cols * cell, rows * cell), (0, 0, 0, 0)))
         r, c = divmod(k, per_row)
-        sheets[s].paste(im, (c * cell, r * cell), im)
+        sheets[s].paste(im, (c * cell, r * cell))           # cells don't overlap: copy RGBA as it is
         entries.append({"name": name, "sheet": s + 1, "x": c * cell, "y": r * cell, "w": cell, "h": cell})
     return sheets, entries
 
@@ -547,7 +547,7 @@ def lay_out_frames(frames: list[Image.Image], cell: int, layout: str, margin: fl
         r, col = divmod(i, cols)
         x = col * cell + (cell - im.width) // 2
         y = r * cell + cell - round(cell * margin) - im.height          # feet on the baseline
-        sheet.paste(im, (x, y), im)
+        sheet.paste(im, (x, y))                    # a plain copy keeps soft edges (5.45.2)
         rects.append({"frame": i + 1, "pose": i % n + 1, "x": col * cell, "y": r * cell, "w": cell, "h": cell})
     return sheet, rects, cols, rows
 

@@ -1379,6 +1379,22 @@ transparent: no background (for overlays on video). meme_style: classic (outline
   (text bar above it)."""
 
 
+def _timeline_fps(clips: list) -> int:
+    """edit_video without fps (5.45.2): the frame rate most of its video clips have (24 / 25 / 30), so generated 24 fps
+    clips aren't pulled onto a 30 fps timeline and judder; 30 for stills only."""
+    from collections import Counter
+    seen = Counter()
+    for c in clips:
+        try:
+            info = S._probe(c.get("src") or "") if c.get("kind") == "video" else {}
+        except Exception:  # noqa: BLE001
+            info = {}
+        f = info.get("fps")
+        if f:
+            seen[min((24, 25, 30), key=lambda x: abs(x - float(f)))] += float(info.get("duration") or 1)
+    return seen.most_common(1)[0][0] if seen else 30
+
+
 def register(server) -> None:
     global S
     S = server
@@ -1510,6 +1526,7 @@ audio: extra tracks. Each: {"src", "start": where on the timeline (s), "trim_sta
   "role": "music" (default; dips automatically under speech when "duck" is true, the default), "voice" (narration:
   music ducks under it) or "sfx", "fade_in", "fade_out" (music default 1.5), "loop": repeat to fill}.
 keep_clip_audio: keep the clips' own sound (music ducks under it).
+fps: 24, 25 or 30 (default: the frame rate most of the video clips have, 30 for stills only).
 loudness: youtube = -14 LUFS (also Shorts/Reels/TikTok), broadcast = -23.
 font, accent: style for texts (as make_graphic). background: bar/pad colour (default black).
 """ + S.LIBRARY_NOTE + "\nname: optional.\n\n" + S.MEDIA_NOTE)
@@ -1519,7 +1536,7 @@ font, accent: style for texts (as make_graphic). background: bar/pad colour (def
         overlays: Optional[list[dict | str]] = None, texts: Optional[list[dict | str]] = None,
         audio: Optional[list[dict | str]] = None,
         size: Literal["landscape", "vertical", "square", "portrait"] = "landscape",
-        fps: Literal[24, 25, 30] = 30, keep_clip_audio: bool = True,
+        fps: Optional[Literal[24, 25, 30]] = None, keep_clip_audio: bool = True,
         loudness: Literal["youtube", "broadcast", "none"] = "youtube",
         font: Literal["modern", "bold", "condensed", "elegant", "tech", "comic"] = "modern",
         accent: str = "#f5b700", background: str = "#000000", name: Optional[str] = None,
@@ -1609,7 +1626,8 @@ font, accent: style for texts (as make_graphic). background: bar/pad colour (def
                 item["duration"] = S._check_range(f"audio[{i}].duration", a["duration"], 0.1, 7200)
             out_au.append(item)
         params = {"inputs": {"files": sorted({c["src"] for c in out_clips} | {o["src"] for o in out_ov} | {a["src"] for a in out_au})},
-                  "clips": out_clips, "overlays": out_ov, "texts": out_tx, "audio": out_au, "size": size, "fps": int(fps),
+                  "clips": out_clips, "overlays": out_ov, "texts": out_tx, "audio": out_au, "size": size,
+                  "fps": int(fps or _timeline_fps(out_clips)),
                   "keep_clip_audio": bool(keep_clip_audio), "loudness": loudness, "font": font,
                   "accent": _hex(accent, "#f5b700"), "background": _hex(background, "#000000"), "seed": 0}
         est = sum(c.get("duration") or 6 for c in out_clips)

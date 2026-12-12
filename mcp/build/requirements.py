@@ -168,6 +168,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
     opt: list[str] = []
     notes: list[str] = []
     nodes: list[str] = []
+    packs: list[str] = []
     if tool == "generate_image":
         m = a.get("model")
         req.append("krea_style" if a.get("style_reference") else "krea" if m == "krea" else
@@ -274,15 +275,15 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         eng = a.get("engine")
         if eng == "ming":
             req.append("ming3_hq" if a.get("quality") == "high" else "ming3")
-            nodes += ["MingTTS", "MingReferenceVoice"]
+            packs += _pack_missing(["MingTTS", "MingReferenceVoice"])
         else:
             req.append("drama3")
-            nodes += ["Drama3Loader", "Drama3Generate", "Qwen3ASRTranscribe"]
-            notes.append("Drama 3 keeps its 35B experts in system RAM (about 48 GB) and speaks slower than real time "
+            packs += _pack_missing(["Drama3Loader", "Drama3Generate", "Qwen3ASRTranscribe"])
+            notes.append("Drama 3 keeps its 35B experts in system RAM (about 36 GB) and speaks slower than real time "
                          "on a 16 GB card.")
     elif tool == "generate_foley":
         req.append("hvfoley")
-        nodes += ["HunyuanFoleySampler"]
+        packs += _pack_missing(["HunyuanFoleySampler"])
         notes.append("Its SigLIP2 and CLAP encoders (about 1.5 GB) download into the Hugging Face cache on the first run.")
     elif tool == "paint_image":
         req.append("klein")
@@ -302,7 +303,45 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         return None
     if (tool.startswith("create_") and tool != "create_character_sheet") or tool in ("generate_speech", "generate_dialogue", "dub_video"):
         notes.append(VOICE_NOTE)
-    return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes, "nodes": nodes}
+    return {"required": req, "optional": [o for o in opt if o not in req], "notes": notes, "nodes": nodes,
+            "pack_nodes": packs}
+
+
+_PACK_CACHE: dict = {}
+
+
+def _pack_missing(names: list[str]) -> list[str]:
+    """Which of a node pack's classes this ComfyUI lacks (cached a minute). Empty when ComfyUI isn't answering, so a
+    starting ComfyUI never makes an installed pack look missing."""
+    import time as _t
+    key = tuple(names)
+    hit = _PACK_CACHE.get(key)
+    if hit and _t.monotonic() - hit[0] < 60:
+        return list(hit[1])
+    if S is None:
+        return []
+    out = []
+    try:
+        import httpx
+        with httpx.Client(base_url=S.COMFY_URL, timeout=8) as c:
+            for cls in names:
+                r = c.get(f"/object_info/{cls}")
+                if r.status_code != 200 or cls not in (r.json() or {}):
+                    out.append(cls)
+    except Exception:  # noqa: BLE001
+        return []
+    _PACK_CACHE[key] = (_t.monotonic(), out)
+    return out
+
+
+def _comfy_up() -> bool:
+    if S is None:
+        return False
+    try:
+        import httpx
+        return httpx.get(f"{S.COMFY_URL}/system_stats", timeout=4).status_code == 200
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _relayvsr_nodes() -> list[str]:
@@ -422,11 +461,15 @@ def status(tool: str, args: dict) -> dict:
     dls = _downloads()
     req = [_entry(f, inst, dls) for f in names_req]
     opt = [_entry(f, inst, dls) for f in names_opt]
-    nodes = n.get("nodes") or []
-    extra = ["Update ComfyUI: this version has no " + ", ".join(nodes) + " nodes (check Health > Graph check after "
-             "updating)."] if nodes else []
+    core = n.get("nodes") or []
+    packs = n.get("pack_nodes") or []
+    extra = ["Update ComfyUI: this version has no " + ", ".join(core) + " nodes (check Health > Graph check after "
+             "updating)."] if core else []
+    if packs:
+        extra.append("Install the add-on node packs (comfyui/addons/install.sh, see the add-ons README) and restart "
+                     "ComfyUI: it has no " + ", ".join(packs) + " node yet.")
     return _summary(req, opt, n["notes"], [SET_LABELS[s] for s in n["required"]], [SET_LABELS[s] for s in n["optional"]],
-                    nodes=nodes, extra_notes=extra)
+                    nodes=core + packs, extra_notes=extra)
 
 
 def _summary(req, opt, notes, labels, opt_labels, nodes=None, extra_notes=None) -> dict:
@@ -476,7 +519,7 @@ def _status_3d(args: dict) -> dict:
     faces = args.get("game_faces")
     texture = (faces is None or str(faces) not in ("0", "")) and not (args.get("texture") is False or str(args.get("texture")).lower() == "false")
     detail = str(args.get("detail") or "1024")
-    asked = args.get("refiner") if args.get("refiner") in ("hi3d", "direct3d", "none") else "auto"
+    asked = args.get("refiner") if args.get("refiner") in ("hi3d", "direct3d", "direct3d_native", "none") else "auto"
     refiner = asked if asked != "auto" else ("none" if anchor else "hi3d" if not multi
                                              else m3.pick_refiner("auto", True, detail)[0])
     chosen, missing = m3.pick_files(model, texture, refiner)
@@ -501,6 +544,16 @@ def _status_3d(args: dict) -> dict:
     labels = [m3._label(model, refiner)]
     opt, opt_labels = [], []
     d3d = None
+    if refiner == "direct3d_native":                  # ComfyUI's own Direct3D-V3 nodes (engines27, 5.45)
+        dn = m3.d3d_native_status(detail)
+        for f in dn["files"]:
+            e = _entry(f["file"], {f["folder"]: {f["file"]: f["file"]}} if f["installed"] else {}, dls) \
+                if f["file"] in SOURCES else {"file": f["file"], "folder": f["folder"], "installed": f["installed"],
+                                              "url": f["url"], "size": int(f["size_gb"] * 1e9)}
+            e["role"] = "direct3d_native"
+            req.append(e)
+        nodes += dn["missing_nodes"]
+        notes += [n[0].upper() + n[1:] + "." for n in dn["notes"]]
     if refiner == "direct3d" or multi:
         d3d = m3.d3d_status(detail)
         rows = _d3d_entries(m3, detail, dls)
@@ -1050,14 +1103,25 @@ def _tidy_trash() -> None:
 def job_args(tool: str, workflow: str, params: dict) -> dict:
     """The settings needs() reads, recovered from a job's checked params (what the tool call resolved)."""
     p = params or {}
+    qwen = "qwen_hq" if p.get("variant") in ("hq", "base", "qwen_hq") else "qwen"
     if tool == "generate_image":
-        return {"model": "krea" if workflow == "krea_t2i" else "klein", "style_reference": workflow == "krea_style" or None,
+        model = {"krea_t2i": "krea", "krea_style": "krea", "qwen21_t2i": qwen, "ideogram": "ideogram"}.get(workflow, "klein")
+        return {"model": model, "style_reference": workflow == "krea_style" or None,
                 "transparent_background": bool(p.get("cutout"))}
     if tool == "edit_image":
-        return {"transparent_background": bool(p.get("cutout"))}
+        model = {"qwen21_edit": qwen, "ideogram": "ideogram"}.get(workflow, "klein")
+        return {"model": model, "transparent_background": bool(p.get("cutout"))}
+    if tool in ("generate_speech", "generate_dialogue"):
+        return {"engine": p.get("engine"), "quality": p.get("quality")}
+    if tool == "generate_foley":
+        return {}
+    if tool == "dub_video":
+        return {"lip_sync": p.get("lip_sync")}
     if tool in ("upscale_image", "generate_bgm", "generate_sfx"):
         return {"model": p.get("model")}
     if tool == "generate_music":
+        if workflow in ("minimax_music", "yue2"):
+            return {"engine": "minimax" if workflow == "minimax_music" else "yue2", "cover_of": p.get("cover_of")}
         return {"quality": p.get("quality")}
     if tool == "create_character_sheet":
         return {"engine": p.get("engine")}
@@ -1070,6 +1134,8 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
             eng = S.video_engine(p)
         except Exception:  # noqa: BLE001
             eng = None
+        if workflow in ("it_long", "infinitetalk"):
+            eng = "infinitetalk"
         return {"engine": eng, "audio": (p.get("inputs") or {}).get("audio")}
     return {}
 
@@ -1084,7 +1150,7 @@ def check_job(tool: str, workflow: str, params: dict) -> None:
         return
     names = list(dict.fromkeys(f for s in n["required"] for f in SETS[s]))
     inst = _installed({SOURCES[f][0] for f in names})
-    if not any(inst.values()):                # nothing listed at all: ComfyUI unreachable or starting, don't guess
+    if not any(inst.values()) and not _comfy_up():   # nothing listed and ComfyUI not answering: don't guess
         return
     missing = [f for f in names if f not in inst.get(SOURCES[f][0], {})]
     if not missing:

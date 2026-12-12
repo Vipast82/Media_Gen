@@ -88,7 +88,7 @@ print("patched", path)
 EOF
 
 say "3/6 Python packages (torch, torchvision, torchaudio and numpy stay as they are)"
-"$PY" -m pip freeze | grep -iE '^(torch|torchvision|torchaudio|numpy)==' > /tmp/media-gen-constraints.txt || true
+"$PY" -m pip freeze | grep -iE '^(torch|torchvision|torchaudio|numpy|transformers|tokenizers|huggingface[-_]hub|safetensors|accelerate|diffusers|einops|kornia|timm|scipy|av)==' > /tmp/media-gen-constraints.txt || true
 "$PY" -m pip install --quiet --disable-pip-version-check -r "$D3D/requirements.txt" -c /tmp/media-gen-constraints.txt
 
 say "4/6 CUDA extensions"
@@ -154,6 +154,7 @@ mkdir -p "$APP/models/foley" "$APP/models/asr"
 "$PY" - <<'EOF'
 import torch, fillhole_cpp, cudavoxelize, pyfqmr, trimesh, kornia, timm, skimage, transformers
 from transformers import DINOv3ViTModel
+import diffusers, accelerate, loguru, omegaconf, sentencepiece, einops
 try:
     from torch.nn.attention.varlen import varlen_attn
     att = "torch varlen_attn"

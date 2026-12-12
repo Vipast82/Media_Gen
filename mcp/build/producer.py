@@ -1512,7 +1512,7 @@ def assemble_tutorial(jid: str) -> None:
 # ------------------------------------------------------------------ tool definitions
 VOICE_FIELDS = """voice: registered voice name or audio reference to clone (only people who agreed); or voice_description
   to design one (default: a clear, friendly narrator; it stays the same voice throughout). delivery: speaking style.
-engine: voxcpm (default) or breeze (personal only)."""
+engine: voxcpm (default), breeze, ming or drama (see generate_speech)."""
 
 EXPLAINER_DOC = """Finished narrated explainer / information video in one call: voiceover, animated slides with real
 readable text (titles, lists, steps, numbers, charts, timelines, comparisons, quotes) and AI pictures timed to the

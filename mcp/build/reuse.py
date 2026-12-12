@@ -317,8 +317,15 @@ def run_dub(client, jid: str) -> None:
     base = _base(job, jid)
     dest = folder / f"{base}.mp4"
     lip_note = None
+    lip_fail = None
     if p.get("lip_sync"):
-        lip_note = _lip_resync(client, jid, job, src, voice_track, mixed, total, dest, work)
+        try:
+            lip_note = _lip_resync(client, jid, job, src, voice_track, mixed, total, dest, work)
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001   the dub itself is finished: deliver it without the re-sync
+            lip_note = None
+            lip_fail = f"The lip re-sync failed ({str(exc)[:160]}), so the original picture is used with the new sound."
     if not lip_note:
         S._ffmpeg_ok("-i", str(src), "-i", str(mixed), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
                      "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(dest), what="the dubbed video")
@@ -334,7 +341,7 @@ def run_dub(client, jid: str) -> None:
                 "description": "a designed voice"}[voice["mode"]] + f"); background: {how}",
              f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
              if (sped or late) else "timing: every line fits its original slot",
-             lip_note or "The lips are not re-synced (lip_sync=true does that); the translation is in srt (the "
+             lip_note or lip_fail or "The lips are not re-synced (lip_sync=true does that); the translation is in srt (the "
                          "original transcript in original_srt)."]
     if p["captions"] == "burn":
         _progress(jid, "burning in the captions")
@@ -361,7 +368,10 @@ def _lip_resync(client, jid: str, job: dict, src: Path, voice_track: Path, mixed
     InfiniteTalk renders at 480p; sources of 720p and more are brought back up with upscale_video (up to 120 s)."""
     info = S._probe(src)
     w, h = int(info.get("width") or 16), int(info.get("height") or 9)
-    res = "480p" if w / h > 1.25 else "480p_vertical" if w / h < 0.8 else "square"
+    import math
+    sizes = S.engines26.IT_SIZES if getattr(S, "engines26", None) else {"480p": (832, 480), "480p_vertical": (480, 832),
+                                                                         "square": (624, 624)}
+    res = min(sizes, key=lambda k: abs(math.log((w / h) / (sizes[k][0] / sizes[k][1]))))   # nearest shape: least crop
     keep = S.STATE_DIR / "work" / f"{jid}_lips"          # outlives this run's work folder, for a resumed job
     keep.mkdir(parents=True, exist_ok=True)
     drive, sound, key = keep / "voice.wav", keep / "mix.wav", keep / "first.png"

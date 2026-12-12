@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.45.1"
+SERVER_VERSION = "5.45.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -363,11 +363,14 @@ def _set_save(graph: dict, node: str, prefix: str) -> None:
     s.pop("format.quality", None)
 
 
+# the key's root is matched in capitals only ("a major hit" is not A major); only what generate_music reads back is
+# taken out of the caption (5.45.2: "D sharp minor" and "7/8" were removed but never reached the metadata)
+_KEY_RE = (r"\b([A-G])(#|b|\u266f|\u266d|(?i:\s+sharp|\s+flat))?\s*((?i:major|minor|maj|min))\b")
 _ACE_META = [
-    r"\b(?:at|around|about|~)?\s*\d{2,3}\s*(?:bpm|beats per minute)\b",
-    r"\b(?:in\s+(?:the\s+)?)?(?:key\s+of\s+)?[A-G](?:#|b|\u266f|\u266d|\s+sharp|\s+flat)?\s*(?:major|minor|maj|min)\b(?:\s+key)?",
-    r"\b(?:in\s+)?(?:time\s+signature\s+)?[2-7]\s*/\s*[48](?:\s+time)?\b",
-    r"\btempo\s*[:=]?\s*\d{2,3}\b",
+    r"(?i)\b(?:at|around|about|~)?\s*\d{2,3}\s*(?:bpm|beats per minute)\b",
+    r"\b(?:(?i:in)\s+(?:(?i:the)\s+)?)?(?:(?i:key\s+of)\s+)?" + _KEY_RE[2:] + r"(?:(?i:\s+key))?",
+    r"(?i)\b(?:in\s+)?(?:time\s+signature\s+)?(?:2\s*/\s*4|3\s*/\s*4|4\s*/\s*4|6\s*/\s*8)(?:\s+time)?\b",
+    r"(?i)\btempo\s*[:=]?\s*\d{2,3}\b",
 ]
 
 
@@ -377,7 +380,7 @@ def ace_caption(caption: str) -> str:
     read into the metadata by generate_music."""
     text = caption or ""
     for pat in _ACE_META:
-        text = re.sub(pat, " ", text, flags=re.I)
+        text = re.sub(pat, " ", text)
     text = re.sub(r"\s+([,.;])", r"\1", text)
     text = re.sub(r"([,;])\s*(?=[,;.]|$)", "", text)
     text = re.sub(r"^[\s,;.]+|[\s,;]+$", "", text)
@@ -773,6 +776,9 @@ def _update(jid: str, **fields) -> dict:
             # a cancelled job stays cancelled: its own thread may still be finishing a step (5.38.2: a build cancelled
             # during its rebuild went back to "running" and painted the model, holding the queue for five minutes)
             fields = {k: v for k, v in fields.items() if k not in ("status", "progress", "finished", "started")}
+        if before in ("done", "failed") and fields.get("status") == "cancelled":
+            # a cancel that raced the job's end: it finished (or failed) first, keep that (5.45.2)
+            fields = {k: v for k, v in fields.items() if k not in ("status", "finished")}
         if (fields.get("status") == "done" and finisher is not None and not job.get("parent")
                 and "finish" not in fields and job.get("finish") != "done" and _wants_finish({**job, **fields})):
             # finishing (brand kit, quality checks) runs on the CPU lane; the job is done after that
@@ -1293,7 +1299,7 @@ def _ffmpeg_ok(*args: str, what: str = "ffmpeg") -> None:
 def _probe(path) -> dict:
     """width, height, fps, duration, has_audio, has_video for a media file (empty dict if unreadable)."""
     res = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
-                          "stream=codec_type,width,height,r_frame_rate:format=duration", "-of", "json", str(path)],
+                          "stream=codec_type,width,height,r_frame_rate,duration:format=duration", "-of", "json", str(path)],
                          capture_output=True, text=True, timeout=60)
     try:
         data = json.loads(res.stdout or "{}")
@@ -1303,6 +1309,10 @@ def _probe(path) -> dict:
     for s in data.get("streams", []):
         if s.get("codec_type") == "video" and not info["has_video"]:
             info.update(has_video=True, width=s.get("width"), height=s.get("height"))
+            try:
+                info["video_duration"] = round(float(s.get("duration")), 3)
+            except (TypeError, ValueError):
+                pass
             num, _, den = (s.get("r_frame_rate") or "0/1").partition("/")
             try:
                 info["fps"] = round(float(num) / float(den or 1), 3)
@@ -1416,7 +1426,7 @@ def _loudness_target(kind: str, library: Optional[str]) -> float:
 
 
 def _game_ready(master: Path, kind: str, normalize: bool, trim: bool,
-                library: Optional[str] = None) -> tuple[Path, list[str]]:
+                library: Optional[str] = None, one_gain: bool = False) -> tuple[Path, list[str]]:
     """Make a processed WAV for the OGG/MP3 game copies. The FLAC master is never changed.
     Music/BGM: two-pass EBU R128 loudness normalisation. Speech and anything under a few seconds: one measured
     gain to the loudness target (two-pass loudnorm can return an almost empty file for clips that short).
@@ -1459,7 +1469,7 @@ def _game_ready(master: Path, kind: str, normalize: bool, trim: bool,
             m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr)
             st = json.loads(m.group(0)) if m else {}
             done = False
-            if st and kind != "speech" and base >= 3.5:
+            if st and kind != "speech" and base >= 3.5 and not one_gain:   # loops: one gain, so the seam can't jump
                 af = (f"loudnorm={target}:measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
                       f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:offset={st['target_offset']}:linear=true")
                 if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", af, "-ar", "48000", str(out)).returncode == 0 \
@@ -1613,7 +1623,17 @@ def _store_upload(data: bytes, kind: str, name: str, content_type: str = "", pre
     import hashlib
     digest = hashlib.sha256(data).hexdigest()
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    known = next(UPLOAD_DIR.glob(f"{digest[:8]}_*"), None)
+    known = None
+    idx = _upload_index()
+    for cand in UPLOAD_DIR.glob(f"{digest[:8]}_*"):        # the 8-digit prefix only narrows it: compare the whole hash
+        h = (idx.get(cand.name) or {}).get("sha256")
+        if h is None and cand.is_file() and cand.stat().st_size == len(data):
+            h = hashlib.sha256(cand.read_bytes()).hexdigest()
+        if h == digest:
+            known = cand
+            break
+    if known is None and prefix is None and any(UPLOAD_DIR.glob(f"{digest[:8]}_*")):
+        prefix = digest[:16]                    # a different file with the same short prefix: a longer one
     shown = name if not str(name).startswith(("http://", "https://")) else urlparse(name).path.rsplit("/", 1)[-1]
     if known is not None:                       # the same file again: the same reference
         rec = _upload_index().get(known.name) or {}
@@ -1636,7 +1656,7 @@ def backfill_upload_text() -> None:
         time.sleep(30)
         idx = _upload_index()
         for p in sorted(UPLOAD_DIR.glob("*_*"), key=lambda x: x.stat().st_mtime, reverse=True)[:500] if UPLOAD_DIR.is_dir() else []:
-            if p.is_file() and re.match(r"^[0-9a-f]{8}_", p.name) and _upload_kind(p.name, "") == "image" \
+            if p.is_file() and re.match(r"^[0-9a-f]{8}(?:[0-9a-f]{8})?_", p.name) and _upload_kind(p.name, "") == "image" \
                     and not (idx.get(p.name) or {}).get("text") and not (idx.get(p.name) or {}).get("text_done"):
                 st = sys.modules.get("studio")
                 if st is None:
@@ -1656,7 +1676,7 @@ def upload_records() -> list[dict]:
     idx = _upload_index()
     out = []
     for p in UPLOAD_DIR.iterdir():
-        if not p.is_file() or p.name.startswith(("brand-", "mcp_", "wfcheck_")) or not re.match(r"^[0-9a-f]{8}_", p.name):
+        if not p.is_file() or p.name.startswith(("brand-", "mcp_", "wfcheck_")) or not re.match(r"^[0-9a-f]{8}(?:[0-9a-f]{8})?_", p.name):
             continue
         rec = idx.get(p.name) or {}
         st = p.stat()
@@ -1720,7 +1740,7 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
     if not ref:
         raise ValueError(f"{label} is required. {MEDIA_HELP}")
     path: Optional[Path] = None
-    m = re.fullmatch(r"([0-9a-f]{12})(?:#(\d+))?", ref)
+    m = re.fullmatch(r"([0-9a-f]{12})(?:#(\d+|[A-Za-z][\w-]*))?", ref)
     if m:
         job = _get(m[1])
         if not job:
@@ -1729,12 +1749,22 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
             raise ValueError(f"{label}: no job with id {m[1]}")
         if job["status"] != "done":
             raise ValueError(f"{label}: job {m[1]} is {job['status']}; wait until it is done")
-        found = [p for p in (_url_to_path(u) for u in job.get("files", {}).values() if isinstance(u, str))
-                 if p and p.suffix.lower() in MEDIA_EXT[kind]]
-        idx = int(m[2] or 0)
-        if idx >= len(found):
-            raise ValueError(f"{label}: job {m[1]} has no {kind} file #{idx}")
-        path = found[idx]
+        if m[2] and not m[2].isdigit():          # id#<file key>, e.g. a1b2c3d4e5f6#loop_ogg (5.45.2)
+            u = (job.get("files") or {}).get(m[2])
+            p_ = _url_to_path(u) if isinstance(u, str) else None
+            if not p_ or p_.suffix.lower() not in MEDIA_EXT[kind]:
+                keys = [k for k, v in (job.get("files") or {}).items() if isinstance(v, str)
+                        and Path(v.split("?")[0]).suffix.lower() in MEDIA_EXT[kind]]
+                raise ValueError(f"{label}: job {m[1]} has no {kind} file '{m[2]}'"
+                                 + (f" (its {kind} files: {', '.join(keys)})" if keys else ""))
+            path = p_
+        else:
+            found = [p for p in (_url_to_path(u) for u in job.get("files", {}).values() if isinstance(u, str))
+                     if p and p.suffix.lower() in MEDIA_EXT[kind]]
+            idx = int(m[2] or 0)
+            if idx >= len(found):
+                raise ValueError(f"{label}: job {m[1]} has no {kind} file #{idx}")
+            path = found[idx]
     elif ref.startswith("upload:"):
         path = UPLOAD_DIR / Path(ref[7:]).name
     elif ref.startswith("recordings:"):
@@ -1745,19 +1775,8 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
         if path and _hidden(_path_library(path)):
             path = None
     elif ref.startswith(("http://", "https://")):
-        try:
-            with httpx.stream("GET", ref, follow_redirects=True, timeout=60) as r:
-                if r.status_code != 200:
-                    raise ValueError(f"{label}: download failed with HTTP {r.status_code}")
-                chunks, size = [], 0
-                for chunk in r.iter_bytes():
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_MB * 1024 * 1024:
-                        raise ValueError(f"{label}: file is larger than {MAX_UPLOAD_MB} MB")
-                    chunks.append(chunk)
-                path = _store_upload(b"".join(chunks), kind, ref, r.headers.get("content-type", ""))
-        except httpx.HTTPError as exc:
-            raise ValueError(f"{label}: could not download {ref}: {exc}")
+        data, ctype = safe_fetch(ref, label)
+        path = _store_upload(data, kind, ref, ctype)
     elif ref.startswith("data:"):
         head, _, b64 = ref.partition(",")
         try:
@@ -1772,6 +1791,81 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
     if path.suffix.lower() not in MEDIA_EXT[kind]:
         raise ValueError(f"{label}: expected a {kind} file ({', '.join(sorted(MEDIA_EXT[kind]))}), got {path.name}")
     return str(path)
+
+
+# links given as media inputs (5.45.2): public hosts only, by default on ports 80/443, every redirect re-checked, a
+# total time limit, and no detail in the error that would map the inside network. FETCH_ALLOW_HOSTS (comma list of
+# host names) lets chosen inside hosts through, e.g. a NAS share with pictures.
+FETCH_ALLOW_HOSTS = {h.strip().lower() for h in os.environ.get("FETCH_ALLOW_HOSTS", "").split(",") if h.strip()}
+FETCH_TOTAL_SECONDS = float(os.environ.get("FETCH_TOTAL_SECONDS", "300"))
+_FETCH_BLOCKED_NAMES = {"localhost", "comfyui", "media-mcp", "singer", "levo", "puppet", "rig", "host.docker.internal"}
+
+
+def _fetch_host_ok(url: str) -> tuple[bool, str]:
+    """Whether a link may be fetched: http(s), port 80/443 (any port for FETCH_ALLOW_HOSTS), and every address the
+    host resolves to is public (not loopback, private, link-local, CGNAT, multicast or reserved)."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+    u = urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False, "only http and https links can be fetched"
+    host = u.hostname.lower().rstrip(".")
+    if host in FETCH_ALLOW_HOSTS:
+        return True, ""
+    try:
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        return False, "the link has a bad port"
+    if port not in (80, 443):
+        return False, "links to other ports than 80 and 443 are not fetched (FETCH_ALLOW_HOSTS allows chosen hosts)"
+    if host in _FETCH_BLOCKED_NAMES or "." not in host:
+        return False, "links to inside hosts are not fetched (FETCH_ALLOW_HOSTS allows chosen hosts)"
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False, "the link's host could not be found"
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            return False, "links to inside addresses are not fetched (FETCH_ALLOW_HOSTS allows chosen hosts)"
+    return True, ""
+
+
+def safe_fetch(url: str, label: str = "link", max_bytes: Optional[int] = None) -> tuple[bytes, str]:
+    """Download a public link into memory (at most MAX_UPLOAD_MB): redirects followed by hand (3 at most) and
+    checked again at every hop, a total time limit, generic errors."""
+    from urllib.parse import urljoin
+    limit = max_bytes or MAX_UPLOAD_MB * 1024 * 1024
+    deadline = time.monotonic() + FETCH_TOTAL_SECONDS
+    cur = url
+    for _hop in range(4):
+        ok, why = _fetch_host_ok(cur)
+        if not ok:
+            raise ValueError(f"{label}: {why}. Nothing was queued.")
+        try:
+            with httpx.stream("GET", cur, follow_redirects=False, timeout=httpx.Timeout(15, read=30)) as r:
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                    cur = urljoin(cur, r.headers["location"])
+                    continue
+                if r.status_code != 200:
+                    raise ValueError(f"{label}: the download failed (HTTP {r.status_code}). Nothing was queued.")
+                buf, size = bytearray(), 0
+                for chunk in r.iter_bytes():
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError(f"{label}: the file is larger than {limit // (1024 * 1024)} MB. "
+                                         "Nothing was queued.")
+                    if time.monotonic() > deadline:
+                        raise ValueError(f"{label}: the download took longer than {FETCH_TOTAL_SECONDS:.0f} s. "
+                                         "Nothing was queued.")
+                    buf += chunk
+                return bytes(buf), r.headers.get("content-type", "")
+        except httpx.HTTPError:
+            raise ValueError(f"{label}: the link could not be downloaded. Nothing was queued.")
+    raise ValueError(f"{label}: the link redirects too many times. Nothing was queued.")
 
 
 LTX_DRIVE_PEAK_DB = float(os.environ.get("LTX_DRIVE_PEAK_DB", "-4"))
@@ -1972,6 +2066,7 @@ def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
             if status == "cancelled":
                 raise JobCancelled()
         time.sleep(2)
+    _comfy_cancel_prompt(client, pid)            # or it keeps the GPU and the next jobs time out behind it
     raise RuntimeError(f"timed out after {limit} seconds")
 
 
@@ -1982,6 +2077,12 @@ def _run_timeout(job: dict) -> int:
             return int(JOB_TIMEOUT * max(1.0, float((job.get("params") or {}).get("duration") or 0) / 10.0))
         except (TypeError, ValueError):
             pass
+    p = job.get("params") or {}
+    if job.get("workflow") == "speech" and p.get("engine") in ("drama", "ming"):
+        # one prompt speaks every line; Drama 3 is slower than real time here and loads 36 GB first (5.45.2)
+        chars = sum(len(str(l.get("text") or "")) for l in p.get("lines") or [])
+        per = 6.0 if p["engine"] == "drama" else 2.0          # seconds of work per second of speech (generous)
+        return int(max(JOB_TIMEOUT, 600 + chars / 14.0 * per))
     return RUN_TIMEOUTS.get(job.get("workflow"), JOB_TIMEOUT)
 
 
@@ -2026,8 +2127,8 @@ def _wait_comfy_back(client: httpx.Client, jid: str, why: str) -> None:
                 **({"status": "running", "started": j.get("started") or now()} if j.get("status") == "queued" else {}))
         time.sleep(10)
     raise RuntimeError(f"ComfyUI went away during this job ({why}) and didn't come back within "
-                       f"{COMFY_DOWN_WAIT // 60} minutes; the steps already made are kept, so running the job again "
-                       "continues from here")
+                       f"{COMFY_DOWN_WAIT // 60} minutes. For long videos and foley, Retry (same seed) in the console "
+                       "continues from the finished windows; other jobs start again")
 
 
 def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
@@ -2047,6 +2148,20 @@ def _comfy_exec(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
             notes = list(j.get("comfy_restarts") or []) + [f"{now()} during {key}"]
             _update(jid, comfy_restarts=notes)
     raise RuntimeError("unreachable")
+
+
+def _comfy_cancel_prompt(client: Optional[httpx.Client], pid: Optional[str]) -> None:
+    """Interrupt (if running) or dequeue (if waiting) one ComfyUI prompt; never raises."""
+    if not pid:
+        return
+    try:
+        if client is None:
+            with httpx.Client(base_url=COMFY_URL, timeout=15) as c:
+                c.post(f"/api/jobs/{pid}/cancel")
+        else:
+            client.post(f"/api/jobs/{pid}/cancel", timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("cancel of ComfyUI prompt %s failed: %s", pid, exc)
 
 
 def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> dict:
@@ -2072,7 +2187,11 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
             raise RuntimeError("ComfyUI rejected the job: " + _comfy_submit_error(resp))
         pid = resp.json()["prompt_id"]
         fields = {"pending": {"key": key, "prompt_id": pid}, "prompt_id": pid}
-        if job["status"] != "running":
+        now_status = (_get(jid) or {}).get("status")
+        if now_status == "cancelled":            # cancelled while the prompt was being sent: take it off ComfyUI too
+            _comfy_cancel_prompt(client, pid)
+            raise JobCancelled()
+        if now_status != "running":
             fields.update(status="running", started=now())
         _update(jid, **fields)
         log.info("job %s step %s submitted as %s", jid, key, pid)
@@ -2177,6 +2296,58 @@ def idle_free_loop() -> None:
             _gpu_last_used["t"] = None
             _comfy_free(client)
             log.info("GPU lane idle %d s: asked ComfyUI to release its models and RAM", COMFY_IDLE_FREE_SECONDS)
+
+
+WORK_KEEP_DAYS = float(os.environ.get("WORK_KEEP_DAYS", "3"))
+
+
+def _older_than(stamp, days: float) -> bool:
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(str(stamp))).total_seconds() > days * 86400
+    except (TypeError, ValueError):
+        return True
+
+
+def sweep_work() -> dict:
+    """Reclaim what long runners leave behind (5.45.2): work/<job> folders of finished, deleted or long-failed jobs,
+    and the frames / audio parts of the steps of jobs that failed or were cancelled more than WORK_KEEP_DAYS ago (kept
+    until then so a retry with the same seed continues from them)."""
+    freed = {"folders": 0, "files": 0}
+    root = STATE_DIR / "work"
+    if root.is_dir():
+        for d in root.iterdir():
+            if not d.is_dir():
+                continue
+            j = _get(d.name.split("_")[0])
+            st = (j or {}).get("status")
+            if st in ("queued", "running"):
+                continue
+            if j is None or st == "done" or _older_than(j.get("finished"), WORK_KEEP_DAYS):
+                shutil.rmtree(d, ignore_errors=True)
+                freed["folders"] += 1
+    with _lock:
+        stale = [dict(j) for j in _jobs.values() if j.get("status") in ("failed", "cancelled") and j.get("prod")
+                 and not j.get("swept") and _older_than(j.get("finished"), WORK_KEEP_DAYS)]
+    for j in stale:
+        for cid in (j.get("prod") or {}).values():
+            c = _get(cid) if isinstance(cid, str) else None
+            for f in list((c or {}).get("frames") or []) + [(c or {}).get("audio_file")]:
+                if f and Path(f).is_file():
+                    Path(f).unlink(missing_ok=True)
+                    freed["files"] += 1
+        _update(j["id"], swept=True)
+    if freed["folders"] or freed["files"]:
+        log.info("work sweep: removed %d work folder(s) and %d leftover step file(s)", freed["folders"], freed["files"])
+    return freed
+
+
+def work_sweep_loop() -> None:
+    while True:
+        try:
+            sweep_work()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("work sweep failed: %s", exc)
+        time.sleep(6 * 3600)
 
 
 def _comfy_free(client: httpx.Client) -> None:
@@ -2329,7 +2500,8 @@ def finish_audio(jid: str, entry: dict) -> None:
         tmp.unlink(missing_ok=True)
     if loop_master is not None and loop_master.is_file():
         files["loop_flac"] = _url(loop_master)
-        lsrc, _ = _game_ready(loop_master, job["kind"], post.get("normalize", True), False, job.get("library"))
+        lsrc, _ = _game_ready(loop_master, job["kind"], post.get("normalize", True), False, job.get("library"),
+                              one_gain=True)
         lout = dest_dir / f"{base}_loop.ogg"
         if _game_copy(lsrc, lout, "ogg", loop_master):
             files["loop_ogg"] = _url(lout)
@@ -2542,6 +2714,9 @@ def build_speech(p: dict, prefix: str, names: dict) -> dict:
         g["10"] = {"class_type": "BreezeTTS2LoadModel", "inputs": {
             "model": BREEZE_MODEL, "dtype": "auto", "device": "auto", "attention": "auto",
             "decode_mode": "eager", "download_if_missing": True}}
+    if p["engine"] in ("ming", "drama") and engines27 is None:
+        raise RuntimeError(f"the {p['engine']} voice engine is not loaded on this server (engines27.py); update "
+                           "media-mcp or pick another engine")
     for i, line in enumerate(p["lines"]):
         nid, seed = str(200 + i), int(p["seed"]) + i
         ref = loaders.get(line.get("voice_key")) if line.get("voice_key") else None
@@ -3650,6 +3825,36 @@ QUEUE_PAUSED = threading.Event()     # set = finish the running job, start nothi
 CURRENT_JOB: dict = {"id": None, "light": None, "long": None}   # jobs the workers are executing now (the console won't delete them)
 
 
+MIN_FREE_GB = float(os.environ.get("MIN_FREE_GB", "5"))
+
+
+def _disk_ok() -> bool:
+    try:
+        return all(shutil.disk_usage(d).free >= MIN_FREE_GB * 1e9 for d in (OUTPUT_ROOT, STATE_DIR) if Path(d).exists())
+    except OSError:
+        return True
+
+
+def _finish_quietly(client, jid: str, status: str, error: Optional[str]) -> None:
+    """Mark a job cancelled / failed after its run ended, take its ComfyUI prompt off the GPU, and never raise: a full
+    disk used to make this update raise again and end the lane's worker thread for good."""
+    try:
+        job = _get(jid) or {}
+        _comfy_cancel_prompt(client, (job.get("pending") or {}).get("prompt_id"))
+        if status == "cancelled" and job.get("status") != "cancelled":
+            _update(jid, status="cancelled", finished=now())
+        elif status == "failed" and job.get("status") not in ("cancelled", "done"):
+            _update(jid, status="failed", finished=now(), error=error)
+    except Exception as exc:  # noqa: BLE001
+        log.error("job %s: could not record %s (%s); kept in memory only", jid, status, exc)
+        try:
+            with _lock:
+                if jid in _jobs:
+                    _jobs[jid].update(status=status, finished=now(), error=error)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def worker(q: "queue.Queue[str]" = _queue, slot: str = "id") -> None:
     client = httpx.Client(base_url=COMFY_URL, timeout=120)
     while True:
@@ -3660,17 +3865,18 @@ def worker(q: "queue.Queue[str]" = _queue, slot: str = "id") -> None:
             time.sleep(1)
         CURRENT_JOB[slot] = jid
         try:
+            if slot == "id" and not _disk_ok():
+                raise RuntimeError(f"less than {MIN_FREE_GB:g} GB free on the output or state disk: free some space "
+                                   "(old jobs, the model trash) and run the job again")
             run_job(client, jid)
         except JobCancelled:
             log.info("job %s cancelled", jid)
-            job = _get(jid)
-            if job and job["status"] != "cancelled":
-                _update(jid, status="cancelled", finished=now())
+            _finish_quietly(client, jid, "cancelled", None)
         except Exception as exc:  # noqa: BLE001
             log.exception("job %s failed", jid)
-            job = _get(jid)
-            if job and job["status"] not in ("cancelled", "done"):
-                _update(jid, status="failed", finished=now(), error=str(exc)[:800])
+            _finish_quietly(client, jid, "failed", str(exc)[:800])
+        except BaseException:  # noqa: BLE001  (never let a lane's worker thread end)
+            log.exception("job %s stopped", jid)
         finally:
             CURRENT_JOB[slot] = None
             if slot == "id":
@@ -3784,7 +3990,8 @@ LIBRARY_NOTE = ("library: where the result is saved; each library has its own fi
                 + ("Commercial libraries (game = Animal Uprising) only use commercially licensed models." if COMMERCIAL_LIMITS
                    else "Every model works in every library (the game is a personal, in-house project)."))
 MEDIA_NOTE = ("Image/video/audio inputs accept: a finished job_id from this server (e.g. 'a1b2c3d4e5f6'; "
-              "'a1b2c3d4e5f6#1' for its 2nd file), an 'upload:...' reference (uploaded at "
+              "'a1b2c3d4e5f6#mp3' for one of its files by the name media_check_job lists, '#1' for the 2nd file of that kind), "
+              "an 'upload:...' reference (uploaded at "
               f"{PUBLIC_BASE_URL}/upload; search_library finds earlier uploads by name), a download URL from this "
               "server, any http(s) URL, or a data: URI.")
 
@@ -3827,10 +4034,11 @@ cover_of: yue2 only - a song (upload:, job_id or URL) whose MELODY the new song 
 def _norm_key(key: Optional[str], caption: str) -> str:
     text = key or ""
     if not text:
-        m = re.search(r"\b([A-G][#b]?)\s*(major|minor|maj|min)\b", caption, re.I)
+        m = re.search(_KEY_RE, caption)
         if not m:
             return "C major"
-        text = m.group(0)
+        acc = (m.group(2) or "").strip().lower()
+        text = m.group(1) + {"sharp": "#", "flat": "b"}.get(acc, m.group(2) or "") + " " + m.group(3)
     m = re.fullmatch(r"\s*([A-Ga-g])\s*([#b♯♭]?)\s*(major|minor|maj|min|m|M)?\s*", text)
     if not m:
         raise ValueError(f'key "{text}" not understood; use e.g. "E minor" or "F# major"')
@@ -3899,7 +4107,7 @@ def generate_music(
     if not 30 <= int(bpm) <= 300:
         raise ValueError("bpm must be between 30 and 300")
     if not time_signature:                       # "a waltz in 3/4" in the caption: the caption itself is cleaned in build_ace
-        m = re.search(r"\b([2346])\s*/\s*([48])\b", caption)
+        m = re.search(r"\b(?:2\s*/\s*4|3\s*/\s*4|4\s*/\s*4|6\s*/\s*8)\b", caption)
         time_signature = m.group(0).replace(" ", "") if m else None
     ts = ACE_TIME_SIGNATURES.get(str(time_signature or "4").strip())
     if ts is None:
@@ -4340,8 +4548,8 @@ def _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, dur
     if not (image and audio):
         raise ValueError('engine="infinitetalk" needs an image (the performer) and audio (the song or speech)')
     resolution = {"720p": "480p", "720p_vertical": "480p_vertical"}.get(resolution, resolution)   # it renders at 480p
-    if resolution not in engines26.IT_SIZES:
-        raise ValueError(f"InfiniteTalk renders at 480p: resolution must be one of {', '.join(engines26.IT_SIZES)}")
+    if resolution not in engines26.IT_SIZES or resolution in engines26.IT_DUB_SIZES:
+        raise ValueError("InfiniteTalk renders at 480p: resolution must be one of 480p, 480p_vertical, square")
     inputs = {"image": _media(image, "image", "image"), "audio": _media(audio, "audio", "audio")}
     alen = float(_probe(inputs["audio"]).get("duration") or 0)
     start = round(_check_range("audio_start_seconds", audio_start_seconds, 0, max(0.0, alen - 1.0)), 3)
@@ -4573,14 +4781,15 @@ def create_music_video(
 
 # ---------------------------------------------------------------- voice tools
 
-VOICE_NOTE = ("Voices: engine 'voxcpm' (VoxCPM2, Apache-2.0, 30 languages, game or personal) or 'breeze' (Breeze TTS 2, "
-              "English/Chinese only; non-commercial weights, fine in every library while the server's COMMERCIAL_LIMITS is off). "
+VOICE_NOTE = ("Voices: engine 'voxcpm' (VoxCPM2, 30 languages), 'breeze' (Breeze TTS 2, English/Chinese), 'ming' "
+              "(Ming-3.0: cloning, voice design, emotion) or 'drama' (Fish Audio Drama 3: the most expressive; slower than "
+              "real time); every engine works in every library. "
               "Registered voices belong to one library; "
               "game lines can only use game voices. Only register voices for the game that you own or designed.")
 
 
 def _is_media_ref(value: str) -> bool:
-    return bool(re.fullmatch(r"[0-9a-f]{12}(#\d+)?", value) or value.startswith(("upload:", "http://", "https://", "/files/", "data:")))
+    return bool(re.fullmatch(r"[0-9a-f]{12}(#\d+|#[A-Za-z][\w-]*)?", value) or value.startswith(("upload:", "http://", "https://", "/files/", "data:")))
 
 
 def _resolve_voice(voice: str, library: str, engine: str, reference_text: Optional[str], label: str) -> dict:
@@ -4679,7 +4888,9 @@ def generate_speech(
     label = SPEECH_LABELS.get(engine, engine)
     return submit(tool="generate_speech", workflow="speech", kind="speech", library=library,
                   name=slug(name or text, "speech"), params=params, model_label=label, variations=variations,
-                  eta="about 10-40 seconds (the first voice job after other models loads the voice model)")
+                  eta=("about 3-10 minutes (Drama 3 loads its 36 GB of experts first and speaks slower than real time)"
+                       if engine == "drama" else
+                       "about 10-40 seconds (the first voice job after other models loads the voice model)"))
 
 
 def _parse_script(script) -> list[dict]:
@@ -4795,7 +5006,7 @@ def register_voice(
     key = slug(name, "voice")
     if _load_voice(library, name) and not replace:
         raise ValueError(f"a voice named '{name}' already exists in the {library} library (pass replace=true to overwrite)")
-    src_job = _get(audio.split("#")[0]) if re.fullmatch(r"[0-9a-f]{12}(#\d+)?", audio.strip()) else None
+    src_job = _get(audio.split("#")[0]) if re.fullmatch(r"[0-9a-f]{12}(#\d+|#[A-Za-z][\w-]*)?", audio.strip()) else None
     if src_job and src_job["library"] != library:
         raise ValueError(f"that job is in the {src_job['library']} library; voices can't move between libraries")
     local = _media(audio, "audio", "audio")
@@ -4979,7 +5190,7 @@ def analyze_song(song: str, language: Literal["English", "Mandarin", "Cantonese"
     lyrics: optional, the song's real words if known. They don't replace what is heard (the lines come from the
       notes and the recognised words), but the result then says how many of the real words were recognised, so an
       unclear vocal is caught before writing new words. A song made with generate_music brings its own lyrics.
-    Any library (personal by default). Then use generate_parody_song with this job_id.
+    Results go to the personal library. Then use generate_parody_song with this job_id.
     """
     _singer_check()
     path = _media(song, "audio", "song")
@@ -5047,7 +5258,7 @@ def generate_parody_song(
     tune: 0-1 pitch correction after singing (0.3-0.6 natural, 1 = hard auto-tune).
     legato: close tiny gaps inside phrases. polish: de-ess, compress, warmer reverb.
     word_check: speech recognition checks each new line and re-sings unclear ones (up to retries extra takes, 0-4).
-    Gives the full mix (flac/mp3/ogg) and the new vocal on its own. Any library (personal by default). The result can be the
+    Gives the full mix (flac/mp3/ogg) and the new vocal on its own. Results go to the personal library. The result can be the
     song for create_music_video.
     """
     _singer_check()
@@ -5133,7 +5344,8 @@ def _describe(job: dict) -> str:
         gone = [k for k in order if _file_gone(files[k])]
         kept = [k for k in order if k not in gone]
         if kept:
-            lines.append("Files (URLs on the remote server; download with curl or open in a browser, do not read them):")
+            lines.append("Files (URLs on the remote server; download with curl or open in a browser, do not read them). To "
+                         f"use one as an input of another tool, pass {job['id']}#<name>, e.g. {job['id']}#{kept[0]}:")
             for k in kept:
                 lines.append(f"  {k}: {files[k]}")
         if gone:
@@ -5276,7 +5488,7 @@ analysis, 3D model):
     The download links point at the GPU server: give them to the user as they are (agents with a shell can download
     them with curl), unless the reply says the files are already shown to the user. Never try to read, view or play
     the files yourself. A file that was deleted from the library is listed as deleted, without a link.
-    wait_seconds: 0-60 (default 0). With a number, the server waits up to that long for the job to finish before it
+    wait_seconds: 0-45 (default 0). With a number, the server waits up to that long for the job to finish before it
     answers (one call instead of several): use it when a job should be about done."""
     job, ref = _job_ref(job_id, allow_latest=True)
     if not job:
@@ -5285,7 +5497,7 @@ analysis, 3D model):
                     "returned). Call media_list_jobs to find it; never make one up.")
         return (f"No job with id {ref}. Call media_list_jobs to see the job ids." if ref != "latest"
                 else "No jobs yet.")
-    wait = max(0, min(int(wait_seconds or 0), 60))
+    wait = max(0, min(int(wait_seconds or 0), 45))      # under the ~60 s chat client timeout, with room to answer
     if wait and job["status"] in ("queued", "running"):
         end = time.time() + wait
         while time.time() < end:
@@ -5364,7 +5576,7 @@ def media_cancel_job(job_id: str) -> str:
         if c["status"] in ("queued", "running"):
             targets.append(c)
     for t in targets:                           # a pipeline job takes its running step with it
-        _update(t["id"], status="cancelled", finished=now())
+        _update(t["id"], status="cancelled", finished=now())   # a job that finished meanwhile stays done (_update)
         if t.get("prompt_id"):
             try:
                 with httpx.Client(base_url=COMFY_URL, timeout=15) as c:
@@ -5392,6 +5604,24 @@ for _ext, _type in {".ogg": "audio/ogg", ".flac": "audio/flac", ".mp3": "audio/m
     mimetypes.add_type(_type, _ext)
 
 
+_INLINE_SAFE = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".mp4", ".webm", ".mov", ".m4v", ".mkv",
+                ".mp3", ".ogg", ".oga", ".opus", ".wav", ".flac", ".m4a", ".aac", ".glb", ".gltf", ".fbx", ".obj",
+                ".srt", ".vtt", ".txt", ".json", ".csv", ".pdf", ".zip", ".blend", ".usdz", ".stl", ".ply"}
+
+
+def safe_file_headers(path: Path, extra: Optional[dict] = None) -> dict:
+    """Headers for serving a stored file from this server's own origin (5.45.2): never let the browser sniff a type,
+    and anything that could run script here (HTML, SVG, XML and unknown types) is sandboxed and offered as a
+    download, so an uploaded page can't act with the console's session."""
+    h = {"X-Content-Type-Options": "nosniff", **(extra or {})}
+    ext = path.suffix.lower()
+    if ext not in _INLINE_SAFE:
+        h["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+        if ext != ".svg":                       # an SVG may still be shown, but sandboxed (no script)
+            h["Content-Disposition"] = f'attachment; filename="{path.name}"'
+    return h
+
+
 @mcp.custom_route("/files/{path:path}", methods=["GET", "HEAD"])
 async def files(request: Request):
     target = _url_to_path("/files/" + request.path_params["path"])
@@ -5401,8 +5631,8 @@ async def files(request: Request):
         gate = PRIVATE_FILE_GATE.get("fn")
         if not private_chat() and (gate is None or not gate(request)):    # chat access: links work like any library's
             return PlainTextResponse("not found", status_code=404)
-        return FileResponse(target, headers={"Cache-Control": "private, no-store"})
-    return FileResponse(target)
+        return FileResponse(target, headers=safe_file_headers(target, {"Cache-Control": "private, no-store"}))
+    return FileResponse(target, headers=safe_file_headers(target))
 
 
 UPLOAD_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -5430,16 +5660,37 @@ def _upload_kind(name: str, content_type: str) -> Optional[str]:
     return None
 
 
+UPLOAD_MAX_FILES = int(os.environ.get("UPLOAD_MAX_FILES", "200"))
+UPLOAD_MAX_TOTAL_MB = int(os.environ.get("UPLOAD_MAX_TOTAL_MB", "4096"))
+
+
+def _cross_site(request: Request) -> bool:
+    """A browser POST from another site (its Origin header names another host): refused, so a web page can't plant
+    files here. Tools and scripts send no Origin and are not affected."""
+    origin = request.headers.get("origin")
+    if not origin or origin == "null":
+        return bool(origin)
+    from urllib.parse import urlsplit
+    host = (urlsplit(origin).netloc or "").lower()
+    me = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+    allowed = {me} | {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+    return host not in allowed
+
+
 @mcp.custom_route("/upload", methods=["GET", "POST"])
 async def upload(request: Request):
     wants_html = "text/html" in request.headers.get("accept", "")
     if request.method == "GET":
         return HTMLResponse(UPLOAD_PAGE.format(result=""))
+    if _cross_site(request):
+        return JSONResponse({"uploads": [], "errors": ["uploads from other web sites are refused"]}, status_code=403)
     refs, errors = [], []
     if request.headers.get("content-type", "").startswith("application/json"):
         return await _upload_json(request)
+    if int(request.headers.get("content-length") or 0) > UPLOAD_MAX_TOTAL_MB * 1024 * 1024:
+        return JSONResponse({"uploads": [], "errors": [f"request larger than {UPLOAD_MAX_TOTAL_MB} MB"]}, status_code=413)
     try:
-        form = await request.form(max_files=500, max_part_size=MAX_UPLOAD_MB * 1024 * 1024)
+        form = await request.form(max_files=UPLOAD_MAX_FILES, max_part_size=MAX_UPLOAD_MB * 1024 * 1024)
     except TypeError:  # older Starlette without max_part_size
         form = await request.form()
     skipped = 0
@@ -5452,8 +5703,14 @@ async def upload(request: Request):
             else:
                 errors.append(f"{item.filename}: not an image, video, audio, 3D model or document file")
             continue
+        size = getattr(item, "size", None)
+        if size is not None and size > MAX_UPLOAD_MB * 1024 * 1024:        # checked before the file is read into memory
+            errors.append(f"{item.filename}: larger than {MAX_UPLOAD_MB} MB")
+            continue
         try:
-            path = _store_upload(await item.read(), kind, item.filename or kind, item.content_type or "")
+            blob = await item.read()
+            path = await anyio.to_thread.run_sync(_store_upload, blob, kind, item.filename or kind,
+                                                  item.content_type or "")
             refs.append({"ref": f"upload:{path.name}", "kind": kind, "file": item.filename})
         except ValueError as exc:
             errors.append(f"{item.filename}: {exc}")
@@ -5473,9 +5730,12 @@ async def _upload_json(request: Request):
     cap = int(os.environ.get("JSON_UPLOAD_MB", "64")) * 1024 * 1024        # base64 in memory: keep it modest
     if int(request.headers.get("content-length") or 0) > cap:
         return JSONResponse({"uploads": [], "errors": [f"request larger than {cap // 1048576} MB; use multipart for big files"]}, status_code=413)
-    body = await request.body()
-    if len(body) > cap:
-        return JSONResponse({"uploads": [], "errors": [f"request larger than {cap // 1048576} MB"]}, status_code=413)
+    body = bytearray()
+    async for chunk in request.stream():              # a chunked body has no Content-Length: stop at the cap
+        body += chunk
+        if len(body) > cap:
+            return JSONResponse({"uploads": [], "errors": [f"request larger than {cap // 1048576} MB"]}, status_code=413)
+    body = bytes(body)
     try:
         data = json.loads(body)
         items = data.get("files") if isinstance(data, dict) else None
@@ -5512,7 +5772,7 @@ async def _upload_json(request: Request):
         import hashlib
         digest = hashlib.sha256(blob).hexdigest()
         try:
-            path = _store_upload(blob, kind, name, ctype)
+            path = await anyio.to_thread.run_sync(_store_upload, blob, kind, name, ctype)
             refs.append({"ref": f"upload:{path.name}", "kind": kind, "file": name, "sha256": digest})
         except ValueError as exc:
             errors.append(f"{name}: {exc}")
@@ -5890,7 +6150,7 @@ if engines27 is not None:
         info = _probe(local)
         if not info.get("has_video"):
             raise ValueError("video: that file has no video stream. Nothing was queued.")
-        dur = float(info.get("duration") or 0)
+        dur = float(info.get("video_duration") or info.get("duration") or 0)   # the picture's length, not the sound's
         if dur < 1:
             raise ValueError("video: it is shorter than 1 second. Nothing was queued.")
         if dur > engines27.FOLEY_MAX_SECONDS:
@@ -5957,6 +6217,7 @@ def main() -> None:
     threading.Thread(target=worker, args=(_light_queue, "light"), name="light-worker", daemon=True).start()
     threading.Thread(target=worker, args=(_long_queue, "long"), name="long-worker", daemon=True).start()
     threading.Thread(target=idle_free_loop, name="comfy-idle-free", daemon=True).start()
+    threading.Thread(target=work_sweep_loop, name="work-sweep", daemon=True).start()
     transport = os.environ.get("MCP_TRANSPORT", "both")
     log.info("media-mcp on port %d (%s), ComfyUI at %s", PORT, transport, COMFY_URL)
     if transport == "both":

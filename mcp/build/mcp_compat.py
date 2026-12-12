@@ -63,7 +63,8 @@ _TRUE = {"true", "yes", "on", "1", "y"}
 _FALSE = {"false", "no", "off", "0", "n"}
 _WRAPPERS = ("args", "arguments", "params", "parameters", "input", "kwargs", "tool_input")
 READ_ONLY = {"media_check_job", "media_list_jobs", "list_voices", "check_text", "search_library", "list_assets",
-             "media_status"}
+             "media_status", "list_recordings"}
+KEEP_BLANK = {("create_comic", "title")}     # "" means "none" here, not "left out"
 NO_JOB = READ_ONLY | {"media_cancel_job", "register_voice"}
 DESTRUCTIVE = {"media_cancel_job"}
 
@@ -98,7 +99,9 @@ def split_doc(desc: str, params: dict, drop_starts: tuple[str, ...]) -> tuple[st
                 starts.append((m.start(), m.end(), keys))
         head = s[: starts[0][0]].strip() if starts else s
         if head:
-            if cur and (indented or open_sentence):
+            # a parameter's help runs on over indented lines, an unfinished sentence, or a line that starts in lower
+            # case (5.45.2: such unindented lines used to cut the help off and land in the tool's description)
+            if cur and (indented or open_sentence or head[:1].islower() or head[:1] in "\"'(["):
                 add(cur, head)
             else:
                 cur = None
@@ -199,6 +202,14 @@ def loosen(name: str, args: Any) -> Any:
             if isinstance(v, dict):
                 args = v
     out: dict = {}
+    from mcp.server.fastmcp.exceptions import ToolError
+    unknown = [k for k in args if k not in props and k != "project"]
+    for k in unknown:                          # a misspelt name used to be dropped and the job ran on its default
+        close = [c for c in difflib.get_close_matches(k, list(props), n=1, cutoff=0.6) if c not in args]
+        alias = next((c for c in props if c.startswith(k + "_") and c not in args), None)     # duration -> duration_seconds
+        hint = close[0] if close else alias
+        if hint:
+            raise ToolError(f"{name}: there is no argument '{k}'. Did you mean '{hint}'? Nothing was queued.")
     for k, v in args.items():
         p = _base(props.get(k) or {})
         if k not in props:
@@ -217,6 +228,9 @@ def loosen(name: str, args: Any) -> Any:
                     out[k] = hit
                     continue
             meaningful = t == "string" and isinstance((props.get(k) or {}).get("default", p.get("default")), str)
+            if (name, k) in KEEP_BLANK and low in ("", "none"):
+                out[k] = ""
+                continue
             if low in _BLANK and k not in required and not meaningful:   # a word like "none" can be a real value
                 continue
             if t == "boolean" and low in _TRUE | _FALSE:
@@ -244,6 +258,9 @@ def loosen(name: str, args: Any) -> Any:
             v = int(v)
         elif isinstance(v, (int, float)) and not isinstance(v, bool) and t == "string" and not enum:
             v = str(v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and enum:
+            num = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+            v = next((e for e in enum if str(e) == num), v)     # detail: 1536 -> "1536"
         elif isinstance(v, dict) and t == "array":
             v = [v]                                   # one timeline entry sent without the list around it
         elif isinstance(v, (list, dict)) and t == "string":
@@ -306,7 +323,8 @@ def install_call_layer(S) -> None:
         real = resolve(name)
         args = loosen(real, arguments or {})
         token = None
-        if isinstance(args, dict) and "project" in args:
+        own = ((tm.get_tool(real).parameters or {}).get("properties") or {}) if tm.get_tool(real) else {}
+        if isinstance(args, dict) and "project" in args and "project" not in own:    # search_library has its own
             proj = args.pop("project")
             fin = sys.modules.get("finish")
             if proj not in (None, "", "none") and fin is not None and real in fin.PROJECT_TOOLS:

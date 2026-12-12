@@ -2,9 +2,11 @@
 
 ## Overview
 
-Media-Gen is a self-hosted MCP server (server v5.12) that makes music, sound, speech, images and video on one 16 GB NVIDIA GPU, and assembles finished videos (explainers, tutorials, Shorts). It exposes 33 tools; the three song tools added in v5.1 (separate\_stems, analyze\_song, generate\_parody\_song) are described under Tool reference, Songs. Every generation tool queues a job and returns a `job_id` at once; results are fetched later with `media_check_job`.
+> **Note (5.45.2):** this page was written for server v5.12 and its 33 tools. The server now has 64 tools (3D models, games assets, comics, films, foley, playthrough reviews and more). The live, always-current descriptions are the ones the MCP server lists to the client (`tools/list`); treat the tables below as an overview of the original tools.
 
-The server is the `media-mcp` container. It drives three back ends: ComfyUI (`media-comfyui`, port 8188) for most models, LeVo 2 (`media-levo`) for personal songs, and the Strata LLM (port 34201) for video prompt rewriting. All jobs share one GPU queue and run one at a time.
+Media-Gen is a self-hosted MCP server that makes music, sound, speech, images, video and 3D models on one 16 GB NVIDIA GPU, and assembles finished videos (explainers, tutorials, Shorts). The three song tools added in v5.1 (separate\_stems, analyze\_song, generate\_parody\_song) are described under Tool reference, Songs. Every generation tool queues a job and returns a `job_id` at once; results are fetched later with `media_check_job`.
+
+The server is the `media-mcp` container. It drives three back ends: ComfyUI (`media-comfyui`, port 8188) for most models, LeVo 2 (`media-levo`) for personal songs, and the Strata LLM (port 34201) for video prompt rewriting. GPU jobs share one queue and run one at a time; quick CPU jobs run beside them.
 
 | Tool | What it makes | Engine | Library |
 | --- | --- | --- | --- |

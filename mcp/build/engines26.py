@@ -60,6 +60,8 @@ IT_WINDOW = 81                              # frames per window (the template's 
 IT_MOTION = 9                               # frames carried over from the window before
 IT_STEPS = 6                                # with the lightx2v step-distill LoRA, cfg 1
 IT_SIZES = {"480p": (832, 480), "480p_vertical": (480, 832), "square": (624, 624)}
+IT_DUB_SIZES = {"480p_4x3": (720, 544), "480p_3x4": (544, 720)}   # dub lip re-sync of 4:3 / 3:4 sources (no crop)
+IT_SIZES.update(IT_DUB_SIZES)
 
 # file name -> (folder, repo, path in repo): merged into requirements.SOURCES
 SOURCES = {
@@ -554,12 +556,15 @@ def run_it_long(client, jid: str) -> None:
     if src_video:
         w, h = IT_SIZES[p.get("resolution") or "480p"]
         sdir = work / "src"
-        if not sdir.is_dir() or not any(sdir.iterdir()):
-            sdir.mkdir(parents=True, exist_ok=True)
+        if not sdir.is_dir():                     # written to a temporary folder and renamed: a restart never sees half
+            tmp = work / "src.part"
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
             S._update(jid, progress="reading the frames of the source video")
             S._ffmpeg_ok("-i", src_video, "-t", f"{float(p['duration']) + 0.5:.3f}", "-vf",
                          f"fps={IT_FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
-                         str(sdir / "%06d.png"), what="reading the source video")
+                         str(tmp / "%06d.png"), what="reading the source video")
+            tmp.rename(sdir)
         src_frames = sorted(sdir.glob("*.png"))
         if not src_frames:
             raise RuntimeError("no frames could be read from the source video")
@@ -575,8 +580,10 @@ def run_it_long(client, jid: str) -> None:
             if voc:
                 drive_src, start = str(voc), 0.0
                 prod = dict((S._get(jid) or {}).get("prod") or {})
+        part = work / "audio.part.wav"
         S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{float(p['duration']):.3f}",
-                     "-i", drive_src, "-ac", "1", "-ar", "16000", str(audio), what="cutting the audio")
+                     "-i", drive_src, "-ac", "1", "-ar", "16000", str(part), what="cutting the audio")
+        part.replace(audio)
         if drive_src != p["inputs"]["audio"]:
             S._update(jid, it_drive="vocals")
     if (S._get(jid) or {}).get("it_drive") == "vocals":
@@ -633,17 +640,16 @@ def run_it_long(client, jid: str) -> None:
         frames += got
     frames = frames[:total]
     S._update(jid, progress="joining the windows with the audio")
-    seq = work / "seq"
-    shutil.rmtree(seq, ignore_errors=True)
-    seq.mkdir()
-    for i, f in enumerate(frames):
-        shutil.copyfile(f, seq / f"{i:06d}.png")
+    seq = work / "frames.txt"                     # a concat list: the frames are read in place, not copied (5.45.2)
+    seq.write_text("".join("file '" + str(f).replace("'", "'\\''") + f"'\nduration {1 / IT_FPS:.6f}\n"
+                           for f in frames))
     out = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}.mp4"
     sound = p["inputs"].get("soundtrack") or p["inputs"]["audio"]
     sound_start = 0.0 if p["inputs"].get("soundtrack") else float(p.get("audio_start") or 0)
-    S._ffmpeg_ok("-framerate", str(IT_FPS), "-i", str(seq / "%06d.png"), "-ss",
+    S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(seq), "-ss",
                  f"{sound_start:.3f}", "-t", f"{len(frames) / IT_FPS:.3f}",
-                 "-i", sound, "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast",
+                 "-i", sound, "-map", "0:v", "-map", "1:a", "-fps_mode", "cfr", "-r", str(IT_FPS),
+                 "-c:v", "libx264", "-preset", "veryfast",
                  "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", str(out),
                  what="joining the windows")
     info = S._probe(out)
@@ -656,13 +662,13 @@ def run_it_long(client, jid: str) -> None:
         notes.append(f"colours held to the first window's (corrected {S._get(jid)['it_anchored']} window(s) that "
                      "had drifted)")
     S._sidecar(out, S._get(jid), video=info)
-    for key, cid in prod.items():               # the windows' frames are in the video now
+    S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(out)}, video=info,
+              duration=info.get("duration"), notes=notes, progress=None, prod=prod)
+    for key, cid in prod.items():               # the windows' frames are in the video now (deleted after "done")
         if key.startswith("win") and isinstance(cid, str):
             for f in (S._get(cid) or {}).get("frames") or []:
                 Path(f).unlink(missing_ok=True)
     shutil.rmtree(work, ignore_errors=True)
-    S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(out)}, video=info,
-              duration=info.get("duration"), notes=notes, progress=None, prod=prod)
     log.info("job %s done: %s (%d windows)", jid, out.name, len(wins))
 
 

@@ -215,7 +215,13 @@ def foley_windows(total: float, window: float = FOLEY_WINDOW, overlap: float = F
     n = math.ceil((total - overlap) / (window - overlap))
     step = (total - overlap) / n
     length = step + overlap
-    return [(round(k * step, 3), round(min(length, total - k * step), 3)) for k in range(n)]
+    fr = 0.04                                    # whole frames at 25 fps (and whole 50 Hz latents)
+    out = []
+    for k in range(n):
+        a = round(round(k * step / fr) * fr, 3)
+        b = total if k == n - 1 else min(total, round(round((k * step + length) / fr) * fr, 3))
+        out.append((a, round(b - a, 3)))
+    return out
 
 
 def build_hvf(p: dict, prefix: str, names: dict) -> dict:
@@ -250,18 +256,24 @@ def finish_audio_part(jid: str, entry: dict) -> None:
 
 def join_parts(parts: list[Path], wins: list[tuple[float, float]], out: Path) -> Path:
     """Crossfade the passes over their overlaps (equal power) into one 48 kHz stereo WAV."""
-    if len(parts) == 1:
-        S._ffmpeg_ok("-i", str(parts[0]), "-ar", "48000", "-ac", "2", str(out), what="the foley audio")
+    # HVF returns each pass a little shorter than asked (whole latents); pad or trim every pass to its planned
+    # length first, so the crossfades line up with the picture and the error can't add up over a long video
+    fit = []
+    for k, part in enumerate(parts):
+        f = out.with_name(f"fit{k}.wav")
+        S._ffmpeg_ok("-i", str(part), "-af", f"aresample=48000,aformat=channel_layouts=stereo,apad,"
+                     f"atrim=0:{wins[k][1]:.3f}", "-ar", "48000", "-ac", "2", str(f), what="fitting a foley pass")
+        fit.append(f)
+    if len(fit) == 1:
+        shutil.move(str(fit[0]), str(out))
         return out
-    cur = parts[0]
-    for k in range(1, len(parts)):
+    cur = fit[0]
+    for k in range(1, len(fit)):
         ov = round(wins[k - 1][0] + wins[k - 1][1] - wins[k][0], 3)
         nxt = out.with_name(f"join{k}.wav")
-        S._ffmpeg_ok("-i", str(cur), "-i", str(parts[k]), "-filter_complex",
-                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo[a];"
-                     f"[1:a]aresample=48000,aformat=channel_layouts=stereo[b];"
-                     f"[a][b]acrossfade=d={max(0.05, ov):.3f}:c1=qsin:c2=qsin[o]", "-map", "[o]", str(nxt),
-                     what="joining the foley passes")
+        S._ffmpeg_ok("-i", str(cur), "-i", str(fit[k]), "-filter_complex",
+                     f"[0:a][1:a]acrossfade=d={max(0.05, ov):.3f}:c1=qsin:c2=qsin[o]",
+                     "-map", "[o]", str(nxt), what="joining the foley passes")
         cur = nxt
     shutil.move(str(cur), str(out))
     return out
@@ -298,6 +310,8 @@ def run_foley(client, jid: str) -> None:
     src = p["inputs"]["video"]
     total = float(p["duration"])
     wins = foley_windows(total)
+    if not all(prod.get(f"part{k}") for k in range(len(wins))):
+        S._comfy_free(client)                    # HVF moves its models onto the GPU itself: start from an empty card
     parts: list[Path] = []
     for k, (start, length) in enumerate(wins):
         if (S._get(jid) or {}).get("status") == "cancelled":
@@ -327,7 +341,7 @@ def run_foley(client, jid: str) -> None:
     raw = join_parts(parts, wins, work / "foley_raw.wav")
     level = work / "foley.wav"
     gain = level_gain(raw, FOLEY_LUFS)
-    S._ffmpeg_ok("-i", str(raw), "-af", f"volume={gain}dB,atrim=0:{total:.3f}", "-ar", "48000", "-ac", "2", str(level),
+    S._ffmpeg_ok("-i", str(raw), "-af", f"volume={gain}dB,apad,atrim=0:{total:.3f}", "-ar", "48000", "-ac", "2", str(level),
                  what="levelling the sound")
     base = f"{job['name']}_{jid[:8]}"
     adir = S._dest(job["library"], "sfx")
@@ -340,8 +354,8 @@ def run_foley(client, jid: str) -> None:
         ov = float(p.get("original_volume", 1.0))
         fv = float(p.get("volume", 1.0))
         S._ffmpeg_ok("-i", src, "-i", str(level), "-filter_complex",
-                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={ov:g}[a];"
-                     f"[1:a]volume={fv:g}[b];[a][b]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[o]",
+                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={ov:g},apad[a];"
+                     f"[1:a]volume={fv:g}[b];[a][b]amix=inputs=2:normalize=0:duration=shortest,alimiter=limit=0.95[o]",
                      "-map", "0:v:0", "-map", "[o]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t",
                      f"{total:.3f}", "-movflags", "+faststart", str(out), what="mixing the sound onto the video")
         how = "mixed under the video's own sound"
@@ -363,14 +377,14 @@ def run_foley(client, jid: str) -> None:
              f"{FOLEY_OVERLAP:g} s, levelled to about {FOLEY_LUFS:g} LUFS (one gain, no compression), {how}"]
     S._sidecar(out, S._get(jid), video=vinfo)
     S._sidecar(flac, S._get(jid))
-    for key, cid in prod.items():
+    S._update(jid, status="done", finished=S.now(), files=files, video=vinfo, duration=vinfo.get("duration"),
+              notes=notes, progress=None, prod=prod)
+    for key, cid in prod.items():               # deleted only after "done", so a restart in between can't fail it
         if key.startswith("part") and isinstance(cid, str):
             af = (S._get(cid) or {}).get("audio_file")
             if af:
                 Path(af).unlink(missing_ok=True)
     shutil.rmtree(work, ignore_errors=True)
-    S._update(jid, status="done", finished=S.now(), files=files, video=vinfo, duration=vinfo.get("duration"),
-              notes=notes, progress=None, prod=prod)
     log.info("job %s done: %s (%d foley passes)", jid, out.name, len(wins))
 
 

@@ -436,8 +436,20 @@ def _shift_subs(path: Path, seconds: float) -> None:
 
 def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[float] = -14.0,
                       keep_key: str = "unbranded_mp4", sub_keys: tuple = ("srt", "vtt")) -> float:
-    """Logo watermark on the video itself, then intro and outro around it. Returns the seconds the intro adds."""
-    info = S._probe(video)
+    """Logo watermark on the video itself, then intro and outro around it. Returns the seconds the intro adds.
+    Safe to run again after a restart (5.45.2): a marker records a finished branding, and an existing _unbranded copy
+    is always the source, so nothing is branded twice and the clean original is never overwritten."""
+    keep = video.with_name(video.stem + "_unbranded.mp4")
+    import hashlib
+    marker = S.STATE_DIR / "branded" / (hashlib.sha1(str(video).encode()).hexdigest()[:20] + ".json")
+    if marker.is_file() and keep.is_file():
+        files[keep_key] = S._url(keep)
+        try:
+            return float(json.loads(marker.read_text()).get("shift") or 0.0)
+        except (OSError, ValueError):
+            return 0.0
+    src = keep if keep.is_file() else video
+    info = S._probe(src)
     if not info.get("has_video"):
         raise FinishError("not a video")
     W, H = int(info["width"]), int(info["height"])
@@ -448,7 +460,7 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
     intro, outro = asset_path(brand, "intro"), asset_path(brand, "outro")
     if not (logo or intro or outro):
         return 0.0
-    args, chains, idx = ["-y", "-i", str(video)], [], 1
+    args, chains, idx = ["-y", "-i", str(src)], [], 1
     std = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,"
            f"setsar=1,fps={fps},format=yuv420p")
     afmt = "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
@@ -505,14 +517,19 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
                  what="branding")
     if lufs is not None and (intro or outro):
         _relevel(tmp, lufs)
-    keep = video.with_name(video.stem + "_unbranded.mp4")
-    os.replace(video, keep)
+    if src == video:
+        os.replace(video, keep)
     os.replace(tmp, video)
     files[keep_key] = S._url(keep)
     for k in sub_keys:
         p = _path(files.get(k))
         if p and shift:
             _shift_subs(p, shift)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"shift": shift, "video": str(video)}))
+    except OSError:
+        pass
     return shift
 
 

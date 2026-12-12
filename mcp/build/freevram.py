@@ -31,9 +31,16 @@ DECODE_INPUTS = {
     "Direct3DV3RefineMesh": "coarse_mesh",
     "Direct3DV3RefineMeshMultiview": "coarse_mesh",
     "Hi3DRefineStage": "mesh",
+    # the built-in Direct3D-V3 chain voxelises and runs its SDF on the GPU outside ComfyUI's accounting (5.45.2)
+    "Direct3DV3UpsampleStage": "samples",
+    "Direct3DV3Decode": "samples",
+    # HunyuanVideo-Foley moves its own models onto the GPU: unload the previous job's models first (5.45.2)
+    "HunyuanFoleySampler": "hunyuan_model",
 }
 # a Hi3D pass that refines the previous pass's mesh needs no unload of its own (the decode before it did that)
-_SKIP_FROM = {"Hi3DRefineStage": {"VAEDecodeHi3D", NODE}}
+_SKIP_FROM = {"Hi3DRefineStage": {"VAEDecodeHi3D", NODE},
+              # Ming's audio decode is tiny; freeing before each line reloaded the 8 GB model for every line
+              "VAEDecodeAudio": {"MingTTS"}}
 
 
 def enabled() -> bool:

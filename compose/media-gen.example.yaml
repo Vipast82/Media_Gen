@@ -10,7 +10,8 @@ services:
               count: all
               driver: nvidia
     environment:
-      COMFYUI_REF: ''
+      COMFYUI_REF: v0.48.2        # a tested tag (docs/COMFYUI_UPGRADE_0482.md); '' follows the moving default branch
+      EXPECT_GPU: '4060'          # refuse to start on any other card (5.45.2 image); pin the card in NVIDIA_VISIBLE_DEVICES
       COMFY_ARGS: >-
         --disable-dynamic-vram --disable-async-offload --disable-pinned-memory
         --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2.5
@@ -43,14 +44,15 @@ services:
       SFX_DEFAULT_MODEL: medium
       JOB_TIMEOUT_SECONDS: '1800'
       MAX_QUEUE: '20'
-      ALLOWED_HOSTS: '*'
+      ALLOWED_HOSTS: 'mediagen.example.lan,SERVER_IP:8190,media-mcp:8190'   # your console host name(s); '*' turns DNS-rebinding protection off
       MCP_TRANSPORT: both
       PROMPT_LLM_URL: http://LLM_HOST:PORT/v1
       PROMPT_LLM_MODEL: your-llm-model-name
       PROMPT_LLM_KEY: 'your-llm-api-key'
       VOICE_FORCE_OFFLOAD: 'true'
       LEVO_URL: http://levo:8191
-      GUI_PASSWORD: ''
+      GUI_PASSWORD: ''            # set one: with it empty, anyone who can reach the console can use it
+      MCP_TOKEN: ''               # set one and give it to your MCP clients (Bearer token)
       UI_HOSTS: mediagen.example.lan
       SINGER_URL: http://singer:8197
       SINGER_DIR: /singer

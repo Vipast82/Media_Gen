@@ -2393,15 +2393,14 @@ views: instead of image, separate pictures: {"front": ref, "left": ref, "back": 
 = the character's left side). The views used are saved as views_png. Not with change_picture or shaded_render.
 model: "trellis2" (default, all-rounder) or "pixal3d" (follows the picture's camera more closely; needs MoGe).
 refiner: what adds the fine detail. "auto" (default): none for a character built from one drawing of a sheet (since
-5.38.2: the refiner's relief broke eyes, glasses and other small parts on the test builds); for builds from every
-view, Direct3D-V3 when it is installed (it refines the back and sides from their own drawings; about 35-60 minutes
-for four views); Hi3D for a single picture. "hi3d":
-Hi3D 1.0 from the front picture (10-25 minutes). "direct3d": Direct3D-V3 for any input (one picture: front only).
-If a Direct3D-V3 run fails, the model is refined with Hi3D instead and the notes say why. "direct3d_native": the same
-Direct3D-V3 cascade on ComfyUI's built-in nodes (0.48+; no add-on to maintain), front plus the drawn side and back
-views. "none": no refiner; the
-shape model's own 1024 shape goes straight to the game mesh (faster by the refiner's minutes, and no fine fur or
-feather relief for the game mesh to turn into shards); try it for flat-shaded low-poly characters.
+  5.38.2: the refiner's relief broke eyes, glasses and other small parts on the test builds); for builds from every
+  view, Direct3D-V3 when it is installed (it refines the back and sides from their own drawings; about 35-60 minutes
+  for four views); Hi3D for a single picture. "hi3d": Hi3D 1.0 from the front picture (10-25 minutes). "direct3d":
+  Direct3D-V3 for any input (one picture: front only); if a Direct3D-V3 run fails, the model is refined with Hi3D
+  instead and the notes say why. "direct3d_native": the same Direct3D-V3 cascade on ComfyUI's built-in nodes (0.48+;
+  no add-on to maintain), front plus the drawn side and back views. "none": no refiner; the shape model's own 1024
+  shape goes straight to the game mesh (faster by the refiner's minutes, and no fine fur or feather relief for the
+  game mesh to turn into shards); try it for flat-shaded low-poly characters.
 shape_views (with the TRELLIS.2 anchor model): more drawings that shape the model together with the anchor, so the
 sides one drawing cannot show come from a drawing, not a guess. Default "auto": for a side anchor the front and back
 drawings, for a front anchor the back drawing, each only when it was checked against its mirror partner and agrees
@@ -2696,7 +2695,7 @@ def register(server) -> None:
                 raise ValueError("no objects with FRONT / SIDE / BACK views were found on the sheet")
             replies = []
             for i, o in enumerate(objs):
-                stem0 = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)
+                stem0 = __import__("re").sub(r"^[0-9a-f]{8}(?:[0-9a-f]{8})?_", "", Path(src).stem)
                 part = S.slug(f"{name or stem0}_{o['title'] or i + 1}", "model3d")[:60]
                 replies.append(f"object {i + 1} ({o['title'] or 'untitled'}):\n" + generate_3d_model(
                     library=lib, sheet=sheet, side_view=side_view, object=str(i + 1), skip_views=skip_views,
@@ -2720,7 +2719,7 @@ def register(server) -> None:
             vdir.mkdir(parents=True, exist_ok=True)
             if sheet:
                 src = S._media(sheet, "image", "sheet")
-                src_stem = __import__("re").sub(r"^[0-9a-f]{8}_", "", Path(src).stem)     # not the upload's prefix
+                src_stem = __import__("re").sub(r"^[0-9a-f]{8}(?:[0-9a-f]{8})?_", "", Path(src).stem)     # not the upload's prefix
                 skip = tuple(v for v in (skip_views or []) if v in ("back", "side", "left", "right"))
                 framed, notes = sheetviews.from_sheet(src, vdir, stem, side_view,
                                                       ocr=studio.ocr_lines if studio else None, obj=object, skip=skip,

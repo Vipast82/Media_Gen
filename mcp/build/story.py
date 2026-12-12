@@ -1235,7 +1235,7 @@ characters: saved character names, or {"Name": "description"} / {"Name": {"image
 shots: [{"scene", "characters", "speaker", "line", "delivery", "camera", "duration" (2-8 s), "sound"}].
 length: target seconds for an idea (15-180). style: one look for every shot.
 resolution: 720p | 720p_vertical | 480p (half the time) | 480p_vertical | square. music: auto | none | prompt | ref.
-captions: none (default; .srt still made) | clean | boxed | pop. engine: voxcpm | breeze (personal only).
+captions: none (default; .srt still made) | clean | boxed | pop. engine: voxcpm (default) | breeze | ming | drama.
 Time: long. About 7 minutes per shot plus about 1 minute per second of film at 720p (half at 480p), and more for
 spoken lines: a 30 s film takes about an hour. The queued reply gives the time for this film, measured from earlier
 films on this server."""

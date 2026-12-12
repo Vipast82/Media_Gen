@@ -1,5 +1,64 @@
 # Changelog
 
+## 5.45.2 (2026-12-12)
+The pre-deploy audit of 5.45 (six reviews: core, infrastructure, quality, MCP, console, engines). Install it in place
+of 5.45.1, then run comfyui/addons/install.sh again (it carries 5.45.1's Ming patch). The comfyui/entrypoint.sh
+changes take effect only after the foundry/comfyui image is rebuilt.
+- Safety and robustness
+  - Links given as inputs are fetched only from public addresses on ports 80/443 (no LAN, loopback, container names
+    or other ports; FETCH_ALLOW_HOSTS to allow a host), redirects are checked one by one, and the total time is capped.
+  - A lane thread can no longer die: a failed state write never raises out of the worker.
+  - A ComfyUI run that times out is cancelled in ComfyUI too, so it stops holding the GPU; a job cancelled while it
+    was being submitted is cancelled there as well.
+  - GPU jobs don't start when the disk has less than MIN_FREE_GB (5) free.
+  - Uploads: same-site check, at most 200 files and 4 GB per request, sizes checked before reading, stored off the
+    event loop; duplicates are matched on the full SHA-256.
+  - Files that browsers could run (HTML, SVG and others) are served with nosniff and a sandbox, and downloaded rather
+    than opened. Private-library thumbnails are no longer cached by the browser.
+  - The console's PIN unlock is rate-limited per client and overall; /api/resolve no longer fetches links.
+  - A cancel that arrives after a job finished no longer marks it cancelled.
+  - /api/files/delete refuses a whole type folder; console errors no longer show internal details.
+  - The work sweep (every 6 hours) removes work folders of finished or deleted jobs, and, after WORK_KEEP_DAYS (3),
+    the leftover frames and audio parts of failed or cancelled jobs.
+- Correct model checks before queueing (deploy blocker in 5.45.1): Qwen-Image, Ideogram, MiniMax, YuE2, InfiniteTalk,
+  Ming, Drama, foley and dub_video lip_sync are each checked against their own files; the 3D form shows the built-in
+  Direct3D-V3 files. Node packs are listed as missing only when ComfyUI really lacks them (5.45.1 always said Ming,
+  Drama and foley were missing and blocked the form), with "install the add-on node packs" instead of "update
+  ComfyUI". A foley job with no files installed is refused instead of failing in ComfyUI.
+- Engines
+  - generate_foley: the previous job's models are unloaded first (it OOMed right after other GPU jobs); passes are
+    planned on whole frames and each pass is fitted to its planned length before the crossfade, so the sound no
+    longer drifts ahead of the picture on long videos (about 0.5 s at 5 minutes before); "mix" keeps the new sound
+    to the end when the video's own audio is shorter; the length is the picture's, not the container's.
+  - dub_video lip_sync: if the re-sync fails, the finished dub is delivered without it (with a note) instead of the
+    whole dub failing; 4:3 and 3:4 sources render at 720x544 / 544x720 instead of being cropped to 16:9.
+  - InfiniteTalk joins its windows from the frames in place (no second copy of every frame, about 6-10 GB for 10
+    minutes); source frames and the drive audio are written atomically, and step files are deleted only after the
+    job is marked done, so a restart at the wrong moment can't break the resume.
+  - Retry with the same seed continues a failed or cancelled InfiniteTalk or foley job from its finished windows.
+  - Ming no longer reloads its model before every line; Drama 3 gets a timeout that grows with the text and an honest
+    ETA; the built-in Direct3D-V3 chain frees VRAM before its GPU-side SDF steps.
+  - Seamless BGM loops are levelled with one gain, so the seam can't jump in level.
+  - ACE-Step captions: only the key, tempo and time signature that generate_music actually read are removed ("D
+    sharp minor" is now read; "a major hit" is not A major; 7/8 stays in the text).
+  - install.sh pins the shared libraries (transformers, huggingface_hub, safetensors and others) to what is
+    installed and checks that the new packs' dependencies import.
+  - The graph checker now flags any missing required input, as ComfyUI 0.48 does.
+- Quality: edit_video without fps uses the clips' own frame rate (24 fps clips no longer judder on a 30 fps
+  timeline); the brand kit can't be applied twice to a video; game icons keep clean alpha edges.
+- MCP: a misspelt argument gets "did you mean ..." instead of being dropped; search_library keeps its project filter;
+  parameter help that spans lines reaches the client whole; numbers are accepted for number-like choices
+  (detail: 1536); create_comic title="" means no title; list_recordings is read-only; media_check_job waits at most
+  45 s; files can be passed by name (a1b2c3d4e5f6#mp3) and media_check_job says how; descriptions corrected (voice
+  engines, song tools' library).
+- Console: the foley and repaint-3D tools are in the Create menu; Escape closes only the top dialog; the dashboard
+  shows jobs running beside the GPU lane and keeps keyboard focus when it refreshes; Jobs bulk selection clears when
+  the filter or page changes; the playthrough review warns before leaving with unsaved edits; Docker-socket hints
+  removed.
+- Compose example: ComfyUI ref v0.48.2, EXPECT_GPU (the ComfyUI entrypoint refuses to start on the wrong card),
+  ALLOWED_HOSTS, GUI_PASSWORD and MCP_TOKEN shown.
+- New test: mcp/tests/check_audit5452.py.
+
 ## 5.45.1 (2026-12-12)
 Fixes from the first live run of 5.45.0. Run comfyui/addons/install.sh again after installing.
 - ComfyUI-Ming wraps ComfyUI's VAE loader and its wrapper dropped the no_init keyword ComfyUI 0.48 uses to copy a

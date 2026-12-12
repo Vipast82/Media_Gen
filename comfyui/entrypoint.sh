@@ -22,8 +22,21 @@ if [ ! -d "$APP/.git" ]; then
 fi
 if [ -n "$COMFYUI_REF" ]; then
     echo "[boot] checking out ComfyUI ref: $COMFYUI_REF"
-    git -C "$APP" fetch --tags --quiet
-    git -C "$APP" checkout --quiet "$COMFYUI_REF"
+    # no internet (GitHub or the WAN down, e.g. right after a hardware move) must not stop ComfyUI from starting:
+    # the ref is usually already here from the last start
+    git -C "$APP" fetch --tags --quiet || echo "[boot] could not reach $COMFYUI_REPO; using the refs already here"
+    git -C "$APP" checkout --quiet "$COMFYUI_REF" || {
+        echo "[boot] ComfyUI ref $COMFYUI_REF is not here and could not be fetched; starting what is checked out"; }
+fi
+
+# 1b. the GPU this container sees (EXPECT_GPU, e.g. "4060": refuse to start on another card, so a slot or driver
+# change can't quietly put media-gen on a card another service owns)
+GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)
+echo "[boot] GPU: ${GPU_NAME:-none found}"
+if [ -n "${EXPECT_GPU:-}" ] && ! printf '%s' "$GPU_NAME" | grep -qi -- "$EXPECT_GPU"; then
+    echo "[boot] EXPECT_GPU=$EXPECT_GPU but this container sees '${GPU_NAME:-no GPU}': fix NVIDIA_VISIBLE_DEVICES (use the"
+    echo "[boot] card's UUID from 'nvidia-smi -L') and start again"
+    exit 1
 fi
 
 # 2. venv + PyTorch (once)
