@@ -279,7 +279,7 @@ def join_parts(parts: list[Path], wins: list[tuple[float, float]], out: Path) ->
     return out
 
 
-def level_gain(src: Path, lufs: float, ceiling: float = -1.0) -> float:
+def level_gain(src: Path, lufs: float, ceiling: float = -1.0, max_boost: float = 20.0) -> float:
     """One gain for the whole clip (no compression): measured loudness to `lufs`, never past `ceiling` dBTP. loudnorm
     in its one-pass dynamic mode pumps short clips by 20 dB and more, so it is only used to measure; clips too short
     for an integrated reading are set by their peak."""
@@ -293,8 +293,11 @@ def level_gain(src: Path, lufs: float, ceiling: float = -1.0) -> float:
         measured = tp = None
     if measured is None or measured < -70 or tp is None:
         peak = S._levels(Path(src)).get("max_volume")
-        return round(max(-20.0, min(20.0, ceiling - 2.0 - peak)), 2) if peak is not None and peak > -90 else 0.0
-    return round(max(-20.0, min(20.0, lufs - measured, ceiling - tp)), 2)
+        return round(max(-20.0, min(max_boost, ceiling - 2.0 - peak)), 2) if peak is not None and peak > -90 else 0.0
+    return round(max(-20.0, min(max_boost, lufs - measured, ceiling - tp)), 2)
+
+
+FOLEY_MAX_BOOST = 32.0                       # the true-peak ceiling still applies
 
 
 def run_foley(client, jid: str) -> None:
@@ -340,7 +343,7 @@ def run_foley(client, jid: str) -> None:
     S._update(jid, progress="joining and levelling the sound")
     raw = join_parts(parts, wins, work / "foley_raw.wav")
     level = work / "foley.wav"
-    gain = level_gain(raw, FOLEY_LUFS)
+    gain = level_gain(raw, FOLEY_LUFS, max_boost=FOLEY_MAX_BOOST)   # HVF often comes out near -48 LUFS (5.45.3)
     S._ffmpeg_ok("-i", str(raw), "-af", f"volume={gain}dB,apad,atrim=0:{total:.3f}", "-ar", "48000", "-ac", "2", str(level),
                  what="levelling the sound")
     base = f"{job['name']}_{jid[:8]}"
@@ -374,7 +377,7 @@ def run_foley(client, jid: str) -> None:
         pass
     vinfo = S._probe(out)
     notes = [f"HunyuanVideo-Foley XXL: {len(wins)} pass(es) of up to {FOLEY_WINDOW:g} s at 48 kHz, crossfaded over "
-             f"{FOLEY_OVERLAP:g} s, levelled to about {FOLEY_LUFS:g} LUFS (one gain, no compression), {how}"]
+             f"{FOLEY_OVERLAP:g} s, levelled to about {FOLEY_LUFS:g} LUFS (one gain of {gain:+g} dB, no compression), {how}"]
     S._sidecar(out, S._get(jid), video=vinfo)
     S._sidecar(flac, S._get(jid))
     S._update(jid, status="done", finished=S.now(), files=files, video=vinfo, duration=vinfo.get("duration"),

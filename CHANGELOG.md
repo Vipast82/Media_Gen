@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.45.3 (2026-12-12)
+From the live smoke test of 5.45.2 (LTX, foley straight after a video, dub_video lip_sync, Ming and Drama 3 all
+passed; the transcripts matched the text).
+- generate_foley: HunyuanVideo-Foley often makes very quiet sound (about -48 LUFS), and the levelling gain was capped
+  at +20 dB, so a 3 s test clip came out at -28 LUFS instead of -18. The foley cap is now +32 dB (the -1 dBTP ceiling
+  still applies), and the job notes show the gain used. No ComfyUI change: rebuild media-mcp only.
+
 ## 5.45.2 (2026-12-12)
 The pre-deploy audit of 5.45 (six reviews: core, infrastructure, quality, MCP, console, engines). Install it in place
 of 5.45.1, then run comfyui/addons/install.sh again (it carries 5.45.1's Ming patch). The comfyui/entrypoint.sh
