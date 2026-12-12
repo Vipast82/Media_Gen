@@ -708,6 +708,30 @@ Example (test the first verse of an analysed song in a registered voice):
 {"tool": "generate_parody_song", "arguments": {"analysis": "48d412687365", "voice": "victor", "lyrics": "1: my old truck is parked outside\n2: rusty fenders, cracked and dry\n3: -", "section_start_seconds": 0, "section_end_seconds": 30}}
 ```
 
+#### make_duet_song (v5.45.8)
+
+A two-singer song in one job. MiniMax Music 3 sings the whole song with singer A's voice; `analyze_song` splits the
+vocal and the instrumental; `transcribe_media` times every sung word on the vocal; `generate_parody_song`
+(mode `cover`) re-sings the vocal in singer B's voice; then the lyrics' section headers decide who sings where. The
+words of each part are matched to the timed words, and the two vocals are mixed over the instrumental with 0.12 s
+hand-overs (both voices at 0.8 on shared parts). The mix is levelled to about -14 LUFS with a -1 dBTP ceiling. Each
+step is a child job, so a restart resumes. About 20-30 minutes.
+
+| Argument | Type | Default | Notes |
+|---|---|---|---|
+| `caption` | string | required | style; "<singer_a> lead vocal" is added when the caption doesn't say it |
+| `lyrics` | string | required | section headers say who sings: `[Verse 1 - Female]`, `[Verse 2 - Male]`, `[Chorus - Duet]`, or the names; a header with no singer keeps the one before |
+| `voice_b` | string | required | registered voice or an audio reference of singer B |
+| `voice_consent` | boolean | `false` | must be true: your own voice, someone who agreed, or a generated/invented voice |
+| `singer_a` / `singer_b` | "female" / "male" | female / male | who A and B are |
+| `name_a` / `name_b` | string (optional) | none | names used in the headers |
+| `pitch_shift_b` | integer (optional) | auto | -12 for female A to male B, +12 for the reverse, else 0 |
+| `duration_seconds` | number | `150` | 30-240 |
+| `library`, `seed`, `name` | | personal | |
+
+Gives `flac`, `mp3`, `vocal_a_flac`, `vocal_b_flac`, `instrumental_flac` and `parts_json` (each part with its start,
+end and singer). The result can be the song for `create_music_video`.
+
 ### Studio: graphics, editing, captions, formats (server v5.5)
 
 These run on the CPU in their own lane, beside the GPU queue: a caption job or a thumbnail never waits behind a long video render. All return a job_id like the rest, except `check_text`, which answers at once.

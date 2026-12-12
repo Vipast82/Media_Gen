@@ -582,7 +582,7 @@ const TOOL_LABEL = {
   generate_sprite_sheet:"Sprite sheet", create_character_sheet:"Character turnaround sheet", generate_video:"Video clip",
   interpolate_video:"Smooth video (FILM)", add_audio_to_video:"Add audio to video", stitch_videos:"Stitch videos",
   create_music_video:"Music video", media_check_job:"Check job", media_list_jobs:"List jobs", media_cancel_job:"Cancel job",
-  separate_stems:"Separate vocals / instrumental", analyze_song:"Analyse a song", generate_parody_song:"Parody or cover",
+  separate_stems:"Separate vocals / instrumental", analyze_song:"Analyse a song", generate_parody_song:"Parody or cover", make_duet_song:"Duet (two voices)",
   create_explainer_video:"Explainer video", create_tutorial_video:"Tutorial video",
   create_parody_music_video:"Parody music video", convert_voice:"Convert a voice", create_comic:"Comic",
   create_presenter_video:"Talking presenter", create_short_film:"Short film",
@@ -605,7 +605,7 @@ const GROUPS = [
   ["Video clips and editing", ["generate_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
   ["Voice", ["generate_speech","generate_dialogue","create_podcast","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx","generate_foley"]],
-  ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song"]],
+  ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song","make_duet_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
   ["3D", ["generate_3d_model","repaint_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model","build_vehicle","animate_3d_model"]],
   ["Read and find", ["transcribe_media","media_info","review_playthrough","search_library","list_assets","media_status"]],
@@ -1039,7 +1039,7 @@ async function pgCreate(main, [toolArg]) {
   const prefill = JSON.parse(sessionStorage.getItem("mg_prefill") || "null");
   sessionStorage.removeItem("mg_prefill");
   const pre = prefill && prefill.tool === name ? prefill.args : {};
-  if (["generate_speech", "generate_dialogue", "generate_parody_song"].includes(name)) await loadVoices().catch(() => {});
+  if (["generate_speech", "generate_dialogue", "generate_parody_song", "make_duet_song"].includes(name)) await loadVoices().catch(() => {});
   if (props.characters || props.character) await loadChars().catch(() => {});
   main.innerHTML = `<div class="head"><div><h1>Create</h1><p class="sub">The same tools and checks as chat. Jobs join the shared queue.</p></div></div>
     <div class="create">
@@ -1207,7 +1207,7 @@ function makeControl(k, s, preVal, tool) {
   if (k === "cast") return castEditor(preVal);
   if (MEDIA[k]) return mediaControl(k, MEDIA[k], s.type === "array", preVal);
   if (k === "model" && MESH_TOOLS.has(tool)) return mediaControl(k, "model", false, preVal);   // a 3D file, not a model choice
-  if (k === "voice" && (tool === "generate_speech" || tool === "generate_parody_song")) return voiceControl(preVal);
+  if ((k === "voice" && (tool === "generate_speech" || tool === "generate_parody_song")) || (k === "voice_b" && tool === "make_duet_song")) return voiceControl(preVal);
   if (s.enum) {
     const opts = s.enum;
     if (opts.length <= 4) {

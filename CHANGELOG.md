@@ -33,6 +33,11 @@
   (from the other drawing when the build was shaped from one, else another seed); the build with fewer problems is
   kept as before, and the review that asked for it is not run twice. "unsure" does not rebuild (too many false
   alarms for a 15-minute build). MESH_REVIEW_RETRY=0 turns it off.
+- New tool make_duet_song: a two-singer song in one job (MiniMax sings it in singer A's voice, SoulX-Singer
+  re-sings singer B's parts, the lyrics' section headers say who sings where, the parts are timed from the sung
+  words, the vocals are mixed with smooth hand-overs, -14 LUFS / -1 dBTP). Needs voice_consent=true for voice_b. On
+  the console under "Songs and parody". Checked against the hand-made Sherry & Rodney mix: the hand-overs land
+  within 1.5 s of the hand-picked ones.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the

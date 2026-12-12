@@ -6434,6 +6434,14 @@ except ImportError as exc:
     log.warning("engines27.py not loaded (%s); Ming-3.0, Drama 3, generate_foley and the built-in Direct3D-V3 "
                 "refiner are off", exc)
 
+# ---------------------------------------------------------------- duets (duet.py, 5.45.8)
+try:
+    import duet  # noqa: E402
+    duet.register(sys.modules[__name__])
+except ImportError as exc:
+    duet = None
+    log.warning("duet.py not loaded (%s); make_duet_song is off", exc)
+
 if engines27 is not None:
     @mcp.tool(description=engines27.DOC_FOLEY + "\n" + LIBRARY_NOTE + "\nseed, name: optional.\n\n" + MEDIA_NOTE
               + "\n\n" + REMOTE_NOTE)
