@@ -2681,6 +2681,89 @@ def finish_video(jid: str, entry: dict) -> None:
     log.info("job %s done: %s", jid, out.name)
 
 
+START_EXTEND = os.environ.get("START_EXTEND", "auto").strip().lower()     # auto | off
+START_EXTEND_MIN = 1.12    # aspect ratios this far apart (either way) get extended instead of only cropped
+START_EXTEND_MAX = 2.0     # a side grows at most to this many times its length; the graph crops what is left
+
+
+def start_extension(w: int, h: int, tw: int, th: int) -> Optional[dict]:
+    """Pixels to add on each side of a w x h start picture so it comes closer to the video's tw x th shape, or None
+    when the shapes are close enough. {"left", "right", "top", "bottom"}."""
+    if w <= 0 or h <= 0 or tw <= 0 or th <= 0:
+        return None
+    ar, tar = w / h, tw / th
+    if max(ar / tar, tar / ar) < START_EXTEND_MIN:
+        return None
+    if ar < tar:                                  # too narrow: new canvas left and right
+        add = int(min(h * tar, w * START_EXTEND_MAX)) - w
+        return {"left": add // 2, "right": add - add // 2, "top": 0, "bottom": 0} if add > 8 else None
+    add = int(min(w / tar, h * START_EXTEND_MAX)) - h  # too wide: new canvas above and below
+    return {"left": 0, "right": 0, "top": add // 2, "bottom": add - add // 2} if add > 8 else None
+
+
+def _extend_start(client: httpx.Client, jid: str, params: dict) -> Optional[str]:
+    """5.45.8: a start picture of a different shape than the video is extended outward by FLUX 3 Klein (outpaint,
+    the original pixels kept exactly) instead of only centre-cropped by the graph. 5.45.4 run: a square fox cut to
+    16:9 lost the tops of its ears. Returns the new picture's path, or None (unchanged) on any problem."""
+    if START_EXTEND == "off":
+        return None
+    try:
+        import numpy as np
+        from PIL import Image, ImageFilter
+        from scipy import ndimage
+        ga = sys.modules.get("gameassets")
+        if ga is None:
+            return None
+        src_path = params["inputs"]["image"]
+        src = Image.open(src_path).convert("RGB")
+        W, H = src.size
+        tw, th = VIDEO_SIZES[params["resolution"]]
+        ex = start_extension(W, H, tw, th)
+        if not ex:
+            return None
+        _update(jid, progress="extending the start picture to the video's shape (FLUX 3 Klein)")
+        cw, ch = W + ex["left"] + ex["right"], H + ex["top"] + ex["bottom"]
+        arr = np.asarray(src)
+        padded = Image.fromarray(np.pad(arr, ((ex["top"], ex["bottom"]), (ex["left"], ex["right"]), (0, 0)), mode="edge"))
+        blur = padded.filter(ImageFilter.GaussianBlur(max(8, max(ex.values()) // 6)))
+        keep = Image.new("L", padded.size, 0)
+        keep.paste(255, (ex["left"], ex["top"], ex["left"] + W, ex["top"] + H))
+        base = Image.composite(padded, blur, keep)
+        mask = np.ones((ch, cw), np.float32)
+        f = max(4, min(W, H) // 64)
+        mask[ex["top"] + (f if ex["top"] else 0):ex["top"] + H - (f if ex["bottom"] else 0),
+             ex["left"] + (f if ex["left"] else 0):ex["left"] + W - (f if ex["right"] else 0)] = 0.0
+        soft = np.maximum(np.clip(ndimage.gaussian_filter(mask, f / 2), 0, 1), (mask > 0.5) * 1.0)
+        k = min(1.0, (1.4e6 / (cw * ch)) ** 0.5)
+        gw, gh = max(16, int(cw * k) // 16 * 16), max(16, int(ch * k) // 16 * 16)
+        gin, gm = UPLOAD_DIR / f"{jid}_ext_in.png", UPLOAD_DIR / f"{jid}_ext_mask.png"
+        base.resize((gw, gh), Image.LANCZOS).save(gin)
+        Image.fromarray((soft * 255).astype(np.uint8)).resize((gw, gh), Image.BILINEAR).save(gm)
+        prompt = ("The same scene continues naturally beyond the edges of the picture, with the same lighting, "
+                  "colours, style and camera. " + str(params.get("prompt") or "")[:300])
+        got = ga._comfy_step(client, jid, "extend_start", ga.build_klein_inpaint,
+                             {"prompt": prompt, "seed": int(params.get("seed") or 0), "denoise": 1.0},
+                             {"image": str(gin), "mask": str(gm)})
+        gen = np.asarray(Image.open(got).convert("RGB").resize((cw, ch), Image.LANCZOS), np.float32)
+        m3 = soft[..., None]
+        final = gen * m3 + np.asarray(base, np.float32) * (1 - m3)
+        out = UPLOAD_DIR / f"{jid}_start_extended.png"
+        Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)).save(out)
+        j = _get(jid) or {}
+        notes = list((j.get("params") or {}).get("notes") or [])
+        notes.append(f"the start picture ({W}x{H}) was extended to {cw}x{ch} by FLUX 3 Klein to fit the video's shape "
+                     "instead of being cropped (START_EXTEND=off turns this off)")
+        _update(jid, params=dict(j.get("params") or params, notes=notes))
+        for pth in (gin, gm):
+            pth.unlink(missing_ok=True)
+        return str(out)
+    except JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: start picture not extended (%s); the graph crops it", jid, exc)
+        return None
+
+
 def run_comfy_job(client: httpx.Client, jid: str) -> None:
     job = _get(jid)
     params = job["params"]
@@ -2698,6 +2781,11 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
             log.warning("job %s: prompt rewrite failed (%s)", jid, exc)
             _update(jid, warning=f"the prompt rewrite failed ({str(exc)[:80]}); the prompt was used as written")
     job = dict(job, params=params)
+    if job["workflow"] == "ltx" and (params.get("inputs") or {}).get("image") and params.get("resolution") in VIDEO_SIZES:
+        ext = _extend_start(client, jid, params)
+        if ext:
+            params = dict(params, inputs=dict(params["inputs"], image=ext))
+            job = dict(job, params=params)
 
     def make_graph() -> dict:
         names = {}

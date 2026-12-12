@@ -19,6 +19,10 @@
 - Background removal (remove_background and cutout pictures) puts back a dark outline that BiRefNet cut off: dark
   pixels joined to the cut-out's edge, within about 4 % of the picture's size, on a light background only
   (OUTLINE_KEEP=0 turns it off). 5.45.4 run: the potion icon lost its thick black line.
+- LTX image-to-video and lip-sync: a start picture of a different shape than the video (more than 12 % apart) is
+  first extended outward by FLUX 3 Klein (outpaint; the original pixels kept exactly, each side grown at most to
+  twice its length), so the graph's centre crop removes little or nothing. START_EXTEND=off brings back plain
+  cropping; any failure falls back to it. 5.45.4 run: a square fox picture cut to 16:9 lost the tops of its ears.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the

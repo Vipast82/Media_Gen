@@ -107,3 +107,29 @@ rgba.putalpha(alpha)
 rgba.save(tmp / "cut2.png")
 check(S.keep_outline(tmp / "cut2.png") is None, "dark background: left alone")
 print(f"check_5458b (with outlines): {ok} checks passed")
+
+# start picture extended to the video's shape instead of cropped (server.start_extension / _extend_start)
+check(S.start_extension(1024, 1024, 1280, 704) == {"left": 438, "right": 438, "top": 0, "bottom": 0}
+      or sum(S.start_extension(1024, 1024, 1280, 704).values()) > 800, "square to 16:9: canvas left and right")
+e = S.start_extension(1280, 720, 704, 1280)
+check(e["top"] + e["bottom"] == 720 and e["left"] == 0, "16:9 to vertical: at most double the height")
+check(S.start_extension(1280, 720, 1280, 704) is None, "close shapes: nothing to do")
+import types
+sq = tmp / "fox.png"
+Image.new("RGB", (512, 512), (40, 160, 60)).save(sq)
+calls = {}
+def fake_step(client, jid, key, builder, params, inputs, **k):
+    calls["key"] = key
+    out = tmp / "gen.png"
+    Image.open(inputs["image"]).convert("RGB").point(lambda v: 255 - v).save(out)
+    return out
+sys.modules["gameassets"] = types.SimpleNamespace(_comfy_step=fake_step, build_klein_inpaint=None)
+S.UPLOAD_DIR = tmp
+S._update = lambda jid, **kw: None
+S._get = lambda jid: {"params": {}}
+got = S._extend_start(None, "jtest", {"inputs": {"image": str(sq)}, "resolution": "720p", "prompt": "a fox", "seed": 3})
+gi = Image.open(got)
+check(abs(gi.size[0] / gi.size[1] - 1280 / 704) < 0.03 and calls["key"] == "extend_start", "extended to 16:9")
+px = np.asarray(gi)
+check(tuple(px[256, gi.size[0] // 2]) == (40, 160, 60), "the original pixels are kept exactly")
+print(f"check_5458b (with start extension): {ok} checks passed")
