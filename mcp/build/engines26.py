@@ -46,6 +46,7 @@ MINIMAX_DIT = "minimax_music3_dit_fp16.safetensors"
 MINIMAX_TE = "minimax_music3_text_encoder_pruned_int8_convrot.safetensors"
 MINIMAX_VAE = "minimax_music3_dav.safetensors"
 MINIMAX_MAX_SECONDS = 240
+MINIMAX_COMPUTE = os.environ.get("MINIMAX_COMPUTE", "fp16").strip().lower()
 MINIMAX_DECODE = os.environ.get("MINIMAX_DECODE", "full").strip().lower()
 MINIMAX_TILE = int(os.environ.get("MINIMAX_TILE", "2048"))
 MINIMAX_OVERLAP = int(os.environ.get("MINIMAX_TILE_OVERLAP", "384"))
@@ -366,7 +367,13 @@ def build_minimax_music(p: dict, prefix: str, names: dict) -> dict:
         max_duration=float(p["duration"]), cfg_scale=1.7, top_k=50)
     g.n("10", "ConditioningZeroOut", conditioning=["13", 0])
     g.n("15", "EmptyMiniMaxMusic3LatentAudio", seconds=["13", 1], batch_size=1)
-    g.n("9", "KSampler", model=["6", 0], positive=["13", 0], negative=["10", 0], latent_image=["15", 0], seed=seed,
+    model = ["6", 0]
+    if MINIMAX_COMPUTE in ("fp16", "fp32"):
+        # 5.45.6: ComfyUI runs with --bf16-unet, which forces this fp16-trained DiT into bf16 (7-bit mantissa);
+        # compute in fp16 as the weights were released (MINIMAX_COMPUTE=default turns it off)
+        g.n("8", "ModelComputeDtype", model=["6", 0], dtype=MINIMAX_COMPUTE)
+        model = ["8", 0]
+    g.n("9", "KSampler", model=model, positive=["13", 0], negative=["10", 0], latent_image=["15", 0], seed=seed,
         steps=30, cfg=1.7, sampler_name="euler", scheduler="simple", denoise=1.0)
     # 5.45.5: wider tile overlap; with 64 the tile seams can be heard on long songs (the template's own note: tiled
     # decode "may leave seams at tile boundaries"). MINIMAX_TILE_OVERLAP / MINIMAX_TILE set it.
