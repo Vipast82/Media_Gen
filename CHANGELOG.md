@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.45.6 (2026-12-12)
+- MiniMax Music 3 computes in fp16, as its weights were released (MINIMAX_COMPUTE; "default" turns it off). The
+  ComfyUI flag --bf16-unet forced it to bf16, a likely part of the static.
+
 ## 5.45.5 (2026-12-12)
 - MiniMax Music 3 decodes in one pass by default (MINIMAX_DECODE=tiled brings back tiled decoding, now with a
   wider overlap). Every MiniMax song on this server had left and right channels that barely matched (correlation
