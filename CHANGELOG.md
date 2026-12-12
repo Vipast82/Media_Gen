@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.45.5 (2026-12-12)
+- MiniMax Music 3 decodes in one pass by default (MINIMAX_DECODE=tiled brings back tiled decoding, now with a
+  wider overlap). Every MiniMax song on this server had left and right channels that barely matched (correlation
+  about 0.1) with a noise layer at 5-12 kHz, heard as static. Rebuild media-mcp, then compare a new MiniMax song.
+- Songs get an audio check: left and right channels that barely match are flagged ("can sound phasey or like
+  static") instead of the song passing on loudness and words alone.
+- create_explainer_video: the first title card uses the plan's title, not the narration cut off with "...".
+- Console: generate_music is labelled "Song or track" (it said ACE-Step for every engine).
+
 ## 5.45.4 (2026-12-12)
 From a full run of every pipeline (52 jobs) and 15 Roblox 3D builds on 5.45.3 (8 merged characters, 3 kit builds,
 4 gear objects). Rebuild media-mcp only; no ComfyUI change.

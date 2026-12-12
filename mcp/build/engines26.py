@@ -15,6 +15,7 @@ Everything here is private use: the server's COMMERCIAL_LIMITS is off, so every 
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -45,6 +46,9 @@ MINIMAX_DIT = "minimax_music3_dit_fp16.safetensors"
 MINIMAX_TE = "minimax_music3_text_encoder_pruned_int8_convrot.safetensors"
 MINIMAX_VAE = "minimax_music3_dav.safetensors"
 MINIMAX_MAX_SECONDS = 240
+MINIMAX_DECODE = os.environ.get("MINIMAX_DECODE", "full").strip().lower()
+MINIMAX_TILE = int(os.environ.get("MINIMAX_TILE", "2048"))
+MINIMAX_OVERLAP = int(os.environ.get("MINIMAX_TILE_OVERLAP", "384"))
 
 YUE2_CKPT = "yue2_3b_int8_convrot.safetensors"
 SHEETSAGE2 = "sheetsage2_bf16.safetensors"
@@ -364,7 +368,13 @@ def build_minimax_music(p: dict, prefix: str, names: dict) -> dict:
     g.n("15", "EmptyMiniMaxMusic3LatentAudio", seconds=["13", 1], batch_size=1)
     g.n("9", "KSampler", model=["6", 0], positive=["13", 0], negative=["10", 0], latent_image=["15", 0], seed=seed,
         steps=30, cfg=1.7, sampler_name="euler", scheduler="simple", denoise=1.0)
-    g.n("42", "VAEDecodeAudioTiled", samples=["9", 0], vae=["7", 0], tile_size=1536, overlap=64)
+    # 5.45.5: wider tile overlap; with 64 the tile seams can be heard on long songs (the template's own note: tiled
+    # decode "may leave seams at tile boundaries"). MINIMAX_TILE_OVERLAP / MINIMAX_TILE set it.
+    if MINIMAX_DECODE == "tiled" or p.get("decode") == "tiled":
+        g.n("42", "VAEDecodeAudioTiled", samples=["9", 0], vae=["7", 0], tile_size=MINIMAX_TILE,
+            overlap=MINIMAX_OVERLAP)
+    else:                                  # 5.45.5: one pass by default (the template's advice for best quality)
+        g.n("42", "VAEDecodeAudio", samples=["9", 0], vae=["7", 0])
     g.n("35", "SaveAudioAdvanced", audio=["42", 0], filename_prefix=prefix, format="flac")
     S._set_save(g, "35", prefix)
     return dict(g)

@@ -572,7 +572,7 @@ const fullTime = ts => ts ? new Date(typeof ts === "number" ? ts*1000 : ts).toLo
 const pill = s => `<span class="pill s-${esc(s)}">${esc(s)}</span>`;
 const libTag = l => l ? `<span class="lib ${(libInfo(l) || {}).type === "commercial" || l === "game" ? "commercial" : isPrivateLib(l) ? "private" : ""}" title="${esc(((libInfo(l) || {}).type || "") + " library")}">${esc(l)}</span>` : "";
 const TOOL_LABEL = {
-  generate_music:"Song or track (ACE-Step)", generate_bgm:"Background music", generate_sfx:"Sound effect",
+  generate_music:"Song or track", generate_bgm:"Background music", generate_sfx:"Sound effect",
   generate_song_personal:"Personal song (LeVo 2)", generate_speech:"Speech line", generate_dialogue:"Dialogue scene",
   register_voice:"Register a voice", list_voices:"List voices", generate_image:"Image", edit_image:"Edit image",
   remove_background:"Remove background", upscale_image:"Upscale image", upscale_video:"Upscale video (SeedVR2 / RelayVSR)",

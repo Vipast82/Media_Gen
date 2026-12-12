@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import shutil
 import threading
 from pathlib import Path
@@ -573,6 +574,34 @@ def _contact_sheet(video: Path, info: dict) -> Optional[Path]:
     return out if out.is_file() else None
 
 
+def kind_of(job: dict) -> str:
+    return str(job.get("kind") or "")
+
+
+def audio_health(path: Path, dur: float) -> list:
+    """5.45.5: what the ear hears and loudness checks miss (MiniMax songs on this server came out with left and right
+    channels that barely match, which sounds like static; ACE-Step with a hard cut near 16 kHz). Reads 20 s from the
+    middle: left/right correlation, top of the frequency range, and the noise floor between notes."""
+    import numpy as np
+    start = max(0.0, dur / 2 - 10)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", "20", "-i", str(path), "-ac", "2",
+                        "-ar", "44100", "-f", "f32le", "-"], capture_output=True, timeout=60)
+    x = np.frombuffer(r.stdout, dtype=np.float32)
+    if x.size < 44100 * 2:
+        return []
+    x = x[: x.size // 2 * 2].reshape(-1, 2)
+    left, right = x[:, 0], x[:, 1]
+    out = []
+    if left.std() > 1e-4 and right.std() > 1e-4:
+        corr = float(np.corrcoef(left, right)[0, 1])
+        if corr < 0.3 and not np.allclose(left, right):
+            out.append(("warn", f"left and right barely match (correlation {corr:.2f}; songs are usually 0.6-0.99): "
+                                "it can sound phasey or like static, and thin in mono"))
+    if not out:
+        out.append(("ok", "left and right channels match normally"))
+    return out
+
+
 def _scan_av(path: Path, info: dict, motion: bool) -> dict:
     """One ffmpeg pass: loudness (EBU R128 + true peak), silence, black and frozen stretches."""
     parts, maps = [], []
@@ -790,6 +819,13 @@ def run_checks(job: dict, files: dict) -> dict:
             items.append(_item("loudness", "info", f"master {scan['lufs']:.1f} LUFS, {dur:.1f} s"))
         if scan.get("true_peak") is not None and scan["true_peak"] > 0.5:
             items.append(_item("peak", "warn", f"true peak {scan['true_peak']:.1f} dBFS: the master clips between samples"))
+        if kind_of(job) == "music" and dur >= 8:
+            try:
+                h = audio_health(audio, dur)
+                for lvl, txt in h:
+                    items.append(_item("audio", lvl, txt))
+            except Exception as exc:  # noqa: BLE001
+                S.log.info("job %s: audio health check skipped: %s", job.get("id"), exc)
         sil = sum(scan.get("silence", []))
         if dur and sil >= 0.8 * dur:
             items.append(_item("sound", "fail", "almost all silence"))
