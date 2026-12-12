@@ -1239,9 +1239,29 @@ def run_edit(client, jid: str) -> None:
 
 
 # ------------------------------------------------------------------ reformat_video
+def _object_x(img, prev=None) -> Optional[float]:
+    """Centre x (fraction of the width) of the busiest part of a grey frame: edge strength plus, when the frame before
+    is given, twice the motion; the columns over 60 % of the peak, weighted. None for a flat frame."""
+    import cv2
+    import numpy as np
+    f = cv2.GaussianBlur(img, (5, 5), 0).astype(np.float32)
+    e = np.abs(cv2.Sobel(f, cv2.CV_32F, 1, 0)) + np.abs(cv2.Sobel(f, cv2.CV_32F, 0, 1))
+    if prev is not None:
+        e += 2.0 * np.abs(f - cv2.GaussianBlur(prev, (5, 5), 0).astype(np.float32))
+    col = e.sum(0)
+    w = max(3, int(len(col) * 0.15)) | 1
+    col = np.convolve(col, np.ones(w) / w, mode="same")
+    if col.max() <= 1e-6 or col.max() < 1.2 * float(np.mean(col)):
+        return None
+    sel = col >= 0.6 * col.max()
+    idx = np.nonzero(sel)[0]
+    return float((idx * col[idx]).sum() / col[idx].sum() / len(col))
+
+
 def _face_track(video: str, work: Path, src_w: int, src_h: int, dur: float) -> list[tuple[float, float]]:
     """(time, centre x as a fraction of the width) about 4 times a second, from the largest face (OpenCV), smoothed so
-    the crop glides instead of jumping. Falls back to the centre where no face is seen."""
+    the crop glides instead of jumping. With no face in the whole video it follows the main object (edges and
+    motion, 5.45.8); with neither it keeps the centre."""
     import cv2
     import numpy as np
     sw = 480
@@ -1249,32 +1269,40 @@ def _face_track(video: str, work: Path, src_w: int, src_h: int, dur: float) -> l
     rate = 4.0
     proc = subprocess.Popen([S.FFMPEG, "-hide_banner", "-loglevel", "error", "-i", video, "-vf", f"fps={rate},scale={sw}:{sh}",
                              "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
-    if not hasattr(cv2, "CascadeClassifier"):     # OpenCV 5 moved it out of the main build: keep the centre
-        S.log.warning("reformat_video: this OpenCV (%s) has no CascadeClassifier; smart fit keeps the centre",
+    cascade = None
+    if not hasattr(cv2, "CascadeClassifier"):     # OpenCV 5 moved it out of the main build: follow the main object
+        S.log.warning("reformat_video: this OpenCV (%s) has no CascadeClassifier; smart fit follows the main object",
                       cv2.__version__)
-        proc.kill()
-        return [(0.0, 0.5), (dur, 0.5)]
-    cascade = cv2.CascadeClassifier(os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""),
-                                                 "haarcascade_frontalface_default.xml"))
-    if cascade.empty():                             # no face model in this OpenCV build: keep the centre
-        proc.kill()
-        return [(0.0, 0.5), (dur, 0.5)]
+    else:
+        cascade = cv2.CascadeClassifier(os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""),
+                                                     "haarcascade_frontalface_default.xml"))
+        if cascade.empty():                         # no face model in this OpenCV build: follow the main object
+            cascade = None
     xs, k = [], 0
+    objs: list = []                                 # 5.45.8: the main object's centre, for videos with no face
+    prev = None
     while True:
         buf = proc.stdout.read(sw * sh)
         if len(buf) < sw * sh:
             break
         img = np.frombuffer(buf, np.uint8).reshape(sh, sw)
-        faces = cascade.detectMultiScale(img, scaleFactor=1.15, minNeighbors=5, minSize=(sh // 12, sh // 12))
+        faces = cascade.detectMultiScale(img, scaleFactor=1.15, minNeighbors=5, minSize=(sh // 12, sh // 12)) \
+            if cascade is not None else ()
         if len(faces):
             x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
             xs.append((k / rate, (x + fw / 2) / sw))
         else:
             xs.append((k / rate, None))
+        objs.append((k / rate, _object_x(img, prev)))
+        prev = img
         k += 1
     proc.wait()
-    if not xs or all(v is None for _, v in xs):
+    if not xs:
         return [(0.0, 0.5), (dur, 0.5)]
+    if all(v is None for _, v in xs):                 # no face anywhere: follow the main object (edges + motion)
+        xs = objs
+        if all(v is None for _, v in xs):
+            return [(0.0, 0.5), (dur, 0.5)]
     # fill gaps with the nearest seen face, then smooth: rolling median, then a gentle follow (no snapping)
     vals = [v for _, v in xs]
     last = next(v for v in vals if v is not None)

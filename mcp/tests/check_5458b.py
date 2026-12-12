@@ -133,3 +133,22 @@ check(abs(gi.size[0] / gi.size[1] - 1280 / 704) < 0.03 and calls["key"] == "exte
 px = np.asarray(gi)
 check(tuple(px[256, gi.size[0] // 2]) == (40, 160, 60), "the original pixels are kept exactly")
 print(f"check_5458b (with start extension): {ok} checks passed")
+
+# reformat with no face follows the main object (studio._object_x / _face_track)
+import studio as ST
+import cv2
+fr = np.full((270, 480), 30, np.uint8)
+cv2.rectangle(fr, (330, 100), (400, 180), 220, -1)
+x = ST._object_x(fr)
+check(x is not None and 0.65 < x < 0.88, f"object found on the right ({x})")
+check(ST._object_x(np.full((270, 480), 90, np.uint8)) is None, "flat frame: no answer")
+vid = tmp / "obj.mp4"
+vw = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 12, (960, 540))
+for i in range(36):
+    f3 = np.full((540, 960, 3), 25, np.uint8)
+    cv2.rectangle(f3, (700, 200), (840, 360), (40, 200, 230), -1)
+    vw.write(f3)
+vw.release()
+tr = ST._face_track(str(vid), tmp, 960, 540, 3.0)
+check(tr and tr[-1][1] > 0.6, f"the crop follows the object to the right ({tr[-1][1]:.2f})")
+print(f"check_5458b (with reformat): {ok} checks passed")
