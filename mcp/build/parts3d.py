@@ -685,12 +685,14 @@ def run_parts(client, jid: str) -> None:
         pglb = S._url_to_path((pjob.get("files") or {})["glb"])
         files[f"glb_prop_{tag}"] = (pjob.get("files") or {})["glb"]
         box, bb = boxes.get(name), boxes.get("_body")
-        rel = None
+        rel = rel_w = None
         if box and bb and bb[3] - bb[1] > 0.05:
             rel = (box[3] - box[1]) / (bb[3] - bb[1])
+        if box and bb and bb[2] - bb[0] > 0.05:
+            rel_w = (box[2] - box[0]) / (bb[2] - bb[0])        # 5.45.8: caps the scale (attach._cap_scale)
         for j, at in enumerate([it["attach"]] + list(it.get("also") or [])):
             built.append({"glb": str(pglb), "name": tag if j == 0 else f"{tag}_{j + 1}", "attach": at,
-                          "rel_height": rel, "label": name, "picture": ppng,     # its colours, for placefit
+                          "rel_height": rel, "rel_width": rel_w, "label": name, "picture": ppng,     # its colours, for placefit
                           "kind": ("hat" if at == "head_top" else "face" if at == "face_front"
                                    else "held" if at.startswith("hand")
                                    else "back" if at.startswith("back") else "worn_side")})

@@ -88,6 +88,9 @@ SWALLOW_GOAL = 0.3      # ... a prop over the limit is moved out until it is at 
 HELD_CUT = 0.2          # a held prop with more than this share inside the body (a leg, the hip) is moved outward
 GROUND_SHRINK = 0.6     # a held prop is shrunk at most to this share of its size to clear the ground, then lifted
 GAP_OK = 0.004          # a gap up to this share of the body's height counts as touching
+WIDTH_SLACK = 1.25      # 5.45.8: a prop sized by its drawn height is at most this times as wide as its drawn box
+WORN_MAX = 0.35         # ... and a worn prop (hip, flank, chest) spans at most this share of the body's height
+FACE_DEPTH = 0.9        # eyewear / masks reach back at most this share of the head's depth (Capo's side arms)
 
 BONES = {
     "biped": {"head_top": "Head", "face_front": "Head", "neck_front": "UpperTorso", "chest_front": "UpperTorso",
@@ -938,6 +941,46 @@ def _yaw_to(n) -> float:
     return math.degrees(math.atan2(float(n[0]), float(n[2])))
 
 
+def _cap_scale(B: Body, P: Prop, part: dict, kind: str, s: float, name: str, notes: list) -> float:
+    """5.45.8: a prop's scale capped by its drawn box's width (rel_width, a share of the body's drawn width) and, for
+    worn props, by WORN_MAX of the body's height. 5.45.4 run: Capo's smoke bomb, sized from a tall box, came out
+    torso-sized."""
+    rw = part.get("rel_width")
+    if rw and float(P.ext[0]) > 1e-6:
+        s_w = WIDTH_SLACK * float(rw) * float(B.ext[0]) / float(P.ext[0])
+        if s > s_w:
+            notes.append(f"{name}: scale {s:.3f} capped at {s_w:.3f} by its drawn width")
+            s = s_w
+    if kind == "worn_side":
+        biggest = float(np.max(P.ext)) * s
+        if biggest > WORN_MAX * B.H:
+            f = WORN_MAX * B.H / biggest
+            notes.append(f"{name}: shrunk to {f:.2f}: a worn item spans at most {WORN_MAX:.0%} of the body's height")
+            s *= f
+    return s
+
+
+def _trim_depth(B: Body, P: Prop, M: np.ndarray, R: np.ndarray, s: float, pos, name: str, notes: list) -> np.ndarray:
+    """5.45.8: eyewear or a mask deeper than the head (glasses' side arms past the back of the head) is squashed
+    front to back in its own frame, its front kept in place. Its width and height stay as fitted."""
+    hb = B.width_at(float(pos[1]), float(pos[0]), float(pos[2]), opened=False)
+    if not hb:
+        return M
+    head_d = float(hb["z1"] - hb["z0"])
+    depth = float(P.ext[2]) * s
+    if head_d <= 0 or depth <= FACE_DEPTH * head_d:
+        return M
+    fz = FACE_DEPTH * head_d / depth
+    front = np.array([P.ctr[0], P.ctr[1], P.hi[2]])
+    A = (R * s) @ np.diag([1.0, 1.0, fz])
+    keep = _apply(M, front[None])[0]
+    N = np.eye(4)
+    N[:3, :3] = A
+    N[:3, 3] = keep - A @ front
+    notes.append(f"{name}: side arms trimmed to {FACE_DEPTH:.0%} of the head's depth (depth x{fz:.2f})")
+    return N
+
+
 def _place(B: Body, P: Prop, part: dict, pts: dict, info: dict, notes: list) -> dict:
     name = part["name"]
     att = part["attach"]
@@ -1038,6 +1081,8 @@ def _place(B: Body, P: Prop, part: dict, pts: dict, info: dict, notes: list) -> 
             s = LONG_WIDTH * float(pt["size"] or 0.3 * H) / float(P.ext[0])
         else:
             s = (BACK_REL if kind == "back" else WORN_REL) * H / h_p
+        if kind != "face":
+            s = _cap_scale(B, P, part, kind, s, name, notes)
         t = pos - s * (R @ P.ctr)
         M = _affine(R, s, t)
         depth = float(np.ptp(_apply(M, P.surf) @ _unit(nrm)))
@@ -1070,6 +1115,8 @@ def _place(B: Body, P: Prop, part: dict, pts: dict, info: dict, notes: list) -> 
             M = _unswallow(B, P, M, nrm, SWALLOW_GOAL, 0.05 * H)
             notes.append(f"{name}: moved out, it was more than {SWALLOW_MAX:.0%} inside the body")
         out["depth"] = _r(depth)
+        if kind == "face":                # after seating: the lenses stay where they sit, the arms get shorter
+            M = _trim_depth(B, P, M, R, s, pos, name, notes)
     met = _metrics(B, P, M)
     if met["gap"] > GAP_OK * H:
         notes.append(f"{name}: floats {met['gap']:.4f} off the body")

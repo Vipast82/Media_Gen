@@ -10,6 +10,12 @@
   from its edge, a blade end-on) are left out of the verdict and listed in the note instead. The thin views come
   from the model's box seen along each view direction (under 35 % of the widest outline). 5.45.4 run: the wrench
   was marked "unsure" for a "missing" jaw seen edge-on.
+- Kit mode props: a prop sized from its drawn height is capped at 1.25 x its drawn width (the box in picture A, as a
+  share of the body's drawn width), and a worn prop (hip, flank, chest) spans at most 35 % of the body's height.
+  5.45.4 run: Capo's smoke bomb came out torso-sized.
+- Kit mode eyewear and masks: after seating, side arms that reach past the back of the head are shortened to 90 %
+  of the head's depth (the prop squashed front to back, the lenses kept where they sit). 5.45.4 run: Capo's
+  sunglasses' side arms were far too long.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the
