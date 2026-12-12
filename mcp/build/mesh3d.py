@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Literal, Optional, Union
@@ -703,6 +704,8 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         try:
             chk = build_checks(job, S._url_to_path(files["glb"]))
             contacts_note = chk["note"]
+            if not chk.get("retry") and p.get("leg_retry", True):
+                chk = _review_for_retry(jid, p, chk, S._url_to_path(files["glb"]), reviewed, dest_dir, base)
             if chk.get("retry") and p.get("leg_retry", True):
                 retry = _retry_build(jid, job, p, chk, files, sizes, reviewed, dest_dir, base)
                 if retry:
@@ -1191,6 +1194,53 @@ def build_checks(job: dict, glb: Path) -> dict:
 
 
 SEPARATE_RETRY = 0.05   # a separate piece this large (share of the surface) is worth a rebuild from the other drawing
+REVIEW_RETRY = os.environ.get("MESH_REVIEW_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
+_STRUCT_RX = re.compile(r"(?i)\b(split|missing|extra|doubled|double|second|two|detached|separate|floating|fused|"
+                        r"merged|ghost|where the drawings? (?:has|have|shows?))\b")
+
+
+def _structural(res: Optional[dict]) -> list:
+    """The close review's structural findings that a rebuild can fix (a part split, missing, doubled or extra), only
+    from a "bad" verdict: "unsure" was a false alarm too often (5.45.4 run) for a 15-minute rebuild."""
+    if not res or res.get("verdict") != "bad":
+        return []
+    out = [str(x.get("what") or "") for x in (res.get("problems") or []) if _STRUCT_RX.search(str(x.get("what") or ""))]
+    out += [str(d.get("what") or "") for d in (res.get("defects") or [])
+            if d.get("severity") == "critical" and d.get("kind") in ("extra", "count") and d.get("what") not in out]
+    return [o for o in out if o][:4]
+
+
+def _review_for_retry(jid: str, p: dict, chk: dict, glb, reviewed: dict, dest_dir: Path, base: str) -> dict:
+    """5.45.8, merged mode: when the shape checks found nothing to rebuild, the close review runs on the unpainted
+    build now (not after the paint), and a "bad" verdict for a split, missing, doubled or extra part asks for the one
+    rebuild (from the other drawing when the build was shaped from one, else another seed); the better build is kept
+    as before. 5.45.4 run: merged builds with a split or missing part went out without a second try."""
+    import shutil
+    if not REVIEW_RETRY or not p.get("qa", True) or S.mesh_tools is None:
+        return chk
+    if not str(S.vision_status() if hasattr(S, "vision_status") else "").startswith("ok"):
+        return chk
+    ins = p.get("inputs") or {}
+    ref = p.get("views_png") if p.get("views_png") and Path(p["views_png"]).is_file() else ins.get("image")
+    if not ref or not ins.get("image"):
+        return chk
+    w = dest_dir / f".review_{jid}_early"
+    ff, ss = {}, {}
+    try:
+        r = review_model(jid, p, glb, ref, w, dest_dir, f"{base}_first", ff, ss)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: early review failed: %s", jid, exc)
+        return chk
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
+    reviewed[str(glb)] = r
+    if ff.get("review_png"):
+        reviewed["_sheet_" + str(glb)] = ff["review_png"]
+    found = _structural((r or (None, None, None))[2])
+    if not found:
+        return chk
+    return dict(chk, retry=["review: " + "; ".join(found)[:200]],
+                problems=list(chk.get("problems") or []) + [f"the vision review found: {x}" for x in found])
 
 
 def _build_score(chk: dict, review) -> int:
@@ -1230,6 +1280,8 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
     side_v = next((v for v in ("left", "right") if ins.get(f"view_{v}")), None)
     if "separate part" in (chk.get("retry") or []) and not legs_bad and anchor_build and side_v:
         reason = "separate"
+    elif any(str(r).startswith("review:") for r in (chk.get("retry") or [])) and not legs_bad:
+        reason = "separate" if (anchor_build and side_v) else "review"     # from the other drawing, else a new seed
     par = S._get(job["parent"]) if job.get("parent") else None
     pp = (par.get("params") or {}) if par else {}
     pose_fixed = bool(p.get("pose_fixed") or pp.get("pose_fixed"))
@@ -1323,6 +1375,8 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
     ref = p.get("views_png") if p.get("views_png") and Path(p["views_png"]).is_file() else ins.get("image")
     if vision and S.mesh_tools is not None and ref:
         for g, tag in ((g1, "first"), (g2, "second")):
+            if str(g) in reviewed:                # reviewed already (5.45.8: the review that asked for this build)
+                continue
             w = dest_dir / f".review_{jid}_{tag}"
             ff, ss = {}, {}
             try:

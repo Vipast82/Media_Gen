@@ -28,6 +28,11 @@
 - Voice lines (generate_speech and scenes) get the same gain-only true-peak fix as song masters: above -1 dBTP they
   are turned down to -1 dBTP before the levels check and the game copies (before, only the console's finish pass
   did it). The song fix now also starts at -1 dBTP (was 0) and keeps any file type.
+- 3D merged mode: when the shape checks find nothing to rebuild, the close vision review now runs on the unpainted
+  build before the paint, and a "bad" verdict for a split, missing, doubled or extra part starts the one rebuild
+  (from the other drawing when the build was shaped from one, else another seed); the build with fewer problems is
+  kept as before, and the review that asked for it is not run twice. "unsure" does not rebuild (too many false
+  alarms for a 15-minute build). MESH_REVIEW_RETRY=0 turns it off.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the

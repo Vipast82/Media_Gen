@@ -165,3 +165,24 @@ for ext in ("flac", "wav"):
     tp = float(_re.findall(r"Peak:\s+(-?[\d.]+) dBFS", r.stderr)[-1])
     check(tp <= -0.8, f"{ext}: true peak now {tp}")
 print(f"check_5458b (with peaks): {ok} checks passed")
+
+# merged 3D: a "bad" review for a split / missing / extra part asks for the rebuild (mesh3d._review_for_retry)
+import mesh3d as M3
+check(M3._structural({"verdict": "bad", "problems": [{"what": "tails: 2 where the drawing has 1"}]}) != [],
+      "a doubled part counts")
+check(M3._structural({"verdict": "unsure", "problems": [{"what": "the tail is missing"}]}) == [], "unsure: no rebuild")
+check(M3._structural({"verdict": "bad", "problems": [{"what": "eyes look painted differently"}]}) == [],
+      "paint problems: no rebuild")
+M3.S.mesh_tools = object()
+M3.S.vision_status = lambda: "ok"
+(tmp / "views.png").write_bytes(b"x")
+M3.review_model = lambda *a, **k: ("note", "warn", {"verdict": "bad", "problems": [{"what": "the tail is split in two"}]})
+ch = M3._review_for_retry("j", {"inputs": {"image": str(tmp / "views.png")}}, {"problems": [], "note": ""},
+                          tmp / "m.glb", {}, tmp, "b")
+check(ch.get("retry") and ch["retry"][0].startswith("review:") and ch["problems"], "the rebuild is asked for")
+rv = {}
+M3.review_model = lambda *a, **k: ("note", None, {"verdict": "good", "problems": []})
+ch = M3._review_for_retry("j", {"inputs": {"image": str(tmp / "views.png")}}, {"problems": [], "note": ""},
+                          tmp / "m.glb", rv, tmp, "b")
+check(not ch.get("retry") and str(tmp / "m.glb") in rv, "good: no rebuild, the review is kept for later")
+print(f"check_5458b (with merged rebuild): {ok} checks passed")
