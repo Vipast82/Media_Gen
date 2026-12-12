@@ -2503,6 +2503,7 @@ def finish_audio(jid: str, entry: dict) -> None:
             tmp.unlink(missing_ok=True)
             log.warning("trim failed for %s: %s", jid, res.stderr[-300:])
 
+    _master_peak_safe(jid, master)
     levels = _levels(master)
     warning = _quality_warning(levels)
 
@@ -2532,6 +2533,26 @@ def finish_audio(jid: str, entry: dict) -> None:
     _sidecar(master, job, levels=levels, game_copy_processing=steps, warning=warning)
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, processing=steps)
     log.info("job %s done: %s", jid, master.name)
+
+
+def _master_peak_safe(jid: str, master: Path) -> None:
+    """5.45.7: a song master that peaks above 0 dBTP between samples (MiniMax gave +1.4) is turned down so it peaks at
+    -1 dBTP; only the gain changes, nothing is compressed or limited."""
+    try:
+        r = _ffmpeg("-hide_banner", "-nostats", "-i", str(master), "-af", "ebur128=peak=true", "-f", "null", "-")
+        m = re.findall(r"Peak:\s+(-?[\d.]+) dBFS", r.stderr or "")
+        tp = float(m[-1]) if m else None
+        if tp is None or tp <= 0.0:
+            return
+        tmp = master.with_suffix(".peak.flac")
+        res = _ffmpeg("-y", "-loglevel", "error", "-i", str(master), "-af", f"volume=-{tp + 1.0:.2f}dB", str(tmp))
+        if res.returncode == 0:
+            tmp.replace(master)
+            log.info("job %s: master true peak %+.1f dBTP turned down by %.1f dB", jid, tp, tp + 1.0)
+        else:
+            tmp.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: master peak check skipped: %s", jid, exc)
 
 
 def finish_image(jid: str, entry: dict) -> None:

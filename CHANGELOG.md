@@ -5,6 +5,9 @@
   timbres dark / alto / deep / smoky is rewritten (pop or warm, plus fiddle, steel guitar and banjo for the country
   sound), because this LeVo build sang every such take with a man's voice; "female, ... pop" stays female. The
   change is listed in the reply and the job notes.
+- Song masters that peak above 0 dBTP (MiniMax gave +1.4) are turned down to -1 dBTP (gain only).
+- Verified live on 5.45.6: MiniMax songs now have normal stereo (left/right correlation 0.77, was about 0.1) and
+  no noise floor between notes; the static is gone.
 
 ## 5.45.6 (2026-12-12)
 - MiniMax Music 3 computes in fp16, as its weights were released (MINIMAX_COMPUTE; "default" turns it off). The
