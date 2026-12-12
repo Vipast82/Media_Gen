@@ -11,7 +11,7 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | generate\_music | Full songs with vocals or instrumentals | ACE-Step 1.5 XL Turbo / SFT | game (default) or personal |
 | generate\_bgm | Background music and loops | Stable Audio 3.0 Medium | game (default) or personal |
 | generate\_sfx | Sound effects | Stable Audio 3.0 Small-SFX / Medium | game (default) or personal |
-| generate\_speech | One line of speech, designed or cloned voice | VoxCPM2 / Breeze TTS 2 | required; Breeze personal only |
+| generate\_speech | One line of speech, designed or cloned voice | VoxCPM2 / Breeze TTS 2 / Ming-3.0 / Fish Audio Drama 3 | required |
 | generate\_dialogue | Multi-character scene, per-line files + mixed scene | VoxCPM2 / Breeze TTS 2 | required; Breeze personal only |
 | register\_voice | Saves a reusable named voice from a clip or job | Whisper large-v3 turbo (transcript) | required |
 | list\_voices | Lists registered voices | — | either |
@@ -23,6 +23,7 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | generate\_video | Clips with generated sound: 2–10 s in one go, up to 60 s as joined clips | LTX-2.3 (t2v, i2v, ia2v) | required |
 | interpolate\_video | Smoother motion, x2–x4 fps | FILM | required |
 | add\_audio\_to\_video | Mixes or replaces a video's audio | ffmpeg | required |
+| generate\_foley | Sound effects generated to match a video (v5.45) | HunyuanVideo-Foley XXL | required |
 | stitch\_videos | Joins 2–60 clips, optional soundtrack | ffmpeg | required |
 | create\_music\_video | Lip-synced music video from a song + singer photo | Klein + LTX-2.3 + ffmpeg | personal (default) or game |
 | create\_explainer\_video | Narrated explainer from a topic, script or scene list: slides, pictures, music, captions, thumbnail | Strata + VoxCPM2 + Klein + Stable Audio + studio | required |
@@ -37,7 +38,7 @@ The server is the `media-mcp` container. It drives three back ends: ComfyUI (`me
 | generate\_texture, generate\_icon\_set, generate\_sprite\_sheet | Seamless PBR textures, icon atlases, sprite sheets (v5.25) | FLUX 3 Klein, BiRefNet | required |
 | create\_character\_sheet | Character turnaround sheet (v5.25) | Qwen-Image-Edit 2511 + Multiple-Angles LoRA, or FLUX 3 Klein | required |
 | upscale\_video | Video upscale and restoration (v5.25) | SeedVR2 3B | required |
-| dub\_video | Translate and re-voice a video (v5.26) | faster-whisper, prompt LLM, VoxCPM2, Mel-Band RoFormer | required |
+| dub\_video | Translate and re-voice a video (v5.26), optional lip re-sync (v5.45) | faster-whisper, prompt LLM, VoxCPM2, Mel-Band RoFormer, InfiniteTalk | required |
 | create\_podcast | Two-host episode from a topic or documents (v5.26) | prompt LLM, VoxCPM2, Stable Audio | required |
 | image\_to\_svg | Vector art (v5.26) | vtracer | — |
 | paint\_image | Inpaint / outpaint (v5.26) | FLUX 3 Klein | required |
@@ -302,9 +303,9 @@ Speak one line of text: game dialogue, narration, character barks, announcer lin
 - `voice`: a registered voice name (see list\_voices / register\_voice) or any audio reference to clone for this one line.
 - `voice_description`: design a NEW voice from words instead, e.g. "an old grumpy badger, deep gravelly voice, slow". A designed voice changes a little every time; to keep a character consistent, make one good line, then register\_voice it from that job\_id and use voice=... afterwards.
 - `style`: delivery for this line, e.g. "angry, shouting", "slightly faster, cheerful tone", "whispering".
-- `engine`: "voxcpm" (default) or "breeze" (personal only; very natural English, needs a transcript for cloning).
+- `engine`: "voxcpm" (default; fast, about 30 languages), "breeze" (very natural English, needs a transcript for cloning), "ming" (v5.45, Ming-3.0: top open voice cloning, voice design, emotion and free-form direction, inline [Laughter] [Sigh]) or "drama" (v5.45, Fish Audio Drama 3: the most expressive open voice; free-form stage directions such as [sighs], [whispers] or <whisper>...</whisper> anywhere in the text; slower than real time on the 16 GB card, so best for hero lines). With ming or drama and no voice or description, the model picks a voice. Drama 3 cloning writes a missing transcript with Qwen3-ASR.
 - `reference_text`: transcript of a one-off reference clip (improves cloning).
-- `quality`: "standard" (10 steps) or "high" (25 steps, VoxCPM only). cfg: 1-5 (default 2; higher = follows the description more, less natural).
+- `quality`: "standard" or "high" (VoxCPM: 10 / 25 steps; Ming: the 0.5B model / the 7.9B MoE "tiny"). cfg: 1-5 (default 2; higher = follows the description more, less natural).
 - `variations`: 1-4 takes with different seeds. Game copies are trimmed and loudness-normalised to -18 LUFS (OGG + MP3); the FLAC is the untouched master.
 
 | Parameter | Type | Default | Allowed / notes |
@@ -314,7 +315,7 @@ Speak one line of text: game dialogue, narration, character barks, announcer lin
 | `voice` | string (optional) | none |  |
 | `voice_description` | string (optional) | none |  |
 | `style` | string (optional) | none |  |
-| `engine` | enum | `"voxcpm"` | `voxcpm`, `breeze` (breeze: personal only) |
+| `engine` | enum | `"voxcpm"` | `voxcpm`, `breeze`, `ming`, `drama` |
 | `reference_text` | string (optional) | none |  |
 | `quality` | enum | `"standard"` | `standard`, `high` |
 | `cfg` | number | `2.0` | 1-5 |
@@ -511,6 +512,30 @@ Make a video smoother by generating in-between frames (FILM frame interpolation)
 | `video` | string | **required** |  |
 | `library` | enum | **required** | `game`, `personal` |
 | `multiplier` | integer | `2` | 2-4 |
+| `name` | string (optional) | none |  |
+
+#### generate\_foley
+
+v5.45. Sound effects for a video: HunyuanVideo-Foley XXL (fp8) watches the picture and generates 48 kHz sound that follows it (footsteps, doors, splashes, engines, crowds, ambience), then puts it on the video. Long videos are done in passes of up to 15 s, crossfaded over 1 s and levelled to -18 LUFS.
+
+- `video`: one video reference, up to 5 minutes.
+- `prompt`: optional words to steer it ("heavy rain on a tin roof, distant thunder"); the picture leads either way.
+- `negative_prompt`: sounds to avoid (default: noisy, harsh, distorted, music, speech).
+- `mode`: "replace" (default) or "mix" (under the video's own sound). `volume`, `original_volume`: 0-2.
+- `quality`: "standard" (30 steps) or "high" (50 steps).
+- Gives the video (mp4) and the sound on its own (flac, ogg). It makes sound effects and ambience, not music or speech.
+
+| Parameter | Type | Default | Allowed / notes |
+| --- | --- | --- | --- |
+| `video` | string | **required** |  |
+| `library` | enum | **required** | `game`, `personal` |
+| `prompt` | string (optional) | none |  |
+| `negative_prompt` | string (optional) | none |  |
+| `mode` | enum | `"replace"` | `replace`, `mix` |
+| `volume` | number | `1.0` | 0-2 |
+| `original_volume` | number | `1.0` | 0-2 |
+| `quality` | enum | `"standard"` | `standard`, `high` |
+| `seed` | integer (optional) | none |  |
 | `name` | string (optional) | none |  |
 
 #### add\_audio\_to\_video
@@ -937,7 +962,7 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 | `anchor_model` | "trellis2" | The one-picture shape model for the anchor. "trellis2" (default since 5.38.2): straight, symmetric bodies and a sound unseen side on the test builds. "pixal3d": follows the drawing's outline more literally, weaker on the side it cannot see. |
 | `anchor_view` | "auto" | Which picture is the anchor: "auto" (side for four legs, front for upright), "front", "side", or "three_quarter" (5.38.1): FLUX 3 Klein draws one three-quarter view from every drawing of the sheet and the shape is built from that (`anchor_view_png`); it shows the face, the flank and the tail together. |
 | `wings` | "auto" | A winged character whose front shows folded wings gets its front redrawn first with both wings spread (FLUX 3 Klein; the sheet's "wings spread" drawing is a reference when it has one), so the wings are built open and separate and can flap. "spread" always redraws, "as_drawn" never. The redraw comes back as `front_view_png`. |
-| `refiner` | "auto" | "none": no refiner; the 1024 shape goes straight to the game mesh. Since 5.38.2 this is what "auto" picks for a character built from one drawing of a sheet: on the test builds the refiner's relief broke small parts (eyes inside a monocle into shards, brows welded onto glasses). Pass "hi3d" to refine anyway. |
+| `refiner` | "auto" | "none": no refiner; the 1024 shape goes straight to the game mesh. Since 5.38.2 this is what "auto" picks for a character built from one drawing of a sheet: on the test builds the refiner's relief broke small parts (eyes inside a monocle into shards, brows welded onto glasses). Pass "hi3d" to refine anyway. "direct3d_native" (v5.45): Direct3D-V3 on ComfyUI's built-in nodes (0.48+), the same 512 -> 1024 (-> 1536) cascade from the front picture and the drawn side and back views, with no add-on to keep working across ComfyUI upgrades. |
 | `shape_views` | "auto" | TRELLIS.2 anchor only: more drawings that shape the model with the anchor. "auto" (default): front and back for a side anchor, the back for a front anchor, each only when it was checked against its mirror partner and agrees (when a pair disagrees, the drawing showing the extra part only paints and checks; a drawing with no partner is left out). Added drawings count half as much as the anchor and only over the first 60% of each stage's steps (5.38.6). ["none"]: the anchor alone. Named drawings ("front", "left", "right", "back", "side", "all") are used even when they disagree. About one more model pass per drawing. |
 | `sampling` | "standard" | 5.38.4: "standard" 12/20/12 steps (structure, shape, full-resolution shape) or "high" 50/50/25. |
 | `shape_resolution` | 1024 | 5.38.4: 1024 or 1536 voxels for the shape (1536: more detail, more video memory, longer). |
@@ -1062,7 +1087,7 @@ Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apa
 
 ### Dubbing, podcasts, vector art and inpainting (server v5.26)
 
-**dub_video**(video, language, library, voice="original", speaker_consent=false, style, source_language="auto", background="auto", captions="srt", seed, name). GPU lane; a few minutes per minute of video, up to 15 minutes. Needs the prompt LLM.
+**dub_video**(video, language, library, voice="original", speaker_consent=false, style, source_language="auto", background="auto", captions="srt", seed, name). GPU lane; a few minutes per minute of video, up to 15 minutes. Needs the prompt LLM. `lip_sync=true` (v5.45) also re-syncs the lips to the new voice: InfiniteTalk renders the video again in 81-frame windows, each keyed to the source frame where it starts and driven by the clean new voice track, with the dub mix as the soundtrack. It changes how the speaker looks, so it needs `speaker_consent=true` (the user, someone who agreed, or an invented or animated character); it works for cartoon characters too. 480p output, upscaled 2x for 720p+ sources up to 120 s; up to 10 minutes; adds about 1-2 minutes per second of video. Best for one speaker facing the camera.
 1. faster-whisper transcribes the sound with word timings; words become spoken lines (sentence ends and pauses, merged up to 12 s).
 2. The prompt LLM translates 30 lines at a time, each fitted to its original length ("seconds"), names and numbers kept.
 3. Background: with the singer service, Mel-Band RoFormer splits off the old voice and keeps the instrumental (music, effects); otherwise the original sound is turned down to 12% wherever anyone speaks ("duck"); "none" gives the voice alone.

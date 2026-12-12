@@ -1,6 +1,7 @@
 # ComfyUI add-ons for media-gen
 
-`install.sh` adds what generate_3d_model's Direct3D-V3 refiner needs to the ComfyUI container. Run it once after
+`install.sh` adds what generate_3d_model's Direct3D-V3 refiner, the Ming-3.0 and Drama 3 voices and generate_foley need to
+the ComfyUI container (refiner "direct3d_native" uses ComfyUI's built-in nodes and needs nothing here). Run it once after
 unpacking a media-gen package that changed this folder, then restart ComfyUI. Running it again is harmless.
 
 What it installs, inside the container (`/data` is ComfyUI's dataset):
@@ -12,6 +13,9 @@ What it installs, inside the container (`/data` is ComfyUI's dataset):
 | `flash_attn_shim.py` | `custom_nodes/ComfyUI-Direct3D-V3/direct3d/models/` | flash-attn has no build for torch 2.14 / CUDA 13; the stand-in runs the same attention on PyTorch's own `varlen_attn` (FlashAttention 2 inside torch) |
 | the node pack's Python packages | the ComfyUI venv | transformers (DINOv3), trimesh, pyfqmr, timm, kornia, scikit-image, einops; torch, torchvision, torchaudio and numpy are held at their installed versions |
 | ComfyUI-MediaGen | `custom_nodes/ComfyUI-MediaGen` | `MediaGenFitMeshBounds`: puts the refined mesh back in the frame the texture bake uses; `MediaGenFreeVRAM`: unloads every model before the big decodes (media-mcp inserts it, FREE_BEFORE_DECODE) |
+| ComfyUI-Ming (Nynxz) at `45cb661` | `custom_nodes/ComfyUI-Ming` | 5.45.0: Ming-3.0 TTS (generate_speech engine "ming"); no extra Python packages |
+| ComfyUI-Drama3 (PedroMarinhoDev) at `cb44d7c` | `custom_nodes/ComfyUI-Drama3` | 5.45.0: Fish Audio Drama 3 and Qwen3-ASR (engine "drama"); no extra Python packages |
+| ComfyUI-HunyuanVideo-Foley (phazei) at `afd2960` | `custom_nodes/ComfyUI-HunyuanVideo-Foley` | 5.45.0: generate_foley. Its two training-only imports (descript-audiotools, argbind) are made optional; diffusers, accelerate, loguru, omegaconf and sentencepiece are installed only if missing |
 
 The model files are not installed here: the media-gen console downloads them into
 `models/direct3d_v3/Direct3D-V3-INT8/` (the 3D model form with refiner `direct3d`, "Download the missing files").

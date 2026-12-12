@@ -549,10 +549,24 @@ def run_it_long(client, jid: str) -> None:
     image = p["inputs"]["image"]
     audio = work / "audio.wav"
     notes_extra: list[str] = []
+    src_video = p["inputs"].get("video")          # dub mode (5.45.0): re-sync the lips of an existing video
+    src_frames: list[Path] = []
+    if src_video:
+        w, h = IT_SIZES[p.get("resolution") or "480p"]
+        sdir = work / "src"
+        if not sdir.is_dir() or not any(sdir.iterdir()):
+            sdir.mkdir(parents=True, exist_ok=True)
+            S._update(jid, progress="reading the frames of the source video")
+            S._ffmpeg_ok("-i", src_video, "-t", f"{float(p['duration']) + 0.5:.3f}", "-vf",
+                         f"fps={IT_FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+                         str(sdir / "%06d.png"), what="reading the source video")
+        src_frames = sorted(sdir.glob("*.png"))
+        if not src_frames:
+            raise RuntimeError("no frames could be read from the source video")
     if not audio.is_file():
         drive_src = p["inputs"]["audio"]
         start = float(p.get("audio_start") or 0)
-        if want_vocal_stem(float(p["duration"])):
+        if not p.get("clean_drive") and want_vocal_stem(float(p["duration"])):
             S._update(jid, progress="splitting off the vocals to drive the lip-sync")
             seg = work / "segment.wav"
             S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{float(p['duration']) + 0.5:.3f}", "-i", p["inputs"]["audio"],
@@ -581,7 +595,11 @@ def run_it_long(client, jid: str) -> None:
             clip = work / f"a{k:03d}.wav"
             S._ffmpeg_ok("-ss", f"{start_frame / IT_FPS:.4f}", "-t", f"{ln / IT_FPS + 0.5:.4f}", "-i", str(audio),
                          "-af", "apad", "-t", f"{ln / IT_FPS + 0.5:.4f}", str(clip), what="cutting a window's audio")
-            inputs = {"image": image, "audio": str(clip)}
+            key_image = image
+            if src_frames:                       # this window's keyframe: the source frame where its new frames start
+                at = 0 if k == 0 else start_frame + IT_MOTION
+                key_image = str(src_frames[min(at, len(src_frames) - 1)])
+            inputs = {"image": key_image, "audio": str(clip)}
             if k:
                 for i, f in enumerate(frames[-IT_MOTION:]):
                     inputs[f"prev{i}"] = f
@@ -621,14 +639,19 @@ def run_it_long(client, jid: str) -> None:
     for i, f in enumerate(frames):
         shutil.copyfile(f, seq / f"{i:06d}.png")
     out = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}.mp4"
+    sound = p["inputs"].get("soundtrack") or p["inputs"]["audio"]
+    sound_start = 0.0 if p["inputs"].get("soundtrack") else float(p.get("audio_start") or 0)
     S._ffmpeg_ok("-framerate", str(IT_FPS), "-i", str(seq / "%06d.png"), "-ss",
-                 f"{float(p.get('audio_start') or 0):.3f}", "-t", f"{len(frames) / IT_FPS:.3f}",
-                 "-i", p["inputs"]["audio"], "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast",
+                 f"{sound_start:.3f}", "-t", f"{len(frames) / IT_FPS:.3f}",
+                 "-i", sound, "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast",
                  "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", str(out),
                  what="joining the windows")
     info = S._probe(out)
     notes = [f"InfiniteTalk: {len(wins)} window(s) at 25 fps, each continuing from the last {IT_MOTION} frames of the "
              f"one before; the original audio is the soundtrack"] + notes_extra
+    if src_frames:
+        notes[0] = (f"InfiniteTalk lip re-sync: {len(wins)} window(s) at 25 fps, each keyed to the source video's frame "
+                    f"where it starts and continuing from the last {IT_MOTION} frames of the one before")
     if (S._get(jid) or {}).get("it_anchored"):
         notes.append(f"colours held to the first window's (corrected {S._get(jid)['it_anchored']} window(s) that "
                      "had drifted)")

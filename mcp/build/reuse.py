@@ -316,8 +316,12 @@ def run_dub(client, jid: str) -> None:
     folder = S._dest(job["library"], "video")
     base = _base(job, jid)
     dest = folder / f"{base}.mp4"
-    S._ffmpeg_ok("-i", str(src), "-i", str(mixed), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
-                 "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(dest), what="the dubbed video")
+    lip_note = None
+    if p.get("lip_sync"):
+        lip_note = _lip_resync(client, jid, job, src, voice_track, mixed, total, dest, work)
+    if not lip_note:
+        S._ffmpeg_ok("-i", str(src), "-i", str(mixed), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                     "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(dest), what="the dubbed video")
     srt = _write_srt(folder / f"{base}.srt", [(pl["start"], pl["start"] + pl["length"], l["dub"]) for l, pl in zip(lines, places)])
     src_srt = _write_srt(folder / f"{base}_original.srt", [(l["start"], l["end"], l["text"]) for l in lines])
     vo = folder / f"{base}_voice.flac"
@@ -330,7 +334,8 @@ def run_dub(client, jid: str) -> None:
                 "description": "a designed voice"}[voice["mode"]] + f"); background: {how}",
              f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
              if (sped or late) else "timing: every line fits its original slot",
-             "The lips are not re-synced; the translation is in srt (the original transcript in original_srt)."]
+             lip_note or "The lips are not re-synced (lip_sync=true does that); the translation is in srt (the "
+                         "original transcript in original_srt)."]
     if p["captions"] == "burn":
         _progress(jid, "burning in the captions")
         try:
@@ -348,6 +353,55 @@ def run_dub(client, jid: str) -> None:
     _records(job, files)
     st._done(jid, job, files, dest, notes=notes, dub=[{"start": l["start"], "text": l["text"], "dub": l["dub"]} for l in lines])
     shutil.rmtree(work, ignore_errors=True)
+
+def _lip_resync(client, jid: str, job: dict, src: Path, voice_track: Path, mixed: Path, total: float, dest: Path,
+                work: Path) -> str:
+    """dub_video lip_sync=true (5.45.0): InfiniteTalk renders the video again in 81-frame windows, each keyed to the
+    source frame where it starts, with the mouth driven by the clean new voice track; the soundtrack is the dub mix.
+    InfiniteTalk renders at 480p; sources of 720p and more are brought back up with upscale_video (up to 120 s)."""
+    info = S._probe(src)
+    w, h = int(info.get("width") or 16), int(info.get("height") or 9)
+    res = "480p" if w / h > 1.25 else "480p_vertical" if w / h < 0.8 else "square"
+    keep = S.STATE_DIR / "work" / f"{jid}_lips"          # outlives this run's work folder, for a resumed job
+    keep.mkdir(parents=True, exist_ok=True)
+    drive, sound, key = keep / "voice.wav", keep / "mix.wav", keep / "first.png"
+    shutil.copyfile(voice_track, drive)
+    shutil.copyfile(mixed, sound)
+    S._ffmpeg_ok("-i", str(src), "-frames:v", "1", str(key), what="the first frame")
+    prod = dict((S._get(jid) or {}).get("prod") or {})
+    if not prod.get("lips"):
+        params = {"prompt": "the person speaks naturally to the camera, clear mouth movement, natural expression, "
+                            "steady framing", "duration": round(min(total, float(S.IT_MAX_SECONDS)), 2),
+                  "audio_start": 0.0, "resolution": res, "seed": int(job["params"].get("seed") or 0),
+                  "clean_drive": True,
+                  "inputs": {"image": str(key), "audio": str(drive), "video": str(src), "soundtrack": str(sound)}}
+        prod["lips"] = S.create_child(jid, {"tool": "dub_video", "workflow": "it_long", "kind": "video",
+                                            "library": job["library"], "name": f"{job['name']}_lips",
+                                            "model_label": "InfiniteTalk (Wan 2.1 14B, 480p)", "params": params})
+        kids = list((S._get(jid) or {}).get("children") or [])
+        S._update(jid, prod=prod, children=kids + [prod["lips"]])
+    _progress(jid, "re-syncing the lips to the new voice (InfiniteTalk)")
+    lj = _run(client, jid, prod["lips"], "the lip re-sync")
+    lips = _file(lj, "mp4")
+    if not lips or not lips.is_file():
+        raise RuntimeError("the lip re-sync left no video")
+    note = f"lips re-synced to the new voice with InfiniteTalk ({res}, keyed to the source frames)"
+    if h >= 720 and total <= 120:
+        try:
+            cid = _child(jid, "lips_up", "upscale_video", video=S._url(lips), library=job["library"], scale=2,
+                         name=job["name"] + "_lips_hd")
+            uj = _run(client, jid, cid, "bringing the re-synced video back up to size")
+            up = _file(uj, "mp4")
+            if up and up.is_file():
+                lips = up
+                note += ", then upscaled 2x"
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            note += f" (the upscale failed: {str(exc)[:100]}; the 480p version is used)"
+    shutil.copyfile(lips, dest)
+    shutil.rmtree(keep, ignore_errors=True)
+    return note + ". The translation is in srt (the original transcript in original_srt)."
 
 
 # ================================================================== create_podcast
@@ -745,7 +799,11 @@ voice: "original" (the speaker's own voice, cloned from the video: ONLY with tha
 style: optional delivery, e.g. "energetic", "calm". source_language: "auto" or a code like "en".
 background: "auto" (default), "music" (insist on removing the old voice), "duck" (turn the original down) or "none".
 captions: "srt" (default, a caption file), "burn" (also a copy with captions in the picture) or "none".
-Lips are not re-synced. Takes a few minutes per minute of video."""
+lip_sync: also re-sync the lips to the new voice (InfiniteTalk renders the video again, keyed to the original frames;
+  best for one speaker facing the camera; works for animated and cartoon characters too). It changes how the person
+  looks while speaking, so it needs speaker_consent=true (the user, someone who agreed, or an invented character).
+  Renders at 480p and upscales 720p+ sources back up (up to 120 s); adds about 1-2 minutes per second of video.
+Takes a few minutes per minute of video without lip_sync."""
 
 DOC_PODCAST = """Make a two-host podcast episode (or an audio overview of documents): the server's language model plans
 it and writes a natural conversation, VoxCPM2 voices both hosts, Stable Audio makes short intro and outro music, and
@@ -801,8 +859,12 @@ def register(server) -> None:
                   style: Optional[str] = None, source_language: str = "auto",
                   background: Literal["auto", "music", "duck", "none"] = "auto",
                   captions: Literal["srt", "burn", "none"] = "srt", seed: Optional[int] = None,
-                  name: Optional[str] = None) -> str:
+                  name: Optional[str] = None, lip_sync: bool = False) -> str:
         lib = S._check_library(library)
+        if lip_sync and not speaker_consent:
+            raise ValueError("lip_sync changes the mouth of the person in the video to say the new words, which needs "
+                             "their consent: pass speaker_consent=true only if it is the user, someone who agreed, or "
+                             "an invented / animated character. Nothing was queued.")
         need_llm("dub_video")
         local = S._media(video, "video", "video")
         info = S._probe(local)
@@ -833,11 +895,16 @@ def register(server) -> None:
         params = {"inputs": {"video": local}, "language": lang, "voice": spec,
                   "style": S._check_text("style", style or "", 200, required=False) or None,
                   "source_language": (source_language or "auto").strip().lower(), "background": background,
-                  "captions": captions, "seed": S._seed(seed)}
+                  "captions": captions, "seed": S._seed(seed), "lip_sync": bool(lip_sync)}
         mins = (info.get("duration") or 60) / 60
+        if lip_sync:
+            if (info.get("duration") or 0) > S.IT_MAX_SECONDS:
+                raise ValueError("lip_sync: the video is longer than 10 minutes; cut it with edit_video first. "
+                                 "Nothing was queued.")
+            mins += (info.get("duration") or 60) * 1.5 / 60
         return S.submit(tool="dub_video", workflow="dub", kind="video", library=lib,
                         name=S.slug(name or f"{Path(local).stem}_{lang}", "dub"), params=params,
-                        model_label="faster-whisper + prompt LLM + VoxCPM2" + (" + Mel-Band RoFormer" if S.SINGER_URL and background in ("auto", "music") else ""),
+                        model_label="faster-whisper + prompt LLM + VoxCPM2" + (" + Mel-Band RoFormer" if S.SINGER_URL and background in ("auto", "music") else "") + (" + InfiniteTalk" if lip_sync else ""),
                         eta=f"about {max(2, round(mins * 2))}-{max(4, round(mins * 5))} minutes")
 
     @mcp.tool(description=DOC_PODCAST + lib_note)

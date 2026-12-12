@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.44.0"
+SERVER_VERSION = "5.45.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2545,6 +2545,12 @@ def build_speech(p: dict, prefix: str, names: dict) -> dict:
     for i, line in enumerate(p["lines"]):
         nid, seed = str(200 + i), int(p["seed"]) + i
         ref = loaders.get(line.get("voice_key")) if line.get("voice_key") else None
+        if p["engine"] in ("ming", "drama") and engines27 is not None:
+            ref_path = (p.get("inputs") or {}).get(line.get("voice_key")) if line.get("voice_key") else None
+            link = (engines27.ming_nodes(g, p, i, line, ref, ref_path) if p["engine"] == "ming"
+                    else engines27.drama_nodes(g, p, i, line, ref))
+            _speech_save(g, str(300 + i), link, f"{prefix}_l{i:03d}")
+            continue
         if p["engine"] == "voxcpm":
             # a leading "(whispering, scared)" in the text is a delivery instruction: move it into the style field,
             # so it is never spoken and cloning switches to controllable mode
@@ -4600,11 +4606,17 @@ def _resolve_voice(voice: str, library: str, engine: str, reference_text: Option
 
 
 def _check_engine(engine: str, library: str) -> None:
-    if engine not in ("voxcpm", "breeze"):
-        raise ValueError('engine must be "voxcpm" or "breeze"')
+    if engine not in SPEECH_ENGINES:
+        raise ValueError("engine must be one of " + ", ".join(f'"{e}"' for e in SPEECH_ENGINES))
+    if engine in ("ming", "drama") and engines27 is None:
+        raise ValueError(f'engine "{engine}" is not available in this build (engines27.py not loaded)')
     if engine == "breeze" and is_commercial(library) and COMMERCIAL_LIMITS:
         raise ValueError(f"Breeze TTS 2 is licensed for non-commercial use only, so it can't be used in the commercial "
                          f"'{library}' library. Use engine 'voxcpm', or a personal library.")
+
+
+SPEECH_ENGINES = ("voxcpm", "breeze", "ming", "drama")
+SPEECH_LABELS = {"voxcpm": "VoxCPM2", "breeze": "Breeze TTS 2", "ming": "Ming-3.0 TTS", "drama": "Fish Audio Drama 3"}
 
 
 def _speech_common(engine: str, quality: str, cfg: float) -> dict:
@@ -4623,9 +4635,13 @@ voice_description: design a NEW voice from words instead, e.g. "an old grumpy ba
   A designed voice changes a little every time; to keep a character consistent, make one good line, then
   register_voice it from that job_id and use voice=... afterwards.
 style: delivery for this line, e.g. "angry, shouting", "slightly faster, cheerful tone", "whispering".
-engine: "voxcpm" (default) or "breeze" (personal only; very natural English, needs a transcript for cloning).
+engine: "voxcpm" (default; fast, 30 languages), "breeze" (very natural English, needs a transcript for cloning),
+  "ming" (Ming-3.0: top open voice cloning, voice design, emotion and free-form direction, inline [Laughter] [Sigh];
+  quality "high" uses its 7.9B MoE model) or "drama" (Fish Audio Drama 3: the most expressive open voice, free-form
+  stage directions like [sighs], [whispers] or <whisper>...</whisper> anywhere in the text; slower than real time,
+  best for hero lines). With "ming"/"drama" and no voice or description, the model picks a voice.
 reference_text: transcript of a one-off reference clip (improves cloning).
-quality: "standard" (10 steps) or "high" (25 steps, VoxCPM only). cfg: 1-5 (default 2; higher = follows the
+quality: "standard" or "high" (VoxCPM: 10 / 25 steps; Ming: the 0.5B / the 7.9B MoE model). cfg: 1-5 (default 2; higher = follows the
   description more, less natural).
 variations: 1-4 takes with different seeds (default 1; more only when the user asks for takes).
 Game copies are trimmed and loudness-normalised to -18 LUFS (OGG + MP3); the FLAC is the untouched master.
@@ -4639,7 +4655,7 @@ def generate_speech(
     voice: Optional[str] = None,
     voice_description: Optional[str] = None,
     style: Optional[str] = None,
-    engine: Literal["voxcpm", "breeze"] = "voxcpm",
+    engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
     reference_text: Optional[str] = None,
     quality: Literal["standard", "high"] = "standard",
     cfg: float = 2.0,
@@ -4660,7 +4676,7 @@ def generate_speech(
     elif engine == "breeze" and not line["description"]:
         raise ValueError("Breeze needs either a voice to clone or a voice_description to design one")
     params = dict(_speech_common(engine, quality, cfg), lines=[line], seed=_seed(seed), inputs=inputs)
-    label = "VoxCPM2" if engine == "voxcpm" else "Breeze TTS 2"
+    label = SPEECH_LABELS.get(engine, engine)
     return submit(tool="generate_speech", workflow="speech", kind="speech", library=library,
                   name=slug(name or text, "speech"), params=params, model_label=label, variations=variations,
                   eta="about 10-40 seconds (the first voice job after other models loads the voice model)")
@@ -4713,7 +4729,7 @@ def generate_dialogue(
     script: str,
     cast: dict,
     library: str,
-    engine: Literal["voxcpm", "breeze"] = "voxcpm",
+    engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
     pause_seconds: float = 0.35,
     quality: Literal["standard", "high"] = "standard",
     cfg: float = 2.0,
@@ -4752,7 +4768,7 @@ def generate_dialogue(
         lines.append(dict(voices[key], speaker=t["speaker"], text=_check_text("line", t["text"], 2000)))
     params = dict(_speech_common(engine, quality, cfg), lines=lines, seed=_seed(seed), inputs=inputs,
                   pause=_check_range("pause_seconds", pause_seconds, 0.0, 3.0))
-    label = ("VoxCPM2" if engine == "voxcpm" else "Breeze TTS 2") + " dialogue"
+    label = SPEECH_LABELS.get(engine, engine) + " dialogue"
     jid = _enqueue(tool="generate_dialogue", workflow="speech", kind="speech", library=library,
                    name=slug(name or "scene", "scene"), params=params, model_label=label)
     return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
@@ -5852,6 +5868,45 @@ except ImportError as exc:
     engines26 = None
     log.warning("engines26.py not loaded (%s); Qwen-Image 2.1, Ideogram 4.6, MiniMax Music 3, YuE2 and InfiniteTalk "
                 "are off", exc)
+
+# ---------------------------------------------------------------- tier-2 engines (engines27.py, 5.45.0)
+try:
+    import engines27  # noqa: E402
+    engines27.register(sys.modules[__name__])
+except ImportError as exc:
+    engines27 = None
+    log.warning("engines27.py not loaded (%s); Ming-3.0, Drama 3, generate_foley and the built-in Direct3D-V3 "
+                "refiner are off", exc)
+
+if engines27 is not None:
+    @mcp.tool(description=engines27.DOC_FOLEY + "\n" + LIBRARY_NOTE + "\nseed, name: optional.\n\n" + MEDIA_NOTE
+              + "\n\n" + REMOTE_NOTE)
+    def generate_foley(video: str, library: str, prompt: Optional[str] = None, negative_prompt: Optional[str] = None,
+                       mode: Literal["replace", "mix"] = "replace", volume: float = 1.0, original_volume: float = 1.0,
+                       quality: Literal["standard", "high"] = "standard", seed: Optional[int] = None,
+                       name: Optional[str] = None) -> str:
+        lib = _check_library(library)
+        local = _media(video, "video", "video")
+        info = _probe(local)
+        if not info.get("has_video"):
+            raise ValueError("video: that file has no video stream. Nothing was queued.")
+        dur = float(info.get("duration") or 0)
+        if dur < 1:
+            raise ValueError("video: it is shorter than 1 second. Nothing was queued.")
+        if dur > engines27.FOLEY_MAX_SECONDS:
+            raise ValueError(f"video: {dur:.0f} s is longer than {engines27.FOLEY_MAX_SECONDS // 60} minutes; cut it "
+                             "with edit_video first. Nothing was queued.")
+        params = {"inputs": {"video": local}, "duration": round(dur, 3),
+                  "prompt": _check_text("prompt", prompt or "", 500, required=False) or "",
+                  "negative_prompt": _check_text("negative_prompt", negative_prompt or "", 300, required=False) or None,
+                  "mode": mode, "volume": round(_check_range("volume", volume, 0, 2), 2),
+                  "original_volume": round(_check_range("original_volume", original_volume, 0, 2), 2),
+                  "quality": quality, "seed": _seed(seed)}
+        passes = len(engines27.foley_windows(dur))
+        return submit(tool="generate_foley", workflow="foley", kind="video", library=lib,
+                      name=slug(name or prompt or Path(local).stem + "_foley", "foley"), params=params,
+                      model_label="HunyuanVideo-Foley XXL",
+                      eta=f"about {max(1, passes)}-{max(2, passes * 2)} minutes")
 
 # ---------------------------------------------------------------- playthrough reviews (playthrough.py, pt_*.py)
 try:

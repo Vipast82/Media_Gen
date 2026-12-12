@@ -1,5 +1,38 @@
 # Changelog
 
+## 5.45.0 (2026-12-11)
+The approved tier-2 features: two new voice engines, sound effects from video, real lip re-sync for dubbing, and
+Direct3D-V3 on ComfyUI's own nodes. New module engines27.py; three node packs added to comfyui/addons/install.sh
+(run it again after installing); about 72 GB of model files from the console's Models page.
+- Voices (generate_speech, generate_dialogue and every tool that speaks, engine="ming" / "drama"):
+  - Ming-3.0 TTS (inclusionAI, MIT; Nynxz's ComfyUI-Ming on the stock loaders): top open voice cloning, voice design
+    from a description, emotion and free-form direction, inline [Laughter] [Sigh]. quality "standard" = the 0.5B
+    model, "high" = the 7.9B MoE "tiny" (int8). A reference over 12 s uses its speaker embedding (a transcript must
+    match the whole clip).
+  - Fish Audio Drama 3 (35B MoE; PedroMarinhoDev's ComfyUI-Drama3, int8 experts kept in system RAM, about 48 GB):
+    the most expressive open voice, free-form stage directions anywhere in the line ([sighs], [whispers],
+    <whisper>...</whisper>); style and designed voices go in as a leading direction. Cloning writes a missing
+    transcript with Qwen3-ASR 1.7B. Pinned experts are off (ComfyUI runs with --disable-pinned-memory).
+- generate_foley (new tool): HunyuanVideo-Foley XXL fp8 (phazei's node pack) makes 48 kHz sound effects and ambience
+  that follow the picture, in 15 s passes crossfaded over 1 s (child jobs, so a restart resumes), levelled to
+  -18 LUFS, put on the video (replace or mix) and saved on its own (FLAC, OGG). Up to 5 minutes. The pack's
+  training-only imports of descript-audiotools/argbind are made optional at install instead of adding them to
+  ComfyUI's venv.
+- dub_video lip_sync=true: after the dub, InfiniteTalk renders the video again in 81-frame windows, each keyed to
+  the source frame where it starts and driven by the clean new voice track, with the dub mix as the soundtrack;
+  720p+ sources (up to 120 s) are upscaled 2x back. Needs speaker_consent=true (it changes how the speaker looks).
+  No new downloads (the InfiniteTalk files from 5.43.0). LTX-2.3 Dub-It was not used: it cannot follow a given
+  audio track (it writes its own speech from text).
+- generate_3d_model refiner="direct3d_native": Direct3D-V3 on ComfyUI 0.48's built-in nodes (Comfy-Org fp16 stage
+  files 512/1024/1536 and DINOv3), front picture plus the drawn side and back views, ComfyUI's KSampler (15 steps,
+  cfg 4, euler/simple); the mesh comes back in the coarse mesh's frame. Opt-in for the A/B; "auto" is unchanged.
+- engines26.run_it_long takes a source video (per-window keyframes), a separate soundtrack and a clean drive track.
+- The model update check compares Civitai versions by publish date: an author's list order no longer flags an older
+  version as newer.
+- Graph check: Ming, Drama 3, Drama 3 + Qwen3-ASR, HunyuanVideo-Foley and the built-in Direct3D-V3 cases (shown as
+  "add-on" / "newer" until installed). New test: check_engines27.py.
+- Content limits: lip_sync and voice="original" both need speaker_consent; tests use invented characters only.
+
 ## 5.44.0 (2026-12-11)
 The quality pass from the December research report (Media Gen pipeline best practices): per-model settings that
 the official guides recommend and the templates left at their defaults. No new downloads, no YAML change.

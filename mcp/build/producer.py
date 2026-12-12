@@ -1589,7 +1589,7 @@ def register(server) -> None:
         voice: Optional[str] = None,
         voice_description: Optional[str] = None,
         delivery: Optional[str] = None,
-        engine: Literal["voxcpm", "breeze"] = "voxcpm",
+        engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
         music: str = "auto",
         music_volume: float = 0.25,
         captions: Literal["auto", "pop", "karaoke", "clean", "boxed", "none"] = "auto",
@@ -1628,7 +1628,7 @@ def register(server) -> None:
                 out.append(sc)
             params["scenes"] = out
         _music_param(music, params)
-        label = "VoxCPM2" if engine == "voxcpm" else "Breeze TTS 2"
+        label = S.SPEECH_LABELS.get(engine, engine)
         return S.submit(tool="create_explainer_video", workflow="explainer", kind="video", library=library,
                         name=S.slug(name or title or topic or " ".join((script or (params.get("scenes") or [{}])[0].get("say")
                                                                     or "").split()[:6]) or "explainer", "explainer"), params=params,
@@ -1651,7 +1651,7 @@ def register(server) -> None:
         voice: Optional[str] = None,
         voice_description: Optional[str] = None,
         delivery: Optional[str] = None,
-        engine: Literal["voxcpm", "breeze"] = "voxcpm",
+        engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
         music: str = "none",
         music_volume: float = 0.18,
         captions: Literal["auto", "pop", "karaoke", "clean", "boxed", "none"] = "auto",
@@ -1717,5 +1717,5 @@ def register(server) -> None:
         _music_param(music, params)
         return S.submit(tool="create_tutorial_video", workflow="tutorial", kind="video", library=library,
                         name=S.slug(name or title or "tutorial", "tutorial"), params=params,
-                        model_label=("VoxCPM2" if engine == "voxcpm" else "Breeze TTS 2") + " + studio",
+                        model_label=S.SPEECH_LABELS.get(engine, engine) + " + studio",
                         eta="about 2-6 minutes (narration on the GPU, then assembly on the CPU)")

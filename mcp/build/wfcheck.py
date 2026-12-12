@@ -159,6 +159,26 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
                 ("performance window (InfiniteTalk)", "infinitetalk", {"prompt": "she sings", "length": 81, "seed": 1},
                  {"image": "wfcheck_image.png", "audio": "wfcheck_audio.wav",
                   **{f"prev{i}": "wfcheck_image.png" for i in range(9)}})]
+    if "hvf" in S.BUILDERS and m3 is not None:      # engines27 (5.45.0): new voices, foley, built-in Direct3D-V3
+        ref = {"voice_wf": "wfcheck_audio.wav"}
+        line = {"text": "(warm) Hello there. [Laughter]", "voice_key": "voice_wf", "transcript": "Hello."}
+        sp = {"quality": "standard", "cfg": 2.0, "seed": 1, "inputs": {}}
+        out += [("speech (Ming-3.0)", "speech", dict(sp, engine="ming", lines=[{"text": "Hello there.",
+                                                                                "description": "calm voice"}]), {}),
+                ("speech, cloned (Ming-3.0 tiny)", "speech", dict(sp, engine="ming", quality="high", lines=[line]), ref),
+                ("speech, cloned (Drama 3)", "speech", dict(sp, engine="drama", lines=[line]), ref),
+                ("speech, cloned without transcript (Drama 3 + Qwen3-ASR)", "speech",
+                 dict(sp, engine="drama", lines=[dict(line, transcript=None)]), ref),
+                ("sound from video (HunyuanVideo-Foley)", "hvf", {"length": 5.0, "seed": 1, "prompt": "rain"},
+                 {"video": "wfcheck_video.mp4"})]
+        chosen, _ = m3.pick_files("pixal3d_mv", True)
+        files = {r: chosen.get(r) or m3.FILES[r][1][0] for r in m3.roles("pixal3d_mv", True)}
+        out.append(("3D model from several views (Pixal3D multi-view + Direct3D-V3 built-in)", "mesh3d",
+                    {"model": "pixal3d_mv", "refiner": "direct3d_native", "files": files, "seed": 1, "detail": "1024",
+                     "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": True,
+                     "shape_resolution": 1024, "steps": 25},
+                    {"image": "wfcheck_image.png", "view_left": "wfcheck_image.png", "view_back": "wfcheck_image.png",
+                     "view_right": "wfcheck_image.png"}))
     if "ultratex" in S.BUILDERS:          # optional UltraTex paint stage (ultratex.py)
         mesh = {"mesh": "wfcheck_model.glb"}
         out += [("UltraTex front silhouette", "ultratex_frame", {}, mesh),
@@ -171,6 +191,18 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
 # optional engines that need add-on nodes media-gen installs separately (comfyui/addons/install.sh)
 ADDON_ONLY = {"mesh3d_d3d": "needs the Direct3D-V3 add-ons in ComfyUI (comfyui/addons/install.sh in the media-gen "
                             "package); generate_3d_model refines with Hi3D until then"}
+# the same, by label, for graphs whose builder is shared with a core engine (engines27, 5.45.0)
+ADDON_LABELS = {
+    "speech (Ming-3.0)": "needs the ComfyUI-Ming node pack (comfyui/addons/install.sh, 5.45.0)",
+    "speech, cloned (Ming-3.0 tiny)": "needs the ComfyUI-Ming node pack (comfyui/addons/install.sh, 5.45.0)",
+    "speech, cloned (Drama 3)": "needs the ComfyUI-Drama3 node pack (comfyui/addons/install.sh, 5.45.0)",
+    "speech, cloned without transcript (Drama 3 + Qwen3-ASR)": "needs the ComfyUI-Drama3 node pack "
+                                                               "(comfyui/addons/install.sh, 5.45.0)",
+    "sound from video (HunyuanVideo-Foley)": "needs the ComfyUI-HunyuanVideo-Foley node pack "
+                                             "(comfyui/addons/install.sh, 5.45.0)",
+}
+NEWER_LABELS = {"3D model from several views (Pixal3D multi-view + Direct3D-V3 built-in)":
+                "needs ComfyUI 0.48 or later (built-in Direct3D-V3 nodes)"}
 NEWER_ONLY = {"relayvsr_video": "needs a newer ComfyUI (0.46 or later has the RelayVSR nodes); upscale_video uses "
                                 "SeedVR2 until then",
               "ultratex": "needs ComfyUI 0.46 or later (built-in UltraTex nodes); generate_3d_model paints with Hi3D "
@@ -376,14 +408,16 @@ def run(reason: str = "requested") -> dict:
                                 "problems": [f"the graph could not be built: {str(exc)[:200]}"]})
                 continue
             r = {"label": label, "workflow": builder, **_check(g, oi)}
-            if builder in NEWER_ONLY and r["status"] == "error" and r.get("missing_nodes"):
+            newer = NEWER_ONLY.get(builder) or NEWER_LABELS.get(label)
+            addon = ADDON_ONLY.get(builder) or ADDON_LABELS.get(label)
+            if newer and r["status"] == "error" and r.get("missing_nodes"):
                 # an optional engine whose nodes this ComfyUI doesn't have yet; a choice an older node lacks (RenderMesh
                 # mode 'world normal' on 0.42) is part of the same "needs a newer ComfyUI", so it doesn't make it broken
                 r["status"] = "newer"
-                r["why"] = NEWER_ONLY[builder]
-            if (builder in ADDON_ONLY and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
-                r["status"] = "addon"                 # an optional refiner whose add-on nodes aren't installed
-                r["why"] = ADDON_ONLY[builder]
+                r["why"] = newer
+            if (addon and r["status"] == "error" and r.get("missing_nodes") and not r.get("problems")):
+                r["status"] = "addon"                 # an optional engine whose add-on nodes aren't installed
+                r["why"] = addon
             results.append(r)
         count = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "warn", "error", "skipped", "newer", "addon")}
         out = {"comfyui_version": ver, "checked": S.now(), "reason": reason, "results": results, "count": count,

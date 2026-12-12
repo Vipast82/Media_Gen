@@ -268,6 +268,22 @@ def needs(tool: str, args: dict) -> Optional[dict]:
     elif tool == "dub_video":
         notes.append("The stem split that removes the old voice uses the singer service when it is set up; otherwise "
                      "the original sound is turned down under the new voice.")
+        if _b(a, "lip_sync"):
+            req.append("infinitetalk")
+    elif tool in ("generate_speech", "generate_dialogue") and (a.get("engine") or "voxcpm") in ("ming", "drama"):
+        eng = a.get("engine")
+        if eng == "ming":
+            req.append("ming3_hq" if a.get("quality") == "high" else "ming3")
+            nodes += ["MingTTS", "MingReferenceVoice"]
+        else:
+            req.append("drama3")
+            nodes += ["Drama3Loader", "Drama3Generate", "Qwen3ASRTranscribe"]
+            notes.append("Drama 3 keeps its 35B experts in system RAM (about 48 GB) and speaks slower than real time "
+                         "on a 16 GB card.")
+    elif tool == "generate_foley":
+        req.append("hvfoley")
+        nodes += ["HunyuanFoleySampler"]
+        notes.append("Its SigLIP2 and CLAP encoders (about 1.5 GB) download into the Hugging Face cache on the first run.")
     elif tool == "paint_image":
         req.append("klein")
     elif tool == "image_to_svg":
@@ -635,6 +651,15 @@ def _civitai_versions(version: str) -> tuple[Optional[str], list]:
     return mid, vs
 
 
+def _civitai_age(v: dict) -> tuple:
+    """Sort key for a Civitai version: publish date first, then the version id (ids only grow)."""
+    try:
+        num = int(v.get("id") or 0)
+    except (TypeError, ValueError):
+        num = 0
+    return (str(v.get("published") or ""), num)
+
+
 def check_updates(refresh: bool = True) -> dict:
     """Compare every installed file the console can follow with its source: Hugging Face files by size and sha256
     (same repo and path), Civitai files by whether the model page has a newer version."""
@@ -656,8 +681,9 @@ def check_updates(refresh: bool = True) -> dict:
                 info["repo"] = f"Civitai model {mid}" if mid else "Civitai"
                 ids = [v["id"] for v in vs]
                 mine = ids.index(t["version"]) if t["version"] in ids else None
-                newest = vs[0] if vs else None
-                if newest and mine is not None and mine > 0:
+                newest = max(vs, key=_civitai_age) if vs else None      # by publish date: authors reorder the list
+                if newest and mine is not None and newest["id"] != vs[mine]["id"] \
+                        and _civitai_age(newest) > _civitai_age(vs[mine]):
                     info.update(state="newer_version", newer={"id": newest["id"], "name": newest["name"], "base": newest["base"],
                                                               "page": f"https://civitai.com/models/{mid}?modelVersionId={newest['id']}"})
                 elif mine is None and vs:

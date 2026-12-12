@@ -4,6 +4,8 @@
 #   - its two CUDA extensions, built by media-gen for this ComfyUI (Python 3.12, torch 2.14, CUDA 13.0)
 #   - a flash-attn stand-in on PyTorch's own attention (flash-attn has no build for torch 2.14 / CUDA 13)
 #   - ComfyUI-MediaGen (media-gen's helper nodes)
+#   - 5.45.0: ComfyUI-Ming (Nynxz, Ming-3.0 TTS), ComfyUI-Drama3 (PedroMarinhoDev, Fish Audio Drama 3 + Qwen3-ASR) and
+#     ComfyUI-HunyuanVideo-Foley (phazei), each at a tested commit; ComfyUI's built-in Direct3D-V3 needs nothing here
 # Safe to run again: it resets the node pack to the tested commit and reinstalls the pieces.
 set -euo pipefail
 
@@ -14,8 +16,25 @@ NODES="$APP/custom_nodes"
 D3D="$NODES/ComfyUI-Direct3D-V3"
 D3D_REPO="https://github.com/visualbruno/ComfyUI-Direct3D-V3"
 D3D_REF="c7e412bef2f2a830cfb7dc043550a8254a4817ef"
+MING_REPO="https://github.com/Nynxz/ComfyUI-MingTTS"
+MING_REF="45cb661354a1935563c1f599a784b85446824d85"
+DRAMA_REPO="https://github.com/PedroMarinhoDev/ComfyUI-Drama3"
+DRAMA_REF="cb44d7cbbe80f51611153579df58da69ee9dc01f"
+HVF_REPO="https://github.com/phazei/ComfyUI-HunyuanVideo-Foley"
+HVF_REF="afd2960b8ad9036a9f55a15daf514112ff68e010"
 
 say() { printf '[media-gen add-ons] %s\n' "$*"; }
+
+pack() {   # pack <folder> <repo> <commit>: clone once, then reset to the tested commit
+    local dir="$NODES/$1"
+    if [ ! -d "$dir/.git" ]; then
+        rm -rf "$dir"
+        git clone --quiet "$2" "$dir"
+    fi
+    git -C "$dir" fetch --quiet origin
+    git -C "$dir" checkout --quiet --force "$3"
+    git -C "$dir" clean --quiet -fd
+}
 
 [ -x "$PY" ] || { say "no ComfyUI Python at $PY"; exit 1; }
 [ -d "$NODES" ] || { say "no custom_nodes folder at $NODES"; exit 1; }
@@ -42,7 +61,7 @@ if [ "$(printf '%s\n' "$WHEELS" | grep -c whl || true)" != "2" ]; then
     exit 1
 fi
 
-say "1/5 Direct3D-V3 nodes at ${D3D_REF:0:7}"
+say "1/6 Direct3D-V3 nodes at ${D3D_REF:0:7}"
 if [ ! -d "$D3D/.git" ]; then
     rm -rf "$D3D"
     git clone --quiet "$D3D_REPO" "$D3D"
@@ -51,7 +70,7 @@ git -C "$D3D" fetch --quiet origin
 git -C "$D3D" checkout --quiet --force "$D3D_REF"
 git -C "$D3D" clean --quiet -fd
 
-say "2/5 flash-attn stand-in"
+say "2/6 flash-attn stand-in"
 cp "$HERE/flash_attn_shim.py" "$D3D/direct3d/models/flash_attn_shim.py"
 "$PY" - "$D3D/direct3d/models/sparse_atten.py" <<'EOF'
 import sys
@@ -68,16 +87,50 @@ if new not in src:
 print("patched", path)
 EOF
 
-say "3/5 Python packages (torch, torchvision, torchaudio and numpy stay as they are)"
+say "3/6 Python packages (torch, torchvision, torchaudio and numpy stay as they are)"
 "$PY" -m pip freeze | grep -iE '^(torch|torchvision|torchaudio|numpy)==' > /tmp/media-gen-constraints.txt || true
 "$PY" -m pip install --quiet --disable-pip-version-check -r "$D3D/requirements.txt" -c /tmp/media-gen-constraints.txt
 
-say "4/5 CUDA extensions"
+say "4/6 CUDA extensions"
 "$PY" -m pip install --quiet --disable-pip-version-check --no-deps --force-reinstall $WHEELS
 
-say "5/5 media-gen helper nodes"
+say "5/6 media-gen helper nodes"
 rm -rf "$NODES/ComfyUI-MediaGen"
 cp -r "$HERE/ComfyUI-MediaGen" "$NODES/ComfyUI-MediaGen"
+
+say "6/6 voice and sound node packs (Ming-3.0, Drama 3, HunyuanVideo-Foley)"
+pack ComfyUI-Ming "$MING_REPO" "$MING_REF"
+pack ComfyUI-Drama3 "$DRAMA_REPO" "$DRAMA_REF"
+pack ComfyUI-HunyuanVideo-Foley "$HVF_REPO" "$HVF_REF"
+# HunyuanVideo-Foley's DAC VAE package imports descript-audiotools and argbind only for training and its command line;
+# ComfyUI uses the tensor encode/decode (the pack ships stubs for that). Make those two imports optional instead of
+# pulling audiotools' long dependency list (protobuf, tensorboard, ...) into ComfyUI's shared venv.
+"$PY" - "$NODES/ComfyUI-HunyuanVideo-Foley/hunyuanvideo_foley/models/dac_vae" <<'PYEOF'
+import sys, pathlib
+root = pathlib.Path(sys.argv[1])
+edits = {
+    root / "__init__.py": ("from . import utils\n",
+                           "try:\n    from . import utils\nexcept ImportError:  # media-gen: training/CLI helpers only\n    utils = None\n"),
+    root / "model" / "__init__.py": ("from .discriminator import Discriminator\n",
+                                     "try:\n    from .discriminator import Discriminator\nexcept ImportError:  # media-gen: training only\n"
+                                     "    Discriminator = None\n"),
+}
+for path, (old, new) in edits.items():
+    src = path.read_text(encoding="utf-8")
+    if new in src:
+        continue
+    if src.count(old) != 1:
+        sys.exit(f"{path} has changed: can't make its training-only import optional")
+    path.write_text(src.replace(old, new, 1), encoding="utf-8")
+    print("patched", path)
+PYEOF
+for mod in diffusers accelerate loguru omegaconf sentencepiece einops; do
+    "$PY" -c "import $mod" 2>/dev/null || {
+        say "  installing $mod"
+        "$PY" -m pip install --quiet --disable-pip-version-check "$mod" -c /tmp/media-gen-constraints.txt
+    }
+done
+mkdir -p "$APP/models/foley" "$APP/models/asr"
 
 "$PY" - <<'EOF'
 import torch, fillhole_cpp, cudavoxelize, pyfqmr, trimesh, kornia, timm, skimage, transformers

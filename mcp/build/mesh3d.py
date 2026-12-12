@@ -66,6 +66,8 @@ MODEL_LABELS = {"trellis2": "TRELLIS.2 + Hi3D 1.0", "pixal3d": "Pixal3D + Hi3D 1
 def _label(model: str, refiner: str) -> str:
     if refiner == "none":
         return MODEL_LABELS[model].replace(" + Hi3D 1.0", " (no refiner)")
+    if refiner == "direct3d_native":
+        return MODEL_LABELS[model].replace("Hi3D 1.0", "Direct3D-V3 (ComfyUI built-in)")
     return MODEL_LABELS[model].replace("Hi3D 1.0", "Direct3D-V3") if refiner == "direct3d" else MODEL_LABELS[model]
 MV_NODES = ["Pixal3DMultiViewConditioning", "ImageCompositeMasked"]
 MV_FOV = 20.0          # the rig's field of view for drawn or generated views (ComfyUI's default for this node)
@@ -99,7 +101,29 @@ D3D_GUIDANCE = 4.0
 D3D_MAX_TOKENS = 150_000
 D3D_ADDONS_NOTE = ("install the Direct3D-V3 add-ons in ComfyUI (comfyui/addons/install.sh from the media-gen package, "
                    "see its README) and restart ComfyUI")
-REFINER_LABELS = {"hi3d": "Hi3D 1.0", "direct3d": "Direct3D-V3"}
+REFINER_LABELS = {"hi3d": "Hi3D 1.0", "direct3d": "Direct3D-V3", "direct3d_native": "Direct3D-V3 (ComfyUI built-in)"}
+
+
+def d3d_native_status(detail: str = "1024") -> dict:
+    """Whether the built-in Direct3D-V3 refiner (ComfyUI 0.48+, engines27) can run: its files and nodes."""
+    e27 = __import__("sys").modules.get("engines27")
+    if e27 is None:
+        return {"ready": False, "missing_files": [], "missing_nodes": ["engines27"], "notes": ["engines27.py not loaded"],
+                "files": [], "download_gb": 0.0}
+    root = _models_dir()
+    want = [(e27.D3D_STAGES[r], "diffusion_models") for r in (512, 1024, 1536) if r <= max(512, int(detail or 1024))]
+    want.append((e27.D3D_DINO, "clip_vision"))
+    sizes = {e27.D3D_DINO: 1.68}
+    files = [{"role": "direct3d_native", "file": f, "folder": folder, "size_gb": sizes.get(f, 2.49),
+              "url": f"{HF}/Comfy-Org/Direct3D-v3/resolve/main/{folder}/{f}", "path": f"{folder}/{f}", "gated": False,
+              "installed": bool(root and (root / folder / f).is_file())} for f, folder in want]
+    if S is not None and S.install_check_off():
+        files = [dict(f, installed=True) for f in files]
+    missing = [f for f in files if not f["installed"]]
+    nodes = missing_nodes_only(e27.D3D_NATIVE_NODES)
+    notes = ["update ComfyUI to 0.48 or newer (it has the Direct3D-V3 nodes built in)"] if nodes else []
+    return {"ready": not missing and not nodes, "missing_files": missing, "missing_nodes": nodes, "notes": notes,
+            "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2)}
 
 
 def roles(model: str, texture: bool, refiner: str = "hi3d") -> list[str]:
@@ -246,8 +270,8 @@ def status(model: str = "trellis2", texture: bool = True, refiner: str = "hi3d",
         notes.append(f"install the Hi3D custom nodes ({HI3D_NODES_REPO}) and restart ComfyUI")
     if core_missing:
         notes.append("update ComfyUI (missing core 3D nodes: " + ", ".join(core_missing) + ")")
-    if refiner == "direct3d":
-        d = d3d_status(detail)
+    if refiner in ("direct3d", "direct3d_native"):
+        d = d3d_status(detail) if refiner == "direct3d" else d3d_native_status(detail)
         missing = missing + d["missing_files"]
         nodes = nodes + d["missing_nodes"]
         notes += d["notes"]
@@ -373,6 +397,10 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
         # no refiner: the 1024 shape, remeshed solid, goes straight to the game mesh. The refiners add fur and feather
         # relief that a 20 000-triangle game mesh cannot hold; decimation turned it into shards and loose slivers
         mesh = ["36", 0]
+    elif p.get("refiner") == "direct3d_native":
+        # Direct3D-V3 on ComfyUI's own nodes (0.48+, engines27): the same cascade and views, ComfyUI's sampler and
+        # model management; the mesh comes back in the coarse mesh's frame
+        mesh = __import__("sys").modules["engines27"].d3d_native_graph(n, p, names, seed, ["36", 0], ["1", 0], ["3", 0])
     elif p.get("refiner") == "direct3d":
         # Direct3D-V3: the cascade 512 -> detail, front picture plus every drawn view (the multiview node turns the
         # voxel grid a quarter turn per view and blends the views per surface patch). The pictures go in with their
@@ -1251,7 +1279,7 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
     elif reason == "surface" and used == "none":
         how = "on another seed"
     elif reason == "surface":
-        other = "hi3d" if used == "direct3d" else "direct3d"
+        other = "hi3d" if used in ("direct3d", "direct3d_native") else "direct3d"
         try:
             ok_other = status(p.get("model") or "trellis2", bool(p.get("texture", True)), other,
                               p.get("detail") or "1024")["ready"]
@@ -2234,7 +2262,7 @@ def _recheck_drawn(client, jid: str, job: dict, p: dict, views: dict, draws: dic
 def pick_refiner(refiner: str, multi: bool, detail: str) -> tuple[str, list[str]]:
     """(refiner to use, notes). auto: Direct3D-V3 for several views when it is installed, else Hi3D (with a note
     saying what Direct3D-V3 still needs). An explicit choice is used as given (status() refuses it if not installed)."""
-    if refiner in ("hi3d", "direct3d", "none"):
+    if refiner in ("hi3d", "direct3d", "direct3d_native", "none"):
         return refiner, []
     if not multi:
         return "hi3d", []
@@ -2369,7 +2397,9 @@ refiner: what adds the fine detail. "auto" (default): none for a character built
 view, Direct3D-V3 when it is installed (it refines the back and sides from their own drawings; about 35-60 minutes
 for four views); Hi3D for a single picture. "hi3d":
 Hi3D 1.0 from the front picture (10-25 minutes). "direct3d": Direct3D-V3 for any input (one picture: front only).
-If a Direct3D-V3 run fails, the model is refined with Hi3D instead and the notes say why. "none": no refiner; the
+If a Direct3D-V3 run fails, the model is refined with Hi3D instead and the notes say why. "direct3d_native": the same
+Direct3D-V3 cascade on ComfyUI's built-in nodes (0.48+; no add-on to maintain), front plus the drawn side and back
+views. "none": no refiner; the
 shape model's own 1024 shape goes straight to the game mesh (faster by the refiner's minutes, and no fine fur or
 feather relief for the game mesh to turn into shards); try it for flat-shaded low-poly characters.
 shape_views (with the TRELLIS.2 anchor model): more drawings that shape the model together with the anchor, so the
@@ -2490,7 +2520,7 @@ def register(server) -> None:
         paint_views: bool = True,
         drop_strays: bool = True,
         model: Literal["trellis2", "pixal3d"] = "trellis2",
-        refiner: Literal["auto", "hi3d", "direct3d", "none"] = "auto",
+        refiner: Literal["auto", "hi3d", "direct3d", "direct3d_native", "none"] = "auto",
         clean_mesh: Union[bool, Literal["always"]] = True,
         detail: Literal["512", "1024", "1536"] = "1024",
         game_faces: int = 20000,
@@ -2544,8 +2574,8 @@ def register(server) -> None:
                 raise ValueError(f"fix_views: unknown view(s) {bad}; use front, back, side, left, right or all")
             for k, v in fix_views.items():
                 S._check_text(f"fix_views.{k}", v, 800)
-        if refiner not in ("auto", "hi3d", "direct3d", "none"):
-            raise ValueError("refiner must be auto, hi3d, direct3d or none")
+        if refiner not in ("auto", "hi3d", "direct3d", "direct3d_native", "none"):
+            raise ValueError("refiner must be auto, hi3d, direct3d, direct3d_native or none")
         description = S._check_text("description", description or "", 300, required=False) or None
         mv_fov = float(S._check_range("mv_fov", mv_fov, 2, 40))
         if image_view not in ("auto", "front", "left", "right", "back"):
@@ -3028,7 +3058,7 @@ def register(server) -> None:
                   "texture": bool(texture) and bool(game_faces), "texture_size": int(texture_size),
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": int(shape_resolution), "steps": 25, "seed": S._seed(seed), "files": files,
-                  "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner == "direct3d",
+                  "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner in ("direct3d", "direct3d_native"),
                   "refiner_notes": refiner_notes, "drop_strays": bool(drop_strays), "description": description,
                   "qa": bool(qa), "mv_fov": mv_fov, "leg_retry": bool(leg_retry), "expected_legs": expected_legs,
                   **CHK}
@@ -3043,16 +3073,16 @@ def register(server) -> None:
                             params=params, model_label="FLUX 3 Klein Edit + " + _label(model, used),
                             eta="about 11-26 minutes in all (1 minute for the picture, then 10-25 for the model)"
                             if used == "hi3d" else "about 20-35 minutes in all (1 minute for the picture, then the model)")
-        wf = "mesh3d_d3d" if used == "direct3d" else "mesh3d"
+        wf = "mesh3d_d3d" if used in ("direct3d", "direct3d_native") else "mesh3d"
         measured = recent_minutes(wf, len(inputs) > 1)
         if measured:
             eta = measured + (LEG_RETRY_ETA if len(inputs) > 1 and leg_retry else "")
-        elif used == "direct3d":
+        elif used in ("direct3d", "direct3d_native"):
             eta = (f"about 30-60 minutes (Direct3D-V3 refines {len(inputs)} views one after another)"
                    if len(inputs) > 1 else "about 20-30 minutes")
         else:
             eta = "about 10-25 minutes" + (LEG_RETRY_ETA if len(inputs) > 1 and leg_retry else "")
-        reply = S.submit(tool="generate_3d_model", workflow="mesh3d_d3d" if used == "direct3d" else "mesh3d",
+        reply = S.submit(tool="generate_3d_model", workflow=wf,
                          kind="model3d", library=lib, name=nm, params=params, model_label=_label(model, used), eta=eta)
         notes = notes + refiner_notes
         return reply + ("\n" + "\n".join(notes) if notes else "")

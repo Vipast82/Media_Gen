@@ -1367,7 +1367,7 @@ def register(server) -> None:
         voice: Optional[str] = None,
         voice_description: Optional[str] = None,
         delivery: Optional[str] = None,
-        engine: Literal["voxcpm", "breeze"] = "voxcpm",
+        engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
         setting: str = "a bright modern studio",
         angles: bool = True,
         style: Optional[str] = None,
@@ -1432,7 +1432,7 @@ def register(server) -> None:
         resolution: Literal["720p", "720p_vertical", "480p", "480p_vertical", "square"] = "720p",
         music: str = "auto",
         captions: Literal["none", "clean", "boxed", "pop"] = "none",
-        engine: Literal["voxcpm", "breeze"] = "voxcpm",
+        engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
         seed: Optional[int] = None,
         name: Optional[str] = None,
     ) -> str:

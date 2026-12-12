@@ -2763,7 +2763,7 @@ def register(server) -> None:
         narrate_captions: bool = True,
         narrator_voice: Optional[str] = None,
         narrator_description: Optional[str] = None,
-        engine: Literal["voxcpm", "breeze"] = "voxcpm",
+        engine: Literal["voxcpm", "breeze", "ming", "drama"] = "voxcpm",
         music: str = "none",
         transition: Literal["slideleft", "slideright", "fade", "cut", "wipeleft", "circleopen"] = "slideleft",
         accent: str = "#e8402a",

@@ -1,0 +1,435 @@
+"""
+The tier-2 engines (5.45.0): new voices, sound from video, and ComfyUI's own Direct3D-V3.
+
+  voices  Ming-3.0 TTS (inclusionAI; ComfyUI-Ming node pack on the stock loaders): cloning, voice design, emotion and
+          free-form direction, inline sounds; "standard" = the 0.5B model, "high" = the 7.9B MoE "tiny" (int8)
+          Fish Audio Drama 3 (35B MoE, experts kept in system RAM; ComfyUI-Drama3 node pack): the most expressive open
+          voice model, free-form stage directions like [sighs] or <whisper>; slower than real time on a 16 GB card
+          Qwen3-ASR 1.7B writes the transcript of a reference clip when a voice has none (Drama 3 cloning needs one)
+  sound   HunyuanVideo-Foley XXL (fp8; phazei's node pack): 48 kHz sound effects that follow what happens in a video,
+          in windows of up to 15 s crossfaded together (generate_foley)
+  3D      Direct3D-V3 on ComfyUI's built-in nodes (0.48+): the 512 -> 1024 (-> 1536) cascade refines the coarse shape
+          from the front picture and the drawn side and back views (generate_3d_model refiner="direct3d_native")
+
+Everything here is private use (COMMERCIAL_LIMITS is off). Each builder writes the graph the node pack's own example
+workflow makes, in API form.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import re
+import shutil
+from pathlib import Path
+from typing import Optional
+
+log = logging.getLogger("media-mcp.engines27")
+S = None                                   # server module, set by register()
+
+# ------------------------------------------------------------------ files
+MING = {"standard": "ming-3.0-tts-0.5b_bf16.safetensors", "high": "ming-3.0-tts-tiny_int8_convrot.safetensors"}
+MING_VAE = "ming-3.0_audio_vae.safetensors"
+MING_STEPS = {"standard": 10, "high": 16}                 # flow steps per 80 ms latent (reference: 10)
+MING_DEFAULT_VOICE = "US_Emma"
+MING_REF_MAX = 12.0                                       # with a transcript the clip must be short and match it
+
+DRAMA = "drama3_int8experts_bf16.safetensors"             # same quality as Fish Audio's FP8 experts, faster under 24 GB
+DRAMA_CODEC = "drama3_codec.safetensors"
+QWEN3_ASR = "qwen3_asr_1.7b_bf16.safetensors"
+QWEN3_ALIGNER = "qwen3_forced_aligner_0.6b_bf16.safetensors"
+
+HVF = "hunyuanvideo_foley_fp8_e4m3fn.safetensors"
+HVF_SYNC = "synchformer_state_dict_fp16.safetensors"
+HVF_VAE = "vae_128d_48k_fp16.safetensors"
+FOLEY_WINDOW = 15.0                                       # seconds per pass (the node allows 60; long passes drift)
+FOLEY_OVERLAP = 1.0
+FOLEY_MAX_SECONDS = 300
+FOLEY_STEPS = {"standard": 30, "high": 50}
+FOLEY_CFG = 4.5
+FOLEY_LUFS = -18.0
+
+D3D_STAGES = {512: "direct3d_v3_512_fp16.safetensors", 1024: "direct3d_v3_1024_fp16.safetensors",
+              1536: "direct3d_v3_1536_fp16.safetensors"}
+D3D_DINO = "dino_v3_vit_h_bf16.safetensors"
+D3D_NATIVE_NODES = ["Direct3DV3Conditioning", "Direct3DV3UpsampleStage", "Direct3DV3Decode"]
+D3D_STEPS = 15
+D3D_CFG = 4.0
+
+# file name -> (folder, repo, path in repo): merged into requirements.SOURCES
+SOURCES = {
+    MING["standard"]: ("diffusion_models", "nynxz/Ming-3.0", f"diffusion_models/{MING['standard']}"),
+    MING["high"]: ("diffusion_models", "nynxz/Ming-3.0", f"diffusion_models/{MING['high']}"),
+    MING_VAE: ("vae", "nynxz/Ming-3.0", f"vae/{MING_VAE}"),
+    DRAMA: ("diffusion_models", "PedroMarinhoDev/Drama-3-ComfyUI", DRAMA),
+    DRAMA_CODEC: ("vae", "PedroMarinhoDev/Drama-3-ComfyUI", DRAMA_CODEC),
+    QWEN3_ASR: ("asr", "PedroMarinhoDev/Qwen3-ASR-ComfyUI", QWEN3_ASR),
+    QWEN3_ALIGNER: ("asr", "PedroMarinhoDev/Qwen3-ASR-ComfyUI", QWEN3_ALIGNER),
+    HVF: ("foley", "phazei/HunyuanVideo-Foley", HVF),
+    HVF_SYNC: ("foley", "phazei/HunyuanVideo-Foley", HVF_SYNC),
+    HVF_VAE: ("foley", "phazei/HunyuanVideo-Foley", HVF_VAE),
+    **{f: ("diffusion_models", "Comfy-Org/Direct3D-v3", f"diffusion_models/{f}") for f in D3D_STAGES.values()},
+    D3D_DINO: ("clip_vision", "Comfy-Org/Direct3D-v3", f"clip_vision/{D3D_DINO}"),
+}
+SETS = {
+    "ming3": [MING["standard"], MING_VAE],
+    "ming3_hq": [MING["high"], MING_VAE],
+    "drama3": [DRAMA, DRAMA_CODEC, QWEN3_ASR],
+    "qwen3_asr": [QWEN3_ASR, QWEN3_ALIGNER],
+    "hvfoley": [HVF, HVF_SYNC, HVF_VAE],
+    "d3d_native": [D3D_STAGES[512], D3D_STAGES[1024], D3D_DINO],
+    "d3d_native_1536": [D3D_STAGES[1536]],
+}
+LABELS = {"ming3": "Ming-3.0 TTS 0.5B", "ming3_hq": "Ming-3.0 TTS tiny (7.9B MoE)", "drama3": "Fish Audio Drama 3",
+          "qwen3_asr": "Qwen3-ASR 1.7B + forced aligner", "hvfoley": "HunyuanVideo-Foley XXL",
+          "d3d_native": "Direct3D-V3 (ComfyUI built-in)", "d3d_native_1536": "Direct3D-V3 1536 stage"}
+LICENSES = {
+    "Ming-3.0": "MIT",
+    "Drama 3": "Fish Audio Research License (open weights; private use here)",
+    "HunyuanVideo-Foley": "Tencent Hunyuan Community License (US use allowed; private use here)",
+    "Qwen3-ASR": "Apache-2.0",
+}
+SPEECH_ENGINES = ("voxcpm", "breeze", "ming", "drama")
+ENGINE_LABELS = {"voxcpm": "VoxCPM2", "breeze": "Breeze TTS 2", "ming": "Ming-3.0 TTS", "drama": "Fish Audio Drama 3"}
+
+# Ming's emotion task takes these words; anything else in a style goes in as free-form direction
+MING_EMOTIONS = {"happy": "happy", "cheerful": "happy", "joyful": "happy", "sad": "sad", "angry": "angry",
+                 "furious": "angry", "fearful": "fearful", "scared": "fearful", "afraid": "fearful",
+                 "disgusted": "disgusted", "surprised": "surprised", "neutral": "neutral"}
+
+
+# ------------------------------------------------------------------ speech: one line, per engine
+def split_style(text: str, style: Optional[str]) -> tuple[str, str]:
+    """A leading "(whispering, scared)" in the text is a delivery note, never spoken: it joins the style."""
+    m = re.match(r"^\s*\(([^)]{1,200})\)\s*(.+)$", text or "", re.S)
+    if m:
+        style = ", ".join(x for x in (style or "", m.group(1).strip()) if x)
+        text = m.group(2)
+    return text, (style or "").strip()
+
+
+def ming_task(line: dict, has_ref: bool) -> dict:
+    """The Ming TTS task inputs (a DynamicCombo: "task" plus "task.<control>") for one line."""
+    style = (line.get("style") or "").strip()
+    desc = (line.get("description") or "").strip()
+    if has_ref:
+        low = style.lower().strip(" .")
+        if not style:
+            return {"task": "speak"}
+        if low in MING_EMOTIONS:
+            return {"task": "emotion", "task.emotion": MING_EMOTIONS[low]}
+        return {"task": "instruction", "task.instruction": style}
+    if desc:
+        return {"task": "voice design", "task.description": ". ".join(x for x in (desc, style) if x)}
+    if style:
+        return {"task": "instruction", "task.instruction": style}
+    return {"task": "built-in voice", "task.voice": MING_DEFAULT_VOICE}
+
+
+def ref_seconds(path: Optional[str]) -> float:
+    try:
+        return float(S._probe(path).get("duration") or 0) if path else 0.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def ming_nodes(g: dict, p: dict, i: int, line: dict, ref: Optional[str], ref_path: Optional[str]) -> list:
+    """Ming-3.0 nodes for line i; returns the AUDIO link. Shared loaders: 10 (model), 11 (VAE); voice per reference."""
+    q = p.get("quality") if p.get("quality") in MING else "standard"
+    g.setdefault("10", {"class_type": "UNETLoader", "inputs": {"unet_name": MING[q], "weight_dtype": "default"}})
+    g.setdefault("11", {"class_type": "VAELoader", "inputs": {"vae_name": MING_VAE}})
+    text, style = split_style(line["text"], line.get("style"))
+    voice = {}
+    if ref:
+        vid = f"4{int(ref):02d}" if ref.isdigit() else f"4{i:02d}"
+        if vid not in g:
+            transcript = line.get("transcript") or ""
+            if transcript and ref_seconds(ref_path) > MING_REF_MAX:
+                transcript = ""                   # a long clip: its speaker embedding only (max_seconds below)
+            g[vid] = {"class_type": "MingReferenceVoice", "inputs": {"vae": ["11", 0], "audio": [ref, 0],
+                                                                      "transcript": transcript, "max_seconds": 20.0}}
+        voice = {"voice": [vid, 0]}
+    task = ming_task(dict(line, style=style), bool(ref))
+    tts = f"5{i:02d}"
+    g[tts] = {"class_type": "MingTTS", "inputs": dict(
+        model=["10", 0], text=text, language="auto", vae=["11", 0], seed=int(p["seed"]) + i,
+        cfg=round(float(p.get("cfg") or 2.0), 2), flow_steps=MING_STEPS[q], temperature=0.0, sigma=0.25,
+        split_text=True, max_fragment_length=50, continuity=True, **task, **voice)}
+    dec = f"6{i:02d}"
+    g[dec] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": [tts, 0], "vae": ["11", 0]}}
+    return [dec, 0]
+
+
+def drama_text(text: str, style: str, description: str) -> str:
+    """Drama 3's script form: one speaker, the delivery as a leading direction for the whole line. Free natural
+    language works in the brackets, so a designed voice goes in as a direction too."""
+    lead = []
+    if description:
+        lead.append(f"in the voice of {description.strip().rstrip('.')}")
+    if style:
+        lead.append(style.strip().rstrip("."))
+    head = f"[{', '.join(lead)}] " if lead else ""
+    return f"<|speaker:0|> {head}{text.strip()}"
+
+
+def drama_nodes(g: dict, p: dict, i: int, line: dict, ref: Optional[str]) -> list:
+    """Drama 3 nodes for line i; returns the AUDIO link. Loaders 20 (model, experts in RAM), 21 (codec)."""
+    g.setdefault("20", {"class_type": "Drama3Loader", "inputs": {
+        "model_name": DRAMA, "experts": "in RAM", "expert_cache_gb": 0.0, "second_gpu": "none", "split_layer": 0,
+        # ComfyUI runs with --disable-pinned-memory (driver 590.44); the pack would pin its experts on its own
+        "pin_experts": False}})
+    g.setdefault("21", {"class_type": "Drama3CodecLoader", "inputs": {"codec_name": DRAMA_CODEC}})
+    text, style = split_style(line["text"], line.get("style"))
+    voices = {}
+    if ref:
+        vid = f"7{int(ref):02d}" if ref.isdigit() else f"7{i:02d}"
+        if vid not in g:
+            transcript = line.get("transcript") or ""
+            if transcript:
+                tr = transcript
+            else:                                 # no transcript: Qwen3-ASR writes it
+                g.setdefault("22", {"class_type": "Qwen3ASRLoader", "inputs": {"model_name": QWEN3_ASR}})
+                g[f"8{i:02d}"] = {"class_type": "Qwen3ASRTranscribe", "inputs": {
+                    "model": ["22", 0], "audio": [ref, 0], "language": "auto", "context": "", "max_new_tokens": 1024}}
+                tr = [f"8{i:02d}", 0]
+            g[vid] = {"class_type": "Drama3EncodeVoice", "inputs": {"codec": ["21", 0], "audio": [ref, 0],
+                                                                     "transcript": tr}}
+        voices = {"voices.voice0": [vid, 0]}
+    gen = f"5{i:02d}"
+    g[gen] = {"class_type": "Drama3Generate", "inputs": dict(
+        model=["20", 0], text=drama_text(text, style, "" if ref else (line.get("description") or "")),
+        seed=int(p["seed"]) + i, temperature=1.0, top_p=0.9, top_k=0, max_frames=0, split_long_text=True,
+        speakers="one take per line", voice_guidance=0.0, **voices)}
+    dec = f"6{i:02d}"
+    g[dec] = {"class_type": "Drama3Decode", "inputs": {"codec": ["21", 0], "codes": [gen, 0],
+                                                       "shorten_long_pauses": True}}
+    return [dec, 0]
+
+
+# ------------------------------------------------------------------ sound from video (HunyuanVideo-Foley)
+def foley_windows(total: float, window: float = FOLEY_WINDOW, overlap: float = FOLEY_OVERLAP) -> list[tuple[float, float]]:
+    """(start, length) of each pass: windows of at most `window` s, overlapping by `overlap` s, the last one no
+    shorter than 3 s (it borrows from the one before)."""
+    total = max(1.0, float(total))
+    if total <= window:
+        return [(0.0, round(total, 3))]
+    n = math.ceil((total - overlap) / (window - overlap))
+    step = (total - overlap) / n
+    length = step + overlap
+    return [(round(k * step, 3), round(min(length, total - k * step), 3)) for k in range(n)]
+
+
+def build_hvf(p: dict, prefix: str, names: dict) -> dict:
+    """One foley pass: the video's frames (25 fps, small) -> HunyuanVideo-Foley -> 48 kHz FLAC."""
+    q = p.get("quality") if p.get("quality") in FOLEY_STEPS else "standard"
+    return {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": names["video"]}},
+        "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+        "3": {"class_type": "HunyuanModelLoader", "inputs": {"model_name": HVF, "precision": "bf16",
+                                                             "quantization": "fp8_e4m3fn"}},
+        "4": {"class_type": "HunyuanDependenciesLoader", "inputs": {"vae_name": HVF_VAE, "synchformer_name": HVF_SYNC}},
+        "5": {"class_type": "HunyuanFoleySampler", "inputs": {
+            "hunyuan_model": ["3", 0], "hunyuan_deps": ["4", 0], "frame_rate": ["2", 2],
+            "duration": round(float(p["length"]), 2), "prompt": p.get("prompt") or "",
+            "negative_prompt": p.get("negative_prompt") or "noisy, harsh, distorted, music, speech",
+            "cfg_scale": FOLEY_CFG, "steps": FOLEY_STEPS[q], "sampler": "euler", "batch_size": 1,
+            "seed": int(p["seed"]) % (2 ** 63), "force_offload": True, "image": ["2", 0]}},
+        "6": {"class_type": "SaveAudioAdvanced", "inputs": {"audio": ["5", 0], "filename_prefix": prefix,
+                                                            "format": "flac"}},
+    }
+
+
+def finish_audio_part(jid: str, entry: dict) -> None:
+    """A foley pass: the FLAC's path in ComfyUI's output folder, kept on the job for the parent."""
+    items = S._outputs(entry, "audio")
+    root = S.OUTPUT_ROOT / S.COMFY_OUTPUT_SUBDIR
+    files = [str(root / it.get("subfolder", "") / it["filename"]) for it in items]
+    if not files:
+        raise RuntimeError("the foley pass gave no audio")
+    S._update(jid, status="done", finished=S.now(), audio_file=files[0], progress=None)
+
+
+def join_parts(parts: list[Path], wins: list[tuple[float, float]], out: Path) -> Path:
+    """Crossfade the passes over their overlaps (equal power) into one 48 kHz stereo WAV."""
+    if len(parts) == 1:
+        S._ffmpeg_ok("-i", str(parts[0]), "-ar", "48000", "-ac", "2", str(out), what="the foley audio")
+        return out
+    cur = parts[0]
+    for k in range(1, len(parts)):
+        ov = round(wins[k - 1][0] + wins[k - 1][1] - wins[k][0], 3)
+        nxt = out.with_name(f"join{k}.wav")
+        S._ffmpeg_ok("-i", str(cur), "-i", str(parts[k]), "-filter_complex",
+                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo[a];"
+                     f"[1:a]aresample=48000,aformat=channel_layouts=stereo[b];"
+                     f"[a][b]acrossfade=d={max(0.05, ov):.3f}:c1=qsin:c2=qsin[o]", "-map", "[o]", str(nxt),
+                     what="joining the foley passes")
+        cur = nxt
+    shutil.move(str(cur), str(out))
+    return out
+
+
+def run_foley(client, jid: str) -> None:
+    """generate_foley: the video in passes of up to FOLEY_WINDOW s (child jobs, so a restart resumes), crossfaded,
+    levelled, and laid onto the video (replacing or under its own sound)."""
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    prod = dict(job.get("prod") or {})
+    work = S.STATE_DIR / "work" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    src = p["inputs"]["video"]
+    total = float(p["duration"])
+    wins = foley_windows(total)
+    parts: list[Path] = []
+    for k, (start, length) in enumerate(wins):
+        if (S._get(jid) or {}).get("status") == "cancelled":
+            raise S.JobCancelled()
+        key = f"part{k}"
+        if not prod.get(key):
+            clip = work / f"v{k:03d}.mp4"
+            # 25 fps (what Synchformer reads), short side 512 (SigLIP2 sees 512), no sound
+            S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", src, "-an", "-vf",
+                         "fps=25,scale='if(gt(iw,ih),-2,512)':'if(gt(iw,ih),512,-2)'", "-c:v", "libx264",
+                         "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(clip), what="a foley window")
+            params = {"prompt": p.get("prompt") or "", "negative_prompt": p.get("negative_prompt"),
+                      "length": length, "quality": p.get("quality"), "seed": (int(p["seed"]) + k * 7919) % (2 ** 63),
+                      "inputs": {"video": str(clip)}}
+            prod[key] = S.create_child(jid, {"tool": job["tool"], "workflow": "hvf", "kind": "foley_part",
+                                             "library": job["library"], "name": f"{job['name']}_p{k + 1}",
+                                             "model_label": "HunyuanVideo-Foley XXL", "params": params})
+            kids = list((S._get(jid) or {}).get("children") or [])
+            S._update(jid, prod=prod, children=kids + [prod[key]])
+        S._update(jid, progress=f"sound for part {k + 1} of {len(wins)} ({start:.0f}-{start + length:.0f} s)")
+        cj = S.run_child(client, prod[key], f"foley part {k + 1}")
+        f = Path(cj.get("audio_file") or "")
+        if not f.is_file():
+            raise RuntimeError(f"foley part {k + 1} left no audio")
+        parts.append(f)
+    S._update(jid, progress="joining and levelling the sound")
+    raw = join_parts(parts, wins, work / "foley_raw.wav")
+    level = work / "foley.wav"
+    S._ffmpeg_ok("-i", str(raw), "-af", f"loudnorm=I={FOLEY_LUFS:g}:TP=-1:LRA=11,atrim=0:{total:.3f}",
+                 "-ar", "48000", "-ac", "2", str(level), what="levelling the sound")
+    base = f"{job['name']}_{jid[:8]}"
+    adir = S._dest(job["library"], "sfx")
+    flac = adir / f"{base}.flac"
+    S._ffmpeg_ok("-i", str(level), "-c:a", "flac", str(flac), what="the foley FLAC")
+    vdir = S._dest(job["library"], "video")
+    out = vdir / f"{base}.mp4"
+    info = S._probe(src)
+    if p.get("mode") == "mix" and info.get("has_audio"):
+        ov = float(p.get("original_volume", 1.0))
+        fv = float(p.get("volume", 1.0))
+        S._ffmpeg_ok("-i", src, "-i", str(level), "-filter_complex",
+                     f"[0:a]aresample=48000,aformat=channel_layouts=stereo,volume={ov:g}[a];"
+                     f"[1:a]volume={fv:g}[b];[a][b]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[o]",
+                     "-map", "0:v:0", "-map", "[o]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t",
+                     f"{total:.3f}", "-movflags", "+faststart", str(out), what="mixing the sound onto the video")
+        how = "mixed under the video's own sound"
+    else:
+        fv = float(p.get("volume", 1.0))
+        S._ffmpeg_ok("-i", src, "-i", str(level), "-filter_complex", f"[1:a]volume={fv:g}[b]", "-map", "0:v:0",
+                     "-map", "[b]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.3f}",
+                     "-movflags", "+faststart", str(out), what="putting the sound on the video")
+        how = "as the video's soundtrack"
+    ogg = adir / f"{base}.ogg"
+    files = {"mp4": S._url(out), "flac": S._url(flac)}
+    try:
+        S._ffmpeg_ok("-i", str(level), "-c:a", "libvorbis", "-q:a", "6", str(ogg), what="the OGG copy")
+        files["ogg"] = S._url(ogg)
+    except Exception:  # noqa: BLE001
+        pass
+    vinfo = S._probe(out)
+    notes = [f"HunyuanVideo-Foley XXL: {len(wins)} pass(es) of up to {FOLEY_WINDOW:g} s at 48 kHz, crossfaded over "
+             f"{FOLEY_OVERLAP:g} s, levelled to {FOLEY_LUFS:g} LUFS, {how}"]
+    S._sidecar(out, S._get(jid), video=vinfo)
+    S._sidecar(flac, S._get(jid))
+    for key, cid in prod.items():
+        if key.startswith("part") and isinstance(cid, str):
+            af = (S._get(cid) or {}).get("audio_file")
+            if af:
+                Path(af).unlink(missing_ok=True)
+    shutil.rmtree(work, ignore_errors=True)
+    S._update(jid, status="done", finished=S.now(), files=files, video=vinfo, duration=vinfo.get("duration"),
+              notes=notes, progress=None, prod=prod)
+    log.info("job %s done: %s (%d foley passes)", jid, out.name, len(wins))
+
+
+DOC_FOLEY = """Make sound effects for a video: HunyuanVideo-Foley watches the picture and generates 48 kHz sound that
+follows it (footsteps, doors, splashes, engines, crowds, ambience), then puts it on the video.
+video: one video reference (a job_id, upload: or link), up to 5 minutes; long videos are done in 15 s passes that are
+  crossfaded together.
+prompt: optional words to steer it, e.g. "heavy rain on a tin roof, distant thunder" (the picture leads either way).
+negative_prompt: optional sounds to avoid (default: noisy, harsh, distorted, music, speech).
+mode: "replace" (default: the new sound is the soundtrack) or "mix" (under the video's own sound).
+volume: 0-2 for the new sound (default 1). original_volume: 0-2 for the video's own sound when mixing (default 1).
+quality: "standard" (30 steps) or "high" (50 steps). Gives the video plus the sound on its own (FLAC, OGG).
+It makes sound effects and ambience, not music or speech (use generate_music / generate_speech and add_audio_to_video).
+About 1-2 minutes per 15 s of video."""
+
+
+# ------------------------------------------------------------------ Direct3D-V3 on ComfyUI's own nodes
+def d3d_native_installed(have_file, have_node) -> list[str]:
+    """What the built-in Direct3D-V3 refiner still needs (empty = ready)."""
+    miss = [f for f in (D3D_STAGES[512], D3D_STAGES[1024], D3D_DINO) if not have_file(f)]
+    miss += [n for n in D3D_NATIVE_NODES if not have_node(n)]
+    return miss
+
+
+def d3d_native_graph(n, p: dict, names: dict, seed: int, coarse: list, image: list, mask: list) -> list:
+    """The refiner chain on ComfyUI's Direct3D-V3 nodes: 512 -> 1024 (-> 1536), front picture plus the drawn left /
+    back / right views (nodes 200+ as the third-party refiner uses them). The mesh comes back in the coarse mesh's
+    own frame, so it needs no refit. Returns the MESH link."""
+    detail = int(p.get("detail") or 1024)
+    stages = [r for r in (512, 1024, 1536) if r <= max(512, detail)]
+    n("93", "CLIPVisionLoader", clip_name=D3D_DINO)
+    extra = {}
+    for i, v in enumerate(("left", "back", "right")):
+        if f"view_{v}" in names and p.get("model") == "pixal3d_mv":
+            b = 200 + 10 * i
+            extra[f"{v}_image"] = [str(b), 0]
+            extra[f"{v}_mask"] = [str(b + 1), 0]
+    n("94", "Direct3DV3Conditioning", clip_vision=["93", 0], resolution="512", mesh=coarse, front_image=image,
+      front_mask=mask, **extra)
+    steps = int(p.get("d3d_steps") or D3D_STEPS)
+    pos, neg, lat = ["94", 0], ["94", 1], ["94", 2]
+    for k, res in enumerate(stages):
+        u, ks = str(960 + 3 * k), str(961 + 3 * k)
+        n(u, "UNETLoader", unet_name=D3D_STAGES[res], weight_dtype="default")
+        if k:
+            up = str(962 + 3 * (k - 1))
+            n(up, "Direct3DV3UpsampleStage", positive=pos, samples=lat, resolution=str(res))
+            pos, neg, lat = [up, 0], [up, 1], [up, 2]
+        n(ks, "KSampler", model=[u, 0], positive=pos, negative=neg, latent_image=lat, seed=seed + k, steps=steps,
+          cfg=D3D_CFG, sampler_name="euler", scheduler="simple", denoise=1.0)
+        lat = [ks, 0]
+    n("99", "Direct3DV3Decode", samples=lat)
+    return ["99", 0]
+
+
+# ------------------------------------------------------------------ register
+BUILDERS = {"hvf": build_hvf}
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.BUILDERS.update(BUILDERS)
+    S.FINISHERS["foley_part"] = finish_audio_part
+    S.LOCAL_RUNNERS["foley"] = run_foley
+    S.RUN_TIMEOUTS["foley"] = max(S.JOB_TIMEOUT, 4 * 3600)
+    S.MODEL_LICENSES.update(LICENSES)
+    try:
+        import requirements as rq
+        rq.SOURCES.update(SOURCES)
+        rq.SETS.update(SETS)
+        getattr(rq, "SET_LABELS", {}).update(LABELS)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("engines27: requirements not extended: %s", exc)
+    try:
+        import models as M
+        for f in ("foley", "asr"):
+            if f not in M.KNOWN_FOLDERS:
+                M.KNOWN_FOLDERS.append(f)
+    except Exception:  # noqa: BLE001
+        pass
