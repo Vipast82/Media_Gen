@@ -25,6 +25,9 @@
   cropping; any failure falls back to it. 5.45.4 run: a square fox picture cut to 16:9 lost the tops of its ears.
 - reformat_video smart fit: with no face anywhere in the video (or no face model in OpenCV) the crop follows the
   main object (edge strength plus motion, smoothed like the face track) instead of sitting in the centre.
+- Voice lines (generate_speech and scenes) get the same gain-only true-peak fix as song masters: above -1 dBTP they
+  are turned down to -1 dBTP before the levels check and the game copies (before, only the console's finish pass
+  did it). The song fix now also starts at -1 dBTP (was 0) and keeps any file type.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the

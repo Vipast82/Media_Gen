@@ -2563,15 +2563,15 @@ def finish_audio(jid: str, entry: dict) -> None:
 
 
 def _master_peak_safe(jid: str, master: Path) -> None:
-    """5.45.7: a song master that peaks above 0 dBTP between samples (MiniMax gave +1.4) is turned down so it peaks at
-    -1 dBTP; only the gain changes, nothing is compressed or limited."""
+    """5.45.7: a song master that peaks above -1 dBTP between samples (MiniMax gave +1.4) is turned down so it peaks at
+    -1 dBTP; only the gain changes, nothing is compressed or limited. 5.45.8: voice lines too, any file type."""
     try:
         r = _ffmpeg("-hide_banner", "-nostats", "-i", str(master), "-af", "ebur128=peak=true", "-f", "null", "-")
         m = re.findall(r"Peak:\s+(-?[\d.]+) dBFS", r.stderr or "")
         tp = float(m[-1]) if m else None
-        if tp is None or tp <= 0.0:
+        if tp is None or tp <= -0.9:
             return
-        tmp = master.with_suffix(".peak.flac")
+        tmp = master.with_name(master.stem + ".peak" + master.suffix)
         res = _ffmpeg("-y", "-loglevel", "error", "-i", str(master), "-af", f"volume=-{tp + 1.0:.2f}dB", str(tmp))
         if res.returncode == 0:
             tmp.replace(master)
@@ -3005,6 +3005,7 @@ def finish_speech(jid: str, entry: dict) -> None:
             raise RuntimeError(f"ComfyUI returned no audio for line {i + 1}")
         stem = base if len(lines) == 1 else f"{base}_line{i + 1:02d}"
         master = _take(out[0], dest_dir / f"{stem}.flac")
+        _master_peak_safe(jid, master)          # 5.45.8: raw voice lines too (they peaked over 0 dBTP)
         levels = _levels(master)
         w = _quality_warning(levels)
         if w:

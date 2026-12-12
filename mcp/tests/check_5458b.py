@@ -152,3 +152,16 @@ vw.release()
 tr = ST._face_track(str(vid), tmp, 960, 540, 3.0)
 check(tr and tr[-1][1] > 0.6, f"the crop follows the object to the right ({tr[-1][1]:.2f})")
 print(f"check_5458b (with reformat): {ok} checks passed")
+
+# raw voice lines / masters are turned down to -1 dBTP (server._master_peak_safe), any file type
+import subprocess, re as _re
+for ext in ("flac", "wav"):
+    loud = tmp / f"loud.{ext}"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=3000:duration=2",
+                    "-af", "volume=0.99,alimiter=limit=1:level=false", "-ar", "44100", str(loud)], check=True)
+    S._master_peak_safe("t", loud)
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(loud), "-af", "ebur128=peak=true",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    tp = float(_re.findall(r"Peak:\s+(-?[\d.]+) dBFS", r.stderr)[-1])
+    check(tp <= -0.8, f"{ext}: true peak now {tp}")
+print(f"check_5458b (with peaks): {ok} checks passed")
