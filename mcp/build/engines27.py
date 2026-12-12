@@ -267,6 +267,24 @@ def join_parts(parts: list[Path], wins: list[tuple[float, float]], out: Path) ->
     return out
 
 
+def level_gain(src: Path, lufs: float, ceiling: float = -1.0) -> float:
+    """One gain for the whole clip (no compression): measured loudness to `lufs`, never past `ceiling` dBTP. loudnorm
+    in its one-pass dynamic mode pumps short clips by 20 dB and more, so it is only used to measure; clips too short
+    for an integrated reading are set by their peak."""
+    probe = S._ffmpeg("-i", str(src), "-af", f"loudnorm=I={lufs:g}:TP={ceiling:g}:LRA=11:print_format=json",
+                      "-f", "null", "-")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr or "")
+    try:
+        st = __import__("json").loads(m.group(0)) if m else {}
+        measured, tp = float(st.get("input_i")), float(st.get("input_tp"))
+    except (TypeError, ValueError):
+        measured = tp = None
+    if measured is None or measured < -70 or tp is None:
+        peak = S._levels(Path(src)).get("max_volume")
+        return round(max(-20.0, min(20.0, ceiling - 2.0 - peak)), 2) if peak is not None and peak > -90 else 0.0
+    return round(max(-20.0, min(20.0, lufs - measured, ceiling - tp)), 2)
+
+
 def run_foley(client, jid: str) -> None:
     """generate_foley: the video in passes of up to FOLEY_WINDOW s (child jobs, so a restart resumes), crossfaded,
     levelled, and laid onto the video (replacing or under its own sound)."""
@@ -308,8 +326,9 @@ def run_foley(client, jid: str) -> None:
     S._update(jid, progress="joining and levelling the sound")
     raw = join_parts(parts, wins, work / "foley_raw.wav")
     level = work / "foley.wav"
-    S._ffmpeg_ok("-i", str(raw), "-af", f"loudnorm=I={FOLEY_LUFS:g}:TP=-1:LRA=11,atrim=0:{total:.3f}",
-                 "-ar", "48000", "-ac", "2", str(level), what="levelling the sound")
+    gain = level_gain(raw, FOLEY_LUFS)
+    S._ffmpeg_ok("-i", str(raw), "-af", f"volume={gain}dB,atrim=0:{total:.3f}", "-ar", "48000", "-ac", "2", str(level),
+                 what="levelling the sound")
     base = f"{job['name']}_{jid[:8]}"
     adir = S._dest(job["library"], "sfx")
     flac = adir / f"{base}.flac"
@@ -341,7 +360,7 @@ def run_foley(client, jid: str) -> None:
         pass
     vinfo = S._probe(out)
     notes = [f"HunyuanVideo-Foley XXL: {len(wins)} pass(es) of up to {FOLEY_WINDOW:g} s at 48 kHz, crossfaded over "
-             f"{FOLEY_OVERLAP:g} s, levelled to {FOLEY_LUFS:g} LUFS, {how}"]
+             f"{FOLEY_OVERLAP:g} s, levelled to about {FOLEY_LUFS:g} LUFS (one gain, no compression), {how}"]
     S._sidecar(out, S._get(jid), video=vinfo)
     S._sidecar(flac, S._get(jid))
     for key, cid in prod.items():

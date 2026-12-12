@@ -102,6 +102,25 @@ say "6/6 voice and sound node packs (Ming-3.0, Drama 3, HunyuanVideo-Foley)"
 pack ComfyUI-Ming "$MING_REPO" "$MING_REF"
 pack ComfyUI-Drama3 "$DRAMA_REPO" "$DRAMA_REF"
 pack ComfyUI-HunyuanVideo-Foley "$HVF_REPO" "$HVF_REF"
+# ComfyUI-Ming wraps comfy.sd.VAE.__init__ to load its audio VAE, but its wrapper drops the no_init keyword that
+# ComfyUI 0.48 uses to copy a VAE (VAE.clone: VAEComputeDtype and others), so every video job that copies its VAE
+# failed with "vae_init() got an unexpected keyword argument 'no_init'". Pass every other keyword straight through.
+"$PY" - "$NODES/ComfyUI-Ming/ming/integration.py" <<'PYEOF'
+import sys, pathlib
+path = pathlib.Path(sys.argv[1])
+src = path.read_text(encoding="utf-8")
+old = ("        def vae_init(self, sd=None, device=None, config=None, dtype=None, metadata=None):\n"
+       "            if config is not None or not is_ming_vae(sd):\n"
+       "                return init(self, sd=sd, device=device, config=config, dtype=dtype, metadata=metadata)\n")
+new = ("        def vae_init(self, sd=None, device=None, config=None, dtype=None, metadata=None, **kwargs):\n"
+       "            if kwargs or config is not None or sd is None or not is_ming_vae(sd):  # media-gen: keeps no_init\n"
+       "                return init(self, sd=sd, device=device, config=config, dtype=dtype, metadata=metadata, **kwargs)\n")
+if new not in src:
+    if src.count(old) != 1:
+        sys.exit(f"{path} has changed: can't fix its VAE wrapper")
+    path.write_text(src.replace(old, new, 1), encoding="utf-8")
+    print("patched", path)
+PYEOF
 # HunyuanVideo-Foley's DAC VAE package imports descript-audiotools and argbind only for training and its command line;
 # ComfyUI uses the tensor encode/decode (the pack ships stubs for that). Make those two imports optional instead of
 # pulling audiotools' long dependency list (protobuf, tensorboard, ...) into ComfyUI's shared venv.

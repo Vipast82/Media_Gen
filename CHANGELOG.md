@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.45.1 (2026-12-12)
+Fixes from the first live run of 5.45.0. Run comfyui/addons/install.sh again after installing.
+- ComfyUI-Ming wraps ComfyUI's VAE loader and its wrapper dropped the no_init keyword ComfyUI 0.48 uses to copy a
+  VAE, so every video job that copies its VAE (the bf16 video-VAE step from 5.44.0) failed with "vae_init() got an
+  unexpected keyword argument 'no_init'" once the pack was installed. install.sh now patches the wrapper to pass every
+  other keyword through (checked to apply once and only once).
+- generate_foley levels the sound with one measured gain (to about -18 LUFS, never past -1 dBTP) instead of
+  loudnorm's one-pass dynamic mode, which pushed short clips up by 20 dB and more.
+- Live results of 5.45.0: Ming-3.0 (designed voice, cloned "high" voice, dialogue) and Drama 3 (designed voice, a
+  cloned voice with the transcript written by Qwen3-ASR) all spoke the words as written; foley ran on a 3 s clip in
+  under a minute; every 5.45.0 graph validated on the live ComfyUI 0.48.2.
+
 ## 5.45.0 (2026-12-11)
 The approved tier-2 features: two new voice engines, sound effects from video, real lip re-sync for dubbing, and
 Direct3D-V3 on ComfyUI's own nodes. New module engines27.py; three node packs added to comfyui/addons/install.sh
