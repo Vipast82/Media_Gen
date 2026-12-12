@@ -6,6 +6,10 @@
   patches every diffusion model). On this card an InfiniteTalk window (81 frames, 480x832, 6 steps) took about
   8 minutes with PyTorch attention. Picture models are left alone. When the INT8 module is not installed the
   choice is not listed and nothing changes; the media-mcp log says "model(s) on INT8 attention" when it applies.
+- 3D check: "missing" or "different shape" remarks that come only from views where the model is thin (a wrench seen
+  from its edge, a blade end-on) are left out of the verdict and listed in the note instead. The thin views come
+  from the model's box seen along each view direction (under 35 % of the widest outline). 5.45.4 run: the wrench
+  was marked "unsure" for a "missing" jaw seen edge-on.
 
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the

@@ -1062,6 +1062,38 @@ def _empty(exp: dict, note: str, raw: list, ref_kind=None) -> dict:
             "reference": ref_kind}
 
 
+THIN_FRAC = 0.35                 # a view whose outline is under this share of the widest view's is "thin"
+THIN_SAYS_RX = re.compile(r"(?i)\b(missing|absent|gone|lost|not visible|can'?t see|cannot see|hidden|differ\w*|"
+                          r"different|shape|thinner|narrower|flat\w*|shorter|smaller|incomplete|cut off)\b")
+_VIEW_DIRS = {"front": (0, 85), "front-left": (45, 85), "left": (90, 85), "back-left": (135, 85), "back": (180, 85),
+              "back-right": (225, 85), "right": (270, 85), "front-right": (315, 85), "low-front-left": (45, 112),
+              "low-front-right": (315, 112), "low-back-left": (135, 112), "low-back-right": (225, 112),
+              "top": (0, 0.5), "bottom": (0, 179.5), "ground-left": (90, 90), "ground-right": (270, 90)}
+
+
+def thin_views(glb, names: list, frac: float = THIN_FRAC) -> set:
+    """The review views (mesh_tools.REVIEW_VIEWS names) in which the model shows a thin outline: the model's box
+    (glTF, Y up) projected along each view direction, under `frac` of the largest. Empty when unread."""
+    import math
+    try:
+        import trimesh
+        b = trimesh.load(str(glb), force="scene").bounds
+        ex, ey, ez = (float(b[1][i] - b[0][i]) for i in range(3))
+    except Exception:  # noqa: BLE001
+        return set()
+    if min(ex, ey, ez) <= 0 and max(ex, ey, ez) <= 0:
+        return set()
+    area = {}
+    for n in names:
+        if n not in _VIEW_DIRS:
+            continue
+        az, pol = (math.radians(x) for x in _VIEW_DIRS[n])
+        dx, dy, dz = math.sin(pol) * math.sin(az), math.cos(pol), math.sin(pol) * math.cos(az)
+        area[n] = ey * ez * abs(dx) + ex * ez * abs(dy) + ex * ey * abs(dz)
+    top = max(area.values(), default=0)
+    return {n for n, a in area.items() if top > 0 and a < frac * top}
+
+
 def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dict] = None,
            description: Optional[str] = None, expected_legs: Optional[int] = None, other_ground_contacts: int = 0,
            votes: int = 1, glb=None, open_edges: Optional[Callable] = None, llm: Optional[Callable] = None,
@@ -1329,6 +1361,22 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
         if not any(d["what"].lower() == x["what"].lower() for x in said):
             said.append(dict(d, confirmed=False))
 
+    # 5.45.8: "missing" / "different shape" remarks seen only from views where the model is thin (a wrench from
+    # its edge, a sword end-on) say nothing: the part is foreshortened, not gone (5.45.4 run: wrench "jaw missing")
+    thin = thin_views(glb, [n for n, _t in tiles]) if glb is not None else set()
+    thin_dropped: list = []
+    if thin:
+        keep = []
+        for d in said:
+            vs = {v for v in (d.get("views") or []) if v}
+            if not d.get("confirmed") and vs and vs <= thin and THIN_SAYS_RX.search(d["what"]):
+                thin_dropped.append(d["what"])
+            else:
+                keep.append(d)
+        said = keep
+        for k in [k for k, c in ch.items() if c.get("view") in thin and THIN_SAYS_RX.search(c["what"])]:
+            thin_dropped.append(f"{k}: {ch.pop(k)['what']}")
+
     must = [k for k in keys if k in exp or k in props]
     unsure_needed = [k for k in unsure if k in must]
     said_open = [d for d in said if not d.get("confirmed")]
@@ -1402,7 +1450,9 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
                if said_note else
                "; also mentioned: " + "; ".join(f"{w} ({v})" if v else w for w, v in seen_text[:3])
                if seen_text and not said else "")
-            + (f"; {dropped_holes} hole report(s) left out: the model is closed" if dropped_holes else ""))
+            + (f"; {dropped_holes} hole report(s) left out: the model is closed" if dropped_holes else "")
+            + (f"; left out (seen only from thin views {', '.join(sorted(thin))}): " + "; ".join(thin_dropped[:3])
+               if thin_dropped else ""))
     warning = None
     if verdict == "bad":
         warning = ("the model check found: " + "; ".join(p["what"] + (f" (see {', '.join(v for v in p['views'] if v)})"
