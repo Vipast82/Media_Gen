@@ -20,7 +20,7 @@ ComfyUI has a node, so a graph never fails on an older ComfyUI.
 from __future__ import annotations
 
 import os
-from typing import Callable
+from typing import Callable, Optional
 
 DTYPE_NODE = "VAEComputeDtype"
 # file-name pieces of the video VAEs (lower case); the LTX-2.3 checkpoint carries its VAE as output 2
@@ -147,11 +147,76 @@ def add_prompt_guards(graph: dict) -> int:
     return added
 
 
-def polish(graph: dict, have: Callable[[str], bool]) -> list[str]:
-    """Apply the quality settings to one graph in place; returns short notes of what changed."""
+# ------------------------------------------------------------------ fast attention for long video models (5.45.8)
+ATTN_NODE = "ModelAttentionBackend"
+ATTN_KITCHEN = "comfy kitchen attention"
+# file-name pieces of the big video diffusion models where attention is most of the time (lower case)
+ATTN_MODEL_KEYS = ("wan2", "wan_2", "infinitetalk", "ltx-2", "ltxv")
+
+
+def attn_mode() -> str:
+    """ATTN_BACKEND: "auto" (default) = Comfy Kitchen INT8 attention on the big video models when ComfyUI offers it;
+    "off" = leave PyTorch attention; "all" = every diffusion model loader."""
+    v = os.environ.get("ATTN_BACKEND", "auto").strip().lower()
+    return v if v in ("auto", "off", "all") else "auto"
+
+
+def attn_sources(graph: dict, every: bool = False) -> list[tuple[str, int]]:
+    """(node id, output index) of the MODEL outputs to patch: UNETLoader / CheckpointLoaderSimple of a video model."""
+    out = []
+    for nid, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        cls, inp = node.get("class_type"), node.get("inputs") or {}
+        name = str(inp.get("unet_name") or inp.get("ckpt_name") or "").lower()
+        if cls not in ("UNETLoader", "CheckpointLoaderSimple", "UnetLoaderGGUF") or not name:
+            continue
+        if every or any(k in name for k in ATTN_MODEL_KEYS):
+            out.append((str(nid), 0))
+    return out
+
+
+def add_attention(graph: dict, choice: str, every: bool = False) -> int:
+    """Put one ModelAttentionBackend node after each video model loader and move its readers onto it."""
+    if any(isinstance(n, dict) and n.get("class_type") == ATTN_NODE for n in graph.values()):
+        return 0
+    used: set = set()
+    added = 0
+    for src, idx in attn_sources(graph, every):
+        readers = []
+        for nid, node in graph.items():
+            if not isinstance(node, dict):
+                continue
+            for key, val in (node.get("inputs") or {}).items():
+                if isinstance(val, list) and len(val) == 2 and str(val[0]) == src and int(val[1]) == idx:
+                    readers.append((nid, key))
+        if not readers:
+            continue
+        new = _new_id(graph, used)
+        graph[new] = {"class_type": ATTN_NODE, "inputs": {"model": [src, idx], "attention": choice},
+                      "_meta": {"title": "Fast attention (media-gen)"}}
+        for nid, key in readers:
+            graph[nid]["inputs"][key] = [new, 0]
+        added += 1
+    return added
+
+
+def polish(graph: dict, have: Callable[[str], bool], options: Optional[Callable[[str, str], list]] = None) -> list[str]:
+    """Apply the quality settings to one graph in place; returns short notes of what changed. `options(cls, input)`
+    lists a node input's choices (for the attention backend, whose fast choice only shows when it is installed)."""
     notes: list[str] = []
     if not isinstance(graph, dict):
         return notes
+    mode = attn_mode()
+    if mode != "off" and options is not None and attn_sources(graph, mode == "all") and have(ATTN_NODE):
+        try:
+            ok = ATTN_KITCHEN in [str(o).lower() for o in (options(ATTN_NODE, "attention") or [])]
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            k = add_attention(graph, ATTN_KITCHEN, mode == "all")
+            if k:
+                notes.append(f"{k} model(s) on INT8 attention")
     dtype = video_vae_dtype()
     if dtype and video_vae_sources(graph) and have(DTYPE_NODE):
         k = add_vae_dtype(graph, dtype)

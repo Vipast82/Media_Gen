@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.45.7"
+SERVER_VERSION = "5.45.8"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2257,12 +2257,39 @@ def comfy_has_node(client: httpx.Client, cls: str) -> bool:
     return ok
 
 
+_opt_cache: dict = {}
+
+
+def comfy_node_options(client: httpx.Client, cls: str, inp: str) -> list:
+    """The choices of a COMBO input of a ComfyUI node (empty when the node or input is missing); kept 5 minutes."""
+    key = (cls, inp)
+    hit = _opt_cache.get(key)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    opts: list = []
+    try:
+        r = client.get(f"/object_info/{cls}", timeout=10)
+        info = (r.json() or {}).get(cls) or {} if r.status_code == 200 else {}
+        spec = {**(info.get("input") or {}).get("required", {}), **(info.get("input") or {}).get("optional", {})}.get(inp)
+        if isinstance(spec, list) and spec:
+            first = spec[0]
+            if isinstance(first, list):
+                opts = list(first)
+            elif first == "COMBO" and len(spec) > 1 and isinstance(spec[1], dict):
+                opts = list(spec[1].get("options") or [])
+    except Exception:  # noqa: BLE001
+        opts = []
+    _opt_cache[key] = (time.time(), opts)
+    return opts
+
+
 def _polish_graph(client: httpx.Client, jid: str, graph: dict) -> None:
     """Per-model quality settings (polish.py): video VAEs in bf16, SeedVR2 colour correction."""
     if polish is None:
         return
     try:
-        notes = polish.polish(graph, lambda c: comfy_has_node(client, c))
+        notes = polish.polish(graph, lambda c: comfy_has_node(client, c),
+                              lambda c, i: comfy_node_options(client, c, i))
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: quality settings not applied: %s", jid, exc)
         return

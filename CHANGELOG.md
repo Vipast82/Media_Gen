@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.45.8 (2026-12-12)
+- Faster long video jobs: InfiniteTalk, Wan and LTX graphs get ComfyUI's Model Attention Backend node set to Comfy
+  Kitchen INT8 attention when ComfyUI offers that choice (ATTN_BACKEND=auto; "off" keeps PyTorch attention, "all"
+  patches every diffusion model). On this card an InfiniteTalk window (81 frames, 480x832, 6 steps) took about
+  8 minutes with PyTorch attention. Picture models are left alone. When the INT8 module is not installed the
+  choice is not listed and nothing changes; the media-mcp log says "model(s) on INT8 attention" when it applies.
+
 ## 5.45.7 (2026-12-12)
 - generate_song_personal (LeVo 2): a "female" style with country / americana / bluegrass / honky-tonk or the
   timbres dark / alto / deep / smoky is rewritten (pop or warm, plus fiddle, steel guitar and banjo for the country
