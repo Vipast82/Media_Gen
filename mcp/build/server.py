@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.45.8"
+SERVER_VERSION = "5.46.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2707,6 +2707,16 @@ def _extend_start(client: httpx.Client, jid: str, params: dict) -> Optional[str]
     16:9 lost the tops of its ears. Returns the new picture's path, or None (unchanged) on any problem."""
     if START_EXTEND == "off":
         return None
+    tw, th = VIDEO_SIZES[params["resolution"]]
+    return fit_picture(client, jid, params["inputs"]["image"], tw, th, str(params.get("prompt") or ""),
+                       int(params.get("seed") or 0))
+
+
+def fit_picture(client: httpx.Client, jid: str, src_path: str, tw: int, th: int, prompt: str = "", seed: int = 0,
+                key: str = "extend_start") -> Optional[str]:
+    """A picture extended outward (FLUX 3 Klein outpaint, the original pixels kept) toward the tw x th shape, each
+    side grown at most START_EXTEND_MAX times; None when the shapes are already close or on any problem. Used for
+    the start pictures of LTX, and for the full-body photos of the dance and singing tools (5.46.0)."""
     try:
         import numpy as np
         from PIL import Image, ImageFilter
@@ -2714,14 +2724,12 @@ def _extend_start(client: httpx.Client, jid: str, params: dict) -> Optional[str]
         ga = sys.modules.get("gameassets")
         if ga is None:
             return None
-        src_path = params["inputs"]["image"]
         src = Image.open(src_path).convert("RGB")
         W, H = src.size
-        tw, th = VIDEO_SIZES[params["resolution"]]
         ex = start_extension(W, H, tw, th)
         if not ex:
             return None
-        _update(jid, progress="extending the start picture to the video's shape (FLUX 3 Klein)")
+        _update(jid, progress="extending the picture to the video's shape (FLUX 3 Klein)")
         cw, ch = W + ex["left"] + ex["right"], H + ex["top"] + ex["bottom"]
         arr = np.asarray(src)
         padded = Image.fromarray(np.pad(arr, ((ex["top"], ex["bottom"]), (ex["left"], ex["right"]), (0, 0)), mode="edge"))
@@ -2736,31 +2744,31 @@ def _extend_start(client: httpx.Client, jid: str, params: dict) -> Optional[str]
         soft = np.maximum(np.clip(ndimage.gaussian_filter(mask, f / 2), 0, 1), (mask > 0.5) * 1.0)
         k = min(1.0, (1.4e6 / (cw * ch)) ** 0.5)
         gw, gh = max(16, int(cw * k) // 16 * 16), max(16, int(ch * k) // 16 * 16)
-        gin, gm = UPLOAD_DIR / f"{jid}_ext_in.png", UPLOAD_DIR / f"{jid}_ext_mask.png"
+        gin, gm = UPLOAD_DIR / f"{jid}_{key}_in.png", UPLOAD_DIR / f"{jid}_{key}_mask.png"
         base.resize((gw, gh), Image.LANCZOS).save(gin)
         Image.fromarray((soft * 255).astype(np.uint8)).resize((gw, gh), Image.BILINEAR).save(gm)
-        prompt = ("The same scene continues naturally beyond the edges of the picture, with the same lighting, "
-                  "colours, style and camera. " + str(params.get("prompt") or "")[:300])
-        got = ga._comfy_step(client, jid, "extend_start", ga.build_klein_inpaint,
-                             {"prompt": prompt, "seed": int(params.get("seed") or 0), "denoise": 1.0},
+        text = ("The same scene continues naturally beyond the edges of the picture, with the same lighting, "
+                "colours, style and camera. " + str(prompt or "")[:300])
+        got = ga._comfy_step(client, jid, key, ga.build_klein_inpaint,
+                             {"prompt": text, "seed": int(seed or 0), "denoise": 1.0},
                              {"image": str(gin), "mask": str(gm)})
         gen = np.asarray(Image.open(got).convert("RGB").resize((cw, ch), Image.LANCZOS), np.float32)
         m3 = soft[..., None]
         final = gen * m3 + np.asarray(base, np.float32) * (1 - m3)
-        out = UPLOAD_DIR / f"{jid}_start_extended.png"
+        out = UPLOAD_DIR / f"{jid}_{key}_extended.png"
         Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)).save(out)
         j = _get(jid) or {}
         notes = list((j.get("params") or {}).get("notes") or [])
-        notes.append(f"the start picture ({W}x{H}) was extended to {cw}x{ch} by FLUX 3 Klein to fit the video's shape "
+        notes.append(f"the picture ({W}x{H}) was extended to {cw}x{ch} by FLUX 3 Klein to fit the video's shape "
                      "instead of being cropped (START_EXTEND=off turns this off)")
-        _update(jid, params=dict(j.get("params") or params, notes=notes))
+        _update(jid, params=dict(j.get("params") or {}, notes=notes))
         for pth in (gin, gm):
             pth.unlink(missing_ok=True)
         return str(out)
     except JobCancelled:
         raise
     except Exception as exc:  # noqa: BLE001
-        log.warning("job %s: start picture not extended (%s); the graph crops it", jid, exc)
+        log.warning("job %s: picture not extended (%s); the graph crops it", jid, exc)
         return None
 
 
@@ -6433,6 +6441,23 @@ except ImportError as exc:
     engines27 = None
     log.warning("engines27.py not loaded (%s); Ming-3.0, Drama 3, generate_foley and the built-in Direct3D-V3 "
                 "refiner are off", exc)
+
+# ---------------------------------------------------------------- whole-body dance and singing (bodymotion.py, 5.46.0)
+try:
+    import bodymotion  # noqa: E402
+    bodymotion.register(sys.modules[__name__])
+except ImportError as exc:
+    bodymotion = None
+    log.warning("bodymotion.py not loaded (%s); generate_dance_video and generate_singing_video are off", exc)
+
+# ---------------------------------------------------------------- music videos of real people (clonevideo.py, 5.46.0)
+if bodymotion is not None:
+    try:
+        import clonevideo  # noqa: E402
+        clonevideo.register(sys.modules[__name__])
+    except ImportError as exc:
+        clonevideo = None
+        log.warning("clonevideo.py not loaded (%s); create_clone_music_video is off", exc)
 
 # ---------------------------------------------------------------- duets (duet.py, 5.45.8)
 try:

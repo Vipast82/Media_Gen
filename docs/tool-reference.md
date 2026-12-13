@@ -708,6 +708,41 @@ Example (test the first verse of an analysed song in a registered voice):
 {"tool": "generate_parody_song", "arguments": {"analysis": "48d412687365", "voice": "victor", "lyrics": "1: my old truck is parked outside\n2: rusty fenders, cracked and dry\n3: -", "section_start_seconds": 0, "section_end_seconds": 30}}
 ```
 
+#### Real people dancing and singing (v5.46.0)
+
+These three tools animate a real person from photos for parody and music videos. Every photo of a real person needs
+`likeness_consent: true`, which states that the photo shows you or an adult who agreed. A photo the vision model reads
+as someone under 18, or as a well-known public figure, is refused. Photos of a different shape are outpainted to the
+video's shape, not cropped.
+
+**generate_dance_video**(photo, library, likeness_consent, dance_video?, music?, dance_start_seconds, music_start_seconds,
+seconds, style, energy, size, prompt, keep_clip_audio, smooth, identity_strength, seed, name). There are two modes:
+
+- With `dance_video`, the person copies that clip's moves (Wan Animate 2 distilled). It renders in windows of 77
+  frames at 16 fps and is smoothed to 32 fps. A clip runs up to 120 s, and takes about 10 minutes per 5 s.
+- With `music` only, the person dances to the beat (Wan Dancer). `style` is street, kpop, latin, tap or classical.
+  `energy` is low, medium, high or max. A clip runs 5-30 s, and takes 25-40 minutes per 5 s.
+
+**generate_singing_video**(photo, audio, library, likeness_consent, audio_start_seconds, seconds, vocal_stem, size,
+prompt, smooth, seed, name). The whole body sings the vocal (Wan 2.2 S2V). A clip runs up to 40 s, and takes about
+3 minutes per 5 s. For close-ups and long takes, use generate_video with `engine="infinitetalk"`.
+
+**create_clone_music_video**(song, characters, library, likeness_consent, parts?, dance_video?, dance_start_seconds,
+dance_style, dance_energy, broll?, prompt, size, sharpen, seed, name). This makes the finished video in one call:
+
+- **Characters:** 1-2 people, each given as a saved character name or as {name, photo, body_photo}.
+- **Who sings when:** a make_duet_song job brings its own vocals and parts. Otherwise give `parts`
+  ([{start, end, who: name | "both" | "dance"}]). Without either, the sung stretches alternate between the people.
+- **Shots:** sung parts alternate close-ups (InfiniteTalk) and full-body shots (S2V), 3-10 s each. Shared parts
+  switch singer every 5 s. Instrumental stretches become dance shots, with optional `broll` scenery prompts mixed
+  in.
+- **Finishing:** each shot is upscaled 2x when `sharpen` is on, then everything is cut to the song. The result
+  includes `mp4` and `shots_json`.
+- **Time:** about 1-2 hours per minute of song.
+
+Saved characters can also hold a full-body photo (`body_image`) and the consent statement (`real_person`,
+`likeness_consent`).
+
 #### make_duet_song (v5.45.8)
 
 A two-singer song in one job. MiniMax Music 3 sings the whole song with singer A's voice; `analyze_song` splits the

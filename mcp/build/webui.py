@@ -1504,7 +1504,9 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         chars = [c for c in chars if c.get("library") in libraries]
         for c in chars:
             c["has_image"] = bool(c.get("image")) and Path(c["image"]).is_file()
+            c["has_body_image"] = bool(c.get("body_image")) and Path(c["body_image"]).is_file()
             c.pop("image", None)
+            c.pop("body_image", None)
         return {"characters": chars}
 
     @api("/api/characters", methods=("POST",))
@@ -1514,10 +1516,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             rec = await _thread(_story().save_character, str(body.get("library") or ""), str(body.get("name") or ""),
                                 str(body.get("description") or ""), body.get("image") or None,
                                 body.get("voice") if body.get("voice") is not None else None,
-                                body.get("voice_description"))
+                                body.get("voice_description"), body.get("body_image") or None,
+                                body.get("real_person"), body.get("likeness_consent"))
         except ValueError as exc:
             raise ApiError(str(exc))
         rec.pop("image", None)
+        rec.pop("body_image", None)
         return {"ok": True, "character": rec}
 
     def _char_path(request: Request) -> tuple[str, str]:

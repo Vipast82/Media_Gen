@@ -582,7 +582,7 @@ const TOOL_LABEL = {
   generate_sprite_sheet:"Sprite sheet", create_character_sheet:"Character turnaround sheet", generate_video:"Video clip",
   interpolate_video:"Smooth video (FILM)", add_audio_to_video:"Add audio to video", stitch_videos:"Stitch videos",
   create_music_video:"Music video", media_check_job:"Check job", media_list_jobs:"List jobs", media_cancel_job:"Cancel job",
-  separate_stems:"Separate vocals / instrumental", analyze_song:"Analyse a song", generate_parody_song:"Parody or cover", make_duet_song:"Duet (two voices)",
+  separate_stems:"Separate vocals / instrumental", analyze_song:"Analyse a song", generate_parody_song:"Parody or cover", make_duet_song:"Duet (two voices)", create_clone_music_video:"Music video of real people", generate_dance_video:"Dance from a photo", generate_singing_video:"Full-body singing from a photo",
   create_explainer_video:"Explainer video", create_tutorial_video:"Tutorial video",
   create_parody_music_video:"Parody music video", convert_voice:"Convert a voice", create_comic:"Comic",
   create_presenter_video:"Talking presenter", create_short_film:"Short film",
@@ -600,9 +600,9 @@ const TOOL_LABEL = {
 };
 const toolName = t => TOOL_LABEL[t] || t;
 const GROUPS = [
-  ["Finished videos", ["create_explainer_video","create_tutorial_video","create_presenter_video","create_short_film","create_parody_music_video","create_music_video","create_comic"]],
+  ["Finished videos", ["create_explainer_video","create_tutorial_video","create_presenter_video","create_short_film","create_parody_music_video","create_music_video","create_clone_music_video","create_comic"]],
   ["Pictures and graphics", ["generate_image","edit_image","paint_image","make_graphic","remove_background","upscale_image","image_to_svg","check_text"]],
-  ["Video clips and editing", ["generate_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
+  ["Video clips and editing", ["generate_video","generate_singing_video","generate_dance_video","edit_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
   ["Voice", ["generate_speech","generate_dialogue","create_podcast","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","generate_bgm","generate_sfx","generate_foley"]],
   ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song","make_duet_song"]],
@@ -1058,7 +1058,7 @@ async function pgCreate(main, [toolArg]) {
   const main1 = PRIVATE_TOOLS.has(name)
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
-    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k));
+    "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","likeness_consent","voice_consent","voice_b","dance_video","music","song","audio","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
   const ctl = {};
@@ -2370,6 +2370,9 @@ function charModal(c, done) {
     <label class="f"><span class="l">Look</span><textarea id="cd" rows="3" placeholder="species or person, age, clothes, colours, anything that should never change">${esc(c ? c.description || "" : "")}</textarea></label>
     <div class="f"><span class="l">Picture</span><div class="media-val"><input type="text" id="ci" placeholder="${c && c.has_image ? "keep the current picture" : "job id, upload:… or URL"}"><button type="button" class="btn sm" id="cpick">Choose</button></div>
       <div class="help">A clear picture keeps the face and outfit the same in every panel and shot.</div></div>
+    <div class="f"><span class="l">Full-body photo</span><div class="media-val"><input type="text" id="cbi" placeholder="${c && c.has_body_image ? "keep the current photo" : "optional: head to feet, for dance and full-body singing"}"><button type="button" class="btn sm" id="cbpick">Choose</button></div></div>
+    <label class="f"><span class="toggle"><input type="checkbox" id="crp" ${c && c.real_person ? "checked" : ""}><span class="muted">This is a real person</span></span></label>
+    <label class="f"><span class="toggle"><input type="checkbox" id="cco" ${c && c.likeness_consent ? "checked" : ""}><span class="muted">The photos show me, or an adult who agreed to be animated and voiced like this</span></span></label>
     <label class="f"><span class="l">Voice</span><select id="cv"><option value="">describe a voice instead</option></select></label>
     <label class="f"><span class="l">Voice description</span><input type="text" id="cvd" value="${esc(c ? c.voice_description || "" : "")}" placeholder="e.g. a quick, sly young voice"></label>`,
     foot: `<button class="btn ghost" data-x>Cancel</button><button class="btn primary" id="csave">Save</button>`,
@@ -2381,11 +2384,13 @@ function charModal(c, done) {
       fillVoices();
       $("#cl", el).onchange = fillVoices;
       $("#cpick", el).onclick = () => pickMedia("image", ref => { $("#ci", el).value = ref; });
+      $("#cbpick", el).onclick = () => pickMedia("image", ref => { $("#cbi", el).value = ref; });
       $("#csave", el).onclick = async () => {
         try {
           await api("/api/characters", {method: "POST", body: {library: $("#cl", el).value, name: $("#cn", el).value,
             description: $("#cd", el).value, image: $("#ci", el).value.trim() || null, voice: $("#cv", el).value,
-            voice_description: $("#cvd", el).value}});
+            voice_description: $("#cvd", el).value, body_image: $("#cbi", el).value.trim() || null,
+            real_person: $("#crp", el).checked, likeness_consent: $("#cco", el).checked}});
           toast("Saved"); cl(); state.chars = null; done();
         } catch (err) { toast(err.message, true); }
       };

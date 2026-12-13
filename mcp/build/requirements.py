@@ -281,6 +281,16 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             packs += _pack_missing(["Drama3Loader", "Drama3Generate", "Qwen3ASRTranscribe"])
             notes.append("Drama 3 keeps its 35B experts in system RAM (about 36 GB) and speaks slower than real time "
                          "on a 16 GB card.")
+    elif tool == "generate_dance_video":
+        req.append("wan_animate2" if a.get("dance_video") else "wan_dancer")
+        req.append("klein")
+        notes.append("FLUX 3 Klein extends the photo to the video's shape; FILM smooths the copied dance to 32 fps.")
+    elif tool == "generate_singing_video":
+        req.append("wan_s2v")
+        req.append("klein")
+    elif tool == "create_clone_music_video":
+        req += ["infinitetalk", "wan_s2v", "klein"]
+        req.append("wan_animate2" if a.get("dance_video") else "wan_dancer")
     elif tool == "generate_foley":
         req.append("hvfoley")
         packs += _pack_missing(["HunyuanFoleySampler"])
@@ -1115,6 +1125,8 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
         return {"engine": p.get("engine"), "quality": p.get("quality")}
     if tool == "generate_foley":
         return {}
+    if tool in ("generate_dance_video", "create_clone_music_video"):
+        return {"dance_video": workflow == "dance_copy" or bool((p.get("inputs") or {}).get("dance"))}
     if tool == "dub_video":
         return {"lip_sync": p.get("lip_sync")}
     if tool in ("upscale_image", "generate_bgm", "generate_sfx"):

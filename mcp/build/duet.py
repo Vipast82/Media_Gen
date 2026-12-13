@@ -303,8 +303,11 @@ def run_duet(client, jid: str) -> None:
     for key, src in (("vocal_a_flac", va), ("vocal_b_flac", vb), ("instrumental_flac", inst)):
         files[key] = S._url(src)
     pj = dest / f"{base}_parts.json"
+    starts = [float(w.get("s", 0)) for w in words if str(w.get("w") or "").strip()]
+    ends = [float(w.get("e", 0)) for w in words if str(w.get("w") or "").strip()]
     pj.write_text(json.dumps({"spans": [{"start": a, "end": b, "who": w} for a, b, w in spans],
-                              "parts": parts}, indent=1))
+                              "parts": parts, "sung": [round(min(starts), 2), round(max(ends), 2)] if starts else None},
+                             indent=1))
     files["parts_json"] = S._url(pj)
     names = {"a": p.get("name_a") or f"singer A ({p['singer_a']})", "b": p.get("name_b") or f"singer B ({p['singer_b']})",
              "both": "both"}

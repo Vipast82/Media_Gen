@@ -1,0 +1,653 @@
+"""bodymotion (5.46.0): whole-body performances of a real person from their photo, for parody and music videos.
+
+  generate_dance_video   a full-body photo dances:
+                           * like a reference clip (Wan Animate 2 distilled: the clip's body, hand and face motion is
+                             carried onto the person; windows of 77 frames continue from each other, any length), or
+                           * to the music alone (Wan Dancer: a global pass plans the dance from the song's beats, a
+                             local pass renders it in 5 s pieces; one of five dance styles, four energy levels).
+  generate_singing_video a full-body photo sings the vocal with its whole body (Wan 2.2 S2V: chunks of 77 frames at
+                         16 fps chained in one graph). InfiniteTalk (generate_video engine="infinitetalk") stays the
+                         engine for close-ups and long takes.
+
+Every tool takes a photo of a real person only with likeness_consent=true (the person themself, or someone who
+agreed), and refuses a photo the vision model reads as someone under 18 or a well-known public figure. The photo is
+extended outward to the video's shape (FLUX 3 Klein outpaint) instead of cropped, so heads and feet stay in.
+All three engines are native ComfyUI nodes (0.47.3+): no add-on packs.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import shutil
+from pathlib import Path
+from typing import Literal, Optional
+
+log = logging.getLogger("media-mcp.bodymotion")
+S = None
+
+# ------------------------------------------------------------------ model files
+A2_UNET = "wan_animate_2_distill_int8_convrot.safetensors"
+WAN_CLIP = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
+CLIP_VISION = "clip_vision_h.safetensors"
+WAN_VAE_BF16 = "Wan2_1_VAE_bf16.safetensors"
+WAN_VAE = "wan_2.1_vae.safetensors"
+I2V_LORA = "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"
+DANCER_GLOBAL = "wan2.2_dancer_14b_global_fp8_scaled.safetensors"
+DANCER_LOCAL = "wan2.2_dancer_14b_local_fp8_scaled.safetensors"
+S2V_UNET = "wan2.2_s2v_14B_fp8_scaled.safetensors"
+S2V_LORA = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
+S2V_AUDIO = "wav2vec2_large_english_fp16.safetensors"
+
+SOURCES = {
+    A2_UNET: ("diffusion_models", "Comfy-Org/Wan-Animate-2", f"diffusion_models/{A2_UNET}"),
+    CLIP_VISION: ("clip_vision", "Comfy-Org/Wan-Animate-2", f"clip_vision/{CLIP_VISION}"),
+    WAN_VAE_BF16: ("vae", "Comfy-Org/Wan-Animate-2", f"vae/{WAN_VAE_BF16}"),
+    DANCER_GLOBAL: ("diffusion_models", "Comfy-Org/Wan-Dancer", f"diffusion_models/{DANCER_GLOBAL}"),
+    DANCER_LOCAL: ("diffusion_models", "Comfy-Org/Wan-Dancer", f"diffusion_models/{DANCER_LOCAL}"),
+    S2V_UNET: ("diffusion_models", "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", f"split_files/diffusion_models/{S2V_UNET}"),
+    S2V_LORA: ("loras", "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", f"split_files/loras/{S2V_LORA}"),
+    S2V_AUDIO: ("audio_encoders", "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", f"split_files/audio_encoders/{S2V_AUDIO}"),
+}
+SETS = {
+    "wan_animate2": [A2_UNET, WAN_CLIP, CLIP_VISION, WAN_VAE_BF16],
+    "wan_dancer": [DANCER_GLOBAL, DANCER_LOCAL, I2V_LORA, WAN_CLIP, CLIP_VISION, WAN_VAE_BF16],
+    "wan_s2v": [S2V_UNET, S2V_LORA, S2V_AUDIO, WAN_CLIP, WAN_VAE],
+}
+LABELS = {"wan_animate2": "Wan Animate 2 (distilled, int8)", "wan_dancer": "Wan Dancer (global + local)",
+          "wan_s2v": "Wan 2.2 S2V (sound to video)"}
+LICENSES = {"Wan Animate 2": "Apache-2.0", "Wan Dancer": "Apache-2.0", "Wan 2.2 S2V": "Apache-2.0"}
+
+NEGATIVE = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
+            "残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，"
+            "三条腿，背景人很多，倒着走")            # Wan's own negative prompt (the templates')
+
+SIZES = {"vertical": (480, 832), "landscape": (832, 480), "square": (640, 640),
+         "small_vertical": (384, 672), "small_landscape": (672, 384)}
+
+# Wan Animate 2 (distilled template): 10 steps, lcm, CFG 1, shift 5; windows of 77 frames, 1 frame carried over
+A2_WINDOW = 77
+A2_STEPS = 10
+A2_FPS = 16
+A2_MAX_SECONDS = 120
+# Wan Dancer: 149 frames per piece at 30 fps (about 5 s); the template's choices are 5-30 s
+DANCER_PIECE = 149
+DANCER_FPS = 30
+DANCER_STYLES = {"street": "街舞", "kpop": "韩舞", "latin": "拉丁舞", "tap": "踢踏舞", "classical": "古典舞"}
+DANCER_ENERGY = {"low": "低", "medium": "中等", "high": "高", "max": "最大"}
+DANCER_MAX_SECONDS = 30
+# Wan 2.2 S2V: chunks of 77 frames at 16 fps, 4 steps with the lightx2v LoRA, CFG 1, uni_pc, shift 8
+S2V_CHUNK = 77
+S2V_FPS = 16
+S2V_STEPS = 4
+S2V_MAX_SECONDS = 40
+
+CONSENT_TEXT = ("likeness_consent must be true: the photo shows you, or an adult who agreed to be animated like "
+                "this (no public figures, nobody under 18)")
+
+
+# ------------------------------------------------------------------ checks
+def likeness_check(path: str) -> Optional[str]:
+    """A refusal reason when the vision model reads the photo as someone under 18 or a well-known public figure it can
+    name; None otherwise (also when no vision model is set up: the consent statement stands)."""
+    try:
+        import private
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if private.picture_minor(path):
+            return "the photo looks like it shows someone under 18"
+        if not (S._llm_ready() and getattr(S, "PROMPT_LLM_VISION", "")):
+            return None
+        mime, b64 = private._jpeg_b64(Path(path))
+        ans = private._llm(
+            "You look at one photo. Answer only with JSON: {\"famous\": true|false, \"who\": \"...\"}. famous is true "
+            "only when you clearly recognise a specific well-known public figure (a politician, a celebrity, an "
+            "athlete) and can name them; ordinary people are false.",
+            [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+             {"type": "text", "text": "Is this a well-known public figure?"}], 120, 0.0)
+        who = str(ans.get("who") or "").strip()
+        if ans.get("famous") is True and len(who) >= 3:
+            return f"the photo looks like a well-known public figure ({who[:60]})"
+    except Exception as exc:  # noqa: BLE001
+        log.warning("likeness check failed (%s); going by the consent statement", exc)
+    return None
+
+
+def _photo(ref: str, what: str, consent: bool) -> str:
+    if not consent:
+        raise ValueError(CONSENT_TEXT)
+    path = S._media(ref, "image", what)
+    why = likeness_check(path)
+    if why:
+        raise ValueError(f"{what}: {why}. Nothing was queued.")
+    return path
+
+
+def _size(size: str) -> tuple[int, int]:
+    if size not in SIZES:
+        raise ValueError(f"size must be one of {', '.join(SIZES)}")
+    return SIZES[size]
+
+
+# ------------------------------------------------------------------ graphs
+class _G(dict):
+    def n(self, nid: str, cls: str, **inputs) -> list:
+        self[nid] = {"class_type": cls, "inputs": inputs}
+        return [nid, 0]
+
+
+def _wan_text(g: _G, clip_name: str, positive: str, negative: str = NEGATIVE) -> tuple[list, list, list]:
+    clip = g.n("t1", "CLIPLoader", clip_name=clip_name, type="wan", device="default")
+    pos = g.n("t2", "CLIPTextEncode", clip=clip, text=positive)
+    neg = g.n("t3", "CLIPTextEncode", clip=clip, text=negative)
+    return clip, pos, neg
+
+
+def build_animate2(p: dict, prefix: str, names: dict) -> dict:
+    """One window of Wan Animate 2 (distilled): the reference photo moves like the pose clip names["pose"] (exactly
+    the frames this window needs); names["prev"] is the last frame of the window before (continue_motion), and its
+    copy at the start of this window's output is dropped (trim_image)."""
+    g = _G()
+    w, h = int(p["width"]), int(p["height"])
+    g.n("1", "UNETLoader", unet_name=A2_UNET, weight_dtype="default")
+    g.n("2", "WanAnimate2Cache", model=["1", 0], device="cpu", dtype="int8")
+    g.n("3", "ModelSamplingSD3", model=["2", 0], shift=5.0)
+    clip, pos, neg = _wan_text(g, WAN_CLIP, p["prompt"])
+    pose_text = g.n("t4", "CLIPTextEncode", clip=clip, text=p.get("motion_prompt") or "a reference video of a person moving")
+    vae = g.n("4", "VAELoader", vae_name=WAN_VAE_BF16)
+    cv = g.n("5", "CLIPVisionLoader", clip_name=CLIP_VISION)
+    ref = g.n("6", "LoadImage", image=names["image"])
+    g.n("7", "LoadVideo", file=names["pose"])
+    frames = g.n("8", "GetVideoComponents", video=["7", 0])
+    first = g.n("9", "ImageFromBatch", image=frames, batch_index=0, length=1)
+    cv_ref = g.n("10", "CLIPVisionEncode", clip_vision=cv, image=ref, crop="none")
+    cv_pose = g.n("11", "CLIPVisionEncode", clip_vision=cv, image=first, crop="none")
+    extra = {}
+    if names.get("prev"):
+        extra["continue_motion"] = g.n("12", "LoadImage", image=names["prev"])
+    g.n("20", "WanAnimate2ToVideo", positive=pos, negative=neg, vae=vae, width=w, height=h, length=int(p["length"]),
+        batch_size=1, video_frame_offset=0, pose_strength=float(p.get("pose_strength") or 1.0), pose_start_percent=0.0,
+        pose_end_percent=1.0, reference_image_strength=float(p.get("identity_strength") or 1.0), reference_image=ref,
+        pose_video=frames, clip_vision_output=cv_ref, positive_pose=pose_text, clip_vision_output_pose=cv_pose, **extra)
+    g.n("21", "KSamplerSelect", sampler_name="lcm")
+    g.n("22", "BasicScheduler", model=["3", 0], scheduler="simple", steps=A2_STEPS, denoise=1.0)
+    g.n("23", "SamplerCustom", model=["3", 0], add_noise=True, noise_seed=int(p["seed"]), cfg=1.0, positive=["20", 0],
+        negative=["20", 1], sampler=["21", 0], sigmas=["22", 0], latent_image=["20", 2])
+    g.n("24", "TrimVideoLatent", samples=["23", 0], trim_amount=["20", 3])
+    img = g.n("25", "VAEDecode", samples=["24", 0], vae=vae)
+    if names.get("prev"):
+        img = g.n("26", "ImageFromBatch", image=img, batch_index=["20", 4], length=4096)
+    g.n("30", "SaveImage", images=img, filename_prefix=prefix)
+    return dict(g)
+
+
+def build_dancer(p: dict, prefix: str, names: dict) -> dict:
+    """Wan Dancer, the template's two passes in one graph: the global model plans the whole dance at keyframe rate from
+    the song (lightx2v at 3, 6 steps, skip-layer guidance on layer 9), then the local model renders it in 149-frame
+    pieces at 30 fps, each held to its keyframes and its cut of the song (lightx2v at 1.03, 6 steps). The song is
+    the soundtrack. p: width, height, seconds (5-30, a multiple of 5), style, energy, seed."""
+    g = _G()
+    w, h = int(p["width"]), int(p["height"])
+    secs = int(p["seconds"])
+    pieces = max(1, secs // 5)
+    style = "一个人正在跳舞，舞蹈种类是" + DANCER_STYLES[p["style"]]
+    energy = ",图像清晰程度高,人物动作幅度" + DANCER_ENERGY[p["energy"]]
+    clip = g.n("t1", "CLIPLoader", clip_name=WAN_CLIP, type="wan", device="default")
+    neg = g.n("t3", "CLIPTextEncode", clip=clip, text=NEGATIVE)
+    vae = g.n("1", "VAELoader", vae_name=WAN_VAE_BF16)
+    cv = g.n("2", "CLIPVisionLoader", clip_name=CLIP_VISION)
+    g.n("3", "LoadImage", image=names["image"])
+    ref = g.n("4", "ResizeImageMaskNode", input=["3", 0], resize_type="scale dimensions", **{"resize_type.width": w,
+          "resize_type.height": h, "resize_type.crop": "center"}, scale_method="lanczos")
+    g.n("5", "LoadAudio", audio=names["audio"])
+    song = g.n("6", "TrimAudioDuration", audio=["5", 0], start_index=0.0, duration=float(secs))
+    cv_ref = g.n("7", "CLIPVisionEncode", clip_vision=cv, image=ref, crop="none")
+    # global pass: the plan of the whole dance
+    g.n("10", "UNETLoader", unet_name=DANCER_GLOBAL, weight_dtype="default")
+    g.n("11", "LoraLoaderModelOnly", model=["10", 0], lora_name=I2V_LORA, strength_model=3.0)
+    g.n("12", "ModelSamplingSD3", model=["11", 0], shift=5.0)
+    g.n("13", "SkipLayerGuidanceDiTSimple", model=["12", 0], double_layers="9", single_layers="", start_percent=0.0,
+        end_percent=1.0)
+    g.n("14", "WanDancerEncodeAudio", audio=song, video_frames=DANCER_PIECE, audio_inject_scale=1.0)
+    g.n("15", "StringConcatenate", string_a=style, string_b=["14", 1], delimiter=" ")
+    gpos = g.n("16", "CLIPTextEncode", clip=clip, text=["15", 0])
+    g.n("17", "WanDancerVideo", positive=gpos, negative=neg, vae=vae, width=w, height=h, length=DANCER_PIECE,
+        clip_vision_output=cv_ref, clip_vision_output_ref=cv_ref, start_image=ref, audio_encoder_output=["14", 0])
+    g.n("18", "CFGGuider", model=["13", 0], positive=["17", 0], negative=["17", 1], cfg=1.0)
+    g.n("19", "KSamplerSelect", sampler_name="euler")
+    g.n("20", "BasicScheduler", model=["13", 0], scheduler="simple", steps=6, denoise=1.0)
+    g.n("21", "RandomNoise", noise_seed=int(p["seed"]))
+    g.n("22", "SamplerCustomAdvanced", noise=["21", 0], guider=["18", 0], sampler=["19", 0], sigmas=["20", 0],
+        latent_image=["17", 2])
+    g.n("23", "LatentCutToBatch", samples=["22", 0], dim="t", slice_size=1)
+    keys = g.n("24", "VAEDecode", samples=["23", 0], vae=vae)
+    # local pass: each 5 s piece, held to its keyframes and its cut of the song (list outputs: one run per piece)
+    g.n("30", "WanDancerPadKeyframesList", images=keys, segment_length=DANCER_PIECE, num_segments=pieces, audio=song)
+    g.n("31", "UNETLoader", unet_name=DANCER_LOCAL, weight_dtype="default")
+    g.n("32", "LoraLoaderModelOnly", model=["31", 0], lora_name=I2V_LORA, strength_model=1.03)
+    lpos = g.n("33", "CLIPTextEncode", clip=clip, text=style + energy)
+    lneg = g.n("34", "ConditioningZeroOut", conditioning=lpos)
+    g.n("35", "ImageFromBatch", image=["30", 0], batch_index=0, length=1)
+    cv_key = g.n("36", "CLIPVisionEncode", clip_vision=cv, image=["35", 0], crop="none")
+    g.n("37", "WanDancerEncodeAudio", audio=["30", 2], video_frames=DANCER_PIECE, audio_inject_scale=1.0)
+    g.n("38", "WanDancerVideo", positive=lpos, negative=lneg, vae=vae, width=w, height=h, length=DANCER_PIECE,
+        clip_vision_output=cv_key, clip_vision_output_ref=cv_ref, start_image=["30", 0], mask=["30", 1],
+        audio_encoder_output=["37", 0])
+    g.n("39", "KSamplerSelect", sampler_name="euler")
+    g.n("40", "BasicScheduler", model=["32", 0], scheduler="simple", steps=6, denoise=1.0)
+    g.n("41", "SamplerCustom", model=["32", 0], add_noise=True, noise_seed=int(p["seed"]) + 1, cfg=1.0,
+        positive=["38", 0], negative=["38", 1], sampler=["39", 0], sigmas=["40", 0], latent_image=["38", 2])
+    frames = g.n("42", "VAEDecode", samples=["41", 0], vae=vae)
+    allf = g.n("43", "RebatchImages", images=frames, batch_size=4096)
+    g.n("44", "CreateVideo", images=allf, fps=float(DANCER_FPS), audio=song, bit_depth="auto", color_space="sRGB",
+        codec="none")
+    g.n("45", "SaveVideo", video=["44", 0], filename_prefix=prefix, format="auto", **{"format.codec": "auto"},
+        codec="auto")
+    return dict(g)
+
+
+def s2v_chunks(seconds: float) -> int:
+    return max(1, math.ceil(seconds * S2V_FPS / S2V_CHUNK))
+
+
+def build_s2v(p: dict, prefix: str, names: dict) -> dict:
+    """Wan 2.2 S2V, the template's chain in one graph: a first chunk of 77 frames, then Extend chunks that each continue
+    from the latents so far and read their own part of the audio; the first frame is doubled before decoding and
+    3 frames dropped after (the template's fix for an over-baked first frame). 16 fps, the audio as soundtrack.
+    names: image (the photo), audio (the vocal that drives the body), soundtrack (optional: what is heard)."""
+    g = _G()
+    w, h = int(p["width"]), int(p["height"])
+    n = s2v_chunks(float(p["seconds"]))
+    g.n("1", "UNETLoader", unet_name=S2V_UNET, weight_dtype="default")
+    g.n("2", "LoraLoaderModelOnly", model=["1", 0], lora_name=S2V_LORA, strength_model=1.0)
+    g.n("3", "ModelSamplingSD3", model=["2", 0], shift=8.0)
+    _clip, pos, neg = _wan_text(g, WAN_CLIP, p["prompt"])
+    vae = g.n("4", "VAELoader", vae_name=WAN_VAE)
+    g.n("5", "AudioEncoderLoader", audio_encoder_name=S2V_AUDIO)
+    g.n("6", "LoadAudio", audio=names["audio"])
+    enc = g.n("7", "AudioEncoderEncode", audio_encoder=["5", 0], audio=["6", 0])
+    g.n("8", "LoadImage", image=names["image"])
+    ref = g.n("9", "ResizeImageMaskNode", input=["8", 0], resize_type="scale dimensions", **{"resize_type.width": w,
+          "resize_type.height": h, "resize_type.crop": "center"}, scale_method="lanczos")
+    ks = dict(seed=int(p["seed"]), steps=S2V_STEPS, cfg=1.0, sampler_name="uni_pc", scheduler="simple", denoise=1.0)
+    g.n("10", "WanSoundImageToVideo", positive=pos, negative=neg, vae=vae, width=w, height=h, length=S2V_CHUNK,
+        batch_size=1, audio_encoder_output=enc, ref_image=ref)
+    g.n("11", "KSampler", model=["3", 0], positive=["10", 0], negative=["10", 1], latent_image=["10", 2], **ks)
+    latent = ["11", 0]
+    for k in range(1, n):
+        e, s_, c = f"{20 + 3 * k}", f"{21 + 3 * k}", f"{22 + 3 * k}"
+        g.n(e, "WanSoundImageToVideoExtend", positive=pos, negative=neg, vae=vae, length=S2V_CHUNK, video_latent=latent,
+            audio_encoder_output=enc, ref_image=ref)
+        g.n(s_, "KSampler", model=["3", 0], positive=[e, 0], negative=[e, 1], latent_image=[e, 2],
+            **dict(ks, seed=int(p["seed"]) + k))
+        latent = g.n(c, "LatentConcat", samples1=latent, samples2=[s_, 0], dim="t")
+    g.n("90", "LatentCut", samples=latent, dim="t", index=0, amount=1)
+    g.n("91", "LatentConcat", samples1=["90", 0], samples2=latent, dim="t")
+    img = g.n("92", "VAEDecode", samples=["91", 0], vae=vae)
+    img = g.n("93", "ImageFromBatch", image=img, batch_index=3, length=4096)
+    sound = ["6", 0]
+    if names.get("soundtrack"):
+        sound = g.n("94", "LoadAudio", audio=names["soundtrack"])
+    g.n("95", "CreateVideo", images=img, fps=float(S2V_FPS), audio=sound, bit_depth="auto", color_space="sRGB",
+        codec="none")
+    g.n("96", "SaveVideo", video=["95", 0], filename_prefix=prefix, format="auto", **{"format.codec": "auto"},
+        codec="auto")
+    return dict(g)
+
+
+# ------------------------------------------------------------------ shared job steps
+def _work(jid: str) -> Path:
+    d = S.STATE_DIR / "work" / jid
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _prep_photo(client, jid: str, p: dict) -> str:
+    """The photo extended to the video's shape (once; remembered in the job's prod)."""
+    job = S._get(jid) or {}
+    prod = dict(job.get("prod") or {})
+    if prod.get("photo") and Path(prod["photo"]).is_file():
+        return prod["photo"]
+    w, h = int(p["width"]), int(p["height"])
+    got = S.fit_picture(client, jid, p["inputs"]["image"], w, h, str(p.get("prompt") or ""), int(p["seed"]),
+                        key="fit_photo") if hasattr(S, "fit_picture") else None
+    photo = got or p["inputs"]["image"]
+    prod["photo"] = photo
+    S._update(jid, prod=prod)
+    return photo
+
+
+def _interpolate(client, jid: str, video: Path, multiplier: int = 2) -> Optional[Path]:
+    """FILM frame interpolation (the interpolate_video graph) on a finished clip; None if it fails."""
+    try:
+        import gameassets as ga
+        got = ga._comfy_step(client, jid, f"film{multiplier}", S.build_film, {"multiplier": multiplier},
+                             {"video": str(video)}, kind="images", suffix=".mp4")
+        return Path(got) if got and Path(got).is_file() else None
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: frame interpolation skipped (%s)", jid, exc)
+        return None
+
+
+def _finish(jid: str, job: dict, src: Path, notes: list, sound: Optional[str] = None, sound_start: float = 0.0,
+            seconds: Optional[float] = None) -> None:
+    out = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}.mp4"
+    args = ["-i", str(src)]
+    if sound:
+        args += ["-ss", f"{sound_start:.3f}", "-i", sound, "-map", "0:v", "-map", "1:a", "-shortest"]
+    if seconds:
+        args += ["-t", f"{seconds:.3f}"]
+    S._ffmpeg_ok(*args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out), what="the finished video")
+    info = S._probe(out)
+    S._sidecar(out, S._get(jid), video=info)
+    S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(out)}, video=info,
+              duration=info.get("duration"), notes=notes, progress=None)
+
+
+# ------------------------------------------------------------------ dance like a clip (Wan Animate 2)
+def a2_windows(frames: int) -> list[int]:
+    """Window lengths (4k+1) covering `frames`: the first gives all its frames, each next one repeats 1 frame."""
+    out = [min(A2_WINDOW, max(5, 4 * ((frames - 1) // 4) + 1))]
+    made = out[0]
+    while made < frames:
+        need = frames - made + 1
+        ln = min(A2_WINDOW, max(5, 4 * ((need - 1 + 3) // 4) + 1))
+        out.append(ln)
+        made += ln - 1
+    return out
+
+
+def run_dance_copy(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    work = _work(jid)
+    w, h = int(p["width"]), int(p["height"])
+    photo = _prep_photo(client, jid, p)
+    pdir = work / "pose"
+    if not pdir.is_dir():                         # the clip's frames at 16 fps, cropped to the video's shape
+        tmp = work / "pose.part"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        S._update(jid, progress="reading the dance clip")
+        S._ffmpeg_ok("-ss", f"{float(p.get('dance_start') or 0):.3f}", "-t", f"{float(p['seconds']):.3f}",
+                     "-i", p["inputs"]["dance"], "-vf",
+                     f"fps={A2_FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
+                     str(tmp / "%06d.png"), what="reading the dance clip")
+        tmp.rename(pdir)
+    pose = sorted(pdir.glob("*.png"))
+    if len(pose) < 5:
+        raise RuntimeError("the dance clip gave fewer than 5 frames")
+    total = len(pose)
+    wins = a2_windows(total)
+    prod = dict((S._get(jid) or {}).get("prod") or {})
+    frames: list[str] = []
+    target = None
+    try:
+        import engines26 as e26
+    except Exception:  # noqa: BLE001
+        e26 = None
+    for k, ln in enumerate(wins):
+        if (S._get(jid) or {}).get("status") == "cancelled":
+            raise S.JobCancelled()
+        key = f"win{k}"
+        start = 0 if k == 0 else len(frames) - 1          # the overlap frame: this window starts on it
+        if not prod.get(key):
+            clip = work / f"pose{k:03d}.mp4"
+            lst = work / f"pose{k:03d}.txt"
+            lst.write_text("".join(f"file '{f}'\nduration {1 / A2_FPS:.6f}\n" for f in pose[start:start + ln]))
+            S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-fps_mode", "cfr", "-r", str(A2_FPS),
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", str(clip),
+                         what="a window of the dance clip")
+            inputs = {"image": photo, "pose": str(clip)}
+            if k:
+                inputs["prev"] = frames[-1]
+            params = {"prompt": p["prompt"], "motion_prompt": p.get("motion_prompt"), "length": ln, "width": w,
+                      "height": h, "seed": (int(p["seed"]) + k * 7919) % (2 ** 63),
+                      "identity_strength": p.get("identity_strength") or 1.0, "inputs": inputs}
+            prod[key] = S.create_child(jid, {"tool": job["tool"], "workflow": "animate2", "kind": "it_frames",
+                                             "library": job["library"], "name": f"{job['name']}_w{k + 1}",
+                                             "model_label": LABELS["wan_animate2"], "params": params})
+            kids = list((S._get(jid) or {}).get("children") or [])
+            S._update(jid, prod=prod, children=kids + [prod[key]])
+        S._update(jid, progress=f"dancing window {k + 1} of {len(wins)} ({len(frames) / A2_FPS:.0f} s of "
+                                f"{total / A2_FPS:.0f} s done)")
+        cj = S.run_child(client, prod[key], f"window {k + 1}")
+        got = list(cj.get("frames") or [])
+        if not got or not all(Path(f).is_file() for f in got):
+            raise RuntimeError(f"window {k + 1} left no frames")
+        if e26 is not None and getattr(e26, "IT_COLOR_ANCHOR", False):
+            try:
+                if k == 0:
+                    target = e26.lab_stats(got)
+                elif not cj.get("color_anchored"):
+                    e26.anchor_colors(got, target or e26.lab_stats(frames[:A2_WINDOW]))
+                    S._update(prod[key], color_anchored=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: colour anchoring of window %d skipped: %s", jid, k + 1, exc)
+        frames += got
+    frames = frames[:total]
+    S._update(jid, progress="joining the windows")
+    seq = work / "frames.txt"
+    seq.write_text("".join("file '" + str(f).replace("'", "'\\''") + f"'\nduration {1 / A2_FPS:.6f}\n" for f in frames))
+    raw = work / "dance16.mp4"
+    S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(seq), "-fps_mode", "cfr", "-r", str(A2_FPS), "-c:v", "libx264",
+                 "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", str(raw), what="joining the windows")
+    smooth = _interpolate(client, jid, raw, 2) if p.get("smooth", True) else None
+    notes = [f"Wan Animate 2: {len(wins)} window(s) of up to {A2_WINDOW} frames at {A2_FPS} fps, each continuing from "
+             "the last frame of the one before; the person's look comes from the photo, the motion from the clip"
+             + ("; smoothed to 32 fps (FILM)" if smooth else "")]
+    sound = p["inputs"].get("music") or (p["inputs"]["dance"] if p.get("keep_clip_audio", True) else None)
+    sstart = float(p.get("music_start") or 0) if p["inputs"].get("music") else float(p.get("dance_start") or 0)
+    if sound and not S._probe(sound).get("has_audio"):
+        sound = None
+    _finish(jid, job, smooth or raw, notes, sound, sstart, total / A2_FPS)
+    for key, cid in prod.items():
+        if key.startswith("win") and isinstance(cid, str):
+            for f in (S._get(cid) or {}).get("frames") or []:
+                Path(f).unlink(missing_ok=True)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ dance to the music (Wan Dancer)
+def run_dance_music(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    work = _work(jid)
+    photo = _prep_photo(client, jid, p)
+    seg = work / "song.wav"
+    if not seg.is_file():
+        S._ffmpeg_ok("-ss", f"{float(p.get('music_start') or 0):.3f}", "-t", f"{float(p['seconds']) + 0.3:.3f}",
+                     "-i", p["inputs"]["music"], "-ar", "44100", "-ac", "2", str(seg), what="cutting the song")
+    import gameassets as ga
+    S._update(jid, progress=f"planning and rendering the dance ({p['seconds']} s, {p['style']}, {p['energy']} energy)")
+    got = ga._comfy_step(client, jid, "dance", build_dancer, dict(p), {"image": photo, "audio": str(seg)},
+                         kind="images", suffix=".mp4")
+    notes = [f"Wan Dancer: a {p['style']} dance at {p['energy']} energy planned from the song's beats (global pass) and "
+             f"rendered in {max(1, int(p['seconds']) // 5)} piece(s) of {DANCER_PIECE} frames at {DANCER_FPS} fps "
+             "(local pass); the song is the soundtrack"]
+    _finish(jid, job, Path(got), notes, None, 0.0, float(p["seconds"]))
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ sing with the whole body (Wan 2.2 S2V)
+def run_s2v(client, jid: str) -> None:
+    job = S._get(jid)
+    p = job["params"]
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    work = _work(jid)
+    photo = _prep_photo(client, jid, p)
+    start, secs = float(p.get("audio_start") or 0), float(p["seconds"])
+    seg = work / "segment.wav"
+    if not seg.is_file():
+        S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{secs + 0.5:.3f}", "-i", p["inputs"]["audio"], "-ar", "44100",
+                     "-ac", "2", str(seg), what="cutting the audio")
+    drive = seg
+    prod = dict((S._get(jid) or {}).get("prod") or {})
+    if p.get("vocal_stem", "auto") != "off" and not p.get("clean_drive"):
+        if prod.get("drive") and Path(prod["drive"]).is_file():
+            drive = Path(prod["drive"])
+        else:
+            try:
+                import engines26 as e26
+                if p.get("vocal_stem") == "on" or e26.want_vocal_stem(secs):
+                    S._update(jid, progress="splitting off the vocals to drive the body")
+                    voc = e26.vocal_drive(client, jid, seg)
+                    if voc:
+                        drive = Path(voc)
+                        prod = dict((S._get(jid) or {}).get("prod") or {})
+                        prod["drive"] = str(drive)
+                        S._update(jid, prod=prod)
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: vocal split skipped: %s", jid, exc)
+    import gameassets as ga
+    n = s2v_chunks(secs)
+    S._update(jid, progress=f"singing with the whole body ({n} chunk(s) of {S2V_CHUNK} frames)")
+    inputs = {"image": photo, "audio": str(drive)}
+    if drive != seg:
+        inputs["soundtrack"] = str(seg)
+    got = ga._comfy_step(client, jid, "s2v", build_s2v, dict(p), inputs, kind="images", suffix=".mp4")
+    smooth = _interpolate(client, jid, Path(got), 2) if p.get("smooth", True) else None
+    notes = [f"Wan 2.2 S2V: {n} chunk(s) of {S2V_CHUNK} frames at {S2V_FPS} fps, each continuing from the last; the "
+             "whole body moves with the voice" + ("; smoothed to 32 fps (FILM)" if smooth else "")]
+    if drive != seg:
+        notes.append("the body was driven by the vocals alone (split from the mix); the soundtrack is the original mix")
+    _finish(jid, job, smooth or Path(got), notes, str(seg), 0.0, secs)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ tools
+DOC_DANCE = """Make a real person dance, from one FULL-BODY photo of them (head to feet works best).
+photo: the person (a job_id, upload: or link). likeness_consent: must be true - the photo shows you, or an adult who
+  agreed to be animated like this (public figures and anyone under 18 are refused).
+Two ways:
+  dance_video given -> they copy that clip's moves exactly (Wan Animate 2): body, hands and face follow the clip,
+    the look comes from the photo. Any dance or performance clip works (a music video, a TikTok dance, yourself).
+    dance_start_seconds / seconds pick the part (up to 120 s). The clip's own sound is kept unless music is given
+    (keep_clip_audio=false for silence).
+  music only -> they dance to the song (Wan Dancer: the dance is planned from the beats). style: street, kpop, latin,
+    tap or classical; energy: low, medium, high or max. seconds: 5-30 (rounded to 5); music_start_seconds picks
+    where in the song.
+prompt: optional, who and where ("a man in a black cowboy hat and jacket in a snowy barn yard at night").
+size: vertical (480x832, default), landscape, square, small_vertical / small_landscape (quicker).
+smooth: frame-interpolate the 16 fps copy mode to 32 fps (default true).
+About 10 minutes per 5 s copied (Wan Animate 2) or 25-40 minutes per 5 s danced to music (Wan Dancer)."""
+
+DOC_SING = """Make a real person sing with their WHOLE BODY from one photo (Wan 2.2 S2V): head, shoulders, arms and
+posture move with the voice, not just the lips. For close-ups and long takes use generate_video engine="infinitetalk".
+photo: the person (full body or waist up). likeness_consent: must be true (you, or an adult who agreed; public
+  figures and anyone under 18 are refused).
+audio: the song or vocal (job_id, job_id#vocals_flac, upload: or link). audio_start_seconds / seconds pick the part
+  (up to 40 s). vocal_stem: "auto" (split the vocals off a full mix so the music doesn't move the body; default),
+  "on" or "off".
+prompt: optional, the scene and action ("she sings joyfully on a porch, swaying").
+size: vertical (default), landscape, square. smooth: interpolate 16 -> 32 fps (default true).
+About 3 minutes per 5 s."""
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.BUILDERS.update({"animate2": build_animate2, "dancer": build_dancer, "s2v": build_s2v})
+    S.LOCAL_RUNNERS.update({"dance_copy": run_dance_copy, "dance_music": run_dance_music, "s2v_long": run_s2v})
+    for wf, secs in (("dance_copy", 12 * 3600), ("dance_music", 6 * 3600), ("s2v_long", 3 * 3600),
+                     ("animate2", 3600), ("dance", 4 * 3600), ("s2v", 3 * 3600)):
+        S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, secs)
+    S.MODEL_LICENSES.update(LICENSES)
+    try:
+        import requirements as rq
+        rq.SOURCES.update(SOURCES)
+        rq.SETS.update(SETS)
+        getattr(rq, "SET_LABELS", {}).update(LABELS)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("bodymotion: requirements not extended: %s", exc)
+
+    @S.mcp.tool(description=DOC_DANCE + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
+    def generate_dance_video(photo: str, library: str, likeness_consent: bool = False,
+                             dance_video: Optional[str] = None, music: Optional[str] = None,
+                             dance_start_seconds: float = 0.0, music_start_seconds: float = 0.0,
+                             seconds: Optional[float] = None,
+                             style: Literal["street", "kpop", "latin", "tap", "classical"] = "street",
+                             energy: Literal["low", "medium", "high", "max"] = "medium",
+                             size: Literal["vertical", "landscape", "square", "small_vertical", "small_landscape"] = "vertical",
+                             prompt: Optional[str] = None, keep_clip_audio: bool = True, smooth: bool = True,
+                             identity_strength: float = 1.0,
+                             seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        if not dance_video and not music:
+            raise ValueError("give dance_video (a clip whose moves to copy) or music (to dance to)")
+        img = _photo(photo, "photo", likeness_consent)
+        w, h = _size(size)
+        text = S._check_text("prompt", prompt or "", 600, required=False) or \
+            "A person dancing, full body in frame, natural lighting, realistic"
+        lib = S._check_library(library)
+        if dance_video:
+            vid = S._media(dance_video, "video", "dance_video")
+            length = float(S._probe(vid).get("duration") or 0)
+            start = float(S._check_range("dance_start_seconds", dance_start_seconds, 0, 36000))
+            if length and start >= length - 0.3:
+                raise ValueError(f"dance_start_seconds is past the end of the clip ({length:.1f} s)")
+            avail = (length - start) if length else A2_MAX_SECONDS
+            secs = float(S._check_range("seconds", seconds if seconds else min(avail, 20.0), 1, A2_MAX_SECONDS))
+            secs = round(min(secs, avail), 2)
+            inputs = {"image": img, "dance": vid}
+            if music:
+                inputs["music"] = S._media(music, "audio", "music")
+            params = {"prompt": text, "motion_prompt": "a reference video of a person dancing", "width": w, "height": h,
+                      "seconds": secs, "dance_start": start, "music_start": float(music_start_seconds or 0),
+                      "keep_clip_audio": bool(keep_clip_audio), "smooth": bool(smooth),
+                      "identity_strength": float(S._check_range("identity_strength", identity_strength, 0.5, 2.0)),
+                      "seed": S._seed(seed), "inputs": inputs, "likeness_consent": True}
+            mins = max(5, round(secs / 5 * 10))
+            return S.submit(tool="generate_dance_video", workflow="dance_copy", kind="video", library=lib,
+                            name=S.slug(name or "dance", "dance"), params=params, model_label=LABELS["wan_animate2"],
+                            eta=f"about {mins} minutes")
+        mus = S._media(music, "audio", "music")
+        length = float(S._probe(mus).get("duration") or 0)
+        start = float(S._check_range("music_start_seconds", music_start_seconds, 0, 36000))
+        want = float(seconds or min(15.0, max(5.0, length - start)))
+        secs = int(min(DANCER_MAX_SECONDS, max(5, round(want / 5) * 5)))
+        if length and start + secs > length + 0.5:
+            secs = int(max(5, ((length - start) // 5) * 5))
+        params = {"prompt": text, "width": w, "height": h, "seconds": secs, "music_start": start, "style": style,
+                  "energy": energy, "seed": S._seed(seed), "inputs": {"image": img, "music": mus},
+                  "likeness_consent": True}
+        return S.submit(tool="generate_dance_video", workflow="dance_music", kind="video", library=lib,
+                        name=S.slug(name or "dance", "dance"), params=params, model_label=LABELS["wan_dancer"],
+                        eta=f"about {max(25, secs // 5 * 30)} minutes")
+
+    @S.mcp.tool(description=DOC_SING + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
+    def generate_singing_video(photo: str, audio: str, library: str, likeness_consent: bool = False,
+                               audio_start_seconds: float = 0.0, seconds: Optional[float] = None,
+                               vocal_stem: Literal["auto", "on", "off"] = "auto",
+                               size: Literal["vertical", "landscape", "square"] = "vertical",
+                               prompt: Optional[str] = None, smooth: bool = True,
+                               seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        img = _photo(photo, "photo", likeness_consent)
+        aud = S._media(audio, "audio", "audio")
+        w, h = _size(size)
+        length = float(S._probe(aud).get("duration") or 0)
+        start = float(S._check_range("audio_start_seconds", audio_start_seconds, 0, 36000))
+        if length and start >= length - 0.5:
+            raise ValueError(f"audio_start_seconds is past the end of the audio ({length:.1f} s)")
+        avail = (length - start) if length else S2V_MAX_SECONDS
+        secs = round(min(float(S._check_range("seconds", seconds if seconds else min(avail, 20.0), 1,
+                                              S2V_MAX_SECONDS)), avail), 2)
+        text = S._check_text("prompt", prompt or "", 600, required=False) or \
+            "The person sings expressively to the camera, natural body movement, realistic"
+        params = {"prompt": text, "width": w, "height": h, "seconds": secs, "audio_start": start,
+                  "vocal_stem": vocal_stem, "smooth": bool(smooth), "seed": S._seed(seed),
+                  "inputs": {"image": img, "audio": aud}, "likeness_consent": True}
+        return S.submit(tool="generate_singing_video", workflow="s2v_long", kind="video",
+                        library=S._check_library(library), name=S.slug(name or "singing", "singing"), params=params,
+                        model_label=LABELS["wan_s2v"], eta=f"about {max(3, round(secs / 5 * 3))} minutes")

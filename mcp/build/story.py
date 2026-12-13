@@ -68,8 +68,12 @@ def load_character(library: str, name: str) -> Optional[dict]:
 
 
 def save_character(library: str, name: str, description: str = "", image: Optional[str] = None,
-                   voice: Optional[str] = None, voice_description: Optional[str] = None) -> dict:
-    """Create or update a saved character. image: any media reference (copied into the character store)."""
+                   voice: Optional[str] = None, voice_description: Optional[str] = None,
+                   body_image: Optional[str] = None, real_person: Optional[bool] = None,
+                   likeness_consent: Optional[bool] = None) -> dict:
+    """Create or update a saved character. image: any media reference (copied into the character store).
+    body_image (5.46.0): a full-body photo for dance and full-body singing shots. real_person + likeness_consent:
+    a real person's photo is kept only with the statement that they are you or an adult who agreed."""
     library = S._check_library(library)
     name = re.sub(r"\s+", " ", str(name or "")).strip()[:40]
     if not name:
@@ -79,6 +83,11 @@ def save_character(library: str, name: str, description: str = "", image: Option
     old = load_character(library, name) or {}
     rec = {"name": name, "key": key, "description": S._check_text("description", description or "", 600, required=False)
            or old.get("description", ""), "created": old.get("created") or S.now(), "updated": S.now()}
+    rec["real_person"] = bool(real_person) if real_person is not None else bool(old.get("real_person"))
+    rec["likeness_consent"] = bool(likeness_consent) if likeness_consent is not None else bool(old.get("likeness_consent"))
+    if rec["real_person"] and not rec["likeness_consent"] and (image or body_image):
+        raise ValueError("a real person's photo needs the statement that it shows you, or an adult who agreed "
+                         "(likeness_consent)")
     if image:
         src = Path(S._media(image, "image", "image"))
         for f in d.glob(f"{key}.*"):
@@ -89,6 +98,15 @@ def save_character(library: str, name: str, description: str = "", image: Option
         rec["image"] = str(dst)
     elif old.get("image"):
         rec["image"] = old["image"]
+    if body_image:
+        src = Path(S._media(body_image, "image", "body_image"))
+        for f in d.glob(f"{key}_body.*"):
+            f.unlink()
+        dst = d / f"{key}_body{src.suffix.lower() or '.png'}"
+        shutil.copyfile(src, dst)
+        rec["body_image"] = str(dst)
+    elif old.get("body_image") and Path(old["body_image"]).is_file():
+        rec["body_image"] = old["body_image"]
     if voice is not None:
         voice = voice.strip()
         if voice and not S._load_voice(library, voice):

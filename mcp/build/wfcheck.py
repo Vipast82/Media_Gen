@@ -179,6 +179,17 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
                      "shape_resolution": 1024, "steps": 25},
                     {"image": "wfcheck_image.png", "view_left": "wfcheck_image.png", "view_back": "wfcheck_image.png",
                      "view_right": "wfcheck_image.png"}))
+    if "animate2" in S.BUILDERS:          # bodymotion (5.46.0): dance and whole-body singing
+        img, vid, aud = "wfcheck_image.png", "wfcheck_video.mp4", "wfcheck_audio.wav"
+        out += [("dance window, copied moves (Wan Animate 2)", "animate2",
+                 {"prompt": "a man dancing", "length": 77, "width": 480, "height": 832, "seed": 1},
+                 {"image": img, "pose": vid, "prev": img}),
+                ("dance to music (Wan Dancer)", "dancer",
+                 {"width": 480, "height": 832, "seconds": 10, "style": "street", "energy": "medium", "seed": 1},
+                 {"image": img, "audio": aud}),
+                ("whole-body singing (Wan 2.2 S2V)", "s2v",
+                 {"prompt": "she sings", "width": 480, "height": 832, "seconds": 10, "seed": 1},
+                 {"image": img, "audio": aud, "soundtrack": aud})]
     if "ultratex" in S.BUILDERS:          # optional UltraTex paint stage (ultratex.py)
         mesh = {"mesh": "wfcheck_model.glb"}
         out += [("UltraTex front silhouette", "ultratex_frame", {}, mesh),

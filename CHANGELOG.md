@@ -1,5 +1,43 @@
 # Changelog
 
+## 5.46.0 (2026-12-13)
+Whole-body music and parody videos of real people from their photos. All three engines are native ComfyUI nodes
+(0.47.3 has them); only model files are new (about 71 GB, listed below).
+- **generate_dance_video**: one full-body photo dances.
+  - With dance_video, the person copies that clip's body, hand and face motion (Wan Animate 2 distilled int8, 10
+    steps). It runs in windows of 77 frames at 16 fps, each continuing from the last frame of the one before, up to
+    120 s, colour-anchored and smoothed to 32 fps with FILM.
+  - With music only, the person dances to the beat (Wan Dancer, the template's global plan pass plus local 5 s
+    pieces at 30 fps): street, K-pop, Latin, tap or classical, at four energy levels, 5-30 s.
+- **generate_singing_video**: the whole body sings the vocal (Wan 2.2 S2V, 4 steps with the lightx2v LoRA, chunks of
+  77 frames at 16 fps chained in one graph, up to 40 s). The vocals are split off a full mix first, the result is
+  smoothed to 32 fps, and the original mix is the soundtrack. InfiniteTalk stays the engine for close-ups.
+- **create_clone_music_video**: a song plus 1-2 people (saved characters, or a photo and full-body photo each) gives
+  the finished video. A make_duet_song job brings its two vocals and who sings where; otherwise parts are given, or
+  the sung stretches found in the word timing alternate between the singers.
+  - Sung parts become shots of 3-10 s alternating a close-up (InfiniteTalk) and a full-body shot (S2V). Shared parts
+    switch singer every 5 s.
+  - Stretches with no singing of 4 s or more become dance shots (copying dance_video, or Wan Dancer to the song), with
+    optional b-roll prompts (LTX).
+  - Each shot is driven by its singer's own vocal and upscaled 2x (RelayVSR), and edit_video cuts them frame-exact to
+    the song. Every step is a child job, so a restart resumes.
+- Consent and safety: every photo of a real person needs likeness_consent=true (you, or an adult who agreed). A
+  photo the vision model reads as someone under 18, or as a well-known public figure it can name, is refused.
+- Saved characters gain a full-body photo, "this is a real person" and the consent statement (console Characters
+  page and /api/characters). A real person's photo is not stored without the consent statement.
+- Photos of another shape are extended outward to the video's shape (FLUX 3 Klein outpaint, fit_picture) instead of
+  cropped, so heads and feet stay in.
+- make_duet_song's parts_json also records when the singing starts and ends, so the clone video dances the intro
+  and the outro.
+- Model files (Models page; the Health > Graph check covers the three new graphs):
+  - Wan Animate 2: wan_animate_2_distill_int8_convrot (16.7 GB, Comfy-Org/Wan-Animate-2) and clip_vision_h
+    (1.3 GB).
+  - Wan Dancer: wan2.2_dancer_14b_global_fp8_scaled and _local_fp8_scaled (18.3 GB each, Comfy-Org/Wan-Dancer).
+  - Wan 2.2 S2V: wan2.2_s2v_14B_fp8_scaled (about 16.4 GB), wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise and
+    wav2vec2_large_english_fp16 (Comfy-Org/Wan_2.2_ComfyUI_Repackaged).
+  - Already installed for InfiniteTalk and shared: umt5_xxl_fp8_e4m3fn_scaled, Wan2_1_VAE_bf16, the lightx2v I2V
+    LoRA, wan_2.1_vae.
+
 ## 5.45.8 (2026-12-12)
 - Faster long video jobs: InfiniteTalk, Wan and LTX graphs get ComfyUI's Model Attention Backend node set to Comfy
   Kitchen INT8 attention when ComfyUI offers that choice (ATTN_BACKEND=auto; "off" keeps PyTorch attention, "all"
