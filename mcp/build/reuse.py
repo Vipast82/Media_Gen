@@ -21,6 +21,7 @@ import logging
 import math
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -365,7 +366,7 @@ def _lip_resync(client, jid: str, job: dict, src: Path, voice_track: Path, mixed
                 work: Path) -> str:
     """dub_video lip_sync=true (5.45.0): InfiniteTalk renders the video again in 81-frame windows, each keyed to the
     source frame where it starts, with the mouth driven by the clean new voice track; the soundtrack is the dub mix.
-    InfiniteTalk renders at 480p; sources of 720p and more are brought back up with upscale_video (up to 120 s)."""
+    InfiniteTalk renders at 480p; sources of 720p and more are brought back up with upscale_video (up to 600 s)."""
     info = S._probe(src)
     w, h = int(info.get("width") or 16), int(info.get("height") or 9)
     import math
@@ -396,7 +397,7 @@ def _lip_resync(client, jid: str, job: dict, src: Path, voice_track: Path, mixed
     if not lips or not lips.is_file():
         raise RuntimeError("the lip re-sync left no video")
     note = f"lips re-synced to the new voice with InfiniteTalk ({res}, keyed to the source frames)"
-    if h >= 720 and total <= 120:
+    if h >= 720 and total <= getattr(sys.modules.get("gameassets"), "UPSCALE_VIDEO_MAX_SECONDS", 120):
         try:
             cid = _child(jid, "lips_up", "upscale_video", video=S._url(lips), library=job["library"], scale=2,
                          name=job["name"] + "_lips_hd")
@@ -828,7 +829,7 @@ captions: "srt" (default, a caption file), "burn" (also a copy with captions in 
 lip_sync: also re-sync the lips to the new voice (InfiniteTalk renders the video again, keyed to the original frames;
   best for one speaker facing the camera; works for animated and cartoon characters too). It changes how the person
   looks while speaking, so it needs speaker_consent=true (the user, someone who agreed, or an invented character).
-  Renders at 480p and upscales 720p+ sources back up (up to 120 s); adds about 1-2 minutes per second of video.
+  Renders at 480p and upscales 720p+ sources back up (up to 600 s); adds about 1-2 minutes per second of video.
 Takes a few minutes per minute of video without lip_sync."""
 
 DOC_PODCAST = """Make a two-host podcast episode (or an audio overview of documents): the server's language model plans

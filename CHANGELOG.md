@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.46.1 (2026-12-13)
+- Out of GPU memory: Wan Dancer, Wan 2.2 S2V and Wan Animate 2 jobs try once more one size down (480x832 to
+  384x672, 832x480 to 672x384, 640 to 512 square) after freeing ComfyUI, with a note. The Dancer models (18 GB each)
+  are bigger than the 16 GB card.
+- create_clone_music_video: a full-body, dance or scenery shot that fails (out of memory, a model not installed)
+  becomes a close-up of that singer instead of failing the whole video; the notes list each swap.
+- upscale_video takes videos up to 600 s (UPSCALE_VIDEO_MAX_SECONDS; it was 120). It already works in parts, each
+  its own ComfyUI run, so a whole music video no longer has to be split and re-joined by hand. dub_video's 720p+
+  re-upscale follows the same limit.
+- stitch_videos crossfades: both sides share one time base (the edit_video fix of 5.45.8, applied here too).
+- Health shows ComfyUI's free memory, with a warning under 12 GB (last night's video ran with 2-14 GB free), and
+  whether the fast INT8 attention is offered.
+
 ## 5.46.0 (2026-12-13)
 Whole-body music and parody videos of real people from their photos. All three engines are native ComfyUI nodes
 (0.47.3 has them); only model files are new (about 71 GB, listed below).

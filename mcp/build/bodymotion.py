@@ -16,10 +16,8 @@ All three engines are native ComfyUI nodes (0.47.3+): no add-on packs.
 """
 from __future__ import annotations
 
-import json
 import logging
 import math
-import re
 import shutil
 from pathlib import Path
 from typing import Literal, Optional
@@ -298,6 +296,34 @@ def build_s2v(p: dict, prefix: str, names: dict) -> dict:
 
 
 # ------------------------------------------------------------------ shared job steps
+SMALLER = {(480, 832): (384, 672), (832, 480): (672, 384), (640, 640): (512, 512)}
+
+
+def _is_oom(exc) -> bool:
+    t = str(exc)
+    return "OutOfMemory" in t or "out of memory" in t.lower() or "allocation on device" in t.lower()
+
+
+def _smaller(client, jid: str, p: dict, exc) -> Optional[dict]:
+    """5.46.1: after an out-of-memory failure, the same job one size down (once); None when already small."""
+    if not _is_oom(exc):
+        return None
+    wh = (int(p["width"]), int(p["height"]))
+    if wh not in SMALLER or p.get("shrunk"):
+        return None
+    w, h = SMALLER[wh]
+    p2 = dict(p, width=w, height=h, shrunk=True)
+    notes = list(p.get("notes") or []) + [f"the GPU ran out of memory at {wh[0]}x{wh[1]}; made at {w}x{h} instead"]
+    p2["notes"] = notes
+    S._update(jid, params=p2, prod={}, progress=f"out of GPU memory: trying again at {w}x{h}")
+    log.warning("job %s: out of memory at %sx%s, trying %sx%s", jid, wh[0], wh[1], w, h)
+    try:
+        S._comfy_free(client)
+    except Exception:  # noqa: BLE001
+        pass
+    return p2
+
+
 def _work(jid: str) -> Path:
     d = S.STATE_DIR / "work" / jid
     d.mkdir(parents=True, exist_ok=True)
@@ -345,6 +371,7 @@ def _finish(jid: str, job: dict, src: Path, notes: list, sound: Optional[str] = 
                  "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out), what="the finished video")
     info = S._probe(out)
     S._sidecar(out, S._get(jid), video=info)
+    notes = list((job.get("params") or {}).get("notes") or []) + list(notes)
     S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(out)}, video=info,
               duration=info.get("duration"), notes=notes, progress=None)
 
@@ -418,7 +445,15 @@ def run_dance_copy(client, jid: str) -> None:
             S._update(jid, prod=prod, children=kids + [prod[key]])
         S._update(jid, progress=f"dancing window {k + 1} of {len(wins)} ({len(frames) / A2_FPS:.0f} s of "
                                 f"{total / A2_FPS:.0f} s done)")
-        cj = S.run_child(client, prod[key], f"window {k + 1}")
+        try:
+            cj = S.run_child(client, prod[key], f"window {k + 1}")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not _smaller(client, jid, p, exc):
+                raise
+            shutil.rmtree(work, ignore_errors=True)       # the clip's frames are cut again at the new size
+            return run_dance_copy(client, jid)
         got = list(cj.get("frames") or [])
         if not got or not all(Path(f).is_file() for f in got):
             raise RuntimeError(f"window {k + 1} left no frames")
@@ -469,8 +504,16 @@ def run_dance_music(client, jid: str) -> None:
                      "-i", p["inputs"]["music"], "-ar", "44100", "-ac", "2", str(seg), what="cutting the song")
     import gameassets as ga
     S._update(jid, progress=f"planning and rendering the dance ({p['seconds']} s, {p['style']}, {p['energy']} energy)")
-    got = ga._comfy_step(client, jid, "dance", build_dancer, dict(p), {"image": photo, "audio": str(seg)},
-                         kind="images", suffix=".mp4")
+    try:
+        got = ga._comfy_step(client, jid, "dance", build_dancer, dict(p), {"image": photo, "audio": str(seg)},
+                             kind="images", suffix=".mp4")
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        p2 = _smaller(client, jid, p, exc)
+        if not p2:
+            raise
+        return run_dance_music(client, jid)
     notes = [f"Wan Dancer: a {p['style']} dance at {p['energy']} energy planned from the song's beats (global pass) and "
              f"rendered in {max(1, int(p['seconds']) // 5)} piece(s) of {DANCER_PIECE} frames at {DANCER_FPS} fps "
              "(local pass); the song is the soundtrack"]
@@ -517,7 +560,14 @@ def run_s2v(client, jid: str) -> None:
     inputs = {"image": photo, "audio": str(drive)}
     if drive != seg:
         inputs["soundtrack"] = str(seg)
-    got = ga._comfy_step(client, jid, "s2v", build_s2v, dict(p), inputs, kind="images", suffix=".mp4")
+    try:
+        got = ga._comfy_step(client, jid, "s2v", build_s2v, dict(p), inputs, kind="images", suffix=".mp4")
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if not _smaller(client, jid, p, exc):
+            raise
+        return run_s2v(client, jid)
     smooth = _interpolate(client, jid, Path(got), 2) if p.get("smooth", True) else None
     notes = [f"Wan 2.2 S2V: {n} chunk(s) of {S2V_CHUNK} frames at {S2V_FPS} fps, each continuing from the last; the "
              "whole body moves with the voice" + ("; smoothed to 32 fps (FILM)" if smooth else "")]

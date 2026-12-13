@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import shutil
 import time
 import zipfile
@@ -790,6 +791,11 @@ def plan_segments(duration: float, fps: float, out_w: int, out_h: int) -> list[t
     return [(i * step, step if i < n - 1 else duration - i * step) for i in range(n)]
 
 
+# 5.46.1: the video is upscaled in parts (each its own ComfyUI run, resumable), so the old 120 s limit only cost
+# whole music videos a split and a re-join by hand (Sherry & Rodney, 150 s)
+UPSCALE_VIDEO_MAX_SECONDS = float(os.environ.get("UPSCALE_VIDEO_MAX_SECONDS", "600"))
+
+
 def run_upscale_video(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -897,7 +903,7 @@ becomes 1080/1440/2160 px). The result may be at most 3840 px on its longest sid
 engine: "auto" (default: RelayVSR when its nodes and files are installed, else SeedVR2 3B), "seedvr2" or "relayvsr".
   RelayVSR is one step and much quicker; its factor is 2x or 4x by checkpoint, and a target in between is reached by
   sizing the video first. It needs a newer ComfyUI than 0.42.
-max_seconds: only the first N seconds (default: all, up to 120).
+max_seconds: only the first N seconds (default: all, up to 600; longer videos are done in parts).
 SeedVR2 takes roughly 1-3 minutes per second of 1080p output on a 16 GB card; RelayVSR a fraction of that."""
 
 
@@ -1018,10 +1024,11 @@ def register(server) -> None:
         if not info.get("has_video") or not info.get("width"):
             raise ValueError("video: that file has no video stream")
         dur = float(info.get("duration") or 0)
+        cap = UPSCALE_VIDEO_MAX_SECONDS
         if max_seconds is not None:
-            dur = min(dur, float(S._check_range("max_seconds", max_seconds, 1, 120)))
-        if dur > 120:
-            raise ValueError(f"video: {dur:.0f} s is longer than 120 s; pass max_seconds, or cut it with edit_video "
+            dur = min(dur, float(S._check_range("max_seconds", max_seconds, 1, cap)))
+        if dur > cap:
+            raise ValueError(f"video: {dur:.0f} s is longer than {cap:g} s; pass max_seconds, or cut it with edit_video "
                              "first. Nothing was queued.")
         short = min(info["width"], info["height"])
         m = (int(target[:-1]) / short) if target else float(scale)

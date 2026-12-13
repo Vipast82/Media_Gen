@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.46.0"
+SERVER_VERSION = "5.46.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3168,7 +3168,8 @@ def run_stitch(client: httpx.Client, jid: str) -> None:
             fc, v_prev, a_prev, offset = [], "[0:v]", "[0:a]", 0.0
             for i in range(1, len(segs)):
                 offset += durs[i - 1] - t
-                fc.append(f"{v_prev}[{i}:v]xfade=transition=fade:duration={t:g}:offset={offset:.3f}[v{i}]")
+                fc.append(f"{v_prev}settb=AVTB[sa{i}];[{i}:v]settb=AVTB[sb{i}];"
+                          f"[sa{i}][sb{i}]xfade=transition=fade:duration={t:g}:offset={offset:.3f}[v{i}]")
                 fc.append(f"{a_prev}[{i}:a]acrossfade=d={t:g}[a{i}]")
                 v_prev, a_prev = f"[v{i}]", f"[a{i}]"
             _ffmpeg_ok(*ins, "-filter_complex", ";".join(fc), "-map", v_prev, "-map", a_prev, "-c:v", "libx264",
@@ -6097,6 +6098,24 @@ async def health_info() -> tuple[dict, bool]:
         async with httpx.AsyncClient(base_url=COMFY_URL, timeout=5) as c:
             r = await c.get("/system_stats")
             info["comfyui"] = "ok" if r.status_code == 200 else f"HTTP {r.status_code}"
+            try:                                    # 5.46.1: memory and the fast-attention option at a glance
+                sysd = (r.json() or {}).get("system") or {}
+                free, total = float(sysd.get("ram_free") or 0) / 2 ** 30, float(sysd.get("ram_total") or 0) / 2 ** 30
+                if total:
+                    low = free < max(12.0, 1.5 * float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "10")))
+                    info["memory"] = (f"{free:.0f} of {total:.0f} GB free" + (
+                        " - low: big models load slowly and jobs wait for memory; check the ZFS ARC cap and what "
+                        "else runs on the host" if low else ""))
+                ra = await c.get("/object_info/ModelAttentionBackend")
+                spec = ((ra.json() or {}).get("ModelAttentionBackend") or {}) if ra.status_code == 200 else {}
+                req_ = (spec.get("input") or {}).get("required") or {}
+                opts = req_.get("attention", [[]])[0] if isinstance(req_.get("attention"), list) else []
+                info["fast_attention"] = ("INT8 (Comfy Kitchen) on for the video models"
+                                          if any("kitchen" in str(o).lower() for o in (opts or [])) else
+                                          "not offered by this ComfyUI (video runs on PyTorch attention)" if spec else
+                                          "this ComfyUI has no Model Attention Backend node")
+            except Exception:  # noqa: BLE001
+                pass
             missing = []
             for cls in VOICE_NODE_CLASSES:
                 rr = await c.get(f"/object_info/{cls}")

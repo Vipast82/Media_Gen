@@ -230,7 +230,7 @@ def run_clone_video(client, jid: str) -> None:
     prod["shots"] = shots
     prod["parts"] = parts
     S._update(jid, prod=prod)
-    res, it_res, body_size = SIZES[p["size"]][0], SIZES[p["size"]][0], SIZES[p["size"]][1]
+    it_res, body_size = SIZES[p["size"]][0], SIZES[p["size"]][1]
     by_name = {c["name"]: c for c in chars}
     up_cache: dict = dict(prod.get("ups") or {})
 
@@ -243,46 +243,31 @@ def run_clone_video(client, jid: str) -> None:
     scene = p.get("prompt") or ""
     dance_at = float(p.get("dance_start") or 0)
     clips: list = []
+    fallbacks: list = []
     for i, sh in enumerate(shots):
         key = f"shot{i:03d}"
         ln = round(sh["end"] - sh["start"], 3)
         label = f"shot {i + 1} of {len(shots)} ({sh['kind']}{', ' + sh['who'] if sh.get('who') else ''})"
         c = by_name.get(sh.get("who") or "", chars[0])
         voice = vocals.get(c["name"]) or next(iter(vocals.values()))
-        if sh["kind"] == "close":
-            out = _child(client, jid, prod, key, "generate_video", label,
-                         prompt=f"{c.get('look') or 'The person'} sings to the camera with feeling, expressive face, "
-                                f"natural head movement. {scene}".strip(),
-                         library=lib, image=ref(c["photo"], f"{c['key']}_face"), audio=ref(voice, f"{c['key']}_vocal"),
-                         audio_start_seconds=sh["start"], duration_seconds=max(2.0, ln), resolution=it_res,
-                         engine="infinitetalk", seed=int(p["seed"]) + i, name=f"{nm}_{key}")
-        elif sh["kind"] == "body":
-            out = _child(client, jid, prod, key, "generate_singing_video", label,
-                         photo=ref(c["body_photo"], f"{c['key']}_body"), audio=ref(voice, f"{c['key']}_vocal"),
-                         library=lib, likeness_consent=True, audio_start_seconds=sh["start"], seconds=max(1.0, ln),
-                         vocal_stem="off", size=body_size,
-                         prompt=f"{c.get('look') or 'The person'} sings and moves with the music, full body in "
-                                f"frame. {scene}".strip(), seed=int(p["seed"]) + i, name=f"{nm}_{key}")
-        elif sh["kind"] == "dance":
-            kw = dict(photo=ref(c["body_photo"], f"{c['key']}_body"), library=lib, likeness_consent=True,
-                      size=body_size, prompt=f"{c.get('look') or 'A person'} dancing, full body in frame. "
-                                              f"{scene}".strip(), seed=int(p["seed"]) + i, name=f"{nm}_{key}")
-            if p["inputs"].get("dance"):
-                dlen = float(p.get("dance_length") or 0)
-                if dlen and dance_at + ln > dlen:
-                    dance_at = float(p.get("dance_start") or 0)        # back to the start of the clip's part
-                out = _child(client, jid, prod, key, "generate_dance_video", label,
-                             dance_video=ref(p["inputs"]["dance"], "dance"), dance_start_seconds=dance_at,
-                             seconds=max(1.0, ln), keep_clip_audio=False, **kw)
-                dance_at += ln
-            else:
-                out = _child(client, jid, prod, key, "generate_dance_video", label,
-                             music=ref(song, "song"), music_start_seconds=sh["start"], seconds=max(5.0, ln),
-                             style=p.get("dance_style") or "street", energy=p.get("dance_energy") or "medium", **kw)
-        else:
-            out = _child(client, jid, prod, key, "generate_video", label, prompt=sh["prompt"], library=lib,
-                         duration_seconds=min(10.0, max(2.0, ln)), resolution="720p_vertical" if p["size"] ==
-                         "vertical" else "720p", seed=int(p["seed"]) + i, name=f"{nm}_{key}")
+        try:
+            out = _shot(client, jid, prod, key, label, sh, c, voice, ln, i, ref, scene, it_res, body_size, nm, lib, p,
+                        dance_at)
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if sh["kind"] == "close":
+                raise
+            # 5.46.1: a full-body, dance or scenery shot that fails (out of memory, a missing model) becomes a
+            # close-up of the singer (or the first person) instead of failing the whole video
+            log.warning("job %s: %s failed (%s); a close-up instead", jid, key, exc)
+            fallbacks.append(f"shot {i + 1} ({sh['kind']}) failed and became a close-up: {str(exc)[:120]}")
+            alt = dict(sh, kind="close", who=c["name"])
+            out = _shot(client, jid, prod, key + "_alt", label + " (close-up instead)", alt, c, voice, ln, i, ref,
+                        scene, it_res, body_size, nm, lib, p, dance_at)
+        if sh["kind"] == "dance" and p["inputs"].get("dance"):
+            dlen = float(p.get("dance_length") or 0)
+            dance_at = (float(p.get("dance_start") or 0) if dlen and dance_at + ln > dlen else dance_at) + ln
         clip = out["id"]
         if p.get("sharpen", True) and sh["kind"] in ("close", "body", "dance"):
             try:
@@ -309,10 +294,46 @@ def run_clone_video(client, jid: str) -> None:
              ("Wan Animate 2 copying the dance clip" if p["inputs"].get("dance") else "Wan Dancer to the song") + ")"
              + (f", {counts['broll']} scenery (LTX)" if counts["broll"] else "")
              + ("; each performance shot upscaled 2x" if p.get("sharpen", True) else ""),
-             "who sings when: " + "; ".join(f"{x['start']:.1f}-{x['end']:.1f} s {x['who']}" for x in parts)]
+             "who sings when: " + "; ".join(f"{x['start']:.1f}-{x['end']:.1f} s {x['who']}" for x in parts)] + fallbacks
     info = S._probe(mp4)
     S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(mp4), "shots_json": S._url(plan)},
               video=info, duration=info.get("duration"), notes=notes, progress=None, prod=prod)
+
+
+def _shot(client, jid, prod, key, label, sh, c, voice, ln, i, ref, scene, it_res, body_size, nm, lib, p, dance_at):
+    if sh["kind"] == "close":
+        return _child(client, jid, prod, key, "generate_video", label,
+                     prompt=f"{c.get('look') or 'The person'} sings to the camera with feeling, expressive face, "
+                            f"natural head movement. {scene}".strip(),
+                     library=lib, image=ref(c["photo"], f"{c['key']}_face"), audio=ref(voice, f"{c['key']}_vocal"),
+                     audio_start_seconds=sh["start"], duration_seconds=max(2.0, ln), resolution=it_res,
+                     engine="infinitetalk", seed=int(p["seed"]) + i, name=f"{nm}_{key}")
+    elif sh["kind"] == "body":
+        return _child(client, jid, prod, key, "generate_singing_video", label,
+                     photo=ref(c["body_photo"], f"{c['key']}_body"), audio=ref(voice, f"{c['key']}_vocal"),
+                     library=lib, likeness_consent=True, audio_start_seconds=sh["start"], seconds=max(1.0, ln),
+                     vocal_stem="off", size=body_size,
+                     prompt=f"{c.get('look') or 'The person'} sings and moves with the music, full body in "
+                            f"frame. {scene}".strip(), seed=int(p["seed"]) + i, name=f"{nm}_{key}")
+    elif sh["kind"] == "dance":
+        kw = dict(photo=ref(c["body_photo"], f"{c['key']}_body"), library=lib, likeness_consent=True,
+                  size=body_size, prompt=f"{c.get('look') or 'A person'} dancing, full body in frame. "
+                                          f"{scene}".strip(), seed=int(p["seed"]) + i, name=f"{nm}_{key}")
+        if p["inputs"].get("dance"):
+            dlen = float(p.get("dance_length") or 0)
+            if dlen and dance_at + ln > dlen:
+                dance_at = float(p.get("dance_start") or 0)        # back to the start of the clip's part
+            return _child(client, jid, prod, key, "generate_dance_video", label,
+                         dance_video=ref(p["inputs"]["dance"], "dance"), dance_start_seconds=dance_at,
+                         seconds=max(1.0, ln), keep_clip_audio=False, **kw)
+        else:
+            return _child(client, jid, prod, key, "generate_dance_video", label,
+                         music=ref(p["inputs"]["song"], "song"), music_start_seconds=sh["start"], seconds=max(5.0, ln),
+                         style=p.get("dance_style") or "street", energy=p.get("dance_energy") or "medium", **kw)
+    else:
+        return _child(client, jid, prod, key, "generate_video", label, prompt=sh["prompt"], library=lib,
+                     duration_seconds=min(10.0, max(2.0, ln)), resolution="720p_vertical" if p["size"] ==
+                     "vertical" else "720p", seed=int(p["seed"]) + i, name=f"{nm}_{key}")
 
 
 def _character(spec, library: str, k: int) -> dict:
