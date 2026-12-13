@@ -1054,7 +1054,10 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
                 total += durs[i]
             else:
                 off = total - t
-                fc.append(f"{v_prev}[{i}:v]xfade=transition={tr}:duration={t:.3f}:offset={off:.3f}[v{i}]")
+                # 5.45.8: one time base on both sides (after a concat the stream is in 1/1000000 and xfade refused
+                # it: "First input link main timebase (1/1000000) do not match ... (1/12800)")
+                fc.append(f"{v_prev}settb=AVTB,fps={fps}[xa{i}];[{i}:v]settb=AVTB,fps={fps}[xb{i}];"
+                          f"[xa{i}][xb{i}]xfade=transition={tr}:duration={t:.3f}:offset={off:.3f}[v{i}]")
                 fc.append(f"{a_prev}[{i}:a]acrossfade=d={t:.3f}[a{i}]")
                 total += durs[i] - t
             v_prev, a_prev = f"[v{i}]", f"[a{i}]"

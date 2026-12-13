@@ -33,6 +33,8 @@
   (from the other drawing when the build was shaped from one, else another seed); the build with fewer problems is
   kept as before, and the review that asked for it is not run twice. "unsure" does not rebuild (too many false
   alarms for a 15-minute build). MESH_REVIEW_RETRY=0 turns it off.
+- edit_video: a fade (or any xfade transition) after a plain cut failed with "First input link main timebase
+  (1/1000000) do not match ... (1/12800)"; both sides now share one time base.
 - New tool make_duet_song: a two-singer song in one job (MiniMax sings it in singer A's voice, SoulX-Singer
   re-sings singer B's parts, the lyrics' section headers say who sings where, the parts are timed from the sung
   words, the vocals are mixed with smooth hand-overs, -14 LUFS / -1 dBTP). Needs voice_consent=true for voice_b. On
