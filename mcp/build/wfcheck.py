@@ -85,8 +85,8 @@ def cases(m: dict) -> list[tuple[str, str, dict]]:
     """(label, tool, arguments) for every built-in graph. Private presets are the user's own and are left out."""
     lib, per = "game", "personal"
     return [
-        ("song (ACE-Step turbo)", "generate_music", dict(caption="upbeat pop", lyrics="[verse]\nla la la", duration_seconds=30, library=lib)),
-        ("song (ACE-Step high)", "generate_music", dict(caption="upbeat pop", lyrics="[verse]\nla la la", duration_seconds=30, quality="high", library=lib)),
+        ("song (ACE-Step turbo)", "generate_music", dict(caption="upbeat pop", lyrics="[verse]\nla la la", duration_seconds=30, library=lib, engine="ace")),
+        ("song (ACE-Step high)", "generate_music", dict(caption="upbeat pop", lyrics="[verse]\nla la la", duration_seconds=30, quality="high", library=lib, engine="ace")),
         ("background music (Stable Audio)", "generate_bgm", dict(prompt="calm piano", duration_seconds=20, library=lib)),
         ("sound effect (Stable Audio Small)", "generate_sfx", dict(prompt="door creak", duration_seconds=3, model="small", library=lib)),
         ("sound effect (Stable Audio Medium)", "generate_sfx", dict(prompt="door creak", duration_seconds=3, model="medium", library=lib)),

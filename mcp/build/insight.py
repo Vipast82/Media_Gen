@@ -383,7 +383,7 @@ VARIANTS = [  # (tool, args, what the option is called in chat)
     ("generate_image", {}, None), ("generate_image", {"model": "krea"}, 'model="krea"'),
     ("edit_image", {}, None), ("remove_background", {}, None),
     ("upscale_image", {}, None), ("upscale_image", {"model": "3b"}, 'model="3b"'),
-    ("generate_music", {}, None), ("generate_music", {"quality": "high"}, 'quality="high"'),
+    ("generate_music", {"engine": "ace"}, None), ("generate_music", {"quality": "high"}, 'quality="high"'),
     ("generate_bgm", {}, None), ("generate_sfx", {}, None), ("generate_sfx", {"model": "small"}, 'model="small"'),
     ("generate_video", {}, None), ("generate_video", {"engine": "ltx2.3"}, "lip-sync / engine=\"ltx2.3\""),
     ("interpolate_video", {}, None), ("create_music_video", {}, None), ("generate_3d_model", {}, None),

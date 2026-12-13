@@ -1196,7 +1196,7 @@ def build_checks(job: dict, glb: Path) -> dict:
 SEPARATE_RETRY = 0.05   # a separate piece this large (share of the surface) is worth a rebuild from the other drawing
 REVIEW_RETRY = os.environ.get("MESH_REVIEW_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
 _STRUCT_RX = re.compile(r"(?i)\b(split|missing|extra|doubled|double|second|two|detached|separate|floating|fused|"
-                        r"merged|ghost|where the drawings? (?:has|have|shows?))\b")
+                        r"merged|ghost|where the (?:drawings?|expected|description|picture) (?:has|have|shows?))\b")
 
 
 def _structural(res: Optional[dict]) -> list:

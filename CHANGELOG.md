@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.46.2 (2026-12-13)
+- generate_music `engine="auto"` (the new default). A sung English song of up to 240 s goes to MiniMax Music 3 when
+  its files are installed. ACE-Step 1.5 XL's vocals came out scratchy in the 2026-12-12 tests: a cut-off near 16.5
+  kHz and tonal artifacts from its own decoder, which no setting removes. MiniMax's vocals were clean.
+  - Instrumentals, `quality="high"`, other languages and longer songs stay on ACE-Step. `cover_of` goes to YuE2.
+  - `engine="ace"` still forces ACE-Step, and `MUSIC_AUTO_MINIMAX=0` brings back ACE as the default.
+  - A song now takes 4-8 minutes instead of about one.
+- 3D rebuild (merged mode and objects): a count that differs from what the description asks for ("3 valve wheels
+  where the expected has 2", the twin-valve crossbow) now also triggers the one rebuild. Before, only counts against
+  the drawing did. The build with fewer problems is kept.
+
 ## 5.46.1 (2026-12-13)
 - Out of GPU memory: Wan Dancer, Wan 2.2 S2V and Wan Animate 2 jobs try once more one size down (480x832 to
   384x672, 832x480 to 672x384, 640 to 512 square) after freeing ComfyUI, with a note. The Dancer models (18 GB each)

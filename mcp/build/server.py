@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.46.1"
+SERVER_VERSION = "5.46.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4277,7 +4277,9 @@ variations: 1-4 (default 1). Use more than 1 only when the user asks for options
 temperature: 0.5-1.2 (default 0.85). Lower = more predictable, higher = more adventurous.
 library: "game" (default) or "personal" (e.g. a song for a music video).
 seed: optional, for reproducible results. name: optional short file name.
-engine: "ace" (default; ACE-Step 1.5 XL - fast, follows bpm/key/time signature), "minimax" (MiniMax Music 3 - the
+engine: "auto" (default: MiniMax Music 3 for a sung English song up to 240 s when it is installed - ACE-Step's
+  vocals sound scratchy next to it - and ACE-Step for instrumentals, quality="high", other languages or longer songs),
+  "ace" (ACE-Step 1.5 XL - fast, about a minute, follows bpm/key/time signature), "minimax" (MiniMax Music 3 - the
   strongest songs: production, vocals and long-form structure; about 4-8 minutes per song, up to 240 s) or "yue2"
   (YuE2 3B - writes a score first, then sings it; up to 360 s). For minimax and yue2 put tempo, key, language and
   vocal type in the caption ("English, warm female vocal, indie pop, 96 BPM, piano"); bpm/key/time_signature/
@@ -4341,11 +4343,13 @@ def generate_music(
     library: str = "game",
     seed: Optional[int] = None,
     name: Optional[str] = None,
-    engine: Literal["ace", "minimax", "yue2"] = "ace",
+    engine: Literal["auto", "ace", "minimax", "yue2"] = "auto",
     cover_of: Optional[str] = None,
 ) -> str:
     caption = _check_text("caption", caption, 512)
     lyrics = _check_text("lyrics", lyrics, 4096, required=False)
+    if engine == "auto":
+        engine = music_auto_engine(lyrics, instrumental, duration_seconds, language, quality, cover_of)
     if cover_of and engine != "yue2":
         raise ValueError('cover_of works with engine="yue2" only')
     if engine in ("minimax", "yue2"):
@@ -4392,6 +4396,33 @@ def generate_music(
         reply += ("\nNOTE: instrumental=true, so the lyrics were NOT used and this is an instrumental. For a sung song, "
                   "call generate_music again without instrumental (or with instrumental=false).")
     return reply
+
+
+MUSIC_AUTO_MINIMAX = os.environ.get("MUSIC_AUTO_MINIMAX", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def music_auto_engine(lyrics: str, instrumental, duration_seconds, language: str, quality: str, cover_of) -> str:
+    """5.46.2: the engine for engine="auto". A sung English song of up to 240 s goes to MiniMax Music 3 when its files
+    are installed: ACE-Step 1.5 XL's vocals came out scratchy (a cut-off near 16.5 kHz and tonal artifacts from its
+    VAE) where MiniMax's were clean (2026-12-12 tests). Instrumentals, quality="high", other languages and longer
+    songs stay on ACE-Step (fast, follows bpm/key/time signature). MUSIC_AUTO_MINIMAX=0 keeps ACE-Step always."""
+    if cover_of:
+        return "yue2"
+    sung = bool(lyrics) and lyrics.strip().lower() != "[instrumental]" and not instrumental
+    try:
+        secs = float(duration_seconds)
+    except (TypeError, ValueError):
+        secs = 60.0
+    if not (MUSIC_AUTO_MINIMAX and sung and quality != "high" and (language or "en") == "en"
+            and engines26 is not None and secs <= engines26.MINIMAX_MAX_SECONDS):
+        return "ace"
+    if install_check_off():
+        return "minimax"
+    try:
+        have = set(_available_models("diffusion_models"))
+        return "minimax" if engines26.MINIMAX_DIT in have else "ace"
+    except Exception:  # noqa: BLE001
+        return "ace"
 
 
 def _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations, library,
