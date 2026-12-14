@@ -31,6 +31,9 @@ HF = "https://huggingface.co"
 
 # file name -> (ComfyUI models folder, Hugging Face repo, path in the repo)
 SOURCES: dict[str, tuple[str, str, str]] = {
+    # SkinTokens (rig_3d_model method="skintokens", 5.47.0; MIT), Aero-Ex's ComfyUI port
+    "skintokens_int8_convrot.safetensors": ("checkpoints", "Aero-Ex/ComfyUI-SkinToken",
+                                            "checkpoints/skintokens_int8_convrot.safetensors"),
     # ACE-Step 1.5 XL (generate_music)
     "acestep_v1.5_xl_turbo_bf16.safetensors": ("diffusion_models", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/diffusion_models/acestep_v1.5_xl_turbo_bf16.safetensors"),
     "acestep_v1.5_xl_sft_bf16.safetensors": ("diffusion_models", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/diffusion_models/acestep_v1.5_xl_sft_bf16.safetensors"),
@@ -113,6 +116,7 @@ SOURCES: dict[str, tuple[str, str, str]] = {
 
 # the file sets of the built-in engines
 SETS = {
+    "skintokens": ["skintokens_int8_convrot.safetensors"],
     "klein": ["flux3-image-klein-int8-convrot.safetensors", "qwen3vl_4b_int8_convrot.safetensors",
               "qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors", "flux2-vae.safetensors"],
     "krea": ["krea2_turbo_int8_convrot.safetensors", "qwen3vl_4b_fp8_scaled.safetensors", "qwen_image_vae.safetensors",
@@ -145,7 +149,7 @@ SETS = {
               "ltx-2.3-spatial-upscaler-x2-1.1.safetensors", "gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors",
               "ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors"],
 }
-SET_LABELS = {"klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Krea 2 style reference", "birefnet": "BiRefNet",
+SET_LABELS = {"skintokens": "SkinTokens (rigging, 0.7 GB)", "klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Krea 2 style reference", "birefnet": "BiRefNet",
               "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "relayvsr_x2": "RelayVSR 2x", "relayvsr_x4": "RelayVSR 4x", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
               "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium",
               "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)",
@@ -262,6 +266,11 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             opt.append(rv)
             notes.append("RelayVSR (one step, much quicker; needs a ComfyUI newer than 0.42) is used by itself once its "
                          "files are installed and ComfyUI has its nodes.")
+    elif tool == "rig_3d_model" and a.get("method") == "skintokens":
+        req.append("skintokens")
+        packs += _pack_missing(["SkinTokensModelLoader", "SkinTokensGenerator"])
+        notes.append("SkinTokens (VAST, MIT) rigs on the GPU in ComfyUI; Blender in the rig service then makes it "
+                     "game-ready.")
     elif tool == "animate_3d_model":
         if not a.get("video"):
             req.append("ltx25")
@@ -579,6 +588,19 @@ def _status_3d(args: dict) -> dict:
         inst = _installed({SOURCES[f][0] for f in SETS["klein"]})
         req = [_entry(f, inst, dls) for f in SETS["klein"]] + req
         labels.insert(0, SET_LABELS["klein"])
+    if args.get("game_mesh") == "lato2" or args.get("game_mesh") in (None, "", "auto"):     # 5.47.0
+        if m3.missing_nodes_only(m3.LATO_NODES):
+            if args.get("game_mesh") == "lato2":
+                nodes += [n for n in m3.LATO_NODES if n not in nodes]
+            notes.append("LATO.2 (the cleaner game mesh, game_mesh \"lato2\") is not installed: run "
+                         "comfyui/addons/install.sh (its LATO.2 step sets up its own environment and 4.5 GB of "
+                         "weights) and restart ComfyUI; until then the game mesh is decimated.")
+    if str(args.get("clay") or "auto") != "off" and (args.get("refiner") in ("hi3d", "direct3d", "direct3d_native")
+                                                     or args.get("clay") == "shape"):
+        inst = _installed({SOURCES[f][0] for f in SETS["klein"]})
+        if not all(_entry(f, inst, dls).get("installed") for f in SETS["klein"]):
+            opt += [_entry(f, inst, dls) for f in SETS["klein"]]
+            opt_labels.append(SET_LABELS["klein"] + " (the clay render the refiner reads)")
     if args.get("texture_model") == "ultratex":      # optional UltraTex paint stage (ultratex.py)
         ut = __import__("sys").modules.get("ultratex")
         files = ut.files(str(args.get("ultratex_variant") or "int8")) if ut else SETS["ultratex"]

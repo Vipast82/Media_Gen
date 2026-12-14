@@ -556,7 +556,7 @@ def run_parts(client, jid: str) -> None:
                   game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
                   keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
                   texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
-                  fix_pose=False)
+                  fix_pose=False, **__import__("mesh3d").quality_kw(p))
         _, bj = run(key, "generate_3d_model", f"the {what}", **kw)
         bf = dict(bj.get("files") or {})
         glb = S._url_to_path(bf["glb"])
@@ -662,7 +662,7 @@ def run_parts(client, jid: str) -> None:
                        texture_size=1024, keep_detail=False,
                        detail="512",   # Capo's sack ran the GPU out of memory twice at 1024; 2000 triangles need no more
                        refiner="none", qa=False, part_check=False, leg_retry=False,
-                       texture_model=p.get("texture_model_arg") or "auto")
+                       texture_model=p.get("texture_model_arg") or "auto", **__import__("mesh3d").quality_kw(p))
         try:
             _, pjob = run(f"mesh_{tag}", "generate_3d_model", f"the {name}", **prop_kw)
         except RuntimeError as exc:

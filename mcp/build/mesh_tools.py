@@ -554,6 +554,17 @@ def run_check(client, jid: str) -> None:
         else:
             a = analyse(str(src))
         game, prn = verdicts(a, p.get("print_size_mm"))
+        maps_line = None
+        if src.suffix.lower() == ".glb":          # 5.47.0: the baked maps and the UV layout (read only, no repair)
+            try:
+                import bakecheck
+                mc = bakecheck.check(src, repair=False)
+                a["map_check"] = mc
+                maps_line = bakecheck.summary(mc)
+                if mc.get("problems"):
+                    game = list(game) + ["maps: " + "; ".join(mc["problems"])]
+            except Exception as exc:  # noqa: BLE001
+                log.info("job %s: map check skipped: %s", jid, exc)
         folder = S._dest(job["library"], "3d")
         base = _base(job, jid)
         files = {}
@@ -566,7 +577,8 @@ def run_check(client, jid: str) -> None:
         rep.write_text(json.dumps({"analysis": a, "game": game, "print": prn}, indent=1))
         files["report_json"] = S._url(rep)
         notes = ([f"{a['file']}: {a['triangles']:,} triangles, {a['vertices']:,} vertices, {a['parts']} part(s)"] +
-                 ["Game / Roblox: " + "; ".join(game)] + ["3D printing: " + "; ".join(prn)])
+                 ["Game / Roblox: " + "; ".join(game)] + ["3D printing: " + "; ".join(prn)]
+                 + ([maps_line] if maps_line else []))
         extra = {}
         if p.get("review") and src.suffix.lower() == ".glb":
             extra = _review_existing(jid, job, p["review"], src, work, folder, base, files, notes)
@@ -887,6 +899,45 @@ def run_vehicle(client, jid: str) -> None:
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes)
 
 
+SKT_MODEL = "skintokens_int8_convrot.safetensors"
+SKT_NODES = ["SkinTokensModelLoader", "SkinTokensGenerator"]
+
+
+def skintokens_graph(model_name: str, seed: int, bone_names: str, prefix: str) -> dict:
+    """ComfyUI graph: the model -> SkinTokens (skeleton + skin weights in one autoregressive pass) -> rigged GLB."""
+    return {
+        "1": {"class_type": "Load3DAdvanced", "inputs": {"model_file": model_name, "viewport_state": {}, "width": 512,
+                                                         "height": 512}},
+        "2": {"class_type": "SkinTokensModelLoader", "inputs": {"model_name": SKT_MODEL}},
+        "3": {"class_type": "SkinTokensGenerator", "inputs": {
+            "model": ["2", 0], "model_3d": ["1", 0], "seed": int(seed) % (2 ** 63), "num_beams": 10, "top_k": 5,
+            "top_p": 0.95, "temperature": 1.0, "repetition_penalty": 2.0, "use_skeleton": False,
+            "bone_names": bone_names, "postprocess": False, "skeleton_style": "articulation"}},
+        "4": {"class_type": "SaveGLB", "inputs": {"mesh": ["3", 0], "filename_prefix": f"{prefix}_skintokens"}},
+    }
+
+
+def _skintokens(client, jid: str, p: dict, src: Path) -> Path:
+    """Rig the model with SkinTokens in ComfyUI; returns the rigged GLB (in the job's work folder)."""
+    st = _studio()
+    work = st._work(jid)
+    if src.suffix.lower() not in (".glb", ".obj", ".stl"):
+        src = _as_glb(src, work)
+    names = "mixamo" if p.get("skeleton") == "r15" or p.get("body_type") == "biped" else "articulated"
+    S._update(jid, progress="predicting the skeleton and skin weights (SkinTokens)")
+    S._comfy_free(client)
+    up = S._comfy_upload(client, src, f"mcp_{jid}_skt{src.suffix.lower()}")
+    entry = S._comfy_exec(client, jid, "skintokens", lambda: skintokens_graph(up, int(p.get("seed") or 0), names,
+                                                                             f"mcp/{jid}/rig"))
+    items = S._outputs(entry, "3d")
+    if not items:
+        raise RuntimeError("SkinTokens finished but saved no model")
+    out = work / "skintokens_rigged.glb"
+    S._take(items[0], out)
+    S._update(jid, skintokens_bone_names=names)
+    return out
+
+
 def run_rig(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -896,10 +947,26 @@ def run_rig(client, jid: str) -> None:
     base = _base(job, jid)
     r15 = p.get("skeleton") == "r15"
     template = p.get("method") == "template"
-    if template:
-        res = rig_run(client, jid, {"kind": "template", "base": base, "formats": p["formats"],
-                                    "body_type": p.get("body_type") or "auto", "clips": p.get("clips") or "all",
-                                    "clip_mesh": "plain"}, src)
+    skt = p.get("method") == "skintokens"
+    if skt:
+        rigged = _skintokens(client, jid, p, src)
+        res = rig_run(client, jid, {"kind": "finish", "base": base, "formats": p["formats"],
+                                    "skeleton": p.get("skeleton") or "auto"}, rigged)
+        res["seed"] = p.get("seed")
+        res["bone_names"] = (S._get(jid) or {}).get("skintokens_bone_names")
+    elif template:
+        spec = {"kind": "template", "base": base, "formats": p["formats"], "body_type": p.get("body_type") or "auto",
+                "clips": p.get("clips") or "all", "clip_mesh": "plain"}
+        if p.get("custom_clips"):
+            specs = p.get("custom_specs")
+            if not specs:
+                S._update(jid, progress="writing the described clips' keyframes (prompt LLM)")
+                specs = describe_clips(p["custom_clips"], p.get("body_type") or "auto")
+                S._update(jid, params={**p, "custom_specs": specs})
+            spec.update(kind="clips", custom=specs)
+        res = rig_run(client, jid, spec, src)
+        if spec.get("custom"):
+            res["custom_specs"] = spec["custom"]
     else:
         res = rig_run(client, jid, {"kind": "rig", "base": base, "seed": p["seed"], "formats": p["formats"],
                                     "faces_target": 50000, "skeleton": p.get("skeleton") or "auto"}, src)
@@ -939,6 +1006,14 @@ def run_rig(client, jid: str) -> None:
             notes.append(f"clips ({len(names)}), 30 frames a second: {', '.join(str(n) for n in names)}. The rigged "
                          ".glb / .fbx hold every clip; each clip is also its own file (<name>__<clip>.fbx), because "
                          "Roblox imports one animation per file")
+        custom_names = [n for n, c in (clips.items() if isinstance(clips, dict) else []) if isinstance(c, dict)
+                        and c.get("custom")]
+        if custom_names:
+            notes.append("described clips (keyframes written from the descriptions, feet held with IK): "
+                         + ", ".join(f"{n} ({clips[n].get('seconds')} s, foot slide "
+                                     f"{clips[n].get('foot_slide', 0) * 100:.1f}% of the leg)" for n in custom_names)
+                         + ". To change one, describe the change and run again; the keyframes are in rig_json "
+                         "(custom_specs) to edit by hand")
         notes += list(res.get("notes") or [])
         for w_ in res.get("warnings") or []:
             notes.append("look at: " + str(w_))
@@ -962,6 +1037,13 @@ def run_rig(client, jid: str) -> None:
                      "work on it. Check that the body-part names and the facing direction came through, and scale it "
                      "in the importer if needed (it is about one unit tall). If a limb went to the wrong body part, run "
                      f"again with another seed. preview_3d_model or check_3d_model with job_id '{jid}' reads the .glb.")
+    elif skt:
+        notes = [f"skeleton: {bones} bones (SkinTokens: skeleton and skin weights in one pass, seed {res.get('seed')}"
+                 f"{', Mixamo bone names' if res.get('bone_names') == 'mixamo' else ''}); at most {infl} bone influence"
+                 f"{'' if infl == 1 else 's'} per vertex; {rep.get('triangles', 0):,} triangles"] + list(res.get("notes") or [])
+        notes.append("For Roblox: import the rigged .fbx with the 3D Importer as a custom rig (or with skeleton=\"r15\" "
+                     "as an R15 rig). Another seed gives another skeleton when a limb or the tail has no bone; "
+                     "method=\"unirig\" is the older predictor to compare.")
     else:
         notes = [f"skeleton: {bones} bones (UniRig, seed {res.get('seed')}); at most {infl} bone influence"
                  f"{'' if infl == 1 else 's'} per vertex; {rep.get('triangles', 0):,} triangles"] + list(res.get("notes") or [])
@@ -1041,6 +1123,64 @@ cut_arches: true (default). symmetrize: "off" (default), "left" or "right": copy
 rim_color, tyre_color: "#rrggbb". spokes: 0-12 (default 5)."""
 
 RIG_CLIPS = ("idle", "walk", "run", "attack", "hit", "death", "flap", "glide", "takeoff")
+# 5.47.0 described clips: the template skeletons' bone names per body type (rig/rig_template.py TEMPLATES)
+_SPINE = ["Hips", "Spine", "Chest", "Neck", "Head"]
+_OPT = ["Jaw", "LeftEar", "RightEar", "Tail1", "Tail2", "Tail3", "Tail4"]
+_limbs = lambda pres, parts: [p + n for p in pres for n in parts]                         # noqa: E731
+TEMPLATE_BONES = {
+    "biped": _SPINE + _limbs(("Left", "Right"), ("UpperArm", "LowerArm", "Hand"))
+    + _limbs(("Left", "Right"), ("UpperLeg", "LowerLeg", "Foot")) + _OPT,
+    "quadruped": _SPINE + _limbs(("FrontLeft", "FrontRight", "HindLeft", "HindRight"), ("UpperLeg", "LowerLeg", "Foot"))
+    + _OPT,
+    "bird": _SPINE + _limbs(("Left", "Right"), ("WingUpper", "WingLower", "WingTip"))
+    + _limbs(("Left", "Right"), ("UpperLeg", "LowerLeg", "Foot")) + _OPT,
+}
+TEMPLATE_BONES["bat"] = TEMPLATE_BONES["bird"]
+CUSTOM_CLIPS_MAX = 8
+CLIP_SYSTEM = """You animate a game character by writing keyframes for its skeleton. Answer with JSON only:
+{"clips": [{"name": "snake_case_name", "seconds": 0.5-10, "loop": true|false, "base": "none"|"idle"|"walk"|"run",
+"feet": "planted"|"free", "keys": [{"t": 0.0-1.0, "bones": {"BoneName": {"pitch": deg, "yaw": deg, "roll": deg}},
+"hips": {"up": share, "forward": share, "side": share}}]}]}
+Rules:
+- One clip per description, in the same order. t is the share of the clip (0 = start, 1 = end); give 3-8 keys, the
+  first at t 0 and the last at t 1. A looping clip ends on the same values it starts with.
+- Angles are degrees, added to the bone's rest pose, relative to its parent: pitch + swings a hanging arm or leg
+  BACKWARDS and tips the body or head nose-down (so raising an arm forward is a negative pitch on its UpperArm, about
+  -80 to reach shoulder height, -150 overhead); yaw + turns to the character's own left; roll + drops its left side
+  (for arms: roll -60 on LeftUpperArm lifts the left arm out sideways, +60 on RightUpperArm lifts the right).
+  Bend an elbow with a negative pitch on LowerArm (about -90), a knee with a positive pitch on LowerLeg.
+- hips moves the whole body: shares of the character's height (0.05 = 5 %), up, forward, side (to its left).
+- base adds the keys on top of a library clip: "walk"/"run" keep their own feet and hips (use for waving while
+  walking); "idle" adds breathing. feet "planted" keeps both feet on their spots with IK (legs you key yourself move
+  freely); "free" for jumps, kicks and falls.
+- Use ONLY the bone names given. Keep motion readable for a game: big clear poses, anticipation before a strike,
+  a short hold, then recovery. Stay within what a body can do.
+"""
+
+
+def describe_clips(descriptions: list, body_type: str) -> list:
+    """Plain-language clip descriptions -> keyframe specs for the template skeleton (the prompt LLM writes them).
+    A description that is already a spec (a dict with keys) is passed through."""
+    out, ask = [], []
+    for d in descriptions:
+        if isinstance(d, dict) and d.get("keys"):
+            out.append(d)
+        else:
+            ask.append(str(d))
+    if ask:
+        types = [body_type] if body_type in TEMPLATE_BONES else ["biped", "quadruped", "bird"]
+        bones = "\n".join(f"{t}: {', '.join(TEMPLATE_BONES[t])}" for t in types)
+        user = (f"Skeleton bones ({'the' if len(types) == 1 else 'whichever body type fits:'} body type):\n{bones}\n"
+                "(Jaw, ears and tail bones exist only when the model has those parts.)\n\nClips to write:\n"
+                + "\n".join(f"{i + 1}. {d}" for i, d in enumerate(ask)))
+        res = S._llm_json(CLIP_SYSTEM, user, max_tokens=6000, temperature=0.4)
+        got = [c for c in (res.get("clips") or []) if isinstance(c, dict)]
+        if not got:
+            raise RuntimeError("the prompt LLM wrote no clips for the descriptions")
+        for i, c in enumerate(got[:len(ask)]):
+            c.setdefault("description", ask[i] if i < len(ask) else "")
+            out.append(c)
+    return out[:CUSTOM_CLIPS_MAX]
 
 
 def _body_type_of(model_ref_: str) -> Optional[str]:
@@ -1089,6 +1229,16 @@ method: "auto" (default): the template skeleton for animals and creatures, UniRi
   of the model, not of the rig: rebuild the model, do not rig it again.
   "unirig" (GPU, 2-6 minutes): UniRig predicts a skeleton of its own for any shape; bones are unnamed and differ
   from model to model, and tails and wings are often missed. No clips.
+  "skintokens" (5.47.0, GPU, about a minute): SkinTokens (VAST, MIT; UniRig's successor) predicts the skeleton and
+  the skin weights together, with much better weights; Mixamo bone names for upright bodies and skeleton="r15", then
+  the same Blender clean-up (and R15 conversion) as UniRig. No clips. Needs its ComfyUI node pack and checkpoint.
+custom_clips: (5.47.0, template skeletons) up to 8 more clips, each a plain description ("swings a pickaxe down with
+  both hands", "waves with the right arm while walking", "crouches and looks around") or a keyframe spec. The prompt
+  LLM writes keyframes for the template's named bones; Blender bakes them at 30 fps with the feet held on the ground by
+  IK (foot slide is measured and reported). To change a clip, describe the change and run again. A spec is
+  {name, seconds, loop, base: none|idle|walk|run, feet: planted|free, keys: [{t: 0-1, bones: {Bone: {pitch, yaw,
+  roll}}, hips: {up, forward, side}}]}: degrees on the bone's rest pose (pitch + swings a hanging limb back, yaw + turns
+  to the model's left, roll + drops its left side), hips in shares of the model's height.
 body_type: "auto" (default) reads it from the shape; say "quadruped", "biped" (upright, two arms), "bird" or "bat"
   when you know it: the guess between an upright animal and a bird rests on how thick the legs are.
 clips: which clips to make (default: all the body type has).
@@ -1102,6 +1252,8 @@ skeleton: "auto" (default) or "r15" (UniRig only): Roblox's standard R15 humanoi
 def register(server) -> None:
     global S
     S = server
+    S.BUILDERS["skintokens"] = lambda p, prefix, names: skintokens_graph(names["model"], int(p.get("seed") or 0),
+                                                                          p.get("bone_names") or "mixamo", prefix)
     S.LIGHT_WORKFLOWS.update({"model_check", "model_preview", "model_convert"})
     S.LOCAL_RUNNERS.update({"model_check": run_check, "model_preview": run_preview, "model_convert": run_convert,
                             "rig3d": run_rig, "vehicle3d": run_vehicle, "mesh3d_repaint": run_repaint,
@@ -1318,9 +1470,10 @@ def register(server) -> None:
     def rig_3d_model(model: str, library: str, seed: Optional[int] = None,
                      formats: Optional[list[Literal["fbx", "glb"]]] = None,
                      skeleton: Literal["auto", "r15"] = "auto",
-                     method: Literal["auto", "template", "unirig"] = "auto",
+                     method: Literal["auto", "template", "unirig", "skintokens"] = "auto",
                      body_type: Literal["auto", "quadruped", "biped", "bird", "bat"] = "auto",
-                     clips: Optional[list[str]] = None, name: Optional[str] = None) -> str:
+                     clips: Optional[list[str]] = None, custom_clips: Optional[list] = None,
+                     name: Optional[str] = None) -> str:
         if not RIG_URL:
             raise ValueError("Rigging is not installed on the media server: the rig service (UniRig + Blender) is not set "
                              "up (no RIG_URL). Tell the user to add the media-rig container from the media-gen install "
@@ -1336,8 +1489,18 @@ def register(server) -> None:
             raise ValueError('formats must be "fbx" and/or "glb"')
         if skeleton not in ("auto", "r15"):
             raise ValueError('skeleton must be "auto" or "r15"')
-        if method not in ("auto", "template", "unirig"):
-            raise ValueError('method must be "auto", "template" or "unirig"')
+        if method not in ("auto", "template", "unirig", "skintokens"):
+            raise ValueError('method must be "auto", "template", "unirig" or "skintokens"')
+        if method == "skintokens":
+            if not (h or {}).get("finish") and not S.install_check_off():
+                raise ValueError("The rig service on the media server is older than 5.47.0 (it can't finish a rig made "
+                                 "elsewhere): rebuild the media-rig container from this version's rig folder. Nothing "
+                                 "was queued.")
+            miss = __import__("mesh3d").missing_nodes_only(SKT_NODES)
+            if miss and not S.install_check_off():
+                raise ValueError("SkinTokens is not installed in ComfyUI: run comfyui/addons/install.sh (it adds the "
+                                 "ComfyUI-SkinTokens nodes), restart ComfyUI and download its checkpoint from the Models "
+                                 f"page. Missing: {', '.join(miss)}. Nothing was queued.")
         if body_type not in ("auto", "quadruped", "biped", "bird", "bat"):
             raise ValueError('body_type must be "auto", "quadruped", "biped", "bird" or "bat"')
         has_template = bool((h or {}).get("template"))
@@ -1348,6 +1511,15 @@ def register(server) -> None:
             raise ValueError('skeleton="r15" is UniRig\'s route (method="unirig"); the template skeletons are for '
                              "animals. Nothing was queued.")
         use_template = method == "template" or (method == "auto" and has_template and skeleton != "r15")
+        if method == "skintokens":
+            if body_type == "auto":
+                body_type = _body_type_of(model) or "auto"
+            params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts, "skeleton": skeleton,
+                      "method": "skintokens", "body_type": body_type}
+            return S.submit(tool="rig_3d_model", workflow="rig3d", kind="model3d_rig", library=S._check_library(library),
+                            name=S.slug(name or _stem(path) + ("_r15" if skeleton == "r15" else "_rig"), "rig"),
+                            params=params, model_label="SkinTokens + Blender" + (" (R15)" if skeleton == "r15" else ""),
+                            eta="about 1-3 minutes")
         if use_template and body_type == "auto":
             body_type = _body_type_of(model) or "auto"       # the build's own description knows what it is
         if clips is not None:
@@ -1356,8 +1528,22 @@ def register(server) -> None:
             if bad:
                 raise ValueError(f"clips: unknown {', '.join(bad)}; use any of {', '.join(RIG_CLIPS)} (or leave it out "
                                  "for all the body type has)")
+        custom = [c for c in (custom_clips or []) if (isinstance(c, str) and c.strip()) or isinstance(c, dict)]
+        if custom:
+            if not use_template:
+                raise ValueError("custom_clips animate the template skeletons (method \"template\" or \"auto\" for an "
+                                 "animal or upright character, skeleton \"auto\"). Nothing was queued.")
+            if len(custom) > CUSTOM_CLIPS_MAX:
+                raise ValueError(f"custom_clips: at most {CUSTOM_CLIPS_MAX} at a time. Nothing was queued.")
+            if not (h or {}).get("clips") and not S.install_check_off():
+                raise ValueError("The rig service on the media server is older than 5.47.0 (no described clips): "
+                                 "rebuild the media-rig container from this version's rig folder. Nothing was queued.")
+            if any(isinstance(c, str) for c in custom) and not S.PROMPT_LLM_URL:
+                raise ValueError("custom_clips written as descriptions need the prompt LLM (PROMPT_LLM_URL); give "
+                                 "keyframe specs instead. Nothing was queued.")
         params = {"inputs": {"model": path}, "seed": S._seed(seed), "formats": fmts, "skeleton": skeleton,
-                  "method": "template" if use_template else "unirig", "body_type": body_type, "clips": clips or "all"}
+                  "method": "template" if use_template else "unirig", "body_type": body_type, "clips": clips or "all",
+                  **({"custom_clips": custom} if custom else {})}
         if use_template:
             return S.submit(tool="rig_3d_model", workflow="rig3d", kind="model3d_rig",
                             library=S._check_library(library), name=S.slug(name or _stem(path) + "_rig", "rig"),

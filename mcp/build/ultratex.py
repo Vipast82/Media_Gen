@@ -64,6 +64,8 @@ SLA_KEEP = 20.0          # the template's sparse attention: SLA keeping 20 % of 
 # UltraTex's camera: the mesh normalised to a unit-diameter bounding sphere, 1.67 away, 35.5 degree field of view
 CAM_DISTANCE = 1.67
 CAM_FOV = 35.5
+PASS2_DENOISE = 0.6      # ultratex_pass2: the 45-degree views are repainted from the first pass's renders
+PASS2_KEEP = 0.75        # ... and replace the first bake only where it saw the surface less head-on than this
 MIN_FIT_IOU = 0.55       # reference silhouette vs the model's front silhouette, below this the result is flagged
 EXTRA_MIN_IOU = 0.62     # a side or back drawing goes in as an extra reference only when it matches the model this well
 # UltraTex's view names (orbit order: front, then +90 degree steps) -> the drawing that shows that side. Its "right"
@@ -75,6 +77,7 @@ NODES = ["Load3DAdvanced", "Get3DComponents", "CreateCameraInfo", "CreateCameraO
          "UltraTexConditioning", "ConditioningLoader", "BlockSparseAttention", "LoraLoaderModelOnly", "UNETLoader",
          "VAELoader", "EmptyFlux2LatentImage", "KSampler", "VAEDecode", "BakeTextureFromViews",
          "ApplyTextureToMesh", "SaveGLB", "LoadImage", "ImageToMask", "SaveImage"]
+PASS2_NODES = ["ImageFromBatch", "VAEEncode", "ThresholdMask", "InvertMask", "MaskComposite", "ImageCompositeMasked"]
 NEWER_NOTE = "UltraTex needs ComfyUI 0.46 or later (its nodes are built into ComfyUI from 0.46)"
 LICENCE_NOTE = "UltraTex runs on FLUX.2 Klein 9B under the FLUX Non-Commercial License"
 
@@ -194,12 +197,53 @@ def build(p: dict, prefix: str, names: dict) -> dict:
     n("31", "VAEDecode", samples=["30", 0], vae=["26", 0])
     n("32", "BakeTextureFromViews", mesh=mesh, images=["31", 0], camera_info=["10", 0], resolution=tex,
       blend_exponent=BLEND_EXP, fill_unseen=True)
+    colour = ["32", 0]
+    if p.get("pass2"):
+        colour = _pass2(n, p, mesh, seed, tex)
     # colour only: no metallic/roughness pass (see the module docstring); paint() sets the material to non-metal
-    n("50", "ApplyTextureToMesh", mesh=mesh, base_color=["32", 0])
+    n("50", "ApplyTextureToMesh", mesh=mesh, base_color=colour)
     n("51", "SaveGLB", mesh=["50", 0], filename_prefix=f"{prefix}_ultratex")
     if p.get("keep_views"):
         n("52", "SaveImage", images=["31", 0], filename_prefix=f"{prefix}_utviews")
     return g
+
+
+def _pass2(n, p: dict, mesh: list, seed: int, tex: int) -> list:
+    """5.47.0, ultratex_pass2: PixelArtistry's "Advanced" second pass. The first pass's paint is rendered from four
+    cameras 45 degrees round from the first four, UltraTex repaints those views from the renders (denoise 0.6, each
+    render its own view's reference), and the result replaces the first bake only where the first pass saw the
+    surface at a slant (confidence under PASS2_KEEP) and the new views see it better. Their measure: camera coverage
+    86 % -> 93 %. Returns the colour-map link."""
+    n("40", "ApplyTextureToMesh", mesh=mesh, base_color=["32", 0])
+    n("41", "CreateCameraInfo", **{"mode": "orbit", "mode.yaw": 45.0, "mode.pitch": 0.0, "mode.distance": CAM_DISTANCE},
+      target_x=0.0, target_y=0.0, target_z=0.0, roll=0.0, fov=CAM_FOV, zoom=1.0, camera_type="perspective",
+      mesh=["40", 0])
+    n("42", "CreateCameraOrbit", camera_info=["41", 0], count=4, yaw=360.0, pitch=0.0, poles="none")
+    n("43", "RenderMesh", mesh=["40", 0], mode="world normal", width=VIEW_RES, height=VIEW_RES, background="#ffffff",
+      camera_info=["42", 0])
+    n("44", "RenderMesh", mesh=["40", 0], mode="texture", width=VIEW_RES, height=VIEW_RES, background="#ffffff",
+      camera_info=["42", 0])
+    for i in range(4):
+        n(f"45{i}", "ImageFromBatch", image=["44", 0], batch_index=i, length=1)
+    n("46", "UltraTexConditioning", conditioning=["25", 0], vae=["26", 0], normals=["43", 0], masks=["43", 1],
+      reference=["450", 0], **{"extra_views": "on", "extra_views.right": ["451", 0], "extra_views.back": ["452", 0],
+                               "extra_views.left": ["453", 0]})
+    n("47", "VAEEncode", pixels=["44", 0], vae=["26", 0])
+    n("48", "KSampler", model=["23", 0], positive=["46", 0], negative=["46", 0], latent_image=["47", 0],
+      seed=ALBEDO_SEED + seed + 7, steps=ALBEDO_STEPS, cfg=1.0, sampler_name="euler", scheduler="simple",
+      denoise=PASS2_DENOISE)
+    n("49", "VAEDecode", samples=["48", 0], vae=["26", 0])
+    n("55", "BakeTextureFromViews", mesh=["40", 0], images=["49", 0], camera_info=["42", 0], resolution=tex,
+      blend_exponent=BLEND_EXP, fill_unseen=False)
+    # where the first pass saw the surface at a slant and the 45-degree views see it better
+    n("56", "ThresholdMask", mask=["32", 1], value=PASS2_KEEP)
+    n("57", "InvertMask", mask=["56", 0])
+    n("58", "MaskComposite", destination=["55", 1], source=["32", 1], x=0, y=0, operation="subtract")
+    n("59", "ThresholdMask", mask=["58", 0], value=0.05)
+    n("60", "MaskComposite", destination=["57", 0], source=["59", 0], x=0, y=0, operation="multiply")
+    n("61", "ImageCompositeMasked", destination=["32", 0], source=["55", 0], x=0, y=0, resize_source=False,
+      mask=["60", 0])
+    return ["61", 0]
 
 
 # ------------------------------------------------------------------ reference fitting
@@ -389,7 +433,8 @@ def _mirror_iou(a, b=None) -> float:
 # ------------------------------------------------------------------ hook
 
 def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8", texture_size: Optional[int] = None,
-          seed: int = 0, views: Optional[dict] = None, description: Optional[str] = None) -> dict:
+          seed: int = 0, views: Optional[dict] = None, description: Optional[str] = None,
+          pass2: bool = False) -> dict:
     """Repaint glb_path with UltraTex from front_png (the framed front view) and save the result to out_glb.
     views: the other drawings by the model's own side ({"left": png, "back": png, "right": png}); each that matches
     the model from that side goes in as an extra reference. Two ComfyUI steps: the silhouettes, then the paint.
@@ -428,7 +473,15 @@ def paint(client, jid: str, glb_path, front_png, out_glb, variant: str = "int8",
         S._update(jid, progress=f"UltraTex: painting six views from the {', '.join(used)} drawing"
                                 f"{'s' if len(used) > 1 else ''} and baking them")
         final = int(texture_size or TEXTURE_RES)
-        p = {"variant": variant, "texture_size": min(4096, final * BAKE_OVER), "seed": seed}
+        if pass2:
+            m3 = __import__("sys").modules.get("mesh3d")
+            if m3 is not None and m3.missing_nodes_only(PASS2_NODES):
+                pass2 = False
+                notes.append("the second UltraTex pass was skipped: this ComfyUI lacks some of its nodes")
+        p = {"variant": variant, "texture_size": min(4096, final * BAKE_OVER), "seed": seed, "pass2": bool(pass2)}
+        if pass2:
+            notes.append("a second pass from four cameras 45 degrees round repainted the surfaces the first six views "
+                         "saw at a slant (ultratex_pass2)")
         entry = S._comfy_exec(client, jid, "ultratex_paint", lambda: build(p, prefix, names))
         items = S._outputs(entry, "3d")
         if not items:

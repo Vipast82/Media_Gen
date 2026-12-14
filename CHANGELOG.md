@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.47.0 (2026-12-14)
+3D quality pass from PixelArtistry's local character pipeline (one concept image to a playable character on a 16 GB
+card): every gap it showed against Media_Gen is filled or written down.
+- **Bake and UV checks** (`bakecheck.py`, every game model and check_3d_model): black or white AO, flipped, scrambled
+  or noisy normal maps, flat or empty colour maps, overlapping islands, island count, texture use and stretch. A
+  broken normal or AO map is taken off the material; the warning says what was found. Their bakes failed four times
+  without an error; ours could too.
+- **LATO.2 game mesh** (`game_mesh`, "auto" uses it once installed): artist-like topology instead of decimation, the
+  detail in the normal map; falls back to decimation if it fails.
+- **Clay render for the refiner** (`clay`): FLUX Klein redraws the picture as grey clay, which the refiners read as
+  form; colours still come from the colour picture. "shape" also feeds the shape model (TRELLIS.2 then takes its
+  colours from a second conditioning on the colour picture).
+- **Direct3D-V3 built-in**: frequency-decoupled guidance (MediaGenD3DGuidance, verified equal to MostAadTech's
+  implementation), 16 steps, `refine_strength` to refine from the coarse SDF instead of regenerating.
+- `unwrap_method` ("adaptive"), `clean_resolution` (1024), `ultratex_pass2` (45-degree second pass).
+- **SkinTokens rigging** (`rig_3d_model method="skintokens"`): ComfyUI node pack + 0.7 GB checkpoint, then the rig
+  service's new "finish" job (Blender clean-up, optional R15).
+- **Described clips** (`rig_3d_model custom_clips`): plain-language clips (or keyframe specs) on the template
+  skeletons, written by the prompt LLM, baked with IK-planted feet, foot slide reported. Checked in Blender on the
+  King: wave, crouch, pickaxe swing and wave-while-walking all baked with 0 foot slide.
+- install.sh: ComfyUI-LATO2 and ComfyUI-SkinTokens (on by default; LATO2=0 / SKINTOKENS=0 skip them).
+- Not taken: HY-Motion (needs 24-26 GB), Kimodo (77-joint skeleton to retarget, worst foot slide in their test),
+  AutoRemesher (QuadriFlow is already there), VecShape (weights licence unstated, local 23 GB conversion, no colour
+  voxels for the fallback paint).
+
 ## 5.46.4 (2026-12-14)
 - A clone music video no longer fails on its last close-up. The Sherry & Rodney test asked InfiniteTalk for 4.02 s
   starting 71.68 s into a 75.70 s vocal, and float rounding left 4.0199 s, so the shot was refused.

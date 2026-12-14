@@ -12,9 +12,11 @@ What it installs, inside the container (`/data` is ComfyUI's dataset):
 | `fillhole_cpp`, `cudavoxelize` wheels | the ComfyUI venv | the node pack's two CUDA extensions, built by media-gen for Python 3.12, torch 2.14 and CUDA 13.0 (the node pack only ships builds for Python 3.13) |
 | `flash_attn_shim.py` | `custom_nodes/ComfyUI-Direct3D-V3/direct3d/models/` | flash-attn has no build for torch 2.14 / CUDA 13; the stand-in runs the same attention on PyTorch's own `varlen_attn` (FlashAttention 2 inside torch) |
 | the node pack's Python packages | the ComfyUI venv | transformers (DINOv3), trimesh, pyfqmr, timm, kornia, scikit-image, einops; torch, torchvision, torchaudio and numpy are held at their installed versions |
-| ComfyUI-MediaGen | `custom_nodes/ComfyUI-MediaGen` | `MediaGenFitMeshBounds`: puts the refined mesh back in the frame the texture bake uses; `MediaGenFreeVRAM`: unloads every model before the big decodes (media-mcp inserts it, FREE_BEFORE_DECODE) |
+| ComfyUI-MediaGen | `custom_nodes/ComfyUI-MediaGen` | `MediaGenFitMeshBounds`: puts the refined mesh back in the frame the texture bake uses; `MediaGenFreeVRAM`: unloads every model before the big decodes (media-mcp inserts it, FREE_BEFORE_DECODE); `MediaGenD3DGuidance` (5.47.0): frequency-decoupled guidance for Direct3D-V3 |
 | ComfyUI-Ming (Nynxz) at `45cb661` | `custom_nodes/ComfyUI-Ming` | 5.45.0: Ming-3.0 TTS (generate_speech engine "ming"); no extra Python packages |
 | ComfyUI-Drama3 (PedroMarinhoDev) at `cb44d7c` | `custom_nodes/ComfyUI-Drama3` | 5.45.0: Fish Audio Drama 3 and Qwen3-ASR (engine "drama"); no extra Python packages |
+| ComfyUI-SkinTokens (Aero-Ex) at `c02e935` | `custom_nodes/ComfyUI-SkinTokens` | 5.47.0: rig_3d_model method "skintokens"; no extra packages; its checkpoint comes from the Models page. `SKINTOKENS=0` skips it |
+| ComfyUI-LATO2 (sakalond, GPL-3.0; LATO.2 MIT) at `b9056ca` | `custom_nodes/ComfyUI-LATO2` | 5.47.0: generate_3d_model game_mesh "lato2". Its installer builds its own Python environment (`envs/lato2`, PyTorch 2.8) and downloads 4.5 GB of weights into `models/lato2`; nothing changes in ComfyUI's own venv. `LATO2=0` skips it |
 | ComfyUI-HunyuanVideo-Foley (phazei) at `afd2960` | `custom_nodes/ComfyUI-HunyuanVideo-Foley` | 5.45.0: generate_foley. Its two training-only imports (descript-audiotools, argbind) are made optional; diffusers, accelerate, loguru, omegaconf and sentencepiece are installed only if missing |
 
 The model files are not installed here: the media-gen console downloads them into

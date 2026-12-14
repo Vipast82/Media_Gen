@@ -160,6 +160,20 @@ def do_rig(spec: dict) -> dict:
             "skeleton": skeleton, "r15": rep.get("r15")}
 
 
+def do_finish(spec: dict) -> dict:
+    """5.47.0: a model rigged elsewhere (SkinTokens in ComfyUI) made game-ready by Blender: at most 4 influences,
+    frozen transforms, root at the origin, optionally read as R15; the same "finish" step UniRig's rigs get."""
+    src = WORK / spec["input"]
+    out = WORK / "out"
+    skeleton = spec.get("skeleton") or "auto"
+    rep = blender("finish", src, out, spec.get("base") or "model",
+                  {"formats": spec.get("formats") or ["glb", "fbx"], "keep_animations": False,
+                   "skeleton": skeleton, "split": spec.get("split", True)})
+    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "report": rep.get("after"),
+            "notes": rep.get("notes") or [], "skeleton_fit": rep.get("skeleton_fit"), "skeleton": skeleton,
+            "r15": rep.get("r15")}
+
+
 def do_template(spec: dict) -> dict:
     """A fixed-name template skeleton fitted to the model, with its clip library (rig_template.py): CPU only, no
     UniRig. A model with a skeleton already, an STL or an FBX goes through Blender first, as for UniRig."""
@@ -179,6 +193,10 @@ def do_template(spec: dict) -> dict:
             "--clips", ",".join(clips) if isinstance(clips, list) and clips else (clips or "all"),
             "--formats", ",".join(spec.get("formats") or ["glb", "fbx"]),
             "--clip-mesh", spec.get("clip_mesh") or "plain"]
+    if spec.get("custom"):                     # 5.47.0: described clips, keyframes written by media-gen's prompt LLM
+        cj = WORK / "custom_clips.json"
+        cj.write_text(json.dumps(spec["custom"]))
+        args += ["--custom", str(cj)]
     rep = out / f"{base}_template.json"
     try:
         step("template rig: fitting the skeleton, skin weights, clips, export", args, cwd=WORK, timeout=1800,
@@ -196,6 +214,11 @@ def do_template(spec: dict) -> dict:
             "report": r.get("report"), "notes": notes + list(r.get("notes") or []), "method": "template",
             "body_type": r.get("body_type"), "bones": r.get("bones"), "clips": r.get("clips"),
             "problems": r.get("problems") or [], "warnings": r.get("warnings") or []}
+
+
+def do_clips(spec: dict) -> dict:
+    """The template rig with described clips added (the library clips too unless clips is "none")."""
+    return do_template(spec)
 
 
 def do_convert(spec: dict) -> dict:
@@ -244,7 +267,8 @@ def main() -> None:
     status(state="running", progress="starting", started=time.time())
     try:
         result = {"rig": do_rig, "convert": do_convert, "animate": do_animate,
-                  "vehicle": do_vehicle, "template": do_template}[spec["kind"]](spec)
+                  "vehicle": do_vehicle, "template": do_template, "finish": do_finish,
+                  "clips": do_clips}[spec["kind"]](spec)
     except Exception as exc:  # noqa: BLE001
         log("failed:", exc)
         status(state="failed", error=str(exc)[:1000], progress=None)

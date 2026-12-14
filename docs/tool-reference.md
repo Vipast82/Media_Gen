@@ -1082,6 +1082,36 @@ Setup: the Hi3D custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D) in ComfyU
 
 Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D Open License v1.0: generated meshes can be used, edited and sold freely; the weights themselves carry its Acceptable Use Policy.
 
+### 3D quality options (server v5.47)
+
+Taken from PixelArtistry's local character pipeline (concept to playable character on a 16 GB card, 2026-12) and
+checked against Media_Gen's own build. New generate_3d_model options:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `game_mesh` | "auto" | "lato2": LATO.2 rebuilds the game surface with artist-like topology (200-5000 vertices, about 2 triangles each, so at most about 10,000 triangles); the detailed mesh's relief goes into the normal map. Bends better when rigged, far fewer UV islands. "decimate": the old route. "auto" takes LATO.2 once its node pack is installed. A LATO.2 failure is redone by decimation. |
+| `unwrap_method` | "pec" | "adaptive": the CPU charting, can give fewer, larger UV islands. |
+| `clay` | "auto" | When a refiner runs, FLUX Klein first redraws the picture as a grey clay render and the refiner reads that (ComfyUI's Direct3D-V3: "clay renders or normal maps give the most surface detail"). "shape": the shape model reads it too; colours still come from the colour picture. Not used when its outline moved (match under 0.85). |
+| `refine_strength` | 1.0 | Direct3D-V3 built-in: under 1 starts from the coarse mesh's own SDF and adds detail without regenerating the shape (keeps eyes and glasses). |
+| `d3d_guidance` | "fdg" | Direct3D-V3 built-in: frequency-decoupled guidance (fine relief at scale 9, the shape at 4), 16 steps. Needs the 5.47 ComfyUI-MediaGen node; plain CFG until it is installed. |
+| `clean_resolution` | 512 | 1024 keeps thinner parts through the clean-up. |
+| `ultratex_pass2` | false | UltraTex's second pass from four 45-degree cameras (denoise 0.6), replacing only texels the first six views saw at a slant. |
+
+Every game model's maps and UVs are now read back (`bakecheck.py`): a black or white AO map, a flipped, scrambled or
+noisy normal map, a flat or empty colour map, overlapping islands; plus island count, texture use and stretch. A broken
+normal or AO map is taken off the material and the notes say so. check_3d_model reports the same for any GLB.
+
+rig_3d_model:
+- `method="skintokens"`: SkinTokens (VAST, MIT) predicts skeleton and skin weights in one pass (Mixamo names for
+  upright bodies), then the rig service's Blender clean-up and optional R15 conversion. About a minute.
+- `custom_clips`: up to 8 clips described in words (or given as keyframe specs) on the template skeletons; the prompt
+  LLM writes the keyframes, Blender bakes them with the feet held by IK, and foot slide is reported per clip.
+
+Setup: `comfyui/addons/install.sh` now also installs ComfyUI-LATO2 (its own Python environment and 4.5 GB of weights;
+`LATO2=0` skips it) and ComfyUI-SkinTokens (`SKINTOKENS=0` skips it), and the updated ComfyUI-MediaGen pack
+(MediaGenD3DGuidance). The SkinTokens checkpoint (0.7 GB) is on the Models page. Rebuild media-rig as well (the
+"finish" and "clips" jobs).
+
 ### 3D: check, preview, convert and rig (server v5.24)
 
 Four tools for any 3D model: a `generate_3d_model` job_id (its game `.glb`), an `upload:` (.glb, .fbx, .obj or .stl), a `/files/` link or a URL. A `rig_3d_model` job_id gives its rigged `.glb`; `<job_id>#1` picks the job's second model file (the `.fbx`).

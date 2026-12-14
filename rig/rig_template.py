@@ -33,6 +33,7 @@ Steps (each is an importable function):
 from __future__ import annotations
 
 import json
+import re
 import math
 import os
 import sys
@@ -1836,9 +1837,107 @@ _BIRD = {"idle": (60, bird_idle), "walk": (18, bird_walk), "flap": (14, bird_fla
 CLIP_TABLE = {"quadruped": _QUAD, "biped": _BIPED, "bird": _BIRD, "bat": _BIRD}
 
 
+# ---- described clips (5.47.0): keyframes written from a plain description by media-gen's prompt LLM
+CUSTOM_MAX_SECONDS = 10.0
+SLIDE_WARN = 0.05          # a planted foot that misses its spot by more than this share of the leg: feet slide
+CHANNELS = ("pitch", "yaw", "roll")
+
+
+def _clip_name(name: str) -> str:
+    n = re.sub(r"[^a-z0-9_]+", "_", str(name or "").lower()).strip("_")[:32]
+    return n or "custom"
+
+
+def _channel_keys(keys: list, bone: str, ch: str) -> list:
+    pts = [(float(k["t"]), float(((k.get("bones") or {}).get(bone) or {}).get(ch, 0.0))) for k in keys]
+    return pts
+
+
+def custom_poses(sk: Skeleton, spec: dict) -> tuple:
+    """Poses for one described clip. spec: {name, seconds, loop, base: none|idle|walk|run (a library clip the keys
+    are added on top of), feet: planted|free, keys: [{t: 0..1, bones: {Bone: {pitch, yaw, roll}} (degrees, the
+    library's conventions: pitch + swings a hanging limb back / tips the body nose-down, yaw + turns to the model's
+    left, roll + drops the left side), hips: {up, forward, side} (shares of the model's height)}]}.
+    Returns (poses, facts, warnings)."""
+    table = CLIP_TABLE[sk.type]
+    warn = []
+    secs = min(max(float(spec.get("seconds") or 1.0), 0.2), CUSTOM_MAX_SECONDS)
+    frames = max(6, int(round(secs * FPS)))
+    loop = bool(spec.get("loop"))
+    base = spec.get("base") if spec.get("base") in table else None
+    keys = sorted([k for k in spec.get("keys") or [] if isinstance(k, dict) and "t" in k], key=lambda k: float(k["t"]))
+    for k in keys:
+        k["t"] = min(max(float(k["t"]), 0.0), 1.0)
+    if not keys:
+        keys = [{"t": 0.0}, {"t": 1.0}]
+    if keys[0]["t"] > 0:
+        keys.insert(0, {"t": 0.0})
+    if keys[-1]["t"] < 1:
+        keys.append(dict(keys[0], t=1.0) if loop else dict(keys[-1], t=1.0))
+    bones = sorted({b for k in keys for b in (k.get("bones") or {}) if sk.has(b)})
+    unknown = sorted({b for k in keys for b in (k.get("bones") or {}) if not sk.has(b)})
+    if unknown:
+        warn.append(f"{spec.get('name')}: this skeleton has no {', '.join(unknown[:6])}; those keys were left out")
+    gait = base in ("walk", "run")
+    hip_keys = [(k["t"], k.get("hips") or {}) for k in keys]
+    if gait and any(any(float(v or 0) for v in h.values()) for _, h in hip_keys):
+        warn.append(f"{spec.get('name')}: hips keys are ignored on top of a {base} (they would make the feet slide)")
+    keyed_legs = {pre for pre in sk.legs for b in bones if b.startswith(pre) and any(b == pre + n for n in LEG)}
+    curves = {(b, ch): _channel_keys(keys, b, ch) for b in bones for ch in CHANNELS}
+    hip_curves = {c: [(t, float(h.get(c, 0.0) or 0.0)) for t, h in hip_keys] for c in ("up", "forward", "side")}
+    poses = []
+    for i in range(frames + 1):
+        t = (i % frames if loop else i) / frames
+        p = table[base][1](sk, t) if base else Pose(sk)
+        if not gait:
+            up, fwd, side = (key(t, hip_curves[c]) for c in ("up", "forward", "side"))
+            if up or fwd or side:
+                p.move("Hips", (side * sk.H, -fwd * sk.H, up * sk.H))   # forward is -Y in Blender's axes
+        for b in bones:
+            y, pi, r = (key(t, curves[(b, ch)]) for ch in ("yaw", "pitch", "roll"))
+            if y or pi or r:
+                p.rot(b, yaw(y) @ pitch(pi) @ roll(r))
+        if not gait and (spec.get("feet") or "planted") == "planted":
+            for prefix, leg in sk.legs.items():
+                if prefix in keyed_legs:
+                    continue
+                knee_forward = leg["front"] if sk.type == "quadruped" else sk.type == "biped"
+                p.plant(prefix, leg["ankle"], knee_forward)
+        poses.append(p)
+    slide = round(max(p.slide for p in poses) / max(sk.leg_length, 1e-9), 4) if sk.legs else 0.0
+    facts = {"frames": frames, "seconds": round(frames / FPS, 3), "loop": loop, "custom": True,
+             "base": base or "none", "bones_keyed": bones, "foot_slide": slide}
+    if slide > SLIDE_WARN:
+        warn.append(f"{spec.get('name')}: the planted feet miss their spot by {slide * 100:.0f}% of the leg (the "
+                    "hips move further than the legs reach); describe a smaller movement")
+    return poses, facts, warn
+
+
 def clip_frames(body_type: str, clip: str) -> int:
     """The last frame of a clip (it starts at frame 0)."""
     return CLIP_TABLE[body_type][clip][0]
+
+
+def make_custom_clips(s: Shape, f: Fit, rig, specs: list) -> tuple:
+    """Bake every described clip; -> (clip -> facts, warnings)."""
+    sk = Skeleton(s, f, rig)
+    if rig.animation_data is None:
+        rig.animation_data_create()
+    out, warns = {}, []
+    for spec in specs or []:
+        name = _clip_name(spec.get("name"))
+        while name in out or name in CLIP_TABLE[f.type]:
+            name += "_x"
+        spec = dict(spec, name=name)
+        poses, facts, w = custom_poses(sk, spec)
+        action = _bake(rig, sk, name, poses)
+        facts["action"] = action.name
+        out[name] = facts
+        warns += w
+    rig.animation_data.action = None
+    for pb in rig.pose.bones:
+        pb.rotation_quaternion, pb.location = (1, 0, 0, 0), (0, 0, 0)
+    return out, warns
 
 
 def make_clips(s: Shape, f: Fit, rig, clips=None) -> dict:
@@ -2096,7 +2195,7 @@ def export_all(o, rig, out_dir: Path, base: str, clips: dict, formats=("glb", "f
 
 # ------------------------------------------------------------------ the whole job
 def rig_model(src: str, out_dir: str, base: str = None, body_type: str = "auto", clips="all",
-              formats=("glb", "fbx"), clip_mesh: str = "textured", res: int = 144) -> dict:
+              formats=("glb", "fbx"), clip_mesh: str = "textured", res: int = 144, custom: list = None) -> dict:
     """Rig one model with its body type's template and write the files. Returns the result that main() prints:
     {ok, body_type, bones, clips, problems, warnings, notes, files, feet, skin, measure, report}. ok is False only
     when no rig could be made at all; a rig with problems is still written, so the caller decides."""
@@ -2119,7 +2218,11 @@ def rig_model(src: str, out_dir: str, base: str = None, body_type: str = "auto",
     info = skin(s, f, rig)
     notes += rb.finish_rig()
     result["problems"] = validate(s, f)
-    result["clips"] = make_clips(s, f, rig, clips)
+    result["clips"] = make_clips(s, f, rig, clips) if clips not in ([], "none") else {}
+    if custom:
+        more, warns = make_custom_clips(s, f, rig, custom)
+        result["clips"].update(more)
+        f.warnings = list(f.warnings) + warns
     result["files"] = export_all(o, rig, out, base, result["clips"], formats, clip_mesh)
     result["bones"] = [b.name for b in rig.data.bones]
     result["notes"] = notes + f.notes
@@ -2145,10 +2248,12 @@ def main(argv: list) -> None:
     ap.add_argument("--formats", default="glb,fbx")
     ap.add_argument("--clip-mesh", default="textured", choices=("textured", "plain", "none"))
     ap.add_argument("--res", type=int, default=144, help="voxels along the model's longest side")
+    ap.add_argument("--custom", default=None, help="a JSON file of described clips (keyframes), 5.47.0")
     a = ap.parse_args(argv)
     clips = "all" if a.clips == "all" else [c for c in a.clips.split(",") if c and c != "none"]
+    custom = json.loads(Path(a.custom).read_text()) if a.custom else None
     result = rig_model(a.src, a.out_dir, a.base, a.type, clips, tuple(x for x in a.formats.split(",") if x),
-                       a.clip_mesh, a.res)
+                       a.clip_mesh, a.res, custom)
     print("RESULT " + json.dumps(result), flush=True)
     if not result["ok"]:
         raise SystemExit("; ".join(result["problems"]) or "the template could not be fitted")

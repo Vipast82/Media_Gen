@@ -179,6 +179,23 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
                      "shape_resolution": 1024, "steps": 25},
                     {"image": "wfcheck_image.png", "view_left": "wfcheck_image.png", "view_back": "wfcheck_image.png",
                      "view_right": "wfcheck_image.png"}))
+        # 5.47.0: the game mesh by LATO.2, the clay render for the refiner, fdg guidance, adaptive unwrap
+        chosen, _ = m3.pick_files("trellis2", True, "direct3d_native")
+        files = {r: chosen.get(r) or m3.FILES[r][1][0] for r in m3.roles("trellis2", True, "direct3d_native")}
+        out.append(("3D model: clay render, Direct3D-V3 fdg, LATO.2 game mesh", "mesh3d",
+                    {"model": "trellis2", "refiner": "direct3d_native", "files": files, "seed": 1, "detail": "1024",
+                     "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": True,
+                     "shape_resolution": 1024, "steps": 25, "clean_mesh": True, "game_mesh": "lato2",
+                     "clay_use": "refiner", "d3d_guidance": "fdg", "d3d_guidance_node": True, "refine_strength": 0.8,
+                     "unwrap_method": "adaptive", "clean_resolution": 1024},
+                    {"image": "wfcheck_image.png", "clay_image": "wfcheck_image.png"}))
+        out.append(("3D model: shape from the clay render, colours from the picture", "mesh3d",
+                    {"model": "trellis2", "refiner": "none", "files": files, "seed": 1, "detail": "1024",
+                     "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": False,
+                     "shape_resolution": 1024, "steps": 25, "clean_mesh": True, "clay_use": "shape"},
+                    {"image": "wfcheck_image.png", "clay_image": "wfcheck_image.png"}))
+    if "skintokens" in S.BUILDERS:        # 5.47.0: rig_3d_model method="skintokens"
+        out.append(("rig (SkinTokens)", "skintokens", {"seed": 1}, {"model": "wfcheck_model.glb"}))
     if "animate2" in S.BUILDERS:          # bodymotion (5.46.0): dance and whole-body singing
         img, vid, aud = "wfcheck_image.png", "wfcheck_video.mp4", "wfcheck_audio.wav"
         out += [("dance window, copied moves (Wan Animate 2)", "animate2",
@@ -194,6 +211,8 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
         mesh = {"mesh": "wfcheck_model.glb"}
         out += [("UltraTex front silhouette", "ultratex_frame", {}, mesh),
                 ("UltraTex paint (FLUX.2 Klein base 9B)", "ultratex", {"texture_size": 2048},
+                 {**mesh, "reference": "wfcheck_image.png", "reference_mask": "wfcheck_image.png"}),
+                ("UltraTex paint with the 45-degree second pass", "ultratex", {"texture_size": 2048, "pass2": True},
                  {**mesh, "reference": "wfcheck_image.png", "reference_mask": "wfcheck_image.png"})]
     return out
 
@@ -211,6 +230,10 @@ ADDON_LABELS = {
                                                                "(comfyui/addons/install.sh, 5.45.0)",
     "sound from video (HunyuanVideo-Foley)": "needs the ComfyUI-HunyuanVideo-Foley node pack "
                                              "(comfyui/addons/install.sh, 5.45.0)",
+    "3D model: clay render, Direct3D-V3 fdg, LATO.2 game mesh": "needs the LATO.2 node pack and the 5.47.0 "
+                                                                "ComfyUI-MediaGen nodes (comfyui/addons/install.sh); "
+                                                                "the game mesh is decimated until then",
+    "rig (SkinTokens)": "needs the ComfyUI-SkinTokens node pack (comfyui/addons/install.sh, 5.47.0)",
 }
 NEWER_LABELS = {"3D model from several views (Pixal3D multi-view + Direct3D-V3 built-in)":
                 "needs ComfyUI 0.48 or later (built-in Direct3D-V3 nodes)"}

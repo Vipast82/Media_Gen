@@ -59,6 +59,13 @@ CORE_NODES = ["Trellis2Conditioning", "Trellis2UpsampleStage", "Trellis2TextureS
 HI3D_NODES_REPO = "https://github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D"
 PASSES = {"512": ["512"], "1024": ["512", "1024"], "1536": ["512", "1024", "1536"]}
 CLEAN_RES = 512                     # voxel grid of the clean-up remesh before the game mesh (about 1M faces)
+LATO_INPUT_FACES = 300_000          # LATO.2's input is cut to this first (PixelArtistry: 300k -> 8.5k in 71 s)
+LATO_NODES = ["LATO2Remesh"]
+
+
+def lato_vertices(target_faces: int) -> int:
+    """LATO.2 places vertices, about two triangles each on a closed surface; it takes 200-5000."""
+    return int(max(200, min(5000, round(target_faces / 2 / 50) * 50)))
 BAKE_SOURCE_FACES = 2_000_000       # the bakes read the detailed mesh; a 1536 one has 8-17M faces, so cap it first
 MODEL_LABELS = {"trellis2": "TRELLIS.2 + Hi3D 1.0", "pixal3d": "Pixal3D + Hi3D 1.0",
                 "pixal3d_mv": "Pixal3D multi-view + Hi3D 1.0"}
@@ -220,7 +227,8 @@ def _tm_kw(p: dict) -> dict:
             "clean_mesh": "always" if p.get("clean_always") else bool(p.get("clean_mesh", True)),
             "wings": p.get("wings_arg") or "auto",
             "anchor_view": p.get("anchor_view_arg") or "auto", "shape_views": p.get("shape_views_arg") or None,
-            "sampling": p.get("sampling") or "standard", "shape_resolution": int(p.get("shape_resolution_arg") or 1024)}
+            "sampling": p.get("sampling") or "standard", "shape_resolution": int(p.get("shape_resolution_arg") or 1024),
+            **quality_kw(p)}
 
 
 def pick_texture_model(choice: str, variant: str, textured: bool) -> tuple:
@@ -258,6 +266,42 @@ def missing_nodes_only(classes: list) -> list[str]:
     except Exception as exc:  # noqa: BLE001
         return [f"ComfyUI unreachable ({type(exc).__name__})"]
     return out
+
+
+_NODE_CACHE: dict = {}
+
+
+def nodes_ready(classes: list, ttl: float = 300.0) -> bool:
+    """Whether ComfyUI has every node class (cached for ttl seconds; False when ComfyUI can't be asked)."""
+    import time
+    key = tuple(classes)
+    hit = _NODE_CACHE.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    ok = not missing_nodes_only(list(classes))
+    _NODE_CACHE[key] = (time.time(), ok)
+    return ok
+
+
+def pick_game_mesh(choice: str) -> tuple:
+    """(game mesh route, note): "auto" takes LATO.2 when its node pack is installed (install.sh LATO2=1)."""
+    if choice not in ("auto", "decimate", "lato2"):
+        raise ValueError('game_mesh must be "auto", "decimate" or "lato2"')
+    have = nodes_ready(LATO_NODES)
+    if choice == "lato2" and not have and not S.install_check_off():
+        raise ValueError("game_mesh=\"lato2\" needs the LATO.2 node pack in ComfyUI (run comfyui/addons/install.sh "
+                         "with LATO2=1, then restart ComfyUI). Nothing was queued.")
+    if choice == "auto":
+        return ("lato2", None) if have else ("decimate", None)
+    return choice, None
+
+
+def quality_kw(p: dict) -> dict:
+    """The 5.47.0 quality options a child or retry build inherits (already resolved where they were picked)."""
+    return {"game_mesh": p.get("game_mesh") or "decimate", "unwrap_method": p.get("unwrap_method") or "pec",
+            "clay": p.get("clay") or "auto", "refine_strength": float(p.get("refine_strength") or 1.0),
+            "d3d_guidance": p.get("d3d_guidance") or "fdg", "clean_resolution": int(p.get("clean_resolution") or CLEAN_RES),
+            "ultratex_pass2": bool(p.get("ultratex_pass2"))}
 
 
 def status(model: str = "trellis2", texture: bool = True, refiner: str = "hi3d", detail: str = "1024") -> dict:
@@ -307,9 +351,21 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
     # picture -> cut-out, square crops (black for TRELLIS.2 / Pixal3D, white with 1.2x padding for Hi3D)
     # the picture the shape is built from: the front, or the anchor drawing (shape_from="anchor": one drawing decides
     # the shape, the others only paint and check it)
-    n("1", "LoadImage", image=names.get("shape_image") or names["image"])
+    colour_name = names.get("shape_image") or names["image"]
+    clay = names.get("clay_image") if p.get("model") != "pixal3d_mv" else None
+    clay_shape = bool(clay) and p.get("clay_use") == "shape"
+    n("1", "LoadImage", image=clay if clay_shape else colour_name)
     n("2", "LoadBackgroundRemovalModel", bg_removal_name=f["birefnet"])
     n("3", "RemoveBackground", bg_removal_model=["2", 0], image=["1", 0])
+    # 5.47.0 clay: a grey clay render of the same picture (FLUX Klein) shows the form without paint, which the shape
+    # refiners read as surface ("clay renders or normal maps give the most surface detail; detail only painted in a
+    # colour photo is mostly lost": ComfyUI's Direct3D-V3). The colour picture still paints the model.
+    if clay and not clay_shape:
+        n("16", "LoadImage", image=clay)
+        n("17", "RemoveBackground", bg_removal_model=["2", 0], image=["16", 0])
+        ref_img, ref_mask = ["16", 0], ["17", 0]
+    else:
+        ref_img, ref_mask = ["1", 0], ["3", 0]
     n("4", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.1, grow_mask=0, background="#000000")
     n("5", "CLIPVisionLoader", clip_name=f["dino3"])
     n("10", "UNETLoader", unet_name=f[p["model"]], weight_dtype="default")
@@ -363,6 +419,19 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             pos = [str(b + 4), 0]                # the negative (zeros) stays one: one more model pass per drawing
         combined = (pos, neg) if pos[0] != "14" else None
 
+    tex_cond = None
+    if clay_shape and p.get("texture") and p.get("game_faces"):
+        # the shape was built from the clay picture: TRELLIS.2's own colours come from the colour picture
+        n("150", "LoadImage", image=colour_name)
+        n("151", "RemoveBackground", bg_removal_model=["2", 0], image=["150", 0])
+        n("152", "ImageCropToMask", images=["150", 0], masks=["151", 0], width=1024, height=1024, pad_factor=1.1,
+          grow_mask=0, background="#000000")
+        if p["model"] == "pixal3d":
+            n("153", "Pixal3DConditioning", clip_vision_model=["5", 0], image=["152", 0], camera_angle_x=["13", 0])
+        else:
+            n("153", "Trellis2Conditioning", clip_vision_model=["5", 0], image=["152", 0])
+        tex_cond = (["153", 0], ["153", 1])
+
     # coarse shape: structure, shape 512, upsample to the shape resolution
     n("20", "CFGOverride", model=["10", 0], cfg=1.0, start_percent=0.667, end_percent=1.0)
     n("21", "RescaleCFG", model=["20", 0], multiplier=0.7)
@@ -406,14 +475,14 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
     elif p.get("refiner") == "direct3d_native":
         # Direct3D-V3 on ComfyUI's own nodes (0.48+, engines27): the same cascade and views, ComfyUI's sampler and
         # model management; the mesh comes back in the coarse mesh's frame
-        mesh = __import__("sys").modules["engines27"].d3d_native_graph(n, p, names, seed, ["36", 0], ["1", 0], ["3", 0])
+        mesh = __import__("sys").modules["engines27"].d3d_native_graph(n, p, names, seed, ["36", 0], ref_img, ref_mask)
     elif p.get("refiner") == "direct3d":
         # Direct3D-V3: the cascade 512 -> detail, front picture plus every drawn view (the multiview node turns the
         # voxel grid a quarter turn per view and blends the views per surface patch). The pictures go in with their
         # cut-out masks (white = object), so the node never needs its own BiRefNet. Its mesh comes back in its own
         # normalised frame and is fitted onto the coarse mesh's bounds, the frame the texture voxels and bakes use.
         n("90", "Direct3DV3ModelLoader", model=D3D_MODEL, precision="auto", offload="model", image_encoder="auto")
-        refine = dict(direct3d_model=["90", 0], image=["1", 0], mask=["3", 0], coarse_mesh=["36", 0],
+        refine = dict(direct3d_model=["90", 0], image=ref_img, mask=ref_mask, coarse_mesh=["36", 0],
                       resolution=str(p["detail"]), start_from="512", seed=seed, steps=int(p.get("d3d_steps") or D3D_STEPS),
                       guidance_scale=D3D_GUIDANCE, target_faces=0, max_tokens=D3D_MAX_TOKENS, mc_threshold=-1.0)
         extra = {}
@@ -433,7 +502,7 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
         n("40", "Hi3DCheckpointLoader", ckpt_name=f["hi3d"])
         n("41", "CLIPVisionLoader", clip_name=f["dinov2"])
         n("42", "CLIPVisionLoader", clip_name=f["clip_l"])
-        n("43", "ImageCropToMask", images=["1", 0], masks=["3", 0], width=1024, height=1024, pad_factor=1.2, grow_mask=0, background="#ffffff")
+        n("43", "ImageCropToMask", images=ref_img, masks=ref_mask, width=1024, height=1024, pad_factor=1.2, grow_mask=0, background="#ffffff")
         n("44", "Hi3DConditioning", dino_vision=["41", 0], clip_vision=["42", 0], image=["43", 0])
         mesh = ["36", 0]
         for i, res in enumerate(PASSES[p["detail"]]):
@@ -456,7 +525,8 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             # self-intersected, and up to 41 % of a model's 20 000 triangles sat where no view can see them, so the
             # unwrap cut the atlas into up to 1500 islands. Solid mode closes it into one skin and drops the crumbs;
             # the triangle budget then goes to surface that shows, and the bakes read this clean mesh, not the shards
-            n("55", "RemeshMesh", mesh=mesh, resolution=CLEAN_RES, **{"sign_mode": "solid", "sign_mode.fill": 20.0,
+            n("55", "RemeshMesh", mesh=mesh, resolution=int(p.get("clean_resolution") or CLEAN_RES),
+              **{"sign_mode": "solid", "sign_mode.fill": 20.0,
                                                                       "sign_mode.qef": False},
               band=1.0, project_back=0.0, fix_poles=True, smooth_iters=2, drop_small_components=0.01,
               precluster_max_verts=20_000_000)
@@ -468,10 +538,20 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
         # triangles, and 5.38.7's lens surfaces took the Bear to 21 300, over Roblox's 20 000 MeshPart limit
         budget = int(p["game_faces"])
         target = budget - min(PARTS_RESERVE_MAX, int(budget * PARTS_RESERVE)) if p.get("texture") else budget
-        n("61", "DecimateMesh", mesh=src, target_face_count=target, placement_mode="midpoint")
+        if p.get("game_mesh") == "lato2":
+            # 5.47.0: LATO.2 rebuilds the surface with artist-like topology (edges follow the form) instead of
+            # collapsing the dense mesh's own triangles; the refined detail goes into the normal map baked below.
+            # It wants a dense but not huge input (PixelArtistry: trimmed to 300k first) and places 200-5000
+            # vertices, about two triangles each
+            n("60", "DecimateMesh", mesh=src, target_face_count=LATO_INPUT_FACES, placement_mode="midpoint")
+            n("61", "LATO2Remesh", mesh=["60", 0], vertex_count=lato_vertices(target), seed=seed % (2**31 - 1),
+              filename_prefix=f"{prefix.replace('/', '_')}_lato2")
+        else:
+            n("61", "DecimateMesh", mesh=src, target_face_count=target, placement_mode="midpoint")
         n("62", "MeshSmoothNormals", mesh=["61", 0], crease_angle=180.0)
         # padding 3: with 1 texel the two sides of a seam bled into each other (a seam through a pupil on 5 of 8 eyes)
-        n("63", "UnwrapMesh", mesh=["62", 0], segmenter="pec", resolution=tex, padding=3, weld_distance=0.0002)
+        n("63", "UnwrapMesh", mesh=["62", 0], segmenter=p.get("unwrap_method") or "pec", resolution=tex, padding=3,
+          weld_distance=0.0002)
         low = ["63", 0]
         n("64", "BakeNormalMapFromMesh", low_poly=low, high_poly=high, resolution=tex, cage_distance=0.05, ignore_backfaces=True)
         n("65", "BakeAmbientOcclusion", low_poly=low, high_poly=high, resolution=min(tex, 2048), samples=64,
@@ -479,7 +559,8 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
         if p.get("texture"):
             n("70", "VAELoader", vae_name=f["texture_vae"])
             up = ("29", "30") if p.get("shape_512") else ("31", "32")
-            n("71", "Trellis2TextureStage", positive=[up[0], 0], negative=[up[0], 1], shape_latent=[up[1], 0])
+            pos_t, neg_t = tex_cond if tex_cond else ([up[0], 0], [up[0], 1])
+            n("71", "Trellis2TextureStage", positive=pos_t, negative=neg_t, shape_latent=[up[1], 0])
             n("72", "KSampler", model=["10", 0], positive=["71", 0], negative=["71", 1], latent_image=["71", 2],
               seed=seed + 2, steps=TEXTURE_STEPS, cfg=TEXTURE_CFG, sampler_name="euler", scheduler="normal",
               denoise=1.0)
@@ -832,13 +913,30 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         notes.append(contacts_note)
     if qa_note:
         notes.append(qa_note)
+    mapchk = None
+    if p.get("game_faces") and files.get("glb"):
+        # 5.47.0: the baked maps and the UV layout read back (a bake fails quietly: black AO, flipped normals)
+        try:
+            import bakecheck
+            mapchk = bakecheck.check(S._url_to_path(files["glb"]), repair=True)
+            line = bakecheck.summary(mapchk)
+            if line:
+                notes.append(line)
+            if mapchk.get("problems"):
+                bad = "the map check found: " + "; ".join(mapchk["problems"])
+                warning = f"{warning}; {bad}" if warning else bad
+            notes.extend(mapchk.get("notes") or [])
+            if mapchk.get("removed"):
+                sizes["glb"] = Path(S._url_to_path(files["glb"])).stat().st_size
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: map check failed: %s", jid, exc)
     notes.append("review_png shows the game model from 16 close views (8 turns, 4 low under-belly, top, bottom, 2 at "
                  "ground level) and angles_png from 10: look at every view before judging it") \
         if files.get("review_png") else (notes.append("angles_png shows the game model from 10 angles (8 turns every 45 "
                                                       "degrees, top, bottom): look at every angle before judging it")
                                          if files.get("angles_png") else None)
     S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat,
-              **({"notes": notes} if notes else {}))
+              **({"notes": notes} if notes else {}), **({"map_check": mapchk} if mapchk else {}))
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
         S._comfy_free(c)
     log.info("job %s done: %s (%s)", jid, base, ", ".join(ordered))
@@ -1013,7 +1111,7 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
             others = {v: ins.get(f"view_{v}") for v in ("left", "back", "right") if ins.get(f"view_{v}")}
             res = ultratex.paint(c, jid, hi3d, front, glb_path, variant=p.get("ultratex_variant") or "int8",
                                  texture_size=p.get("texture_size"), seed=int(p.get("seed") or 0), views=others,
-                                 description=p.get("description"))
+                                 description=p.get("description"), pass2=bool(p.get("ultratex_pass2")))
     except S.JobCancelled:
         hi3d.unlink(missing_ok=True)
         raise
@@ -1567,6 +1665,92 @@ def _is_oom(exc) -> bool:
     return "OutOfMemory" in t or "out of memory" in t.lower() or "CUDA error: out of memory" in t
 
 
+CLAY_PROMPT = ("Turn this picture into a sculpted clay model render of exactly the same character or object: the same "
+               "pose, proportions, outline, size and position in the frame, every part, fold, seam, strap, scale and "
+               "surface detail kept as sculpted relief. All colours, patterns, painted markings, printed text and logos "
+               "removed: one matte, uniform medium grey clay material. Soft even studio light from the front with gentle "
+               "shading that shows the form and the surface relief. Plain pure white background, no floor, no shadow, no "
+               "base, no stand.")
+CLAY_MIN_IOU = 0.85      # the clay picture's outline against the colour picture's: under this it moved, not used
+REFINERS = ("hi3d", "direct3d", "direct3d_native")
+
+
+def clay_use(p: dict) -> Optional[str]:
+    """What a clay render feeds: "shape" (the shape model and the refiner), "refiner" (the refiner only) or None."""
+    mode = p.get("clay") or "auto"
+    if mode == "off" or p.get("model") == "pixal3d_mv":
+        return None
+    if mode == "shape":
+        return "shape"
+    return "refiner" if p.get("refiner") in REFINERS else None
+
+
+def _ensure_clay(client, jid: str) -> None:
+    """5.47.0: before the build, FLUX Klein redraws the shape picture as a grey clay render (same pose and framing,
+    no paint), which the shape refiners read as surface. Skipped when the clay render's outline moved."""
+    job = S._get(jid) or {}
+    p = dict(job.get("params") or {})
+    use = clay_use(p)
+    ins = dict(p.get("inputs") or {})
+    if not use or ins.get("clay_image") or p.get("clay_done"):
+        return
+    src = ins.get("shape_image") or ins.get("image")
+    if not src or not Path(src).is_file():
+        return
+    prod = dict(job.get("prod") or {})
+    note = None
+    try:
+        import reuse
+        if not prod.get("clay"):
+            ref = reuse._as_upload(Path(src), f"{jid}_clay_src{Path(src).suffix.lower()}")
+            prod["clay"] = S.create_child(jid, S.capture_job(
+                "edit_image", prompt=CLAY_PROMPT, images=[ref], library=job.get("library") or "personal",
+                enhance_prompt=False, seed=int(p.get("seed") or 0), name=f"{job.get('name') or 'model'}_clay"))
+            S._update(jid, prod=prod, children=list(job.get("children") or []) + [prod["clay"]])
+        S._update(jid, progress="redrawing the picture as a clay render for the shape (FLUX Klein)")
+        cj = S.run_child(client, prod["clay"], "the clay render")
+        url = (cj.get("files") or {}).get("png") or next(iter((cj.get("files") or {}).values()), None)
+        clay = S._url_to_path(url) if url else None
+        if not clay or not Path(clay).is_file():
+            raise RuntimeError("the clay step saved no picture")
+        import texproject
+        a = np.asarray(Image.open(src).convert("RGB"))
+        b = np.asarray(Image.open(clay).convert("RGB").resize((a.shape[1], a.shape[0]), Image.LANCZOS))
+        iou = texproject._iou(texproject._drawing_mask(a), texproject._drawing_mask(b))
+        if iou < CLAY_MIN_IOU:
+            note = (f"the clay render's outline moved (match {iou:.2f} < {CLAY_MIN_IOU}), so the "
+                    f"{'shape' if use == 'shape' else 'refiner'} read the colour picture instead")
+            S._update(jid, params={**p, "clay_done": True})
+        else:
+            ins["clay_image"] = str(clay)
+            S._update(jid, params={**p, "inputs": ins, "clay_use": use, "clay_done": True})
+            note = (f"a grey clay render of the picture (FLUX Klein, outline match {iou:.2f}) fed the "
+                    + ("shape model and the refiner" if use == "shape" else "refiner") + "; the colour picture painted it")
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: clay render skipped: %s", jid, exc)
+        note = f"the clay render could not be made ({str(exc)[:120]}); the colour picture was used"
+        S._update(jid, params={**p, "clay_done": True})
+    if note:
+        cur = S._get(jid) or {}
+        S._update(jid, refiner_notes=list(cur.get("refiner_notes") or []) + [note])
+
+
+def _lato_failed(jid: str, exc) -> bool:
+    """A LATO.2 game mesh failed: the same build runs once more with plain decimation (True when it was switched)."""
+    job = S._get(jid) or {}
+    p = dict(job.get("params") or {})
+    if p.get("game_mesh") != "lato2" or _is_oom(exc) or job.get("status") == "cancelled":
+        return False
+    log.warning("job %s: LATO.2 game mesh failed (%s); decimating instead", jid, str(exc)[:200])
+    cur = list(job.get("refiner_notes") or [])
+    S._update(jid, params={**p, "game_mesh": "decimate"}, pending=None,
+              progress="LATO.2 failed: cutting the game mesh by decimation instead",
+              refiner_notes=cur + [f"LATO.2 failed ({str(exc)[:160]}), so the game mesh was decimated instead"])
+    return True
+
+
 def run_mesh3d_safe(client, jid: str) -> None:
     """A 3D job starts with the card cleared (models other jobs left loaded are unloaded first, and it waits until
     their memory is free), and a job that runs out of GPU memory is run once more after a full free (batch 1:
@@ -1576,11 +1760,15 @@ def run_mesh3d_safe(client, jid: str) -> None:
         S._wait_vram(client, timeout=90, slack_gb=2.0)
     except Exception as exc:  # noqa: BLE001
         log.info("job %s: GPU clear before the 3D job skipped: %s", jid, exc)
+    _ensure_clay(client, jid)
     try:
         return S.run_comfy_job(client, jid)
     except S.JobCancelled:
         raise
     except Exception as exc:  # noqa: BLE001
+        if _lato_failed(jid, exc):
+            S._comfy_free(client)
+            return S.run_comfy_job(client, jid)
         if not _is_oom(exc):
             raise
         job = S._get(jid) or {}
@@ -1632,11 +1820,20 @@ def run_mesh3d_d3d(client, jid: str) -> None:
         S._wait_vram(client, timeout=90, slack_gb=2.0)       # what other jobs left loaded goes first
     except Exception as exc:  # noqa: BLE001
         log.info("job %s: GPU clear before the 3D job skipped: %s", jid, exc)
+    _ensure_clay(client, jid)
     try:
         return S.run_comfy_job(client, jid)
     except S.JobCancelled:
         raise
     except Exception as exc:  # noqa: BLE001
+        if _lato_failed(jid, exc):
+            S._comfy_free(client)
+            try:
+                return S.run_comfy_job(client, jid)
+            except S.JobCancelled:
+                raise
+            except Exception as exc2:  # noqa: BLE001
+                exc = exc2
         job = S._get(jid) or {}
         if job.get("status") == "cancelled":
             raise S.JobCancelled()
@@ -2537,7 +2734,7 @@ model comes out as a flat relief. Works alone or with change_picture. A finished
 its warning.
 Takes about 10-25 minutes on a 16 GB card with Hi3D, 35-60 with Direct3D-V3 and four views. Files: <name>.glb
 (game version), <name>_detail.glb.
-"""+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
+"""+'game_mesh: (5.47.0) how the game mesh is cut from the detailed one. "auto" (default): "lato2" when the LATO.2 node\npack is installed, else "decimate". "lato2": LATO.2 rebuilds the surface with artist-like topology (edges follow the\nform, about 2 triangles per vertex, at most about 10,000 triangles) and the detail goes into the normal map; it bends\nbetter when rigged and gives far fewer UV islands. "decimate": the triangles are collapsed down to game_faces.\nunwrap_method: "pec" (default, GPU) or "adaptive" (CPU, slower, can give fewer, larger UV islands).\nclay: (5.47.0) "auto" (default): when a refiner runs, FLUX Klein first redraws the picture as a grey clay render (same\npose and framing, no paint) and the refiner reads that: refiners read form from shading, and detail that is only\npainted in a colour picture is mostly lost. "shape": the shape model reads the clay render too (the colour picture\nstill gives the colours). "off": the colour picture only. A clay render whose outline moved is not used.\nrefine_strength: (Direct3D-V3 built-in) 1.0 (default) re-generates the surface; 0.6-0.9 starts from the coarse shape\nand only adds detail, keeping small parts (eyes, glasses) where the full strength broke them.\nd3d_guidance: (Direct3D-V3 built-in) "fdg" (default): frequency-decoupled guidance, more guidance on the fine relief\n(scale 9) than on the overall shape; "apg" gentler; "cfg" the plain one.\nclean_resolution: 512 (default) or 1024: the voxel grid of the clean-up before the game mesh; 1024 keeps thinner\nparts (ears, horns, straps), slower.\nultratex_pass2: (default false) a second UltraTex pass from four cameras 45 degrees round, for the surfaces the first\nsix views saw at a slant. The drawings-first paint already gives those surfaces the shape model\'s own colours, so this\nmatters most for single-picture builds.\nEvery game model\'s maps are read back after the bake (a black ambient-occlusion map, a flipped or noisy normal map, a\nflat colour map) and the UV layout is measured (islands, share of the texture used, stretch): the notes say so, and a\nbroken normal or occlusion map is taken off the material.\n'+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
 
 
 def register(server) -> None:
@@ -2613,6 +2810,13 @@ def register(server) -> None:
         name: Optional[str] = None,
         route: Literal["auto", "parts", "single"] = "auto",
         assembly: Literal["merged", "kit", "both"] = "merged",
+        game_mesh: Literal["auto", "decimate", "lato2"] = "auto",
+        unwrap_method: Literal["pec", "adaptive"] = "pec",
+        clay: Literal["auto", "shape", "off"] = "auto",
+        refine_strength: float = 1.0,
+        d3d_guidance: Literal["fdg", "apg", "cfg"] = "fdg",
+        clean_resolution: Literal[512, 1024] = 512,
+        ultratex_pass2: bool = False,
     ) -> str:
         lib = S._check_library(library)
         game_faces = int(game_faces or 0)
@@ -2680,7 +2884,21 @@ def register(server) -> None:
             raise ValueError('anchor_view must be "auto", "front", "side" or "three_quarter"')
         if wings not in ("auto", "spread", "as_drawn", "drawn"):
             raise ValueError('wings must be "auto", "spread" or "as_drawn"')
-        CHK = {"expected_parts": expected_parts, "other_ground_contacts": other_ground_contacts,
+        gm, _ = pick_game_mesh(game_mesh)
+        if unwrap_method not in ("pec", "adaptive"):
+            raise ValueError('unwrap_method must be "pec" or "adaptive"')
+        if clay not in ("auto", "shape", "off"):
+            raise ValueError('clay must be "auto", "shape" or "off"')
+        if d3d_guidance not in ("fdg", "apg", "cfg"):
+            raise ValueError('d3d_guidance must be "fdg", "apg" or "cfg"')
+        if int(clean_resolution) not in (512, 1024):
+            raise ValueError("clean_resolution must be 512 or 1024")
+        refine_strength = float(S._check_range("refine_strength", refine_strength, 0.3, 1.0))
+        QUAL = {"game_mesh": gm, "unwrap_method": unwrap_method, "clay": clay, "refine_strength": refine_strength,
+                "d3d_guidance": d3d_guidance, "clean_resolution": int(clean_resolution),
+                "ultratex_pass2": bool(ultratex_pass2),
+                "d3d_guidance_node": d3d_guidance == "cfg" or nodes_ready(["MediaGenD3DGuidance"])}
+        CHK = {**QUAL, "expected_parts": expected_parts, "other_ground_contacts": other_ground_contacts,
                "shape_from_arg": shape_from, "anchor_model": anchor_model, "clean_mesh": bool(clean_mesh),
                "clean_always": clean_mesh == "always", "wings_arg": wings,
                "shape_views_arg": list(shape_views or []), "sampling": sampling, "anchor_image_arg": anchor_image,

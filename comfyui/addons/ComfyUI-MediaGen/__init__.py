@@ -8,6 +8,11 @@ inside its own decoder). Axes are not changed: both meshes are glTF Y-up with th
 MediaGenFreeVRAM: passes its input on unchanged after unloading every model from VRAM. media-mcp puts it on the
 latent link into each big decode (FREE_BEFORE_DECODE), because ComfyUI's legacy memory path (--disable-dynamic-vram)
 keeps the sampler's model on the card while the decode runs. It is never cached, so it runs on every prompt.
+
+MediaGenD3DGuidance (5.47.0): frequency-decoupled guidance for ComfyUI's Direct3D-V3 (Sadat et al., arXiv 2506.19713,
+as MostAadTech's Direct3D-V3 nodes apply it). The guidance difference of each 8x8x8 SDF patch is split into a low-pass
+part (3x3x3 box filter inside the patch) and the rest; the low part gets the KSampler's CFG, the fine relief
+high_scale. On x0 predictions, like the original sampler. "apg" (adaptive projected guidance) is the gentler option.
 """
 from __future__ import annotations
 
@@ -97,10 +102,70 @@ class MediaGenFreeVRAM(IO.ComfyNode):
         return IO.NodeOutput(value, extra)
 
 
+PATCH = 8                     # Direct3D-V3 latents: [batch, 8^3 SDF samples, patches, 1]
+
+
+def _lowpass(x: torch.Tensor) -> torch.Tensor:
+    b, c, n = x.shape[0], x.shape[1], x.shape[2]
+    if c != PATCH ** 3:
+        raise ValueError(f"MediaGenD3DGuidance expects Direct3D-V3 latents ({PATCH ** 3} channels), got {c}")
+    v = x.float().reshape(b, c, -1).permute(0, 2, 1).reshape(-1, 1, PATCH, PATCH, PATCH)
+    low = torch.nn.functional.avg_pool3d(v, 3, stride=1, padding=1, count_include_pad=False)
+    return low.reshape(b, -1, c).permute(0, 2, 1).reshape(x.shape)
+
+
+def guided(cond: torch.Tensor, uncond: torch.Tensor, scale: float, mode: str, high_scale: float,
+           apg_eta: float = 0.0) -> torch.Tensor:
+    """Guided x0 from the conditional and unconditional x0 predictions."""
+    if mode == "cfg" or scale == 1.0:
+        return uncond + scale * (cond - uncond)
+    c = cond.float()
+    diff = c - uncond.float()
+    if mode == "fdg":
+        low = _lowpass(diff)
+        return (c + (scale - 1.0) * low + (high_scale - 1.0) * (diff - low)).to(cond.dtype)
+    if mode == "apg":                 # per patch: drop the part of the difference parallel to the prediction
+        unit = c / c.norm(dim=1, keepdim=True).clamp_min(1e-8)
+        par = (diff * unit).sum(1, keepdim=True) * unit
+        return (c + (scale - 1.0) * ((diff - par) + apg_eta * par)).to(cond.dtype)
+    raise ValueError(f"unknown guidance mode {mode}")
+
+
+class MediaGenD3DGuidance(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MediaGenD3DGuidance",
+            display_name="Direct3D-V3 Guidance (media-gen)",
+            category="3d/media-gen",
+            description="Frequency-decoupled (fdg) or adaptive projected (apg) guidance for Direct3D-V3: more guidance on "
+                        "the fine surface relief than on the overall shape. The KSampler's cfg is the low-frequency scale.",
+            inputs=[IO.Model.Input("model"),
+                    IO.Combo.Input("mode", options=["fdg", "apg", "cfg"], default="fdg"),
+                    IO.Float.Input("high_scale", default=9.0, min=1.0, max=20.0, step=0.1,
+                                   tooltip="fdg: guidance on the fine relief (the KSampler's cfg guides the rest)")],
+            outputs=[IO.Model.Output()],
+        )
+
+    @classmethod
+    def execute(cls, model, mode, high_scale) -> IO.NodeOutput:
+        m = model.clone()
+        if mode == "cfg":
+            return IO.NodeOutput(m)
+
+        def cfg_fn(args):
+            x = args["input"]
+            out = guided(args["cond_denoised"], args["uncond_denoised"], float(args["cond_scale"]), mode,
+                         float(high_scale))
+            return x - out
+        m.set_model_sampler_cfg_function(cfg_fn, disable_cfg1_optimization=False)
+        return IO.NodeOutput(m)
+
+
 class MediaGenExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
-        return [MediaGenFitMeshBounds, MediaGenFreeVRAM]
+        return [MediaGenFitMeshBounds, MediaGenFreeVRAM, MediaGenD3DGuidance]
 
 
 async def comfy_entrypoint() -> MediaGenExtension:

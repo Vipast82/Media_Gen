@@ -52,8 +52,9 @@ D3D_STAGES = {512: "direct3d_v3_512_fp16.safetensors", 1024: "direct3d_v3_1024_f
               1536: "direct3d_v3_1536_fp16.safetensors"}
 D3D_DINO = "dino_v3_vit_h_bf16.safetensors"
 D3D_NATIVE_NODES = ["Direct3DV3Conditioning", "Direct3DV3UpsampleStage", "Direct3DV3Decode"]
-D3D_STEPS = 15
+D3D_STEPS = 16          # 5.47.0 (was 15): PixelArtistry's max-detail setting; 25 gave eye artefacts there
 D3D_CFG = 4.0
+D3D_HIGH_SCALE = 9.0    # fdg guidance on the fine relief (MediaGenD3DGuidance)
 
 # file name -> (folder, repo, path in repo): merged into requirements.SOURCES
 SOURCES = {
@@ -428,6 +429,10 @@ def d3d_native_graph(n, p: dict, names: dict, seed: int, coarse: list, image: li
     n("94", "Direct3DV3Conditioning", clip_vision=["93", 0], resolution="512", mesh=coarse, front_image=image,
       front_mask=mask, **extra)
     steps = int(p.get("d3d_steps") or D3D_STEPS)
+    guidance = p.get("d3d_guidance") or "fdg"
+    if guidance != "cfg" and not p.get("d3d_guidance_node", True):
+        guidance = "cfg"                      # the ComfyUI-MediaGen pack is older than 5.47.0: plain CFG
+    strength = float(p.get("refine_strength") or 1.0)
     pos, neg, lat = ["94", 0], ["94", 1], ["94", 2]
     for k, res in enumerate(stages):
         u, ks = str(960 + 3 * k), str(961 + 3 * k)
@@ -436,8 +441,16 @@ def d3d_native_graph(n, p: dict, names: dict, seed: int, coarse: list, image: li
             up = str(962 + 3 * (k - 1))
             n(up, "Direct3DV3UpsampleStage", positive=pos, samples=lat, resolution=str(res))
             pos, neg, lat = [up, 0], [up, 1], [up, 2]
-        n(ks, "KSampler", model=[u, 0], positive=pos, negative=neg, latent_image=lat, seed=seed + k, steps=steps,
-          cfg=D3D_CFG, sampler_name="euler", scheduler="simple", denoise=1.0)
+        model = [u, 0]
+        if guidance != "cfg":
+            # 5.47.0: frequency-decoupled guidance (ComfyUI-MediaGen node): the KSampler's cfg guides the overall
+            # shape, D3D_HIGH_SCALE the fine relief (PixelArtistry's max-detail recipe: fdg, high scale 9, 16 steps)
+            n(str(990 + k), "MediaGenD3DGuidance", model=model, mode=guidance, high_scale=D3D_HIGH_SCALE)
+            model = [str(990 + k), 0]
+        # refine_strength < 1 starts from the coarse mesh's own SDF instead of noise (the first stage only: the
+        # later stages start from the stage before), so the shape and its small parts stay and detail is added
+        n(ks, "KSampler", model=model, positive=pos, negative=neg, latent_image=lat, seed=seed + k, steps=steps,
+          cfg=D3D_CFG, sampler_name="euler", scheduler="simple", denoise=strength if k == 0 else 1.0)
         lat = [ks, 0]
     n("99", "Direct3DV3Decode", samples=lat)
     return ["99", 0]

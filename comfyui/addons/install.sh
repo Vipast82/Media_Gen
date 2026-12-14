@@ -22,6 +22,13 @@ DRAMA_REPO="https://github.com/PedroMarinhoDev/ComfyUI-Drama3"
 DRAMA_REF="cb44d7cbbe80f51611153579df58da69ee9dc01f"
 HVF_REPO="https://github.com/phazei/ComfyUI-HunyuanVideo-Foley"
 HVF_REF="afd2960b8ad9036a9f55a15daf514112ff68e010"
+# 5.47.0 (on unless LATO2=0 / SKINTOKENS=0): LATO.2 low-poly remesh for generate_3d_model game_mesh="lato2" (its own
+# Python env and 4.5 GB of weights, set up by the pack's installer) and SkinTokens for rig_3d_model method="skintokens"
+# (no extra packages; its 0.7 GB checkpoint comes from the console's Models page)
+LATO2_REPO="https://github.com/sakalond/ComfyUI-LATO2"
+LATO2_REF="b9056ca27e6dbdfe546de4700f98afe8c1e7bcf5"
+SKT_REPO="https://github.com/Aero-Ex/ComfyUI-SkinTokens"
+SKT_REF="c02e93548cc39fd09e5156e551d171b62e9c225f"
 
 say() { printf '[media-gen add-ons] %s\n' "$*"; }
 
@@ -150,6 +157,22 @@ for mod in diffusers accelerate loguru omegaconf sentencepiece einops; do
     }
 done
 mkdir -p "$APP/models/foley" "$APP/models/asr"
+
+if [ "${SKINTOKENS:-1}" = "1" ]; then
+    say "SkinTokens rigging nodes at ${SKT_REF:0:7} (rig_3d_model method=\"skintokens\")"
+    pack ComfyUI-SkinTokens "$SKT_REPO" "$SKT_REF"
+fi
+if [ "${LATO2:-1}" = "1" ]; then
+    say "LATO.2 low-poly remesh at ${LATO2_REF:0:7} (generate_3d_model game_mesh=\"lato2\"): its own Python env in"
+    say "  custom_nodes/ComfyUI-LATO2/envs and 4.5 GB of weights in models/lato2; a few minutes the first time"
+    pack ComfyUI-LATO2 "$LATO2_REPO" "$LATO2_REF"
+    if "$PY" "$NODES/ComfyUI-LATO2/install_lato2.py"; then
+        say "  LATO.2 ready"
+    else
+        say "  LATO.2 setup failed (the rest is installed); generate_3d_model keeps decimating the game mesh."
+        say "  Run it again later with: $PY $NODES/ComfyUI-LATO2/install_lato2.py"
+    fi
+fi
 
 "$PY" - <<'EOF'
 import torch, fillhole_cpp, cudavoxelize, pyfqmr, trimesh, kornia, timm, skimage, transformers
