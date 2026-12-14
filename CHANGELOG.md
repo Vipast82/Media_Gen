@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.46.3 (2026-12-13)
+- Dancing keeps the person's face. In the first Sherry & Rodney test, Wan Dancer, given a close-up photo, invented a
+  different, full-body dancer in front of a giant copy of the photo. Wan Animate 2 copying a dance clip kept
+  Sherry's face, hair, earrings and dress in every frame.
+  - generate_dance_video, music only: engine "auto" (new, the default) uses Wan Dancer only with a full-body photo and
+    one of its five styles. Otherwise LTX first makes a reference dance in the asked style (whole body, static
+    camera, 5-20 s) and Wan Animate 2 copies it onto the person. engine "copy" or "dancer" forces one route.
+  - Whether a photo is full-body comes from the vision model ("head to feet, or at least the knees"), or from OpenCV
+    when there is no vision model (a face taller than 1/8 of the picture means a close-up).
+  - New styles for the copy route: country (line dance), two_step, disco, swing, ballroom, alongside street, kpop,
+    latin, tap and classical. Wan Dancer still knows only its five.
+  - create_clone_music_video: dance shots copy one LTX reference dance in dance_style by default (dance_engine
+    "copy"; "dancer" is opt-in). Copied dance clips loop when a shot is longer than the clip.
+
 ## 5.46.2 (2026-12-13)
 - generate_music `engine="auto"` (the new default). A sung English song of up to 240 s goes to MiniMax Music 3 when
   its files are installed. ACE-Step 1.5 XL's vocals came out scratchy in the 2026-12-12 tests: a cut-off near 16.5

@@ -44,8 +44,10 @@ likeness_consent: must be true - the photos show you, or adults who agreed (publ
 parts: optional, who sings when: [{"start": 17, "end": 36.8, "who": "Sherry"}, {"start": 36.8, "end": 55.6,
   "who": "Rodney"}, {"start": 55.6, "end": 75.7, "who": "both"}, {"start": 0, "end": 17, "who": "dance"}].
   Without it: the duet's parts, else the sung stretches alternate between the characters.
-dance_video: optional clip whose moves the dance shots copy; else they dance to the song in dance_style /
-  dance_energy (street, kpop, latin, tap, classical / low, medium, high, max).
+dance_video: optional clip whose moves the dance shots copy. Without it, LTX first makes a reference dance in
+  dance_style (street, kpop, latin, tap, classical, country, two_step, disco, swing, ballroom) at dance_energy (low,
+  medium, high, max) and Wan Animate 2 copies it onto each person, which keeps their faces. dance_engine="dancer"
+  uses Wan Dancer instead (only with full-body photos and its five styles).
 broll: optional list of up to 8 prompts for scenery shots (LTX) mixed into the stretches without singing.
 prompt: optional scene for all shots ("a cozy farmhouse decorated for Christmas").
 size: vertical (default) or landscape. sharpen: upscale each performance shot 2x first (RelayVSR; default true).
@@ -241,6 +243,22 @@ def run_clone_video(client, jid: str) -> None:
             S._update(jid, prod=prod)
         return up_cache[path]
     scene = p.get("prompt") or ""
+    if (any(x["kind"] == "dance" for x in shots) and not p["inputs"].get("dance")
+            and p.get("dance_engine", "copy") == "copy"):
+        # 5.46.3: one reference dance in the asked style (LTX), copied onto each person by Wan Animate 2. Wan Dancer
+        # invented a different dancer from close-up photos in the first test (a stranger in front of Sherry's face).
+        import bodymotion as B
+        landscape = p["size"] == "landscape"
+        ref_job = _child(client, jid, prod, "dance_ref", "generate_video", "making the reference dance (LTX)",
+                         prompt=B.reference_dance_prompt(p.get("dance_style") or "street",
+                                                         p.get("dance_energy") or "medium", landscape),
+                         library=lib, resolution="720p" if landscape else "720p_vertical", duration_seconds=10,
+                         seed=int(p["seed"]) + 999, name=f"{nm}_moves")
+        rp = _file(ref_job, "mp4")
+        if rp:
+            p = dict(p, inputs=dict(p["inputs"], dance=str(rp)), dance_start=0.0,
+                     dance_length=float(S._probe(rp).get("duration") or 10))
+            S._update(jid, params=p)
     dance_at = float(p.get("dance_start") or 0)
     clips: list = []
     fallbacks: list = []
@@ -329,7 +347,8 @@ def _shot(client, jid, prod, key, label, sh, c, voice, ln, i, ref, scene, it_res
         else:
             return _child(client, jid, prod, key, "generate_dance_video", label,
                          music=ref(p["inputs"]["song"], "song"), music_start_seconds=sh["start"], seconds=max(5.0, ln),
-                         style=p.get("dance_style") or "street", energy=p.get("dance_energy") or "medium", **kw)
+                         style=p.get("dance_style") or "street", energy=p.get("dance_energy") or "medium",
+                         engine="dancer" if p.get("dance_engine") == "dancer" else "auto", **kw)
     else:
         return _child(client, jid, prod, key, "generate_video", label, prompt=sh["prompt"], library=lib,
                      duration_seconds=min(10.0, max(2.0, ln)), resolution="720p_vertical" if p["size"] ==
@@ -367,7 +386,9 @@ def register(server) -> None:
     def create_clone_music_video(song: str, characters: list, library: str, likeness_consent: bool = False,
                                  parts: Optional[list] = None, dance_video: Optional[str] = None,
                                  dance_start_seconds: float = 0.0,
-                                 dance_style: Literal["street", "kpop", "latin", "tap", "classical"] = "street",
+                                 dance_style: Literal["street", "kpop", "latin", "tap", "classical", "country",
+                                                      "two_step", "disco", "swing", "ballroom"] = "street",
+                                 dance_engine: Literal["copy", "dancer"] = "copy",
                                  dance_energy: Literal["low", "medium", "high", "max"] = "medium",
                                  broll: Optional[list] = None, prompt: Optional[str] = None,
                                  size: Literal["vertical", "landscape"] = "vertical", sharpen: bool = True,
@@ -389,6 +410,7 @@ def register(server) -> None:
             raise ValueError(f"song: 10-600 s (got {duration:.0f} s)")
         params = {"characters": chars, "duration": round(duration, 3), "size": size, "sharpen": bool(sharpen),
                   "dance_style": dance_style, "dance_energy": dance_energy, "seed": S._seed(seed),
+                  "dance_engine": dance_engine,
                   "prompt": S._check_text("prompt", prompt or "", 400, required=False),
                   "inputs": {"song": song_path}, "likeness_consent": True}
         m = S.JOB_ID_RE.search((song or "").lower())

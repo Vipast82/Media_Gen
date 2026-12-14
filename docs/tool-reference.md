@@ -720,8 +720,11 @@ seconds, style, energy, size, prompt, keep_clip_audio, smooth, identity_strength
 
 - With `dance_video`, the person copies that clip's moves (Wan Animate 2 distilled). It renders in windows of 77
   frames at 16 fps and is smoothed to 32 fps. A clip runs up to 120 s, and takes about 10 minutes per 5 s.
-- With `music` only, the person dances to the beat (Wan Dancer). `style` is street, kpop, latin, tap or classical.
-  `energy` is low, medium, high or max. A clip runs 5-30 s, and takes 25-40 minutes per 5 s.
+- With `music` only, the person dances to the beat. With `engine` "auto" (the default), Wan Dancer is used only for a
+  full-body photo in one of its styles (street, kpop, latin, tap, classical); a clip runs 5-30 s and takes 25-40
+  minutes per 5 s. Otherwise (a close-up photo, or country, two_step, disco, swing or ballroom), LTX makes a
+  reference dance in that style and Wan Animate 2 copies it, which keeps the face. That takes about 20 minutes for
+  10 s. `engine` "copy" or "dancer" forces one route. `energy` is low, medium, high or max.
 
 **generate_singing_video**(photo, audio, library, likeness_consent, audio_start_seconds, seconds, vocal_stem, size,
 prompt, smooth, seed, name). The whole body sings the vocal (Wan 2.2 S2V). A clip runs up to 40 s, and takes about
@@ -735,7 +738,8 @@ dance_style, dance_energy, broll?, prompt, size, sharpen, seed, name). This make
   ([{start, end, who: name | "both" | "dance"}]). Without either, the sung stretches alternate between the people.
 - **Shots:** sung parts alternate close-ups (InfiniteTalk) and full-body shots (S2V), 3-10 s each. Shared parts
   switch singer every 5 s. Instrumental stretches become dance shots, with optional `broll` scenery prompts mixed
-  in.
+  in. Dance shots copy `dance_video`, or one LTX reference dance in `dance_style`. `dance_engine` "dancer" uses
+  Wan Dancer instead, for full-body photos only.
 - **Finishing:** each shot is upscaled 2x when `sharpen` is on, then everything is cut to the song. The result
   includes `mp4` and `shots_json`.
 - **Time:** about 1-2 hours per minute of song.

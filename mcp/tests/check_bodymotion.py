@@ -78,6 +78,7 @@ try:
 except ValueError as e:
     check("under 18" in str(e), "a minor is refused")
 B.likeness_check = lambda p: None
+B.full_body = lambda p: True
 j = S.capture_job("generate_dance_video", photo=str(tmp / "me.png"), library="personal", likeness_consent=True,
                   dance_video=str(tmp / "dance.mp4"))
 check(j["workflow"] == "dance_copy" and abs(j["params"]["seconds"] - 6) < 0.3, "copy mode takes the clip's length")
@@ -114,6 +115,9 @@ def create_child(jid, spec):
     return cid
 def run_child(client, cid, label):
     spec = kids[cid]
+    if spec["tool"] == "generate_video":            # the LTX reference dance (5.46.3)
+        store[cid].update(status="done", files={"mp4": str(tmp / "dance.mp4")})
+        return store[cid]
     ln = spec["params"]["length"]
     fr = []
     for i in range(ln - (1 if spec["params"]["inputs"].get("prev") else 0)):
@@ -137,6 +141,34 @@ for jid, wf, p in (("d1", "dance_copy", S.capture_job("generate_dance_video", ph
     dur = float(S._probe(d["files"]["mp4"]).get("duration") or 0)
     check(abs(dur - float(p["seconds"])) < 0.5, f"{wf}: {dur:.2f} s for {p['seconds']} s")
 check(len([k for k in kids]) == len(B.a2_windows(round(6 * 16))), "one child per window")
+# 5.46.3: a close-up photo (or a style Wan Dancer does not know) dances by copying an LTX reference dance
+B.full_body = lambda p: False
+S.capture_job = S.capture_job
+j = S.capture_job("generate_dance_video", photo=str(tmp / "me.png"), library="personal", likeness_consent=True,
+                  music=str(tmp / "song.wav"), seconds=6, style="latin", smooth=False)
+check(j["workflow"] == "dance_copy" and "dance" not in j["params"]["inputs"], "close-up photo: the copy route")
+B.full_body = lambda p: True
+j2 = S.capture_job("generate_dance_video", photo=str(tmp / "me.png"), library="personal", likeness_consent=True,
+                   music=str(tmp / "song.wav"), seconds=6, style="country")
+check(j2["workflow"] == "dance_copy", "a style Wan Dancer does not know: the copy route")
+try:
+    S.capture_job("generate_dance_video", photo=str(tmp / "me.png"), library="personal", likeness_consent=True,
+                  music=str(tmp / "song.wav"), style="country", engine="dancer")
+    check(False, "dancer style")
+except ValueError as e:
+    check("Wan Dancer knows" in str(e), "dancer refuses an unknown style")
+check("line dance" in B.reference_dance_prompt("country") and "head to feet" in B.reference_dance_prompt("latin"),
+      "reference prompts")
+_u2p = S._url_to_path
+S._url_to_path = lambda u: Path(u) if str(u).startswith("/") and Path(u).is_file() else _u2p(u)
+store["d4"] = {"id": "d4", "tool": "x", "name": "d4", "library": "personal", "status": "queued", "params": j["params"]}
+kids_before = set(kids)
+S.LOCAL_RUNNERS["dance_copy"](None, "d4")
+d = store["d4"]
+new = [kids[k]["tool"] for k in kids if k not in kids_before]
+check(d["status"] == "done" and new[0] == "generate_video" and all(t != "generate_video" for t in new[1:]),
+      f"the reference is made first, then copied ({new})")
+check(any("LTX made a latin dance" in n for n in d["notes"]), "the note says so")
 print(f"check_bodymotion: {ok} checks passed")
 
 # create_clone_music_video: parts, shot list, and the whole job with every step faked
@@ -201,4 +233,7 @@ sh = d["prod"]["shots"]
 check(sh[0]["kind"] == "dance" and sh[0]["start"] == 0, "the intro is danced")
 check(all(k["params"].get("likeness_consent") for k in kids.values() if k["tool"] in ("generate_singing_video", "generate_dance_video")),
       "consent passed to the steps")
+check(any(k["tool"] == "generate_video" and str(k["params"].get("name", "")).endswith("_moves") for k in kids.values())
+      and all(k["params"].get("dance_video") for k in kids.values() if k["tool"] == "generate_dance_video"),
+      "5.46.3: dance shots copy one LTX reference dance")
 print(f"check_bodymotion (with clone video): {ok} checks passed")

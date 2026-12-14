@@ -74,6 +74,21 @@ DANCER_PIECE = 149
 DANCER_FPS = 30
 DANCER_STYLES = {"street": "街舞", "kpop": "韩舞", "latin": "拉丁舞", "tap": "踢踏舞", "classical": "古典舞"}
 DANCER_ENERGY = {"low": "低", "medium": "中等", "high": "高", "max": "最大"}
+# 5.46.3: the moves of a reference dance clip made by LTX for the copy route (any style; Wan Dancer knows five)
+STYLE_MOVES = {
+    "street": "a hip-hop street dance with grooves, bounces and quick footwork",
+    "kpop": "a sharp, energetic K-pop dance routine with arm waves and poses",
+    "latin": "a latin salsa dance with hip sways, quick steps and spins",
+    "tap": "a lively tap-style dance with fast heel and toe steps and arm swings",
+    "classical": "a graceful classical dance with flowing arms and slow turns",
+    "country": "a country line dance with heel-toe steps, grapevines, kicks and claps",
+    "two_step": "a country two-step with quick-quick-slow steps, turns and a happy bounce",
+    "disco": "a 1970s disco dance with pointing arms, hip bumps and spins",
+    "swing": "a swing dance with bouncy kicks, twirls and hand claps",
+    "ballroom": "an elegant ballroom waltz with smooth gliding steps and turns",
+}
+STYLE_LIST = tuple(STYLE_MOVES)
+ENERGY_WORDS = {"low": "relaxed, gentle", "medium": "upbeat", "high": "energetic", "max": "wild, full-out"}
 DANCER_MAX_SECONDS = 30
 # Wan 2.2 S2V: chunks of 77 frames at 16 fps, 4 steps with the lightx2v LoRA, CFG 1, uni_pc, shift 8
 S2V_CHUNK = 77
@@ -111,6 +126,47 @@ def likeness_check(path: str) -> Optional[str]:
     except Exception as exc:  # noqa: BLE001
         log.warning("likeness check failed (%s); going by the consent statement", exc)
     return None
+
+
+def full_body(path: str) -> bool:
+    """Whether the photo shows the whole body (head to feet). The vision model answers when set up; otherwise a face
+    taller than 1/8 of the picture (OpenCV) means a close-up. Wan Dancer invents a different, full-body dancer when
+    given a close-up (5.46.2 test: a stranger danced in front of Sherry's giant face), so close-ups take the copy
+    route instead."""
+    try:
+        import private
+        if S._llm_ready() and getattr(S, "PROMPT_LLM_VISION", ""):
+            mime, b64 = private._jpeg_b64(Path(path))
+            ans = private._llm(
+                "You look at one photo of a person. Answer only with JSON: {\"full_body\": true|false}. true only when "
+                "the person is shown from the head down to the feet (or at least to the knees).",
+                [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                 {"type": "text", "text": "Is the whole body in the picture?"}], 60, 0.0)
+            if isinstance(ans.get("full_body"), bool):
+                return ans["full_body"]
+    except Exception as exc:  # noqa: BLE001
+        log.info("full-body question failed (%s); using the face size", exc)
+    try:
+        import os
+        import cv2
+        img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        casc = cv2.CascadeClassifier(os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""),
+                                                  "haarcascade_frontalface_default.xml"))
+        if img is None or casc.empty():
+            return False
+        faces = casc.detectMultiScale(img, 1.15, 5, minSize=(img.shape[0] // 40, img.shape[0] // 40))
+        if not len(faces):
+            return False
+        return max(f[3] for f in faces) < img.shape[0] / 8
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def reference_dance_prompt(style: str, energy: str = "medium", landscape: bool = False) -> str:
+    moves = STYLE_MOVES.get(style, STYLE_MOVES["street"])
+    return (f"Full body shot of one person doing {moves}, {ENERGY_WORDS.get(energy, 'upbeat')}, the whole body from head "
+            f"to feet in frame and centred, {'wide' if landscape else 'vertical'} static camera, plain bright studio "
+            "background, even lighting, smooth continuous motion")
 
 
 def _photo(ref: str, what: str, consent: bool) -> str:
@@ -389,6 +445,35 @@ def a2_windows(frames: int) -> list[int]:
     return out
 
 
+def _make_reference(client, jid: str, p: dict) -> dict:
+    """A reference dance clip from LTX (text to video, the style's moves, whole body, static camera), for the copy
+    route when no dance_video was given. Remembered in the job's params, so a restart reuses it."""
+    job = S._get(jid) or {}
+    prod = dict(job.get("prod") or {})
+    landscape = int(p["width"]) > int(p["height"])
+    secs = min(20.0, max(5.0, float(p["seconds"])))
+    if not prod.get("dance_ref"):
+        spec = S.capture_job("generate_video", prompt=p.get("ref_prompt") or reference_dance_prompt(
+            p.get("style") or "street", p.get("energy") or "medium", landscape), library=job["library"],
+            resolution="720p" if landscape else "720p_vertical", duration_seconds=secs,
+            seed=int(p["seed"]), name=f"{job['name']}_moves")
+        prod["dance_ref"] = S.create_child(jid, spec)
+        kids = list(job.get("children") or [])
+        S._update(jid, prod=prod, children=kids + [prod["dance_ref"]])
+    S._update(jid, progress=f"making a {p.get('style') or 'street'} reference dance to copy (LTX)")
+    ref = S.run_child(client, prod["dance_ref"], "the reference dance")
+    url = (ref.get("files") or {}).get("mp4")
+    path = S._url_to_path(url) if url else None
+    if not path or not Path(path).is_file():
+        raise RuntimeError("the reference dance clip was not made")
+    p = dict(p, inputs=dict(p["inputs"], dance=str(path)), dance_start=0.0, keep_clip_audio=False)
+    notes = list(p.get("notes") or []) + [f"no dance clip was given, so LTX made a {p.get('style') or 'street'} dance "
+                                           "for the person to copy (the photo is not full-body, or copy was asked for)"]
+    p["notes"] = notes
+    S._update(jid, params=p)
+    return p
+
+
 def run_dance_copy(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -396,6 +481,8 @@ def run_dance_copy(client, jid: str) -> None:
         S._update(jid, status="running", started=S.now())
     work = _work(jid)
     w, h = int(p["width"]), int(p["height"])
+    if not p["inputs"].get("dance"):           # 5.46.3: no clip given: LTX makes one in the asked style
+        p = _make_reference(client, jid, p)
     photo = _prep_photo(client, jid, p)
     pdir = work / "pose"
     if not pdir.is_dir():                         # the clip's frames at 16 fps, cropped to the video's shape
@@ -403,8 +490,8 @@ def run_dance_copy(client, jid: str) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
         S._update(jid, progress="reading the dance clip")
-        S._ffmpeg_ok("-ss", f"{float(p.get('dance_start') or 0):.3f}", "-t", f"{float(p['seconds']):.3f}",
-                     "-i", p["inputs"]["dance"], "-vf",
+        S._ffmpeg_ok("-stream_loop", "-1", "-ss", f"{float(p.get('dance_start') or 0):.3f}",
+                     "-t", f"{float(p['seconds']):.3f}", "-i", p["inputs"]["dance"], "-vf",
                      f"fps={A2_FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}",
                      str(tmp / "%06d.png"), what="reading the dance clip")
         tmp.rename(pdir)
@@ -586,9 +673,12 @@ Two ways:
     the look comes from the photo. Any dance or performance clip works (a music video, a TikTok dance, yourself).
     dance_start_seconds / seconds pick the part (up to 120 s). The clip's own sound is kept unless music is given
     (keep_clip_audio=false for silence).
-  music only -> they dance to the song (Wan Dancer: the dance is planned from the beats). style: street, kpop, latin,
-    tap or classical; energy: low, medium, high or max. seconds: 5-30 (rounded to 5); music_start_seconds picks
-    where in the song.
+  music only -> they dance to the song. engine "auto" (default): with a FULL-BODY photo and a Wan Dancer style
+    (street, kpop, latin, tap, classical) Wan Dancer plans the dance from the beats (5-30 s, rounded to 5);
+    otherwise - a close-up or waist-up photo, or a style such as country, two_step, disco, swing or ballroom - LTX
+    first makes a reference dance in that style and Wan Animate 2 copies it onto the person (keeps the face; Wan
+    Dancer invents a different dancer from a close-up). engine "copy" or "dancer" forces one. energy: low, medium,
+    high or max. music_start_seconds picks where in the song.
 prompt: optional, who and where ("a man in a black cowboy hat and jacket in a snowy barn yard at night").
 size: vertical (480x832, default), landscape, square, small_vertical / small_landscape (quicker).
 smooth: frame-interpolate the 16 fps copy mode to 32 fps (default true).
@@ -628,11 +718,12 @@ def register(server) -> None:
                              dance_video: Optional[str] = None, music: Optional[str] = None,
                              dance_start_seconds: float = 0.0, music_start_seconds: float = 0.0,
                              seconds: Optional[float] = None,
-                             style: Literal["street", "kpop", "latin", "tap", "classical"] = "street",
+                             style: Literal["street", "kpop", "latin", "tap", "classical", "country", "two_step",
+                                            "disco", "swing", "ballroom"] = "street",
                              energy: Literal["low", "medium", "high", "max"] = "medium",
                              size: Literal["vertical", "landscape", "square", "small_vertical", "small_landscape"] = "vertical",
                              prompt: Optional[str] = None, keep_clip_audio: bool = True, smooth: bool = True,
-                             identity_strength: float = 1.0,
+                             identity_strength: float = 1.0, engine: Literal["auto", "copy", "dancer"] = "auto",
                              seed: Optional[int] = None, name: Optional[str] = None) -> str:
         if not dance_video and not music:
             raise ValueError("give dance_video (a clip whose moves to copy) or music (to dance to)")
@@ -665,6 +756,23 @@ def register(server) -> None:
         mus = S._media(music, "audio", "music")
         length = float(S._probe(mus).get("duration") or 0)
         start = float(S._check_range("music_start_seconds", music_start_seconds, 0, 36000))
+        if engine == "dancer" and style not in DANCER_STYLES:
+            raise ValueError(f"Wan Dancer knows {', '.join(DANCER_STYLES)}; for {style} use engine='copy' or 'auto'")
+        use_copy = engine == "copy" or (engine == "auto" and (style not in DANCER_STYLES or not full_body(img)))
+        if use_copy:                             # 5.46.3: LTX makes a reference dance; Wan Animate 2 copies it
+            secs = round(float(S._check_range("seconds", seconds if seconds else min(15.0, max(5.0, length - start)),
+                                              2, 60)), 2)
+            if length:
+                secs = round(max(2.0, min(secs, length - start)), 2)
+            params = {"prompt": text, "motion_prompt": "a reference video of a person dancing", "width": w,
+                      "height": h, "seconds": secs, "dance_start": 0.0, "music_start": start, "style": style,
+                      "energy": energy, "keep_clip_audio": False, "smooth": bool(smooth),
+                      "identity_strength": float(S._check_range("identity_strength", identity_strength, 0.5, 2.0)),
+                      "seed": S._seed(seed), "inputs": {"image": img, "music": mus}, "likeness_consent": True}
+            return S.submit(tool="generate_dance_video", workflow="dance_copy", kind="video", library=lib,
+                            name=S.slug(name or "dance", "dance"), params=params,
+                            model_label="LTX-2.5 reference dance + " + LABELS["wan_animate2"],
+                            eta=f"about {max(12, round(secs / 5 * 10) + 8)} minutes")
         want = float(seconds or min(15.0, max(5.0, length - start)))
         secs = int(min(DANCER_MAX_SECONDS, max(5, round(want / 5) * 5)))
         if length and start + secs > length + 0.5:
