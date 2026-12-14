@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Literal, Optional
@@ -262,14 +263,20 @@ def run_clone_video(client, jid: str) -> None:
     dance_at = float(p.get("dance_start") or 0)
     clips: list = []
     fallbacks: list = []
+    vlen: dict = {}
     for i, sh in enumerate(shots):
         key = f"shot{i:03d}"
         ln = round(sh["end"] - sh["start"], 3)
         label = f"shot {i + 1} of {len(shots)} ({sh['kind']}{', ' + sh['who'] if sh.get('who') else ''})"
         c = by_name.get(sh.get("who") or "", chars[0])
         voice = vocals.get(c["name"]) or next(iter(vocals.values()))
+        if voice not in vlen:
+            vlen[voice] = float(S._probe(voice).get("duration") or 0)
+        sln = ln
+        if vlen[voice] and sh["kind"] in ("close", "body"):    # 5.46.4: never ask for more voice than is left
+            sln = max(1.0, min(ln, math.floor((vlen[voice] - sh["start"]) * 100) / 100 - 0.01))
         try:
-            out = _shot(client, jid, prod, key, label, sh, c, voice, ln, i, ref, scene, it_res, body_size, nm, lib, p,
+            out = _shot(client, jid, prod, key, label, sh, c, voice, sln, i, ref, scene, it_res, body_size, nm, lib, p,
                         dance_at)
         except S.JobCancelled:
             raise
@@ -281,7 +288,9 @@ def run_clone_video(client, jid: str) -> None:
             log.warning("job %s: %s failed (%s); a close-up instead", jid, key, exc)
             fallbacks.append(f"shot {i + 1} ({sh['kind']}) failed and became a close-up: {str(exc)[:120]}")
             alt = dict(sh, kind="close", who=c["name"])
-            out = _shot(client, jid, prod, key + "_alt", label + " (close-up instead)", alt, c, voice, ln, i, ref,
+            if vlen[voice]:
+                sln = max(1.0, min(ln, math.floor((vlen[voice] - sh["start"]) * 100) / 100 - 0.01))
+            out = _shot(client, jid, prod, key + "_alt", label + " (close-up instead)", alt, c, voice, sln, i, ref,
                         scene, it_res, body_size, nm, lib, p, dance_at)
         if sh["kind"] == "dance" and p["inputs"].get("dance"):
             dlen = float(p.get("dance_length") or 0)

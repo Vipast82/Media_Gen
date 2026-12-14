@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.46.3"
+SERVER_VERSION = "5.46.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4842,7 +4842,13 @@ def _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, dur
     alen = float(_probe(inputs["audio"]).get("duration") or 0)
     start = round(_check_range("audio_start_seconds", audio_start_seconds, 0, max(0.0, alen - 1.0)), 3)
     most = min(IT_MAX_SECONDS, max(2.0, alen - start))
+    try:
+        if most < float(duration_seconds) <= most + 0.1:     # rounding overshoot at the audio's end (5.46.4)
+            duration_seconds = most
+    except (TypeError, ValueError):
+        pass
     duration = round(_check_range("duration_seconds", duration_seconds, 2.0, most), 2)
+    duration = min(duration, math.floor(most * 100) / 100)
     params = {"prompt": prompt, "duration": duration, "audio_start": start, "resolution": resolution,
               "seed": _seed(seed), "inputs": inputs}
     mins = max(1, round(duration * 1.3 / 60))

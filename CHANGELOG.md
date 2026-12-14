@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.46.4 (2026-12-14)
+- A clone music video no longer fails on its last close-up. The Sherry & Rodney test asked InfiniteTalk for 4.02 s
+  starting 71.68 s into a 75.70 s vocal, and float rounding left 4.0199 s, so the shot was refused.
+  - generate_video engine "infinitetalk": a duration up to 0.1 s past the end of the audio is trimmed to what is
+    left instead of refused. A larger overshoot is still refused.
+  - create_clone_music_video: close-up and full-body shots never ask for more of the voice track than is left.
+- Retrying a failed clone music video or duet song (same seed) keeps the finished shots and steps, as InfiniteTalk
+  and foley retries already did. Only steps whose result files still exist carry over.
+
 ## 5.46.3 (2026-12-13)
 - Dancing keeps the person's face. In the first Sherry & Rodney test, Wan Dancer, given a close-up photo, invented a
   different, full-body dancer in front of a giant copy of the photo. Wan Animate 2 copying a dance clip kept

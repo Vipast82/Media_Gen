@@ -625,7 +625,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             _carry_steps(j, nid)
         return nid
 
-    CARRY_WORKFLOWS = ("it_long", "foley")    # runners whose steps depend only on the job's params and seed
+    # runners whose steps depend only on the job's params and seed (clone_video and duet: 5.46.4)
+    CARRY_WORKFLOWS = ("it_long", "foley", "clone_video", "duet")
 
     def _carry_steps(old: dict, nid: str) -> None:
         """A retry with the same seed continues where the failed run stopped (5.45.2): the finished steps (windows,
@@ -636,6 +637,9 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             if not c or c.get("status") != "done" or c.get("parent") not in (None, old["id"]):
                 continue
             files = list(c.get("frames") or []) + ([c["audio_file"]] if c.get("audio_file") else [])
+            for url in (c.get("files") or {}).values():      # whole child jobs (shots, stems, upscales): 5.46.4
+                fp = S._url_to_path(url) if isinstance(url, str) else None
+                files.append(str(fp) if fp else "/nonexistent")
             if any(not Path(f).is_file() for f in files):
                 continue
             keep[key] = cid
