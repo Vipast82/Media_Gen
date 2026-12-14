@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.47.0"
+SERVER_VERSION = "5.48.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -6514,6 +6514,14 @@ if bodymotion is not None:
     except ImportError as exc:
         clonevideo = None
         log.warning("clonevideo.py not loaded (%s); create_clone_music_video is off", exc)
+
+# ---------------------------------------------------------------- articulated 3D assemblies (assembly3d.py, 5.48.0)
+try:
+    import assembly3d  # noqa: E402
+    assembly3d.register(sys.modules[__name__])
+except ImportError as exc:
+    assembly3d = None
+    log.warning("assembly3d.py not loaded (%s); create_3d_assembly is off", exc)
 
 # ---------------------------------------------------------------- duets (duet.py, 5.45.8)
 try:

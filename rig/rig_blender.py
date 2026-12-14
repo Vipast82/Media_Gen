@@ -1162,6 +1162,13 @@ def main(argv: list[str]) -> None:
         (out_dir / f"{base}_blender.json").write_text(json.dumps(result, indent=1))
         print("RESULT " + json.dumps(result))
         return
+    if mode == "assembly":                     # 5.48.0: create_3d_assembly (rig_assembly.py)
+        import rig_assembly
+        result = rig_assembly.run(Path(src), out_dir, base, opts)
+        result["after"] = report()
+        (out_dir / f"{base}_blender.json").write_text(json.dumps(result, indent=1))
+        print("RESULT " + json.dumps(result))
+        return
     load(src)
     result: dict = {"before": report(), "files": {}}
     if mode == "finish":

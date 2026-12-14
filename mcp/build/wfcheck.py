@@ -194,6 +194,9 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
                      "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": False,
                      "shape_resolution": 1024, "steps": 25, "clean_mesh": True, "clay_use": "shape"},
                     {"image": "wfcheck_image.png", "clay_image": "wfcheck_image.png"}))
+    if "assembly_segment" in S.BUILDERS:  # 5.48.0: create_3d_assembly part segmentation
+        out.append(("3D parts: P3-SAM segmentation + X-Part", "assembly_segment", {"seed": 1, "xpart": True},
+                    {"model": "wfcheck_model.glb"}))
     if "skintokens" in S.BUILDERS:        # 5.47.0: rig_3d_model method="skintokens"
         out.append(("rig (SkinTokens)", "skintokens", {"seed": 1}, {"model": "wfcheck_model.glb"}))
     if "animate2" in S.BUILDERS:          # bodymotion (5.46.0): dance and whole-body singing
@@ -234,6 +237,9 @@ ADDON_LABELS = {
                                                                 "ComfyUI-MediaGen nodes (comfyui/addons/install.sh); "
                                                                 "the game mesh is decimated until then",
     "rig (SkinTokens)": "needs the ComfyUI-SkinTokens node pack (comfyui/addons/install.sh, 5.47.0)",
+    "3D parts: P3-SAM segmentation + X-Part": "needs the Hunyuan3D-Part and GeometryPack node packs "
+                                              "(comfyui/addons/install.sh, 5.48.0); create_3d_assembly cuts parts by "
+                                              "their place until then",
 }
 NEWER_LABELS = {"3D model from several views (Pixal3D multi-view + Direct3D-V3 built-in)":
                 "needs ComfyUI 0.48 or later (built-in Direct3D-V3 nodes)"}

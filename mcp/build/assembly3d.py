@@ -1,0 +1,1228 @@
+"""create_3d_assembly (5.48.0): a picture plus a description -> a 3D model broken into named parts, with working joints
+and motions: a car whose hood, doors, pop-up headlights and targa roof open and whose wheels turn; a locomotive with
+its rods and doors; an aircraft with its control surfaces and gear; an engine whose parts explode apart; an anatomical
+figure in layers (skin, muscle, skeleton, vessels) to peel back. Agnostic: the part list, the hierarchy and every
+joint come from a plan, not from code per kind of object.
+
+Pipeline (each step a child job or a cached file, so a retry carries on where it stopped):
+  1. plan: the prompt LLM looks at the picture and the request and writes the part tree: every part with its parent,
+     its place in the object's box (shares of left-right, bottom-top, back-front), how to get it ("whole": cut from
+     the model built from the picture; "build": a part the picture doesn't show, made from its own generated
+     picture), its look, its layer, and its joint (fixed, hinge, slide, spin, detach) in words: the hinge's axis and
+     edge ("the hood: axis left-right, at its back top edge, opens up 60 degrees"). The plan is saved; pass it back
+     (plan=) edited to change anything.
+  2. whole model: generate_3d_model from the picture (single build, textured, a dense game mesh to cut from).
+  3. orient: up is +Y; for vehicles the long axis is turned to front-back and a vision check on a side view puts
+     the front at +Z.
+  4. parts:
+     - segment (when the Hunyuan3D-Part nodes are installed): P3-SAM cuts the model into its natural parts; with
+       X-Part each part is regenerated closed (a door is a whole door, the body under it is closed), else the
+       labelled faces are split off the textured model. Segments are matched to the plan's parts by their place in
+       the box; what matches nothing stays with the parent.
+     - region: without the segmentation nodes (or for a part no segment matched), the faces inside the part's box
+       on the outside of the model are cut off.
+     - build: a picture of the part alone (FLUX Klein, the original as the style reference), generate_3d_model,
+       scaled into its box; repeated parts (wheels) are built once and placed per instance, mirrored on the right.
+  5. joints: each pivot from the part's own box and the plan's words; the rotation's sign is the one that moves the
+     part the way the plan says it opens; detach lifts the part and moves it to its stow place; spin turns 360
+     degrees in a loop; "explode" moves every part out from the centre (machines, engines, anatomy).
+  6. assemble (rig service, Blender): one GLB with a pivot node per part, the hierarchy, one glTF animation per
+     motion, layers as extras; optionally an FBX.
+  7. previews (closed, everything open, exploded), a viewer page (three.js: buttons per motion, layer toggles, an
+     explode slider) and a joints JSON.
+"""
+from __future__ import annotations
+
+import io
+import json
+import logging
+import math
+import re
+import shutil
+import zipfile
+from pathlib import Path
+from typing import Literal, Optional
+
+import numpy as np
+
+log = logging.getLogger("media-mcp")
+S = None
+
+AXES = {"left_right": 0, "bottom_top": 1, "back_front": 2}      # glTF: +X = the object's left, +Y up, +Z front
+JOINTS = ("fixed", "hinge", "slide", "spin", "detach")
+CATEGORIES = ("vehicle", "train", "aircraft", "boat", "machine", "engine", "anatomy", "furniture", "building",
+              "creature", "character", "other")
+ELONGATED = ("vehicle", "train", "aircraft", "boat")
+EXPLODE_CATEGORIES = ("machine", "engine", "anatomy")
+MAX_PARTS = 40
+WHOLE_FACES = 100_000               # the whole model's game mesh: dense, it is cut into parts
+PART_FACES_MAX = 20_000             # Roblox: 20k triangles per mesh
+PART_FACES_MIN = 600
+SEG_NODES = ["GeomPackLoadMesh", "GeomPackSaveMesh", "LoadSonataEncoder", "ComputeMeshFeatures", "LoadP3SAMSegmentor",
+             "P3SAMSegmentMesh"]
+XPART_NODES = ["LoadXPartModels", "XPartGenerateParts"]
+MATCH_MIN = 0.45                    # a segment goes to a plan part when this much of its box lies in the part's box
+EASE_SAMPLES = 13
+
+PLAN_SYSTEM = """You plan a 3D model that is broken into separate parts that move like the real thing. You see a
+picture of the object and read what the user wants. Answer with JSON only:
+{"object": "what it is, precisely (make, model, era when known)",
+ "category": "vehicle|train|aircraft|boat|machine|engine|anatomy|furniture|building|creature|character|other",
+ "length_m": the object's largest size in metres (a real-world estimate),
+ "front": "what marks its front (for a car: the headlights end)",
+ "parts": [{"id": "snake_case", "name": "PascalCase_Name", "parent": "id of the part it is attached to, or null for
+            the one root part (the main body)",
+            "source": "whole" (visible in the picture: cut from the model built from it) or "build" (hidden or not
+            in the picture, e.g. an engine under a closed hood, a chassis, seats, an inner anatomical layer: made
+            from its own picture),
+            "look": "how it looks: shape, material, colour, details (for build parts, enough to draw it alone)",
+            "region": {"left_right": [from, to], "bottom_top": [from, to], "back_front": [from, to]},
+            "instances": [{"suffix": "FL", "region": {...}}, ...]   (only for repeated parts such as wheels,
+            pop-up headlights or doors: one entry per copy, each with its own region),
+            "layer": "exterior|interior|engine|chassis|wheels|skin|muscle|skeleton|organs|vessels|nerves|...",
+            "joint": {"type": "fixed|hinge|slide|spin|detach",
+                      "axis": "left_right|bottom_top|back_front|auto",
+                      "edge": "where the hinge line or turning centre is on the part's own box, words from: front,
+                               back, top, bottom, left, right, outer (the side away from the middle), inner,
+                               center; e.g. 'back top' for a rear-hinged hood, 'front outer' for a car door",
+                      "opens": "up|down|out|in|forward|back|left|right",
+                      "degrees": how far a hinge opens,
+                      "distance": how far a slide moves, as a share of the part's own size,
+                      "stow": {region where a detached part is put away, e.g. a targa roof in the cargo area}}}],
+ "motions": [{"name": "PascalCase_Name", "label": "what it does, in plain words", "parts": ["part ids"],
+              "seconds": 1.0-4.0}]}
+Rules:
+- Regions are shares (0 to 1) of the whole object's box SEEN FROM THE OBJECT ITSELF: left_right 0 = its own left
+  side, 1 = its own right side; bottom_top 0 = the ground, 1 = the top; back_front 0 = its back, 1 = its front.
+- One root part (the main body or chassis). Every other part has a parent; a part that moves with another part is
+  its child (a wheel's hubcap is a child of the wheel, a headlight lens a child of the pop-up pod).
+- Break the object down to what the user asks for (moving parts first, then what they want to see inside), at most
+  40 parts counting instances. Small details that never move stay part of their parent.
+- Every moving part gets a joint and is named in a motion. Wheels "spin" (axis auto or left_right); doors, hoods,
+  hatches, lids and pop-up lights are "hinge"; drawers, windows and sliding roofs "slide"; removable panels
+  (a targa roof) "detach" with a stow region; fixed parts "fixed".
+- Anatomy and other layered subjects: one part per layer (skin, muscle, skeleton, organs, vessels), all with the
+  whole body's region and source "build" except the outer layer (source "whole"), joint fixed; no nudity: a neutral
+  anatomical mannequin, nothing sexual.
+- Never a real person's likeness or a public figure. No weapons that fire.
+"""
+
+
+def init(server) -> None:
+    global S
+    S = server
+
+
+# ------------------------------------------------------------------ plan
+def _clip01(v, default=(0.0, 1.0)) -> list:
+    try:
+        a, b = float(v[0]), float(v[1])
+    except (TypeError, ValueError, IndexError):
+        a, b = default
+    a, b = max(0.0, min(1.0, a)), max(0.0, min(1.0, b))
+    if b < a:
+        a, b = b, a
+    if b - a < 0.01:
+        b = min(1.0, a + 0.01)
+    return [round(a, 4), round(b, 4)]
+
+
+def _region(r) -> dict:
+    r = r if isinstance(r, dict) else {}
+    return {k: _clip01(r.get(k)) for k in AXES}
+
+
+def _slug(s: str, default: str = "part") -> str:
+    s = re.sub(r"[^a-z0-9_]+", "_", str(s or "").lower()).strip("_")
+    return s[:40] or default
+
+
+def _pascal(s: str) -> str:
+    return "_".join(w[:1].upper() + w[1:] for w in re.split(r"[^A-Za-z0-9]+", str(s or "")) if w)[:48] or "Part"
+
+
+def normalise_plan(plan: dict) -> dict:
+    """Validate and complete a plan (the LLM's, or one the user edited): ids unique, one root, parents real, regions
+    in range, joints known, instances expanded into parts, a motion for every moving part, explode where it fits."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("parts"), list) or not plan["parts"]:
+        raise ValueError("the plan has no parts")
+    cat = str(plan.get("category") or "other").lower()
+    plan["category"] = cat if cat in CATEGORIES else "other"
+    try:
+        plan["length_m"] = float(plan.get("length_m") or 0) or None
+    except (TypeError, ValueError):
+        plan["length_m"] = None
+    raw, seen = [], set()
+    for p in plan["parts"]:
+        if not isinstance(p, dict):
+            continue
+        pid = _slug(p.get("id") or p.get("name"))
+        while pid in seen:
+            pid += "_2"
+        seen.add(pid)
+        q = dict(p, id=pid, name=_pascal(p.get("name") or pid))
+        q["source"] = "build" if str(p.get("source")).lower() == "build" else "whole"
+        q["region"] = _region(p.get("region"))
+        j = p.get("joint") if isinstance(p.get("joint"), dict) else {}
+        jt = str(j.get("type") or "fixed").lower()
+        q["joint"] = {"type": jt if jt in JOINTS else "fixed",
+                      "axis": str(j.get("axis") or "auto").lower(), "edge": str(j.get("edge") or "center").lower(),
+                      "opens": str(j.get("opens") or "up").lower(),
+                      "degrees": float(j.get("degrees") or (360 if jt == "spin" else 70)),
+                      "distance": float(j.get("distance") or 0.8),
+                      **({"stow": _region(j["stow"])} if isinstance(j.get("stow"), dict) else {})}
+        q["layer"] = _slug(p.get("layer") or "exterior", "exterior")
+        q["look"] = str(p.get("look") or q["name"])[:400]
+        raw.append(q)
+    ids = {p["id"] for p in raw}
+    roots = [p for p in raw if not p.get("parent") or _slug(p.get("parent")) not in ids or _slug(p["parent"]) == p["id"]]
+    root = next((p for p in roots if p["source"] == "whole"), roots[0] if roots else raw[0])
+    for p in raw:
+        par = _slug(p.get("parent")) if p.get("parent") else None
+        p["parent"] = None if p is root else (par if par in ids and par != p["id"] else root["id"])
+    root["joint"] = {**root["joint"], "type": "fixed"}
+    root["source"] = "whole"
+    # instances -> separate parts (children of the same parent); children of an instanced part follow the first copy
+    parts, groups = [], {}
+    for p in raw:
+        inst = [i for i in (p.get("instances") or []) if isinstance(i, dict)]
+        if len(inst) < 2:
+            parts.append({k: v for k, v in p.items() if k != "instances"})
+            groups[p["id"]] = [p["id"]]
+            continue
+        groups[p["id"]] = []
+        for k, i in enumerate(inst):
+            suf = _pascal(i.get("suffix") or str(k + 1))
+            q = {kk: vv for kk, vv in p.items() if kk != "instances"}
+            q.update(id=f"{p['id']}_{_slug(suf)}", name=f"{p['name']}_{suf}", region=_region(i.get("region") or p["region"]),
+                     group=p["id"])
+            parts.append(q)
+            groups[p["id"]].append(q["id"])
+    for q in parts:                                   # a parent that was instanced: the nearest copy
+        if q.get("parent") in groups and len(groups[q["parent"]]) > 1:
+            c = _centre(q["region"])
+            q["parent"] = min(groups[q["parent"]], key=lambda gid: np.linalg.norm(
+                _centre(next(x for x in parts if x["id"] == gid)["region"]) - c))
+    if len(parts) > MAX_PARTS:
+        moving = [q for q in parts if q["joint"]["type"] != "fixed" or q["parent"] is None]
+        rest = [q for q in parts if q not in moving]
+        parts = (moving + rest)[:MAX_PARTS]
+        keep = {q["id"] for q in parts}
+        for q in parts:
+            if q["parent"] and q["parent"] not in keep:
+                q["parent"] = root["id"]
+    plan["parts"] = parts
+    # motions: the plan's, mapped to the expanded ids; every moving part in at least one
+    pid = {q["id"] for q in parts}
+    motions, named = [], set()
+    for m in plan.get("motions") or []:
+        if not isinstance(m, dict):
+            continue
+        ps = []
+        for x in m.get("parts") or []:
+            x = _slug(x)
+            ps += [g for g in groups.get(x, [x]) if g in pid]
+        ps = [x for x in dict.fromkeys(ps) if next(q for q in parts if q["id"] == x)["joint"]["type"] != "fixed"]
+        if ps:
+            motions.append({"name": _pascal(m.get("name") or ps[0] + "_move"), "label": str(m.get("label") or "")[:120],
+                            "parts": ps, "seconds": max(0.5, min(6.0, float(m.get("seconds") or 1.5)))})
+            named.update(ps)
+    for g, members in groups.items():
+        ms = [x for x in members if x in pid and x not in named
+              and next(q for q in parts if q["id"] == x)["joint"]["type"] != "fixed"]
+        if ms:
+            q0 = next(q for q in parts if q["id"] == ms[0])
+            verb = {"hinge": "Open", "slide": "Slide", "spin": "Spin", "detach": "Remove"}[q0["joint"]["type"]]
+            motions.append({"name": f"{_pascal(g)}_{verb}", "label": f"{verb.lower()} the {g.replace('_', ' ')}",
+                            "parts": ms, "seconds": 1.0 if q0["joint"]["type"] == "spin" else 1.5})
+    if plan["category"] in EXPLODE_CATEGORIES or plan.get("explode"):
+        motions.append({"name": "Explode", "label": "pull every part apart", "parts": [q["id"] for q in parts
+                                                                                        if q["parent"]], "seconds": 2.0,
+                        "explode": True})
+    seen_m = set()
+    for m in motions:
+        while m["name"] in seen_m:
+            m["name"] += "_2"
+        seen_m.add(m["name"])
+    plan["motions"] = motions
+    plan["root"] = root["id"]
+    return plan
+
+
+def _centre(r: dict) -> np.ndarray:
+    return np.array([sum(r[k]) / 2 for k in AXES])
+
+
+def make_plan(prompt: str, image: Path, category: Optional[str]) -> dict:
+    import mesh3d
+    content = [mesh3d._img_part(image, 1024),
+               {"type": "text", "text": f"What the user wants:\n{prompt}\n"
+                                        + (f"(category: {category})\n" if category and category != "auto" else "")
+                                        + "Plan the parts."}]
+    plan = S._llm_json(PLAN_SYSTEM, content, max_tokens=7000, temperature=0.3)
+    if not plan.get("parts"):
+        raise RuntimeError("the prompt LLM wrote no parts for the plan")
+    if category and category != "auto":
+        plan["category"] = category
+    return plan
+
+
+# ------------------------------------------------------------------ geometry helpers
+def _load(path) -> "trimesh.Trimesh":
+    import trimesh
+    m = trimesh.load(str(path), force="scene", process=False)
+    meshes = [g.copy() for g in m.dump()] if isinstance(m, trimesh.Scene) else [m]
+    meshes = [g for g in meshes if isinstance(g, trimesh.Trimesh) and len(g.faces)]
+    if not meshes:
+        raise RuntimeError(f"{Path(path).name} has no mesh")
+    return meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
+
+
+def _box_of(region: dict, lo: np.ndarray, hi: np.ndarray) -> tuple:
+    """A plan region (the object's own left-right etc.) -> an axis-aligned box in glTF coordinates."""
+    size = hi - lo
+    lr, bt, bf = region["left_right"], region["bottom_top"], region["back_front"]
+    # left_right 0 = the object's left = +X (max x)
+    x0, x1 = hi[0] - lr[1] * size[0], hi[0] - lr[0] * size[0]
+    y0, y1 = lo[1] + bt[0] * size[1], lo[1] + bt[1] * size[1]
+    z0, z1 = lo[2] + bf[0] * size[2], lo[2] + bf[1] * size[2]
+    return np.array([x0, y0, z0]), np.array([x1, y1, z1])
+
+
+def _inside_share(blo, bhi, rlo, rhi) -> float:
+    inter = np.clip(np.minimum(bhi, rhi) - np.maximum(blo, rlo), 0, None)
+    vol = np.prod(np.maximum(bhi - blo, 1e-9))
+    return float(np.prod(inter) / vol)
+
+
+def _vertex_colours_from(part, whole) -> None:
+    """Colour a part (regenerated geometry, no texture) from the textured whole model: each vertex takes the colour of
+    the nearest point on the whole model's surface."""
+    import trimesh
+    try:
+        pts, _, tri = trimesh.proximity.closest_point(whole, part.vertices)
+    except Exception:  # noqa: BLE001
+        return
+    cols = None
+    vis = whole.visual
+    try:
+        if isinstance(vis, trimesh.visual.TextureVisuals) and vis.uv is not None and vis.material is not None:
+            img = getattr(vis.material, "baseColorTexture", None) or getattr(vis.material, "image", None)
+            if img is not None:
+                f = whole.faces[tri]
+                bary = trimesh.triangles.points_to_barycentric(whole.triangles[tri], pts)
+                uv = (vis.uv[f] * bary[:, :, None]).sum(1)
+                a = np.asarray(img.convert("RGB"))
+                h, w = a.shape[:2]
+                px = np.clip((uv[:, 0] % 1.0) * (w - 1), 0, w - 1).astype(int)
+                py = np.clip((1 - uv[:, 1] % 1.0) * (h - 1), 0, h - 1).astype(int)
+                cols = a[py, px]
+        if cols is None:
+            v2 = whole.visual.to_color() if hasattr(whole.visual, "to_color") else whole.visual
+            cols = np.asarray(v2.face_colors)[tri][:, :3]
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: colour transfer failed: %s", exc)
+        return
+    rgba = np.concatenate([cols.astype(np.uint8), np.full((len(cols), 1), 255, np.uint8)], 1)
+    part.visual = trimesh.visual.ColorVisuals(part, vertex_colors=rgba)
+
+
+def _simplify(m, faces: int):
+    if len(m.faces) <= faces:
+        return m
+    try:
+        return m.simplify_quadric_decimation(face_count=int(faces))
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: decimation skipped: %s", exc)
+        return m
+
+
+def _box_split(m, box: tuple, colour_from=None) -> tuple:
+    """Cut a mesh along the six planes of a box: -> (the part inside, the rest outside), with clean straight edges
+    (no saw teeth along the cut). Either may be None."""
+    import trimesh
+    inside, outs = m, []
+    for axis in range(3):
+        for sign, val in ((1.0, box[0][axis]), (-1.0, box[1][axis])):
+            n = np.zeros(3)
+            n[axis] = sign
+            o = np.zeros(3)
+            o[axis] = val
+            try:
+                out = trimesh.intersections.slice_mesh_plane(inside, -n, o)
+                inn = trimesh.intersections.slice_mesh_plane(inside, n, o)
+            except Exception as exc:  # noqa: BLE001
+                log.info("assembly: box cut failed (%s); cutting by face centres", exc)
+                c = m.triangles_center
+                fm = np.all((c >= box[0]) & (c <= box[1]), axis=1)
+                if not fm.any():
+                    return None, m
+                return m.submesh([np.nonzero(fm)[0]], append=True), (m.submesh([np.nonzero(~fm)[0]], append=True)
+                                                                      if (~fm).any() else None)
+            if out is not None and len(out.faces):
+                outs.append(out)
+            inside = inn
+            if inside is None or not len(inside.faces):
+                return None, m
+    rest = trimesh.util.concatenate(outs) if outs else None
+    if colour_from is not None:
+        for piece in (inside, rest):
+            if piece is not None and getattr(piece.visual, "kind", None) is None:
+                _vertex_colours_from(piece, colour_from)
+    return inside, rest
+
+
+# ------------------------------------------------------------------ joints
+def _dir(word: str, centre: np.ndarray) -> np.ndarray:
+    w = word.strip().lower()
+    side = 1.0 if centre[0] >= 0 else -1.0
+    return np.array({"up": (0, 1, 0), "down": (0, -1, 0), "forward": (0, 0, 1), "front": (0, 0, 1),
+                     "back": (0, 0, -1), "backward": (0, 0, -1), "left": (1, 0, 0), "right": (-1, 0, 0),
+                     "out": (side, 0, 0), "outward": (side, 0, 0), "in": (-side, 0, 0),
+                     "inward": (-side, 0, 0)}.get(w, (0, 1, 0)), float)
+
+
+def _pivot(lo: np.ndarray, hi: np.ndarray, edge: str, centre_x: float) -> np.ndarray:
+    p = (lo + hi) / 2
+    side = 1 if centre_x >= 0 else -1
+    for w in re.findall(r"[a-z]+", edge.lower()):
+        if w in ("front",):
+            p[2] = hi[2]
+        elif w in ("back", "rear"):
+            p[2] = lo[2]
+        elif w in ("top", "upper"):
+            p[1] = hi[1]
+        elif w in ("bottom", "lower"):
+            p[1] = lo[1]
+        elif w == "left":
+            p[0] = hi[0]
+        elif w == "right":
+            p[0] = lo[0]
+        elif w in ("outer", "outside"):
+            p[0] = hi[0] if side > 0 else lo[0]
+        elif w in ("inner", "inside"):
+            p[0] = lo[0] if side > 0 else hi[0]
+    return p
+
+
+def _axis(word: str, lo, hi, joint_type: str) -> np.ndarray:
+    if word in AXES:
+        v = np.zeros(3)
+        v[AXES[word]] = 1.0
+        return v
+    ext = hi - lo
+    i = int(np.argmin(ext)) if joint_type == "spin" else int(np.argmax(ext[[0, 2]]) * 2)
+    v = np.zeros(3)
+    v[i] = 1.0
+    return v
+
+
+def _quat(axis: np.ndarray, deg: float) -> list:
+    a = axis / max(np.linalg.norm(axis), 1e-12)
+    s = math.sin(math.radians(deg) / 2)
+    return [float(a[0] * s), float(a[1] * s), float(a[2] * s), float(math.cos(math.radians(deg) / 2))]
+
+
+def _rot(axis: np.ndarray, deg: float) -> np.ndarray:
+    a = axis / max(np.linalg.norm(axis), 1e-12)
+    t = math.radians(deg)
+    k = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+    return np.eye(3) + math.sin(t) * k + (1 - math.cos(t)) * (k @ k)
+
+
+def _ease(t: float) -> float:
+    return t * t * (3 - 2 * t)
+
+
+def joint_track(part: dict, mesh_lo, mesh_hi, centroid, obj_lo, obj_hi) -> tuple:
+    """-> (pivot, track dict for the motion with rotation/translation keys, final 4x4 pose, info) for one part."""
+    j = part["joint"]
+    jt = j["type"]
+    centre = (mesh_lo + mesh_hi) / 2
+    obj_size = obj_hi - obj_lo
+    info = {"type": jt}
+    pivot = _pivot(mesh_lo.copy(), mesh_hi.copy(), j.get("edge") or "center", centre[0])
+    pose = np.eye(4)
+    track = {}
+    if jt in ("hinge", "spin"):
+        axis = _axis(j.get("axis") or "auto", mesh_lo, mesh_hi, jt)
+        if jt == "spin":
+            pivot = centre.copy()
+            steps = 8
+            track["rotation"] = [[i / steps, _quat(axis, 360.0 * i / steps)] for i in range(steps + 1)]
+            info.update(axis=axis.tolist(), degrees=360, loop=True)
+        else:
+            deg = abs(float(j.get("degrees") or 70))
+            want = _dir(j.get("opens") or "up", centre)
+            moved = [(s, float(np.dot(_rot(axis, s * deg) @ (centroid - pivot) + pivot - centroid, want)))
+                     for s in (1, -1)]
+            sign = max(moved, key=lambda m: m[1])[0]
+            deg *= sign
+            track["rotation"] = [[i / (EASE_SAMPLES - 1), _quat(axis, deg * _ease(i / (EASE_SAMPLES - 1)))]
+                                 for i in range(EASE_SAMPLES)]
+            r = _rot(axis, deg)
+            pose[:3, :3] = r
+            pose[:3, 3] = pivot - r @ pivot
+            info.update(axis=axis.tolist(), degrees=round(deg, 1))
+    elif jt == "slide":
+        d = _dir(j.get("opens") or "up", centre)
+        ext = mesh_hi - mesh_lo
+        dist = float(j.get("distance") or 0.8) * float(np.abs(d) @ ext)
+        track["translation"] = [[i / (EASE_SAMPLES - 1), (d * dist * _ease(i / (EASE_SAMPLES - 1))).tolist()]
+                                for i in range(EASE_SAMPLES)]
+        pose[:3, 3] = d * dist
+        info.update(direction=d.tolist(), distance=round(dist, 4))
+    elif jt == "detach":
+        lift = float((mesh_hi - mesh_lo)[1] * 0.8 + obj_size[1] * 0.15)
+        if j.get("stow"):
+            slo, shi = _box_of(j["stow"], obj_lo, obj_hi)
+            dest = (slo + shi) / 2 - centre
+        else:
+            side = 1.0 if centre[0] >= 0 else -1.0
+            dest = np.array([side * obj_size[0] * 0.9, 0.0, 0.0])
+        up = np.array([0.0, lift + max(0.0, dest[1]), 0.0])
+        keys = [[0.0, [0, 0, 0]]]
+        for i in range(1, 6):
+            keys.append([0.4 * i / 5, (up * _ease(i / 5)).tolist()])
+        for i in range(1, 8):
+            t = _ease(i / 7)
+            v = up + (np.array([dest[0], 0, dest[2]]) * t) + np.array([0, (dest[1] - up[1]) * t, 0]) * (i == 7)
+            keys.append([0.4 + 0.6 * i / 7, v.tolist()])
+        track["translation"] = keys
+        pose[:3, 3] = np.array(keys[-1][1])
+        info.update(lifted=round(lift, 4), stowed=bool(j.get("stow")))
+    return pivot, track, pose, info
+
+
+def explode_track(centre, obj_centre, obj_size, depth: int) -> tuple:
+    d = centre - obj_centre
+    n = np.linalg.norm(d)
+    d = d / n if n > 1e-9 else np.array([0, 1.0, 0])
+    dist = float(np.linalg.norm(obj_size)) * (0.25 + 0.1 * depth)
+    keys = [[i / (EASE_SAMPLES - 1), (d * dist * _ease(i / (EASE_SAMPLES - 1))).tolist()] for i in range(EASE_SAMPLES)]
+    pose = np.eye(4)
+    pose[:3, 3] = d * dist
+    return {"translation": keys}, pose
+
+
+# ------------------------------------------------------------------ segmentation (Hunyuan3D-Part, optional)
+def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int) -> dict:
+    g = {
+        "1": {"class_type": "GeomPackLoadMesh", "inputs": {"file_path": model_name}},
+        "2": {"class_type": "LoadSonataEncoder", "inputs": {"precision": "auto", "attn_backend": "auto"}},
+        "3": {"class_type": "ComputeMeshFeatures", "inputs": {"mesh": ["1", 0], "sonata_config": ["2", 0],
+                                                               "all_points": False, "point_num": 100000,
+                                                               "seed": seed % (2 ** 32)}},
+        "4": {"class_type": "LoadP3SAMSegmentor", "inputs": {"precision": "auto", "attn_backend": "auto"}},
+        "5": {"class_type": "P3SAMSegmentMesh", "inputs": {"mesh_with_features": ["3", 0], "p3sam_config": ["4", 0],
+                                                           "prompt_num": 400, "threshold": 0.95, "post_process": True,
+                                                           "batch_size": 8}},
+        "6": {"class_type": "GeomPackSaveMesh", "inputs": {"trimesh": ["5", 0], "file_path": f"{prefix}_segments",
+                                                           "format": "ply"}},
+    }
+    if xpart:
+        g.update({
+            "7": {"class_type": "ComputeMeshFeatures", "inputs": {"mesh": ["5", 0], "sonata_config": ["2", 0],
+                                                                   "all_points": True, "point_num": 100000,
+                                                                   "seed": seed % (2 ** 32)}},
+            "8": {"class_type": "LoadXPartModels", "inputs": {"precision": "auto", "attn_backend": "auto"}},
+            "9": {"class_type": "XPartGenerateParts", "inputs": {
+                "mesh_with_features": ["7", 0], "bounding_boxes": ["5", 1], "xpart_config": ["8", 0],
+                "octree_resolution": octree, "num_inference_steps": 25, "guidance_scale": -1.0, "seed": seed,
+                "pc_size": 40960, "num_sdf_chunks": 30000, "output_coordinate_system": "Y-up (default)"}},
+        })
+    return g
+
+
+def _view(client, name: str, subfolder: str = "") -> bytes:
+    r = client.get("/view", params={"filename": name, "subfolder": subfolder, "type": "output"})
+    if r.status_code != 200:
+        raise RuntimeError(f"ComfyUI has no output {subfolder}/{name} (HTTP {r.status_code})")
+    return r.content
+
+
+def _read_labels(ply_bytes: bytes):
+    """-> (mesh, face labels) from GeomPackSaveMesh's PLY (part_id as a face property)."""
+    import trimesh
+    m = trimesh.load(io.BytesIO(ply_bytes), file_type="ply", process=False)
+    lab = None
+    fa = getattr(m, "face_attributes", None) or {}
+    for k in ("part_id", "face_part_id"):
+        if k in fa:
+            lab = np.asarray(fa[k]).astype(int).reshape(-1)
+    if lab is None:
+        raw = (m.metadata or {}).get("_ply_raw") or {}
+        face = raw.get("face", {}).get("data")
+        if face is not None and "part_id" in getattr(face, "dtype", np.dtype([])).names:
+            lab = np.asarray(face["part_id"]).astype(int).reshape(-1)
+    if lab is None or len(lab) != len(m.faces):
+        raise RuntimeError("the segmentation saved no part labels")
+    return m, lab
+
+
+def segment(client, jid: str, glb: Path, work: Path, seed: int, xpart: bool, octree: int) -> dict:
+    """Run P3-SAM (and X-Part) on the whole model. -> {"seg_mesh", "labels", "parts": [trimesh] or None}. Cached."""
+    import trimesh
+    cache = work / "segments.npz"
+    parts_glb = work / "xpart_parts.glb"
+    if cache.is_file():
+        d = np.load(cache, allow_pickle=True)
+        seg = trimesh.Trimesh(d["v"], d["f"], process=False)
+        parts = None
+        if xpart and parts_glb.is_file():
+            parts = [g for g in trimesh.load(str(parts_glb), force="scene", process=False).dump()]
+        return {"seg_mesh": seg, "labels": d["lab"], "parts": parts}
+    S._update(jid, progress="cutting the model into its parts (P3-SAM" + (" + X-Part" if xpart else "") + ")")
+    S._comfy_free(client)
+    up = S._comfy_upload(client, glb, f"mcp_{jid}_whole.glb")
+    prefix = f"mcp/{jid}/seg"
+    S._comfy_exec(client, jid, "assembly_segment", lambda: seg_graph(up, seed, prefix, xpart, octree))
+    seg, lab = _read_labels(_view(client, "seg_segments.ply", f"mcp/{jid}"))
+    np.savez(cache, v=seg.vertices, f=seg.faces, lab=lab)
+    parts = None
+    if xpart:
+        try:
+            parts_glb.write_bytes(_view(client, f"xpart_parts_{seed}.glb"))
+            parts = [g for g in trimesh.load(str(parts_glb), force="scene", process=False).dump()]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: X-Part output not read: %s", jid, exc)
+    return {"seg_mesh": seg, "labels": lab, "parts": parts}
+
+
+# ------------------------------------------------------------------ orientation
+def orient(whole, category: str, side_png: Optional[Path], front_words: str) -> tuple:
+    """-> (4x4 transform to the canonical frame, note). Up stays +Y. Elongated objects get their long axis on Z and,
+    when the vision check can tell, the front at +Z."""
+    T = np.eye(4)
+    note = None
+    if category not in ELONGATED:
+        return T, note
+    ext = whole.bounds[1] - whole.bounds[0]
+    if ext[0] > ext[2] * 1.15:                         # long axis on X: a quarter turn about Y
+        T[:3, :3] = _rot(np.array([0, 1.0, 0]), -90)
+        note = "turned a quarter so its length runs front to back"
+    return T, note
+
+
+def front_flip(side_png: Path, what: str, front_words: str) -> Optional[bool]:
+    """Ask the vision model which end is the front in a side view rendered from the model's left (+X), where +Z (the
+    assumed front) is on the picture's left. -> True when the front is on the right (turn it round)."""
+    import mesh3d
+    try:
+        q = (f"This is a side view of a 3D model of {what}. Its front is {front_words or 'its front end'}. Is the front "
+             "on the LEFT or the RIGHT of the picture? Answer JSON {\"front\": \"left\"|\"right\"|\"unsure\"}.")
+        d = S._llm_json("You judge pictures of 3D models. Answer with JSON only.",
+                        [mesh3d._img_part(side_png, 768), {"type": "text", "text": q}], 60, 0.1)
+        a = str(d.get("front") or "").lower()
+        return True if a == "right" else False if a == "left" else None
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: front check skipped: %s", exc)
+        return None
+
+
+# ------------------------------------------------------------------ viewer
+VIEWER = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%(title)s</title>
+<style>
+:root{--bg:#20242b;--panel:#2b3038;--ink:#e8eaed;--dim:#9aa3ad;--accent:#f0b429}
+@media (prefers-color-scheme: light){:root{--bg:#e9ecef;--panel:#fff;--ink:#1d2228;--dim:#5b6570;--accent:#b7791f}}
+html,body{margin:0;height:100%%;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,sans-serif}
+#app{display:grid;grid-template-columns:1fr 280px;height:100%%}
+#view{position:relative;min-height:320px}#view canvas{display:block;width:100%%;height:100%%}
+aside{background:var(--panel);padding:14px 16px;overflow:auto}
+h1{font-size:16px;margin:0 0 4px}p.small{color:var(--dim);margin:0 0 12px;font-size:12px}
+h2{font-size:12px;color:var(--dim);margin:16px 0 6px;font-weight:600}
+button{display:block;width:100%%;text-align:left;margin:0 0 6px;padding:8px 10px;border-radius:6px;border:1px solid
+ color-mix(in srgb,var(--ink) 18%%,transparent);background:transparent;color:var(--ink);cursor:pointer;font:inherit}
+button[aria-pressed=true]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 16%%,transparent)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+label{display:flex;gap:8px;align-items:center;margin:0 0 6px}input[type=range]{width:100%%}
+@media (max-width:700px){#app{grid-template-columns:1fr;grid-template-rows:60vh auto}}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head><body><div id="app"><div id="view"></div><aside>
+<h1>%(title)s</h1><p class="small">%(sub)s</p>
+<h2>Motions</h2><div id="motions"></div>
+<h2>Layers</h2><div id="layers"></div>
+<h2>Explode</h2><input id="explode" type="range" min="0" max="1" step="0.01" value="0" aria-label="Explode the parts">
+<h2>Parts</h2><p class="small" id="parts"></p>
+</aside></div>
+<script type="module">
+import * as THREE from "three";
+import {OrbitControls} from "three/addons/controls/OrbitControls.js";
+import {GLTFLoader} from "three/addons/loaders/GLTFLoader.js";
+import {RoomEnvironment} from "three/addons/environments/RoomEnvironment.js";
+const view=document.getElementById("view");
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.toneMapping=THREE.ACESFilmicToneMapping;view.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(getComputedStyle(document.body).getPropertyValue("--bg"));
+scene.environment=new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(),0.04).texture;
+const cam=new THREE.PerspectiveCamera(35,1,0.01,1000);const controls=new OrbitControls(cam,renderer.domElement);
+controls.enableDamping=true;
+const mixer=new THREE.AnimationMixer(scene);const clock=new THREE.Clock();
+function size(){const w=view.clientWidth,h=view.clientHeight;renderer.setSize(w,h,false);cam.aspect=w/h;cam.updateProjectionMatrix();}
+addEventListener("resize",size);
+new GLTFLoader().load("%(glb)s",g=>{
+  const root=g.scene;scene.add(root);
+  const box=new THREE.Box3().setFromObject(root),c=box.getCenter(new THREE.Vector3()),r=box.getSize(new THREE.Vector3()).length();
+  cam.position.copy(c).add(new THREE.Vector3(r*1.0,r*0.45,r*1.25));controls.target.copy(c);cam.near=r/500;cam.far=r*20;
+  const labels=%(labels)s;
+  const motions=document.getElementById("motions");
+  for(const clip of g.animations){
+    const act=mixer.clipAction(clip);const loop=/spin/i.test(clip.name);
+    act.clampWhenFinished=true;act.setLoop(loop?THREE.LoopRepeat:THREE.LoopOnce);
+    const b=document.createElement("button");b.textContent=labels[clip.name]||clip.name.replace(/_/g," ");
+    b.setAttribute("aria-pressed","false");
+    b.onclick=()=>{const on=b.getAttribute("aria-pressed")!=="true";b.setAttribute("aria-pressed",String(on));
+      if(loop){on?act.reset().play():act.stop();return;}
+      act.paused=false;act.timeScale=on?1:-1;if(!act.isRunning()){act.play();}
+      if(on&&act.time>=clip.duration-1e-3)act.time=0;if(!on&&act.time<=1e-3)act.time=clip.duration;};
+    motions.appendChild(b);}
+  if(!g.animations.length)motions.textContent="No moving parts.";
+  const layers={},parts=[];
+  root.traverse(o=>{const L=o.userData&&o.userData.layer;if(L){(layers[L]=layers[L]||[]).push(o);}
+    if(o.isMesh)parts.push(o);});
+  const box2=document.getElementById("layers");
+  for(const [L,objs] of Object.entries(layers)){const lab=document.createElement("label");
+    const cb=document.createElement("input");cb.type="checkbox";cb.checked=true;
+    cb.onchange=()=>objs.forEach(o=>o.visible=cb.checked);lab.append(cb,L);box2.appendChild(lab);}
+  if(!Object.keys(layers).length)box2.textContent="One layer.";
+  document.getElementById("parts").textContent=parts.length+" meshes";
+  const base=new Map();root.updateMatrixWorld(true);
+  root.traverse(o=>{if(!o.isMesh)return;const w=new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3());
+    const d=w.clone().sub(c);if(d.length()<1e-6)d.set(0,1,0);d.normalize().multiplyScalar(r*0.35);
+    const a=o.parent.worldToLocal(w.clone()),b=o.parent.worldToLocal(w.clone().add(d));
+    base.set(o,{p:o.position.clone(),d:b.sub(a)});});
+  document.getElementById("explode").oninput=e=>{const k=+e.target.value;
+    for(const [o,v] of base)o.position.copy(v.p).addScaledVector(v.d,k);};
+  size();});
+renderer.setAnimationLoop(()=>{mixer.update(clock.getDelta());controls.update();renderer.render(scene,cam);});
+size();
+</script></body></html>
+"""
+
+
+def viewer_html(title: str, sub: str, glb_name: str, labels: dict) -> str:
+    esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")    # noqa: E731
+    return VIEWER % {"title": esc(title)[:80], "sub": esc(sub)[:300], "glb": glb_name,
+                     "labels": json.dumps({k: str(v)[:80] for k, v in labels.items()})}
+
+
+# ------------------------------------------------------------------ runner
+BUILD_PROMPT = ("Draw only the {name} of the {obj} in this picture, on its own as a single separate part: {look}. "
+                "Centred, the whole part visible, a three-quarter view from the front left, plain light grey "
+                "background, soft even studio light, the same colours, materials and style as the picture. No other "
+                "parts, no text, no people.")
+
+
+def _child(client, jid: str, prod: dict, key: str, tool: str, label: str, **kw) -> dict:
+    job = S._get(jid) or {}
+    if not prod.get(key):
+        prod[key] = S.create_child(jid, S.capture_job(tool, **kw))
+        S._update(jid, prod=prod, children=list(job.get("children") or []) + [prod[key]])
+    S._update(jid, progress=label)
+    return S.run_child(client, prod[key], label)
+
+
+def _file(cj: dict, *keys) -> Path:
+    files = cj.get("files") or {}
+    for k in keys:
+        if files.get(k):
+            return Path(S._url_to_path(files[k]))
+    raise RuntimeError(f"step {cj.get('id')} saved no {'/'.join(keys)}")
+
+
+def _budget(area: float, total: float, root: bool) -> int:
+    if root:
+        return PART_FACES_MAX
+    share = area / max(total, 1e-12)
+    return int(max(PART_FACES_MIN, min(PART_FACES_MAX, PART_FACES_MAX * 3.0 * share)))
+
+
+def _fit_into(m, box: tuple):
+    """Scale a built part uniformly into its box and centre it there."""
+    lo, hi = m.bounds
+    size = np.maximum(hi - lo, 1e-9)
+    want = np.maximum(box[1] - box[0], 1e-9)
+    s = float(np.min(want / size))
+    m.apply_translation(-(lo + hi) / 2)
+    m.apply_scale(s)
+    m.apply_translation((box[0] + box[1]) / 2)
+    return m
+
+
+def run_assembly(client, jid: str) -> None:
+    import trimesh
+    from scipy.spatial import cKDTree
+    import mesh_tools as MT
+    job = S._get(jid)
+    p = dict(job["params"])
+    prod = dict(job.get("prod") or {})
+    if job["status"] != "running":
+        S._update(jid, status="running", started=S.now())
+    work = S.STATE_DIR / "assembly" / jid
+    work.mkdir(parents=True, exist_ok=True)
+    notes, warns = [], []
+    image = Path(p["inputs"]["image"]) if p["inputs"].get("image") else None
+    lib = job["library"]
+    name = job.get("name") or "assembly"
+
+    # 1. plan
+    plan = p.get("plan")
+    if not plan:
+        if image is None:
+            raise RuntimeError("a plan or a picture is needed")
+        S._update(jid, progress="planning the parts, joints and motions (prompt LLM)")
+        plan = make_plan(p["prompt"], image, p.get("category"))
+        p["plan_raw"] = plan
+    plan = normalise_plan(json.loads(json.dumps(plan)))
+    p["plan"] = plan
+    S._update(jid, params=p)
+    parts = plan["parts"]
+    byid = {q["id"]: q for q in parts}
+    root_id = plan["root"]
+
+    # 2. the whole model
+    if p["inputs"].get("model"):
+        whole_path = Path(p["inputs"]["model"])
+    else:
+        import reuse
+        ref = reuse._as_upload(image, f"{jid}_ref{image.suffix.lower()}")
+        cj = _child(client, jid, prod, "whole", "generate_3d_model", "building the whole model from the picture",
+                    library=lib, image=ref, name=f"{name}_whole", route="single", game_faces=WHOLE_FACES,
+                    game_mesh="decimate", texture=True, texture_size=2048, keep_detail=False, part_check=False,
+                    fix_pose=False, leg_retry=False, qa=False, seed=int(p.get("seed") or 0),
+                    description=plan.get("object"))
+        whole_path = _file(cj, "glb")
+    whole = _load(whole_path)
+    src_lo, src_hi = whole.bounds[0].copy(), whole.bounds[1].copy()      # the model's own frame (X-Part's too)
+
+    # 3. orientation, size, ground
+    S._update(jid, progress="lining the model up (front, up, size)")
+    T, onote = orient(whole, plan["category"], None, plan.get("front") or "")
+    whole.apply_transform(T)
+    if onote:
+        notes.append(onote)
+    if plan["category"] in ELONGATED and not p.get("front_checked"):
+        try:
+            side = MT.render(MT._as_glb(_export_tmp(whole, work / "orient.glb"), work), work / "side", 0, 640,
+                             "#c0c2c6", orbits=[(90, 88)])
+            flip = front_flip(side[0], plan.get("object") or "the object", plan.get("front") or "")
+            if flip:
+                R = np.eye(4)
+                R[:3, :3] = _rot(np.array([0, 1.0, 0]), 180)
+                whole.apply_transform(R)
+                T = R @ T
+                notes.append("turned round: the vision check put its front at the other end")
+            elif flip is None:
+                notes.append("the vision check could not tell the front from the back: check the motions' directions")
+        except Exception as exc:  # noqa: BLE001
+            log.info("job %s: front check skipped: %s", jid, exc)
+    lo, hi = whole.bounds
+    scale = 1.0
+    if plan.get("length_m"):
+        scale = float(plan["length_m"]) / max(float(np.max(hi - lo)), 1e-9)
+    G = np.eye(4)
+    G[:3, :3] *= scale
+    whole.apply_transform(G)
+    lo, hi = whole.bounds
+    off = np.array([-(lo[0] + hi[0]) / 2, -lo[1], -(lo[2] + hi[2]) / 2])
+    whole.apply_translation(off)
+    M = np.eye(4)
+    M[:3, 3] = off
+    M = M @ G @ T                                     # source frame -> canonical frame
+    lo, hi = whole.bounds
+    boxes = {q["id"]: _box_of(q["region"], lo, hi) for q in parts}
+
+    # 4. parts
+    meshes: dict = {}
+    how: dict = {}
+    taken = np.zeros(len(whole.faces), bool)
+    engine = p.get("parts_engine") or "auto"
+    want_whole = [q for q in parts if q["source"] == "whole" and q["id"] != root_id]
+    seg = None
+    if want_whole and engine in ("auto", "segment"):
+        have = __import__("mesh3d").nodes_ready(SEG_NODES)
+        if have:
+            xp = bool(p.get("complete_parts", True)) and __import__("mesh3d").nodes_ready(XPART_NODES)
+            try:
+                seg = segment(client, jid, whole_path, work, int(p.get("seed") or 0) % (2 ** 31), xp,
+                              int(p.get("xpart_octree") or 256))
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                warns.append(f"the part segmentation failed ({str(exc)[:160]}); parts were cut by their boxes")
+        elif engine == "segment":
+            raise RuntimeError("parts_engine=\"segment\" needs the Hunyuan3D-Part nodes in ComfyUI")
+    total_area = float(whole.area)
+    assigned: dict = {q["id"]: [] for q in parts}
+    if seg is not None and seg.get("parts"):
+        # X-Part: closed parts; line their union up with the model, colour them from it, match them to the plan
+        xs = [g for g in seg["parts"] if isinstance(g, trimesh.Trimesh) and len(g.faces)]
+        allv = np.concatenate([g.vertices for g in xs])
+        x_lo, x_hi = allv.min(0), allv.max(0)
+        k = (src_hi - src_lo) / np.maximum(x_hi - x_lo, 1e-9)
+        for g in xs:
+            g.vertices = (g.vertices - x_lo) * k + src_lo        # X-Part's frame -> the model's own frame
+            g.apply_transform(M)                                  # -> the canonical frame
+            gl, gh = g.bounds
+            best, score = root_id, MATCH_MIN
+            for q in want_whole:
+                s = _inside_share(gl, gh, *boxes[q["id"]])
+                if s > score or (abs(s - score) < 1e-6 and best != root_id and
+                                 np.prod(boxes[q["id"]][1] - boxes[q["id"]][0]) < np.prod(boxes[best][1] - boxes[best][0])):
+                    best, score = q["id"], s
+            _vertex_colours_from(g, whole)
+            assigned[best].append(g)
+        for qid, gs in assigned.items():
+            if gs:
+                meshes[qid] = trimesh.util.concatenate(gs)
+                how[qid] = "segmented and completed (P3-SAM + X-Part)"
+        taken[:] = True
+        notes.append(f"P3-SAM found {len(xs)} parts; X-Part rebuilt each one closed; "
+                     f"{sum(1 for q in want_whole if assigned[q['id']])} of {len(want_whole)} planned parts matched")
+    elif seg is not None:
+        # P3-SAM labels: split the textured model's faces
+        sm = seg["seg_mesh"].copy()
+        sm.apply_transform(M)
+        lab = seg["labels"]
+        tree = cKDTree(sm.triangles_center)
+        _, idx = tree.query(whole.triangles_center)
+        flab = lab[idx]
+        for L in np.unique(flab[flab >= 0]):
+            fm = flab == L
+            c = whole.triangles_center[fm]
+            gl, gh = c.min(0), c.max(0)
+            best, score = None, MATCH_MIN
+            for q in want_whole:
+                s = _inside_share(gl, gh, *boxes[q["id"]])
+                if s > score:
+                    best, score = q["id"], s
+            if best:
+                assigned[best].append(np.nonzero(fm)[0])
+        for qid, fl in assigned.items():
+            if fl:
+                f = np.concatenate(fl)
+                meshes[qid] = whole.submesh([f], append=True)
+                taken[f] = True
+                how[qid] = "segmented (P3-SAM labels)"
+        notes.append(f"P3-SAM found {len(np.unique(flab[flab >= 0]))} parts; "
+                     f"{sum(1 for q in want_whole if q['id'] in meshes)} of {len(want_whole)} planned parts matched")
+    # region cut for whole-source parts still missing (smallest boxes first, so a lens comes off before its pod)
+    remaining = None
+    if root_id not in meshes:
+        rest = np.nonzero(~taken)[0]
+        remaining = whole.submesh([rest], append=True) if len(rest) else None
+    for q in sorted(want_whole, key=lambda q: np.prod(boxes[q["id"]][1] - boxes[q["id"]][0])):
+        if q["id"] in meshes:
+            continue
+        if seg is not None and seg.get("parts"):
+            warns.append(f"{q['name']}: no segment matched its place, so it is part of {byid[q['parent']]['name']}")
+            continue
+        piece, rest_m = _box_split(remaining, boxes[q["id"]], whole) if remaining is not None else (None, None)
+        if piece is None or len(piece.faces) < 8:
+            warns.append(f"{q['name']}: nothing of the model lies in its box; left out")
+            continue
+        meshes[q["id"]] = piece
+        remaining = rest_m
+        how[q["id"]] = "cut out by its box (open underneath)"
+    if root_id not in meshes:
+        meshes[root_id] = remaining if remaining is not None and len(remaining.faces) else whole.copy()
+        how[root_id] = "the model minus the cut parts"
+    # build parts (hidden ones), once per group, placed per instance
+    builds = [q for q in parts if q["source"] == "build" and q["id"] != root_id]
+    max_build = int(p.get("max_build") or 6)
+    done_groups: dict = {}
+    for q in builds:
+        g = q.get("group") or q["id"]
+        if g not in done_groups:
+            if len(done_groups) >= max_build:
+                warns.append(f"{q['name']}: over the max_build limit ({max_build}); left out")
+                continue
+            if image is None and not p.get("build_without_picture"):
+                warns.append(f"{q['name']}: no picture to draw it from; left out")
+                continue
+            try:
+                ref = __import__("reuse")._as_upload(image, f"{jid}_ref{image.suffix.lower()}")
+                ij = _child(client, jid, prod, f"pic_{g}", "edit_image", f"drawing the {q['name']} on its own",
+                            library=lib, images=[ref], enhance_prompt=False, name=f"{name}_{g}_pic",
+                            seed=int(p.get("seed") or 0) + len(done_groups) + 1,
+                            prompt=BUILD_PROMPT.format(name=q["name"].replace("_", " ").lower(),
+                                                       obj=plan.get("object") or "object", look=q["look"]))
+                pic = _file(ij, "png", "webp", "jpg")
+                pref = __import__("reuse")._as_upload(pic, f"{jid}_{g}_pic{pic.suffix.lower()}")
+                mj = _child(client, jid, prod, f"model_{g}", "generate_3d_model", f"building the {q['name']} in 3D",
+                            library=lib, image=pref, name=f"{name}_{g}", route="single", game_mesh="decimate",
+                            game_faces=8000, texture=True, texture_size=1024, keep_detail=False, part_check=False,
+                            fix_pose=False, leg_retry=False, qa=False, seed=int(p.get("seed") or 0) + 7,
+                            description=q["look"])
+                done_groups[g] = _load(_file(mj, "glb"))
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                warns.append(f"{q['name']}: could not be built ({str(exc)[:140]}); left out")
+                done_groups[g] = None
+        base = done_groups.get(g)
+        if base is None:
+            continue
+        m = base.copy()
+        first = next((x for x in builds if (x.get("group") or x["id"]) == g), q)
+        if q is not first and np.sign(_centre(q["region"])[0] - 0.5) != np.sign(_centre(first["region"])[0] - 0.5):
+            m.apply_transform(np.diag([-1.0, 1, 1, 1]))          # the other side: mirrored
+        meshes[q["id"]] = _fit_into(m, boxes[q["id"]])
+        how[q["id"]] = "built from its own picture"
+
+    # face budgets
+    for qid, m in list(meshes.items()):
+        meshes[qid] = _simplify(m, _budget(float(m.area), total_area, qid == root_id))
+
+    # 5. joints and motions
+    S._update(jid, progress="placing the hinges and writing the motions")
+    obj_lo, obj_hi = lo, hi
+    pivots, finals, jinfo = {}, {}, {}
+    tracks_by_part = {}
+    for q in parts:
+        if q["id"] not in meshes:
+            continue
+        m = meshes[q["id"]]
+        mlo, mhi = m.bounds
+        if q["joint"]["type"] == "fixed" or q["id"] == root_id:
+            pivots[q["id"]] = ((mlo + mhi) / 2) if q["id"] != root_id else np.zeros(3)
+            continue
+        piv, tr, pose, info = joint_track(q, mlo, mhi, m.centroid, obj_lo, obj_hi)
+        pivots[q["id"]] = piv
+        tracks_by_part[q["id"]] = tr
+        finals[q["id"]] = pose
+        jinfo[q["id"]] = info
+    motions, open_pose, explode_pose = [], {}, {}
+    depth = {}
+    for q in parts:
+        d, x = 0, q
+        while x.get("parent") and x["parent"] in byid and d < 20:
+            d += 1
+            x = byid[x["parent"]]
+        depth[q["id"]] = d
+    for mo in plan["motions"]:
+        trs = []
+        for pid in mo["parts"]:
+            if pid not in meshes:
+                continue
+            if mo.get("explode"):
+                m = meshes[pid]
+                tr, pose = explode_track((m.bounds[0] + m.bounds[1]) / 2, (obj_lo + obj_hi) / 2, obj_hi - obj_lo,
+                                         depth.get(pid, 1))
+                explode_pose[pid] = pose
+            elif pid in tracks_by_part:
+                tr = tracks_by_part[pid]
+                if not jinfo[pid].get("loop"):
+                    open_pose[pid] = finals[pid]
+            else:
+                continue
+            trs.append({"part": byid[pid]["name"], **tr})
+        if trs:
+            loop = any(jinfo.get(pid, {}).get("loop") for pid in mo["parts"])
+            motions.append({"name": mo["name"], "label": mo.get("label") or "", "seconds": mo["seconds"],
+                            "loop": bool(loop and not mo.get("explode")), "tracks": trs})
+    if sum(1 for m in motions if not m["loop"] and m["name"] != "Explode") > 1:
+        allt = []
+        for m in motions:
+            if not m["loop"] and m["name"] != "Explode":
+                allt += m["tracks"]
+        names = [t["part"] for t in allt]
+        if len(names) == len(set(names)):
+            motions.append({"name": "Open_All", "label": "open everything", "seconds": 2.0, "loop": False,
+                            "tracks": allt})
+
+    # 6. assemble (rig service)
+    S._update(jid, progress="assembling the parts in Blender")
+    pack = work / "pack"
+    shutil.rmtree(pack, ignore_errors=True)
+    (pack / "parts").mkdir(parents=True)
+    spec_parts = []
+    for q in parts:
+        if q["id"] not in meshes:
+            continue
+        f = f"parts/{q['id']}.glb"
+        meshes[q["id"]].export(pack / f)
+        par = q.get("parent")
+        while par and par not in meshes:
+            par = byid[par].get("parent")
+        spec_parts.append({"name": q["name"], "file": f, "parent": byid[par]["name"] if par else None,
+                           "pivot": [float(v) for v in pivots.get(q["id"], np.zeros(3))], "layer": q["layer"],
+                           "role": q["joint"]["type"], "label": q["look"][:120]})
+    (pack / "assembly.json").write_text(json.dumps({"parts": spec_parts, "motions": [
+        {k: v for k, v in m.items() if k != "label"} for m in motions]}, indent=1))
+    zpath = work / "assembly.zip"
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for fpath in pack.rglob("*"):
+            if fpath.is_file():
+                z.write(fpath, fpath.relative_to(pack).as_posix())
+    base = MT._base(job, jid)
+    res = MT.rig_run(None, jid, {"kind": "assembly", "base": base, "formats": p.get("formats") or ["glb"]}, zpath)
+    folder = S._dest(lib, "3d")
+    files = {}
+    for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "assembly_glb"):
+        out = folder / Path(path).name
+        shutil.copyfile(path, out)
+        files[{"assembly_glb": "glb", "assembly_fbx": "fbx"}.get(key, key)] = S._url(out)
+    MT.rig_cleanup(jid)
+    glb_out = Path(S._url_to_path(files["glb"]))
+
+    # 7. previews, viewer, joints JSON, plan
+    S._update(jid, progress="drawing the previews")
+    st = MT._studio()
+    tmpw = st._work(jid)
+    try:
+        def posed(poses: dict, dest: Path) -> Optional[Path]:
+            world = {}
+            order = sorted([q for q in parts if q["id"] in meshes], key=lambda q: depth.get(q["id"], 0))
+            ms = []
+            for q in order:
+                par = q.get("parent")
+                Wp = world.get(par, np.eye(4)) if par else np.eye(4)
+                world[q["id"]] = Wp @ poses.get(q["id"], np.eye(4))
+                mm = meshes[q["id"]].copy()
+                mm.apply_transform(world[q["id"]])
+                ms.append(mm)
+            sc = trimesh.Scene(ms)
+            sc.export(dest)
+            return dest
+        sheets = {"closed": {}, "open": open_pose, "exploded": explode_pose}
+        for label, poses in sheets.items():
+            if label != "closed" and not poses:
+                continue
+            g = posed(poses, tmpw / f"{label}.glb")
+            png = MT.angles_sheet(g, tmpw / f"a_{label}", folder / f"{base}_{label}.png")
+            if png:
+                files[f"{label}_png"] = S._url(png)
+        th = MT.thumbnail(glb_out, tmpw, folder / f"{base}_assembly_thumb.png")
+        if th:
+            files["preview_png"] = S._url(th)
+    finally:
+        shutil.rmtree(tmpw, ignore_errors=True)
+    labels = {m["name"]: m.get("label") or m["name"].replace("_", " ") for m in motions}
+    html = folder / f"{base}_viewer.html"
+    html.write_text(viewer_html(plan.get("object") or name, f"{len(spec_parts)} parts, {len(motions)} motions. "
+                                "Drag to turn, scroll to zoom.", glb_out.name, labels))
+    files["viewer_html"] = S._url(html)
+    joints = {"object": plan.get("object"), "category": plan["category"], "units": "metres",
+              "parts": [{"name": sp["name"], "parent": sp["parent"], "pivot": sp["pivot"], "layer": sp["layer"],
+                         "joint": jinfo.get(q["id"], {"type": "fixed"}), "made": how.get(q["id"]),
+                         "triangles": int(len(meshes[q["id"]].faces))}
+                        for sp, q in zip(spec_parts, [q for q in parts if q["id"] in meshes])],
+              "motions": [{"name": m["name"], "label": m.get("label"), "seconds": m["seconds"], "loop": m["loop"],
+                           "parts": [t["part"] for t in m["tracks"]]} for m in motions]}
+    jpath = folder / f"{base}_joints.json"
+    jpath.write_text(json.dumps(joints, indent=1))
+    files["joints_json"] = S._url(jpath)
+    ppath = folder / f"{base}_plan.json"
+    ppath.write_text(json.dumps(plan, indent=1))
+    files["plan_json"] = S._url(ppath)
+    # notes
+    notes.insert(0, f"{plan.get('object') or 'object'} ({plan['category']}): {len(spec_parts)} parts, "
+                    f"{len(motions)} motions ({', '.join(m['name'] for m in motions) or 'none'}).")
+    notes.append("parts: " + "; ".join(f"{byid[qid]['name']} ({how.get(qid)}, {len(meshes[qid].faces):,} triangles)"
+                                       for qid in meshes))
+    if any("box" in (h or "") for h in how.values()):
+        notes.append("Parts cut out by their box are open underneath (the body under them shows a hole when they "
+                     "open). The Hunyuan3D-Part nodes (comfyui/addons/install.sh) segment and close them instead.")
+    notes.append("viewer_html plays every motion (buttons), toggles layers and explodes the parts; joints_json lists "
+                 "each pivot and axis (metres, glTF axes: +Y up, +Z front); plan_json is the part plan: edit it and "
+                 "pass it back as plan= to change a hinge, a part or a motion without re-planning.")
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes,
+              warning="; ".join(warns) if warns else None, prod=prod)
+    shutil.rmtree(work / "pack", ignore_errors=True)
+
+
+def _export_tmp(m, path: Path) -> Path:
+    m.export(path)
+    return path
+
+
+DOC = """Make a 3D model broken into separate, working parts from a picture and a description: the parts that move
+move (doors, hood, hatch and pop-up headlights on hinges, a removable roof that lifts off and stows, wheels that
+spin, sliding parts), each on a pivot at its real hinge, with one animation per motion; machines and engines can be
+pulled apart (exploded); layered subjects (anatomy: skin, muscle, skeleton, organs, vessels) come as layers to show
+or hide. Works for any kind of object: cars, trains, aircraft, boats, engines, furniture, anatomy.
+How: the prompt LLM looks at the picture and plans the part tree (each part's place, parent, joint and motion);
+generate_3d_model builds the whole object from the picture; the parts it shows are cut from it (with the
+Hunyuan3D-Part nodes: segmented by P3-SAM and rebuilt closed by X-Part; without them: cut by their place); parts the
+picture doesn't show (an engine under a closed hood, seats, a chassis, inner layers) are drawn on their own (FLUX
+Klein, the picture as reference) and built separately; Blender in the rig service assembles everything with the
+hinges and motions. 30-120 minutes, more with many hidden parts.
+prompt: what to make and which parts should move or be shown, e.g. "a 1982 Corvette: pop-up headlights, opening
+  doors, hood and rear glass hatch, removable T-tops that stow in the back, spinning wheels, the engine and chassis
+  underneath".
+image: the picture of the object (a photo, render or drawing). model: instead of building from a picture, break an
+  existing 3D model down (a generate_3d_model job_id, an upload: or a /files/ link); the image is still used for
+  hidden parts if given.
+plan: a part plan (the plan_json of an earlier run, edited) instead of planning again.
+category: "auto" (default) or vehicle, train, aircraft, boat, machine, engine, anatomy, furniture, building, creature,
+  character, other.
+parts_engine: "auto" (default): segmentation when the Hunyuan3D-Part nodes are installed, else cut by place;
+  "segment" requires them; "region" always cuts by place.
+complete_parts: (default true) with segmentation, X-Part rebuilds each part closed (no hole under a door).
+max_build: how many hidden parts may be built separately (default 6; each takes 10-20 minutes).
+formats: "glb" (default) and/or "fbx".
+Gives: glb (the assembly: a node per part at its pivot, one animation per motion, layers as extras), viewer_html
+(open it: buttons for every motion, layer toggles, explode slider), closed_png / open_png / exploded_png (10 views
+each), joints_json, plan_json, preview_png."""
+
+
+def register(server) -> None:
+    init(server)
+    S.LOCAL_RUNNERS.update({"assembly3d": run_assembly})
+    S.BUILDERS["assembly_segment"] = lambda p, prefix, names: seg_graph(names["model"], int(p.get("seed") or 0),
+                                                                         prefix, bool(p.get("xpart", True)), 256)
+    S.RUN_TIMEOUTS["assembly3d"] = 6 * 3600
+    S.MODEL_LICENSES.update({"Hunyuan3D-Part (P3-SAM, X-Part)": "Tencent Hunyuan community licence (not in the EU, UK "
+                                                                "or South Korea); used privately here"})
+    mcp = S.mcp
+
+    @mcp.tool(description=DOC + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
+    def create_3d_assembly(prompt: str, library: str, image: Optional[str] = None, model: Optional[str] = None,
+                           plan: Optional[dict] = None, category: Literal[
+                               "auto", "vehicle", "train", "aircraft", "boat", "machine", "engine", "anatomy",
+                               "furniture", "building", "creature", "character", "other"] = "auto",
+                           parts_engine: Literal["auto", "segment", "region"] = "auto", complete_parts: bool = True,
+                           max_build: int = 6, formats: Optional[list[Literal["glb", "fbx"]]] = None,
+                           seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        import mesh_tools as MT
+        lib = S._check_library(library)
+        if not (prompt or "").strip():
+            raise ValueError("prompt: say what to make and which parts should move")
+        if not image and not model and not plan:
+            raise ValueError("give image (a picture of the object), or model (a 3D model to break down)")
+        if not S._llm_ready() and not plan:
+            raise ValueError("planning the parts needs the prompt LLM (PROMPT_LLM_URL); or pass a plan")
+        if not MT.RIG_URL:
+            raise ValueError("assembling the parts needs the rig service (RIG_URL). Nothing was queued.")
+        h = MT.rig_health()
+        if h is not None and not h.get("assembly") and not S.install_check_off():
+            raise ValueError("The rig service on the media server is older than 5.48.0 (no assembly step): rebuild the "
+                             "media-rig container from this version's rig folder. Nothing was queued.")
+        max_build = int(S._check_range("max_build", max_build, 0, 12))
+        fmts = [f for f in (formats or ["glb"]) if f in ("glb", "fbx")] or ["glb"]
+        inputs = {}
+        if image:
+            inputs["image"] = S._media(image, "image", "image")
+            try:
+                import bodymotion
+                why = bodymotion.likeness_check(inputs["image"])
+            except Exception:  # noqa: BLE001
+                why = None
+            if why:
+                raise ValueError(f"Not made: {why}. Nothing was queued.")
+        if model:
+            inputs["model"] = S._media(model, "model", "model")
+        if plan is not None:
+            plan = normalise_plan(json.loads(json.dumps(plan)))
+        params = {"prompt": prompt.strip()[:2000], "inputs": inputs, "plan": plan, "category": category,
+                  "parts_engine": parts_engine, "complete_parts": bool(complete_parts), "max_build": max_build,
+                  "formats": fmts, "seed": S._seed(seed)}
+        return S.submit(tool="create_3d_assembly", workflow="assembly3d", kind="model3d_assembly", library=lib,
+                        name=S.slug(name or "assembly", "assembly"), params=params,
+                        model_label="assembly: plan + generate_3d_model + parts + Blender",
+                        eta="30-120 minutes (more with many hidden parts)")

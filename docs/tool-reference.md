@@ -1082,6 +1082,33 @@ Setup: the Hi3D custom nodes (github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D) in ComfyU
 
 Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D Open License v1.0: generated meshes can be used, edited and sold freely; the weights themselves carry its Acceptable Use Policy.
 
+### 3D assemblies with moving parts (server v5.48)
+
+`create_3d_assembly(prompt, library, image | model, plan?, category?, parts_engine?, complete_parts?, max_build?,
+formats?)` makes a model broken into named parts with working joints and one animation per motion, for any kind of
+object (cars, trains, aircraft, engines, furniture, anatomy layers).
+
+1. **Plan**: the prompt LLM reads the picture and the request and writes the part tree: each part's parent, its place
+   in the object's box (shares of left-right, bottom-top, back-front, seen from the object), its source ("whole": cut
+   from the model built from the picture; "build": hidden parts drawn and built on their own), its layer and its
+   joint in words (hinge axis and edge, which way it opens and how far; slide; spin; detach with a stow place).
+   Repeated parts (wheels, doors, pop-up lights) are instances. Saved as plan_json; edit it and pass it back as
+   `plan=` to change anything without re-planning.
+2. **Whole model**: generate_3d_model from the picture (single build, textured, 100k-triangle mesh to cut from).
+3. **Orient**: elongated objects get their length front to back; a vision check on a side view puts the front at +Z.
+   Scaled to the plan's real size in metres, on the ground.
+4. **Parts**: with the Hunyuan3D-Part nodes, P3-SAM segments the model and X-Part rebuilds each part closed; parts
+   are matched to the plan by place and coloured from the textured model. Without them, each part is cut out along its
+   box with clean planar cuts (open underneath). Hidden parts: FLUX Klein draws the part alone from the picture,
+   generate_3d_model builds it, it is fitted into its box (mirrored for the other side).
+5. **Joints**: pivots from each part's own box and the plan's edge words; the rotation's sign is chosen so the part
+   moves the way the plan says it opens; spin loops 360 degrees; detach lifts and stows; "Explode" for machines,
+   engines and anatomy; "Open_All" when several things open.
+6. **Assembly**: the rig service's Blender (rig_assembly.py) builds a pivot node per part with the hierarchy, one
+   glTF animation per motion (NLA tracks), layers as extras; optionally FBX.
+7. **Outputs**: glb, viewer_html (three.js: a button per motion, layer toggles, explode slider), closed_png /
+   open_png / exploded_png, joints_json (pivots and axes in metres, glTF axes), plan_json.
+
 ### 3D quality options (server v5.47)
 
 Taken from PixelArtistry's local character pipeline (concept to playable character on a 16 GB card, 2026-12) and

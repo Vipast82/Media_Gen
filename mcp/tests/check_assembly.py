@@ -1,0 +1,178 @@
+"""5.48.0 create_3d_assembly: plan -> whole model -> parts (cut by region, built) -> joints -> Blender assembly.
+The children and the LLM are faked; with RIG_PYTHON set (bpy 4.2), the real Blender step runs."""
+import json, math, os, shutil, subprocess, sys, tempfile, zipfile
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "build"))
+import trimesh
+from PIL import Image
+import server as S
+import assembly3d as A
+import mesh_tools as MT
+ok = 0
+def check(c, msg):
+    global ok
+    assert c, msg
+    ok += 1
+
+tmp = Path(tempfile.mkdtemp())
+store = {}
+S._get = lambda jid: store.get(jid)
+S._update = lambda jid, **kw: store.setdefault(jid, {}).update(kw)
+S.STATE_DIR, S._dest, S._url, S._sidecar = tmp, (lambda lib, kind: tmp), (lambda p: str(p)), (lambda *a, **k: None)
+S._url_to_path = lambda u: u
+S.UPLOAD_DIR = tmp / "uploads"
+Image.new("RGB", (512, 512), (200, 30, 30)).save(tmp / "car.png")
+
+# a car: long along X (to test the quarter turn), wheels fused, a hood on top at the +X end
+def car():
+    body = trimesh.creation.box((4.0, 0.7, 1.8)); body.apply_translation((0, 0.65, 0))
+    hood = trimesh.creation.box((1.3, 0.08, 1.6)); hood.apply_translation((1.3, 1.04, 0))
+    parts = [body, hood]
+    for x in (-1.3, 1.3):
+        for z in (-0.95, 0.95):
+            w = trimesh.creation.cylinder(0.33, 0.25, sections=20)
+            w.apply_translation((x, 0.33, z))
+            parts.append(w)
+    m = trimesh.util.concatenate(parts)
+    m = m.subdivide().subdivide()
+    m.visual = trimesh.visual.ColorVisuals(m, vertex_colors=np.tile([200, 20, 20, 255], (len(m.vertices), 1)))
+    return m
+car().export(tmp / "whole.glb")
+eng = trimesh.creation.box((0.6, 0.5, 0.8)); eng.export(tmp / "engine.glb")
+
+PLAN = {"object": "test sports car", "category": "vehicle", "length_m": 4.5, "front": "the headlights end",
+        "parts": [
+            {"id": "body", "name": "Body", "parent": None, "source": "whole", "region": {}, "joint": {"type": "fixed"}},
+            {"id": "hood", "name": "Hood", "parent": "body", "source": "whole",
+             "region": {"left_right": [0.05, 0.95], "bottom_top": [0.8, 1.0], "back_front": [0.66, 1.0]},
+             "joint": {"type": "hinge", "axis": "left_right", "edge": "back top", "opens": "up", "degrees": 60}},
+            {"id": "wheel", "name": "Wheel", "parent": "body", "source": "whole", "layer": "wheels",
+             "region": {"left_right": [0, 0.2], "bottom_top": [0, 0.5], "back_front": [0.8, 1.0]},
+             "instances": [{"suffix": "FL", "region": {"left_right": [0, 0.16], "bottom_top": [0, 0.5], "back_front": [0.72, 1.0]}},
+                           {"suffix": "FR", "region": {"left_right": [0.84, 1.0], "bottom_top": [0, 0.5], "back_front": [0.72, 1.0]}},
+                           {"suffix": "RL", "region": {"left_right": [0, 0.16], "bottom_top": [0, 0.5], "back_front": [0.0, 0.28]}},
+                           {"suffix": "RR", "region": {"left_right": [0.84, 1.0], "bottom_top": [0, 0.5], "back_front": [0.0, 0.28]}}],
+             "joint": {"type": "spin", "axis": "left_right"}},
+            {"id": "engine", "name": "Engine", "parent": "body", "source": "build", "layer": "engine", "look": "a V8",
+             "region": {"left_right": [0.3, 0.7], "bottom_top": [0.3, 0.7], "back_front": [0.65, 0.95]}, "joint": {"type": "fixed"}}],
+        "motions": [{"name": "Hood_Open", "parts": ["hood"], "seconds": 1.5}]}
+pl = A.normalise_plan(json.loads(json.dumps(PLAN)))
+check([q["name"] for q in pl["parts"]][:3] == ["Body", "Hood", "Wheel_FL"] and len(pl["parts"]) == 7, "instances expanded")
+check({m["name"] for m in pl["motions"]} >= {"Hood_Open", "Wheel_Spin"}, f"a motion per moving group {[m['name'] for m in pl['motions']]}")
+
+S._llm_json = lambda system, content, *a, **k: (json.loads(json.dumps(PLAN)) if "plan" in system.lower()
+                                                 else {"front": "left"})
+S._llm_ready = lambda: True
+kids = {}
+S.capture_job = lambda tool, **kw: {"tool": tool, **kw}
+def create_child(parent, spec):
+    cid = f"c{len(kids)}"; kids[cid] = spec; return cid
+S.create_child = create_child
+def run_child(client, cid, label):
+    sp = kids[cid]
+    if sp["tool"] == "generate_3d_model":
+        return {"id": cid, "files": {"glb": str(tmp / ("engine.glb" if "engine" in sp["name"] else "whole.glb"))}}
+    return {"id": cid, "files": {"png": str(tmp / "car.png")}}
+S.run_child = run_child
+import mesh3d
+mesh3d.nodes_ready = lambda classes, ttl=300: False
+MT.render = lambda *a, **k: [tmp / "car.png"]
+MT.angles_sheet = lambda g, w, dest, **k: (shutil.copyfile(g, dest.with_suffix(".glb")) and None)
+MT.thumbnail = lambda *a, **k: None
+MT.rig_cleanup = lambda jid: None
+RIG_PY = os.environ.get("RIG_PYTHON")
+RIG = Path(__file__).resolve().parents[2] / "rig"
+def fake_rig_run(client, jid, spec, src):
+    root = tmp / "rigwork" / "assembly"; shutil.rmtree(root.parent, ignore_errors=True); root.mkdir(parents=True)
+    zipfile.ZipFile(src).extractall(root)
+    spec_json = json.loads((root / "assembly.json").read_text())
+    store[jid]["_spec"] = spec_json
+    out = tmp / "rigwork" / "out"
+    if RIG_PY:
+        r = subprocess.run([RIG_PY, str(RIG / "rig_blender.py"), "assembly", str(root / "assembly.json"), str(out), "car",
+                            json.dumps({"formats": ["glb"]})], capture_output=True, text=True, timeout=600, cwd=str(RIG))
+        assert "RESULT" in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
+        res = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("RESULT "))[7:])
+        res["local"] = {k: str(out / v) for k, v in res["files"].items()}
+        return res
+    out.mkdir(parents=True, exist_ok=True); (out / "car_assembly.glb").write_bytes((tmp / "whole.glb").read_bytes())
+    return {"local": {"assembly_glb": str(out / "car_assembly.glb")}, "files": {}}
+MT.rig_run = fake_rig_run
+import reuse
+reuse._as_upload = lambda src, name: "upload:" + name
+
+store["a1"] = {"id": "a1", "name": "car", "library": "personal", "status": "queued", "tool": "create_3d_assembly",
+               "params": {"prompt": "a sports car with an opening hood and spinning wheels, engine underneath",
+                          "inputs": {"image": str(tmp / "car.png")}, "plan": None, "category": "auto",
+                          "parts_engine": "auto", "complete_parts": True, "max_build": 6, "formats": ["glb"], "seed": 5}}
+A.run_assembly(None, "a1")
+j = store["a1"]
+check(j["status"] == "done", f"done ({j.get('error')})")
+spec = j["_spec"]
+names = [p["name"] for p in spec["parts"]]
+check(set(names) >= {"Body", "Hood", "Wheel_FL", "Wheel_RR", "Engine"}, f"parts {names}")
+hood = next(p for p in spec["parts"] if p["name"] == "Hood")
+wfl = next(p for p in spec["parts"] if p["name"] == "Wheel_FL")
+check(wfl["parent"] == "Body" and hood["parent"] == "Body", "hierarchy")
+# canonical frame: length on Z (the car was long on X), front +Z (the fake vision says the front is on the left)
+pm = trimesh.load(str(tmp / "rigwork" / "assembly" / "parts" / "body.glb"), force="mesh")
+ext = pm.bounds[1] - pm.bounds[0]
+check(ext[2] > ext[0] * 1.5 and abs(max(ext) - 4.5) < 0.6, f"turned and scaled to 4.5 m ({ext.round(2)})")
+check(pm.bounds[0][1] > -0.05, "on the ground")
+hm = trimesh.load(str(tmp / "rigwork" / "assembly" / "parts" / "hood.glb"), force="mesh")
+check(abs(hood["pivot"][2] - hm.bounds[0][2]) < 1e-3 and abs(hood["pivot"][1] - hm.bounds[1][1]) < 1e-3,
+      "hood pivot at its back top edge")
+mot = {m["name"]: m for m in spec["motions"]}
+hq = mot["Hood_Open"]["tracks"][0]["rotation"][-1][1]
+# the hood's front must go up: rotate its centre about the pivot
+ax = np.array(hq[:3]); ang = 2 * math.atan2(np.linalg.norm(ax), hq[3]); ax = ax / np.linalg.norm(ax)
+c = hm.centroid - np.array(hood["pivot"])
+rot = c * math.cos(ang) + np.cross(ax, c) * math.sin(ang) + ax * np.dot(ax, c) * (1 - math.cos(ang))
+check(rot[1] > c[1] + 0.2, f"the hood opens up ({c.round(2)} -> {rot.round(2)})")
+check(mot["Wheel_Spin"]["loop"] and len(mot["Wheel_Spin"]["tracks"]) == 4, "four wheels spin in one looping motion")
+wm = trimesh.load(str(tmp / "rigwork" / "assembly" / "parts" / "wheel_fl.glb"), force="mesh")
+check(np.allclose(wfl["pivot"], (wm.bounds[0] + wm.bounds[1]) / 2, atol=1e-3), "wheel pivot at its hub")
+check(wm.bounds[1][0] > 0 and wm.bounds[0][2] > 0, f"the front-left wheel is front (+Z) left (+X) {wm.bounds.round(2)}")
+files = j["files"]
+check(all(k in files for k in ("glb", "viewer_html", "joints_json", "plan_json")), f"files {list(files)}")
+html = Path(files["viewer_html"]).read_text()
+check("GLTFLoader" in html and Path(files["glb"]).name in html, "viewer loads the assembly")
+jj = json.loads(Path(files["joints_json"]).read_text())
+check(any(p["joint"]["type"] == "hinge" for p in jj["parts"]), "joints json")
+check(any("Engine" in n and "built" in n for n in j["notes"]), "engine built from its own picture")
+if RIG_PY:
+    import struct
+    b = Path(files["glb"]).read_bytes(); n = struct.unpack("<I", b[12:16])[0]; g = json.loads(b[20:20 + n])
+    anims = {a["name"] for a in g.get("animations", [])}
+    check({"Hood_Open", "Wheel_Spin"} <= anims, f"glTF animations {anims}")
+    print("  real Blender assembly checked")
+print(f"check_assembly: {ok} checks passed")
+
+# the segmentation route: X-Part's closed parts (in its own normalised frame) are lined up, coloured and matched
+def xpart_parts():
+    body = trimesh.creation.box((4.0, 0.7, 1.8)); body.apply_translation((0, 0.65, 0))
+    hood = trimesh.creation.box((1.3, 0.08, 1.6)); hood.apply_translation((1.3, 1.04, 0))
+    ws = []
+    for x in (-1.3, 1.3):
+        for z in (-0.95, 0.95):
+            w = trimesh.creation.cylinder(0.33, 0.25, sections=20); w.apply_translation((x, 0.33, z)); ws.append(w)
+    ps = [body, hood] + ws
+    allv = np.concatenate([g.vertices for g in ps]); lo_, hi_ = allv.min(0), allv.max(0)
+    for g in ps:                                   # X-Part: everything in [-1, 1]
+        g.vertices = (g.vertices - (lo_ + hi_) / 2) / (hi_ - lo_).max() * 2
+    return ps
+mesh3d.nodes_ready = lambda classes, ttl=300: True
+A.segment = lambda client, jid, glb, work, seed, xp, octree: {"seg_mesh": None, "labels": None, "parts": xpart_parts()}
+store["a2"] = json.loads(json.dumps({k: v for k, v in store["a1"].items() if k in ("id", "name", "library", "tool")}))
+store["a2"].update(id="a2", status="queued", params=dict(store["a1"]["params"], plan=PLAN))
+store["a2"]["params"]["inputs"] = {"image": str(tmp / "car.png")}
+A.run_assembly(None, "a2")
+j2 = store["a2"]
+check(j2["status"] == "done", "segmentation route done")
+made = {p["name"]: p.get("made") for p in json.loads(Path(j2["files"]["joints_json"]).read_text())["parts"]}
+check(made.get("Hood", "").startswith("segmented") and made.get("Wheel_RL", "").startswith("segmented"),
+      f"hood and wheels from X-Part ({made})")
+hm2 = trimesh.load(str(tmp / "rigwork" / "assembly" / "parts" / "hood.glb"), force="mesh")
+check(hm2.visual.kind == "vertex" and hm2.bounds[0][2] > 0, "X-Part hood lined up at the front and coloured")
+print(f"check_assembly (with segmentation): {ok} checks passed")

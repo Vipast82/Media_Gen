@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.48.0 (2026-12-14)
+- **create_3d_assembly** (assembly3d.py, rig/rig_assembly.py): a picture plus a description -> a 3D model broken into
+  named parts with working joints and one animation per motion (hinges, slides, spinning wheels, detachable panels
+  that stow, explode for machines and anatomy layers). Agnostic: the part tree, places and joints come from an LLM
+  plan (editable, passed back as plan=), not from code per object kind. Parts come from the model built from the
+  picture (segmented and rebuilt closed by Hunyuan3D-Part P3-SAM + X-Part when installed, else cut along their boxes
+  with planar cuts), or are built on their own from a generated picture when the photo doesn't show them. Blender
+  assembles pivots, hierarchy and NLA-track animations into one GLB; a three.js viewer page, joints JSON and posed
+  previews come with it. Tested offline end to end with real Blender (hood opens up about its back edge, four wheels
+  spin in one looping motion, the engine built separately sits under the hood).
+- install.sh: ComfyUI-GeometryPack and ComfyUI-Hunyuan3D-Part (isolated comfy-env environments; H3DPART=0 skips).
+- rig service: new "assembly" job (rebuild media-rig).
+
 ## 5.47.0 (2026-12-14)
 3D quality pass from PixelArtistry's local character pipeline (one concept image to a playable character on a 16 GB
 card): every gap it showed against Media_Gen is filled or written down.

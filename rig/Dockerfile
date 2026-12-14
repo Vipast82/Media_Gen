@@ -25,6 +25,6 @@ RUN pip install -r /tmp/requirements.lock --extra-index-url https://download.pyt
     && python -c "import bpy, torch, spconv, torch_scatter, flash_attn, open3d; print('bpy', bpy.app.version_string, 'torch', torch.__version__)" \
     && python -c "import bpy; print(bpy.app.version_string)" > /opt/unirig/BLENDER_VERSION
 
-COPY rig_api.py rig_job.py rig_blender.py rig_vehicle.py rig_template.py /app/
+COPY rig_api.py rig_job.py rig_blender.py rig_vehicle.py rig_template.py rig_assembly.py /app/
 EXPOSE 8198
 CMD ["python", "/app/rig_api.py"]

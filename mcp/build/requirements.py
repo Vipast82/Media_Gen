@@ -266,6 +266,15 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             opt.append(rv)
             notes.append("RelayVSR (one step, much quicker; needs a ComfyUI newer than 0.42) is used by itself once its "
                          "files are installed and ComfyUI has its nodes.")
+    elif tool == "create_3d_assembly":
+        req.append("klein")
+        segp = _pack_missing(["GeomPackLoadMesh", "P3SAMSegmentMesh", "XPartGenerateParts"])
+        if segp:
+            notes.append("Part segmentation (Hunyuan3D-Part: P3-SAM + X-Part) is not installed: parts are cut out by "
+                         "their place instead (open underneath). comfyui/addons/install.sh installs it; its models "
+                         "download on the first run.")
+        notes.append("Needs the prompt LLM (planning, front check) and the rig service (Blender assembly); hidden parts "
+                     "use FLUX Klein and generate_3d_model.")
     elif tool == "rig_3d_model" and a.get("method") == "skintokens":
         req.append("skintokens")
         packs += _pack_missing(["SkinTokensModelLoader", "SkinTokensGenerator"])

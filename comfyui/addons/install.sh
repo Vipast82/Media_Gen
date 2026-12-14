@@ -29,6 +29,13 @@ LATO2_REPO="https://github.com/sakalond/ComfyUI-LATO2"
 LATO2_REF="b9056ca27e6dbdfe546de4700f98afe8c1e7bcf5"
 SKT_REPO="https://github.com/Aero-Ex/ComfyUI-SkinTokens"
 SKT_REF="c02e93548cc39fd09e5156e551d171b62e9c225f"
+# 5.48.0 (on unless H3DPART=0): Hunyuan3D-Part (P3-SAM part segmentation + X-Part closed parts) for create_3d_assembly,
+# with GeometryPack (its mesh loader/saver). Both set up their own isolated environments (comfy-env / pixi); the
+# models (tencent/Hunyuan3D-Part, facebook/sonata) download on the first run into models/hunyuan3d-part and models/sonata
+GPACK_REPO="https://github.com/PozzettiAndrea/ComfyUI-GeometryPack"
+GPACK_REF="1cbd14431bc88df27e5368f3e375b6bafd09006e"
+H3DP_REPO="https://github.com/PozzettiAndrea/ComfyUI-Hunyuan3D-Part"
+H3DP_REF="b9b151be6e30a0c4186d97b35475dd14c73c8153"
 
 say() { printf '[media-gen add-ons] %s\n' "$*"; }
 
@@ -161,6 +168,19 @@ mkdir -p "$APP/models/foley" "$APP/models/asr"
 if [ "${SKINTOKENS:-1}" = "1" ]; then
     say "SkinTokens rigging nodes at ${SKT_REF:0:7} (rig_3d_model method=\"skintokens\")"
     pack ComfyUI-SkinTokens "$SKT_REPO" "$SKT_REF"
+fi
+if [ "${H3DPART:-1}" = "1" ]; then
+    say "Hunyuan3D-Part (P3-SAM + X-Part) and GeometryPack (create_3d_assembly part segmentation); isolated environments"
+    for pk in "ComfyUI-GeometryPack $GPACK_REPO $GPACK_REF" "ComfyUI-Hunyuan3D-Part $H3DP_REPO $H3DP_REF"; do
+        set -- $pk
+        pack "$1" "$2" "$3"
+        if "$PY" -m pip install -q -r "$NODES/$1/requirements.txt" && (cd "$NODES/$1" && "$PY" install.py); then
+            say "  $1 ready"
+        else
+            say "  $1 setup failed (the rest is installed); create_3d_assembly cuts parts by their place until it works."
+            say "  Run it again later with: cd $NODES/$1 && $PY -m pip install -r requirements.txt && $PY install.py"
+        fi
+    done
 fi
 if [ "${LATO2:-1}" = "1" ]; then
     say "LATO.2 low-poly remesh at ${LATO2_REF:0:7} (generate_3d_model game_mesh=\"lato2\"): its own Python env in"

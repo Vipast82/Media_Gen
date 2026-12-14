@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -82,7 +83,8 @@ def blender(mode: str, src: Path, out: Path, base: str, opts: dict) -> dict:
     err.unlink(missing_ok=True)
     label = {"finish": "Blender: game clean-up and export" + (" (R15 skeleton)" if opts.get("skeleton") == "r15" else ""),
              "convert": "Blender: quad remesh and texture bake" if opts.get("remesh") == "quad" else "Blender: converting", "animate": "Blender: building the animated model",
-             "vehicle": "Blender: building the vehicle (wheels, arches, Roblox setup)"}[mode]
+             "vehicle": "Blender: building the vehicle (wheels, arches, Roblox setup)",
+             "assembly": "Blender: assembling the parts, their hinges and motions"}[mode]
     try:
         step(label, [sys.executable, str(APP / "rig_blender.py"), mode, str(src), str(out), base, json.dumps(opts)],
              cwd=WORK, timeout=1800, env={"RIG_ERROR_FILE": str(err)})
@@ -216,6 +218,27 @@ def do_template(spec: dict) -> dict:
             "problems": r.get("problems") or [], "warnings": r.get("warnings") or []}
 
 
+def do_assembly(spec: dict) -> dict:
+    """5.48.0, create_3d_assembly: a zip of part GLBs plus assembly.json -> one GLB with a pivot per moving part and
+    one animation per motion (rig_assembly.py)."""
+    import zipfile
+    src = WORK / spec["input"]
+    root = WORK / "assembly"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    with zipfile.ZipFile(src) as z:
+        for m in z.namelist():
+            dest = (root / m).resolve()
+            if not str(dest).startswith(str(root.resolve())):
+                raise RuntimeError(f"unsafe path in the parts archive: {m}")
+        z.extractall(root)
+    out = WORK / "out"
+    rep = blender("assembly", root / "assembly.json", out, spec.get("base") or "model",
+                  {"formats": spec.get("formats") or ["glb"]})
+    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "parts": rep.get("parts"),
+            "motions": rep.get("motions"), "report": rep.get("after")}
+
+
 def do_clips(spec: dict) -> dict:
     """The template rig with described clips added (the library clips too unless clips is "none")."""
     return do_template(spec)
@@ -268,7 +291,7 @@ def main() -> None:
     try:
         result = {"rig": do_rig, "convert": do_convert, "animate": do_animate,
                   "vehicle": do_vehicle, "template": do_template, "finish": do_finish,
-                  "clips": do_clips}[spec["kind"]](spec)
+                  "clips": do_clips, "assembly": do_assembly}[spec["kind"]](spec)
     except Exception as exc:  # noqa: BLE001
         log("failed:", exc)
         status(state="failed", error=str(exc)[:1000], progress=None)
