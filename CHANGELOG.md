@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.48.2 (2026-12-15)
+- generate_3d_model: game_mesh "auto" takes LATO.2 only for face budgets it can reach (10,000 or less). LATO.2 places
+  at most 5000 vertices, so on the 5.47 King test at a 20k budget it stopped at 8.5k faces in 161 loose pieces, with
+  more UV islands (646 against 367) and a smeared monocle; decimation kept 19k faces in one connected piece and the
+  crispest monocle and trim. game_mesh "lato2" still forces it.
+
 ## 5.48.1 (2026-12-14)
 - create_3d_assembly: the part segmentation loads the model with GeometryPack's path loader. The file-list loader's
   choices are fixed when ComfyUI starts (its isolated environment caches them), so the first GPU test's upload was

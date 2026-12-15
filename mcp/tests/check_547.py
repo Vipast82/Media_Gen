@@ -154,4 +154,12 @@ check(M._lato_failed("l1", RuntimeError("LATO2Remesh: CUDA error")) and store["l
 check(not M._lato_failed("l1", RuntimeError("x")), "only once")
 store["l2"] = {"id": "l2", "status": "running", "params": {"game_mesh": "lato2"}}
 check(not M._lato_failed("l2", RuntimeError("CUDA out of memory")), "out of memory keeps its own retry")
+_nr = M.nodes_ready
+M.nodes_ready = lambda names: True
+check(M.pick_game_mesh("auto", 20000)[0] == "decimate" and M.pick_game_mesh("auto", 8000)[0] == "lato2"
+      and M.pick_game_mesh("auto")[0] == "lato2" and M.pick_game_mesh("lato2", 20000)[0] == "lato2",
+      "auto: LATO.2 only for budgets it can reach (10k or less)")
+check(M.quality_kw({"game_faces": 20000})["game_mesh"] == "decimate"
+      and M.quality_kw({"game_faces": 6000})["game_mesh"] == "lato2", "children resolve auto by the budget")
+M.nodes_ready = _nr
 print(f"check_547 (all): {ok} checks passed")

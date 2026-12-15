@@ -283,8 +283,14 @@ def nodes_ready(classes: list, ttl: float = 300.0) -> bool:
     return ok
 
 
-def pick_game_mesh(choice: str) -> tuple:
-    """(game mesh route, note): "auto" takes LATO.2 when its node pack is installed (install.sh LATO2=1)."""
+LATO_AUTO_MAX = 10_000              # LATO.2 places at most 5000 vertices (~8-10k faces); above that "auto" decimates
+
+
+def pick_game_mesh(choice: str, target_faces=None) -> tuple:
+    """(game mesh route, note): "auto" takes LATO.2 when its node pack is installed (install.sh LATO2=1) and the
+    face budget is one LATO.2 can reach (10k or less). On the 5.47 King test at a 20k budget LATO.2 stopped at 8.5k
+    faces in 161 loose pieces and smeared the monocle, while decimation kept 19k faces in one piece, so a 20k
+    character budget decimates."""
     if choice not in ("auto", "decimate", "lato2"):
         raise ValueError('game_mesh must be "auto", "decimate" or "lato2"')
     have = nodes_ready(LATO_NODES)
@@ -292,7 +298,8 @@ def pick_game_mesh(choice: str) -> tuple:
         raise ValueError("game_mesh=\"lato2\" needs the LATO.2 node pack in ComfyUI (run comfyui/addons/install.sh "
                          "with LATO2=1, then restart ComfyUI). Nothing was queued.")
     if choice == "auto":
-        return ("lato2", None) if have else ("decimate", None)
+        fits = target_faces is None or int(target_faces) <= LATO_AUTO_MAX
+        return ("lato2", None) if (have and fits) else ("decimate", None)
     return choice, None
 
 
@@ -301,7 +308,7 @@ def quality_kw(p: dict) -> dict:
     gm = p.get("game_mesh")
     if gm not in ("decimate", "lato2"):             # a route whose record predates the option: resolve "auto" now
         try:
-            gm = pick_game_mesh("auto")[0]
+            gm = pick_game_mesh("auto", p.get("game_faces"))[0]
         except Exception:  # noqa: BLE001
             gm = "decimate"
     return {"game_mesh": gm, "unwrap_method": p.get("unwrap_method") or "pec",
@@ -2890,7 +2897,7 @@ def register(server) -> None:
             raise ValueError('anchor_view must be "auto", "front", "side" or "three_quarter"')
         if wings not in ("auto", "spread", "as_drawn", "drawn"):
             raise ValueError('wings must be "auto", "spread" or "as_drawn"')
-        gm, _ = pick_game_mesh(game_mesh)
+        gm, _ = pick_game_mesh(game_mesh, game_faces or None)
         if unwrap_method not in ("pec", "adaptive"):
             raise ValueError('unwrap_method must be "pec" or "adaptive"')
         if clay not in ("auto", "shape", "off"):
