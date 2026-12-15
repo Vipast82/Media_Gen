@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.48.1 (2026-12-14)
+- create_3d_assembly: the part segmentation loads the model with GeometryPack's path loader. The file-list loader's
+  choices are fixed when ComfyUI starts (its isolated environment caches them), so the first GPU test's upload was
+  refused (HTTP 400) and the parts were cut by their boxes instead.
+
 ## 5.48.0 (2026-12-14)
 - **create_3d_assembly** (assembly3d.py, rig/rig_assembly.py): a picture plus a description -> a 3D model broken into
   named parts with working joints and one animation per motion (hinges, slides, spinning wheels, detachable panels

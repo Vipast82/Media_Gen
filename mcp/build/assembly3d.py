@@ -58,7 +58,7 @@ MAX_PARTS = 40
 WHOLE_FACES = 100_000               # the whole model's game mesh: dense, it is cut into parts
 PART_FACES_MAX = 20_000             # Roblox: 20k triangles per mesh
 PART_FACES_MIN = 600
-SEG_NODES = ["GeomPackLoadMesh", "GeomPackSaveMesh", "LoadSonataEncoder", "ComputeMeshFeatures", "LoadP3SAMSegmentor",
+SEG_NODES = ["GeomPackLoadMeshPath", "GeomPackSaveMesh", "LoadSonataEncoder", "ComputeMeshFeatures", "LoadP3SAMSegmentor",
              "P3SAMSegmentMesh"]
 XPART_NODES = ["LoadXPartModels", "XPartGenerateParts"]
 MATCH_MIN = 0.45                    # a segment goes to a plan part when this much of its box lies in the part's box
@@ -508,7 +508,9 @@ def explode_track(centre, obj_centre, obj_size, depth: int) -> tuple:
 # ------------------------------------------------------------------ segmentation (Hunyuan3D-Part, optional)
 def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int) -> dict:
     g = {
-        "1": {"class_type": "GeomPackLoadMesh", "inputs": {"file_path": model_name}},
+        # the path loader: GeomPackLoadMesh's file list is fixed when ComfyUI starts (its isolated environment
+        # caches the node's choices), so a file uploaded later was refused (HTTP 400 on the first GPU test)
+        "1": {"class_type": "GeomPackLoadMeshPath", "inputs": {"file_path": model_name}},
         "2": {"class_type": "LoadSonataEncoder", "inputs": {"precision": "auto", "attn_backend": "auto"}},
         "3": {"class_type": "ComputeMeshFeatures", "inputs": {"mesh": ["1", 0], "sonata_config": ["2", 0],
                                                                "all_points": False, "point_num": 100000,

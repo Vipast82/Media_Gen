@@ -268,7 +268,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
                          "files are installed and ComfyUI has its nodes.")
     elif tool == "create_3d_assembly":
         req.append("klein")
-        segp = _pack_missing(["GeomPackLoadMesh", "P3SAMSegmentMesh", "XPartGenerateParts"])
+        segp = _pack_missing(["GeomPackLoadMeshPath", "P3SAMSegmentMesh", "XPartGenerateParts"])
         if segp:
             notes.append("Part segmentation (Hunyuan3D-Part: P3-SAM + X-Part) is not installed: parts are cut out by "
                          "their place instead (open underneath). comfyui/addons/install.sh installs it; its models "
