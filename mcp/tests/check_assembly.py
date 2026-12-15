@@ -138,6 +138,11 @@ files = j["files"]
 check(all(k in files for k in ("glb", "viewer_html", "joints_json", "plan_json")), f"files {list(files)}")
 html = Path(files["viewer_html"]).read_text()
 check("GLTFLoader" in html and Path(files["glb"]).name in html, "viewer loads the assembly")
+if RIG_PY:      # Blender's export at rest must match the parts it was built from (else the job warns)
+    check("does not match" not in str(j.get("warning") or "") + " ".join(j.get("notes") or []),
+          f"the exported GLB matches its parts ({str(j.get('warning'))[:200]})")
+else:           # the stand-in export is the whole model, not the parts: the check notices
+    check("does not match" in str(j.get("warning") or ""), "a GLB that differs from its parts is flagged")
 jj = json.loads(Path(files["joints_json"]).read_text())
 check(any(p["joint"]["type"] == "hinge" for p in jj["parts"]), "joints json")
 check(any("Engine" in n and "built" in n for n in j["notes"]), "engine built from its own picture")
@@ -230,4 +235,15 @@ lamp = {"id": "lamp", "source": "whole", "region": {"left_right": [0.25, 0.4], "
 check(A._snap_region(door, "body")[0]["left_right"] == [0.0, 0.45] and A._snap_region(wheel_r, "body")[0]["left_right"] == [0.72, 1.0]
       and A._snap_region(ttop, "body")[0]["bottom_top"] == [0.75, 1.0] and not A._snap_region(lamp, "body")[1]
       and door["region"]["left_right"] == [0.15, 0.45], "side and roof parts reach the model's side/top; the plan is untouched")
+print(f"check_assembly (all): {ok} checks passed")
+
+# 5.48.5: the closed sheet comes from the exported GLB, after checking it matches its parts
+import shutil as _sh
+gdir = Path(tempfile.mkdtemp())
+box_ = _tm.creation.box(extents=[1, 2, 3]); box_.export(gdir / "a.glb")
+_sh.copyfile(gdir / "a.glb", gdir / "b.glb")
+moved_ = box_.copy(); moved_.apply_translation([0, 0.5, 0]); moved_.export(gdir / "c.glb")
+check(A._export_matches(gdir / "a.glb", gdir / "b.glb") is True, "an export that matches its parts passes")
+bad = A._export_matches(gdir / "c.glb", gdir / "a.glb")
+check(isinstance(bad, str) and "does not match" in bad, f"an export shifted from its parts is flagged ({bad})")
 print(f"check_assembly (all): {ok} checks passed")

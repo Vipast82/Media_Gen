@@ -1,6 +1,9 @@
 # Changelog
 
 ## 5.48.5 (2026-12-15)
+- create_3d_assembly: the closed preview sheet is drawn from the exported GLB itself, after a check that the GLB at
+  rest has the same bounds and triangle count as its parts (a warning says what differs). The sheets used to come
+  from the parts only, so they looked right while the viewer showed a second set of wheels.
 - deploy.sh: one command to rebuild and restart after unpacking a release (`bash deploy.sh` for media-mcp only, or
   name the parts: mcp rig comfyui levo singer puppet addons all).
 - Tests: check_qa3d_strict now passes everywhere. Without the audited render tiles its stand-in tiles were blank grey,
