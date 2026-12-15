@@ -12,6 +12,8 @@
   spin in one looping motion, the engine built separately sits under the hood).
 - install.sh: ComfyUI-GeometryPack and ComfyUI-Hunyuan3D-Part (isolated comfy-env environments; H3DPART=0 skips).
 - rig service: new "assembly" job (rebuild media-rig).
+- Fix (5.47.0 options): the parts route (characters from a sheet) dropped the new quality options, so its builds
+  always decimated; they are now passed on, and a record without them resolves game_mesh "auto" when it builds.
 
 ## 5.47.0 (2026-12-14)
 3D quality pass from PixelArtistry's local character pipeline (one concept image to a playable character on a 16 GB

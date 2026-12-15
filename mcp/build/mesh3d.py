@@ -298,7 +298,13 @@ def pick_game_mesh(choice: str) -> tuple:
 
 def quality_kw(p: dict) -> dict:
     """The 5.47.0 quality options a child or retry build inherits (already resolved where they were picked)."""
-    return {"game_mesh": p.get("game_mesh") or "decimate", "unwrap_method": p.get("unwrap_method") or "pec",
+    gm = p.get("game_mesh")
+    if gm not in ("decimate", "lato2"):             # a route whose record predates the option: resolve "auto" now
+        try:
+            gm = pick_game_mesh("auto")[0]
+        except Exception:  # noqa: BLE001
+            gm = "decimate"
+    return {"game_mesh": gm, "unwrap_method": p.get("unwrap_method") or "pec",
             "clay": p.get("clay") or "auto", "refine_strength": float(p.get("refine_strength") or 1.0),
             "d3d_guidance": p.get("d3d_guidance") or "fdg", "clean_resolution": int(p.get("clean_resolution") or CLEAN_RES),
             "ultratex_pass2": bool(p.get("ultratex_pass2"))}
@@ -2361,7 +2367,7 @@ def check_facing(framed: dict, notes: list, side_view: str = "auto", character: 
 
 
 def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, expected_legs, seed, refiner,
-                  game_faces, texture, texture_size, qa, texture_model, assembly="merged") -> str:
+                  game_faces, texture, texture_size, qa, texture_model, assembly="merged", quality=None) -> str:
     """route "parts" (5.40.0, parts3d.py): clean 3D-ready pictures first; assembly "merged" builds one model from them
     with the items on, "kit" the body and each prop separately, "both" the two."""
     from PIL import Image
@@ -2381,7 +2387,7 @@ def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, e
               "expected_legs": expected_legs, "seed": S._seed(seed), "refiner_arg": refiner,
               "game_faces": int(game_faces or 20000), "texture": bool(texture),
               "texture_size": int(texture_size or 1024), "qa": bool(qa), "texture_model_arg": texture_model,
-              "assembly": assembly,
+              "assembly": assembly, **(quality or {}),
               "view_notes": [n for n in notes if not str(n).startswith("views read from the sheet")] + [
                   n for n in notes if str(n).startswith("views read from the sheet")][:1]}
     return S.submit(tool="generate_3d_model", workflow="mesh3d_parts", kind="model3d", library=lib,
@@ -3055,7 +3061,7 @@ def register(server) -> None:
                                      description=description, expected_legs=expected_legs, seed=seed,
                                      refiner=refiner, game_faces=game_faces, texture=texture,
                                      texture_size=texture_size, qa=qa, texture_model=texture_model,
-                                     assembly=assembly)
+                                     assembly=assembly, quality=QUAL)
             if method in ("extrude", "lathe") and fix_views:     # redraw first (a wall out), then build from those
                 notes.append(f"the views are redrawn first as asked, then the prop is built from them ({method})")
                 return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),
