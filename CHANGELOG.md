@@ -1,6 +1,10 @@
 # Changelog
 
 ## 5.48.3 (2026-12-15)
+- generate_3d_model: game_mesh "auto" now always decimates; LATO.2 is opt-in (game_mesh="lato2"). The rest of the
+  5.47 GPU A/B agreed with the King: the Bear at 20k (LATO.2 7.9k faces in 64 pieces, jagged vest edges) and the
+  wrench at 8k (same face count, LATO.2 250 UV islands against 33, a smear in the ring hole). This replaces 5.48.2's
+  10k-faces rule.
 - create_3d_assembly segmentation, second GPU test: the job ran but its parts file was not found (HTTP 404), so the
   parts were cut by their boxes again. The segmentation now saves to an absolute path under ComfyUI's output folder
   (COMFY_CONTAINER_OUTPUT, default /outputs) and media-mcp reads it through its own mount of that folder, with /view

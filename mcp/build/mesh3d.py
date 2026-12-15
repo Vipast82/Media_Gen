@@ -283,24 +283,17 @@ def nodes_ready(classes: list, ttl: float = 300.0) -> bool:
     return ok
 
 
-LATO_AUTO_MAX = 10_000              # LATO.2 places at most 5000 vertices (~8-10k faces); above that "auto" decimates
-
-
 def pick_game_mesh(choice: str, target_faces=None) -> tuple:
-    """(game mesh route, note): "auto" takes LATO.2 when its node pack is installed (install.sh LATO2=1) and the
-    face budget is one LATO.2 can reach (10k or less). On the 5.47 King test at a 20k budget LATO.2 stopped at 8.5k
-    faces in 161 loose pieces and smeared the monocle, while decimation kept 19k faces in one piece, so a 20k
-    character budget decimates."""
+    """(game mesh route, note). "auto" decimates; LATO.2 is opt-in (game_mesh="lato2", needs install.sh LATO2=1).
+    5.47 GPU A/B (King 20k, Bear 20k, wrench 8k): decimation looked as good or better every time. At 20k LATO.2 stops
+    near 8-10k faces (it places at most 5000 vertices) and left loose pieces (King 161, Bear 64) and a smeared
+    monocle; on the 8k wrench, where the face counts matched, it gave 250 UV islands against decimation's 33."""
     if choice not in ("auto", "decimate", "lato2"):
         raise ValueError('game_mesh must be "auto", "decimate" or "lato2"')
-    have = nodes_ready(LATO_NODES)
-    if choice == "lato2" and not have and not S.install_check_off():
+    if choice == "lato2" and not nodes_ready(LATO_NODES) and not S.install_check_off():
         raise ValueError("game_mesh=\"lato2\" needs the LATO.2 node pack in ComfyUI (run comfyui/addons/install.sh "
                          "with LATO2=1, then restart ComfyUI). Nothing was queued.")
-    if choice == "auto":
-        fits = target_faces is None or int(target_faces) <= LATO_AUTO_MAX
-        return ("lato2", None) if (have and fits) else ("decimate", None)
-    return choice, None
+    return ("decimate" if choice == "auto" else choice), None
 
 
 def quality_kw(p: dict) -> dict:
@@ -2747,7 +2740,7 @@ model comes out as a flat relief. Works alone or with change_picture. A finished
 its warning.
 Takes about 10-25 minutes on a 16 GB card with Hi3D, 35-60 with Direct3D-V3 and four views. Files: <name>.glb
 (game version), <name>_detail.glb.
-"""+'game_mesh: (5.47.0) how the game mesh is cut from the detailed one. "auto" (default): "lato2" when the LATO.2 node\npack is installed, else "decimate". "lato2": LATO.2 rebuilds the surface with artist-like topology (edges follow the\nform, about 2 triangles per vertex, at most about 10,000 triangles) and the detail goes into the normal map; it bends\nbetter when rigged and gives far fewer UV islands. "decimate": the triangles are collapsed down to game_faces.\nunwrap_method: "pec" (default, GPU) or "adaptive" (CPU, slower, can give fewer, larger UV islands).\nclay: (5.47.0) "auto" (default): when a refiner runs, FLUX Klein first redraws the picture as a grey clay render (same\npose and framing, no paint) and the refiner reads that: refiners read form from shading, and detail that is only\npainted in a colour picture is mostly lost. "shape": the shape model reads the clay render too (the colour picture\nstill gives the colours). "off": the colour picture only. A clay render whose outline moved is not used.\nrefine_strength: (Direct3D-V3 built-in) 1.0 (default) re-generates the surface; 0.6-0.9 starts from the coarse shape\nand only adds detail, keeping small parts (eyes, glasses) where the full strength broke them.\nd3d_guidance: (Direct3D-V3 built-in) "fdg" (default): frequency-decoupled guidance, more guidance on the fine relief\n(scale 9) than on the overall shape; "apg" gentler; "cfg" the plain one.\nclean_resolution: 512 (default) or 1024: the voxel grid of the clean-up before the game mesh; 1024 keeps thinner\nparts (ears, horns, straps), slower.\nultratex_pass2: (default false) a second UltraTex pass from four cameras 45 degrees round, for the surfaces the first\nsix views saw at a slant. The drawings-first paint already gives those surfaces the shape model\'s own colours, so this\nmatters most for single-picture builds.\nEvery game model\'s maps are read back after the bake (a black ambient-occlusion map, a flipped or noisy normal map, a\nflat colour map) and the UV layout is measured (islands, share of the texture used, stretch): the notes say so, and a\nbroken normal or occlusion map is taken off the material.\n'+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
+"""+'game_mesh: (5.47.0) how the game mesh is cut from the detailed one. "auto" (default) and "decimate": the triangles are\ncollapsed down to game_faces. "lato2" (opt-in, needs the LATO.2 node pack): LATO.2 rebuilds the surface with\nartist-like topology (about 2 triangles per vertex, at most about 10,000 triangles) and the detail goes into the\nnormal map. In the 5.47 tests decimation looked as good or better on every model (LATO.2 left loose pieces and, on\na wrench at the same face count, 250 UV islands against 33).\nunwrap_method: "pec" (default, GPU) or "adaptive" (CPU, slower, can give fewer, larger UV islands).\nclay: (5.47.0) "auto" (default): when a refiner runs, FLUX Klein first redraws the picture as a grey clay render (same\npose and framing, no paint) and the refiner reads that: refiners read form from shading, and detail that is only\npainted in a colour picture is mostly lost. "shape": the shape model reads the clay render too (the colour picture\nstill gives the colours). "off": the colour picture only. A clay render whose outline moved is not used.\nrefine_strength: (Direct3D-V3 built-in) 1.0 (default) re-generates the surface; 0.6-0.9 starts from the coarse shape\nand only adds detail, keeping small parts (eyes, glasses) where the full strength broke them.\nd3d_guidance: (Direct3D-V3 built-in) "fdg" (default): frequency-decoupled guidance, more guidance on the fine relief\n(scale 9) than on the overall shape; "apg" gentler; "cfg" the plain one.\nclean_resolution: 512 (default) or 1024: the voxel grid of the clean-up before the game mesh; 1024 keeps thinner\nparts (ears, horns, straps), slower.\nultratex_pass2: (default false) a second UltraTex pass from four cameras 45 degrees round, for the surfaces the first\nsix views saw at a slant. The drawings-first paint already gives those surfaces the shape model\'s own colours, so this\nmatters most for single-picture builds.\nEvery game model\'s maps are read back after the bake (a black ambient-occlusion map, a flipped or noisy normal map, a\nflat colour map) and the UV layout is measured (islands, share of the texture used, stretch): the notes say so, and a\nbroken normal or occlusion map is taken off the material.\n'+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
 
 
 def register(server) -> None:
