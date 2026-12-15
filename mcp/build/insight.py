@@ -117,6 +117,24 @@ def run_transcribe(client, jid: str) -> None:
                                          ensure_ascii=False, indent=1), encoding="utf-8")
         plain = " ".join(s["text"] for s in segs)
         dur = float(info.get("duration") or 0)
+        accurate_note = None
+        if p.get("accurate", True) and S.asr_engine() == "qwen3":
+            # 5.49: the words again from Qwen3-ASR (more accurate than the CPU Whisper that times the lines)
+            try:
+                S._update(jid, progress="checking the words with Qwen3-ASR")
+                wav = work / "asr.wav"
+                S._ffmpeg_ok("-i", src, "-vn", "-ac", "1", "-ar", "16000", str(wav), what="audio for Qwen3-ASR")
+                better = S.asr_text(client, jid, wav, p.get("language") or "auto")
+                if better:
+                    acc = base.parent / f"{base.name}_accurate.txt"
+                    acc.write_text(better + "\n", encoding="utf-8")
+                    plain = better
+                    accurate_note = ("accurate_txt: the words from Qwen3-ASR 1.7B (more accurate, no timestamps); the "
+                                     "srt/vtt timings come from faster-whisper")
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                accurate_note = f"the Qwen3-ASR check was skipped ({str(exc)[:120]})"
         excerpt = "\n".join(f"[{_clock(t)}] {para}" for t, para in paras)
         if len(excerpt) > 3000:
             excerpt = excerpt[:3000].rsplit(" ", 1)[0] + " … (the rest is in the txt file)"
@@ -125,6 +143,11 @@ def run_transcribe(client, jid: str) -> None:
                  "line, words_json has every word with its time",
                  "TRANSCRIPT:\n" + excerpt]
         files = {"txt": S._url(txt), "srt": S._url(srt), "vtt": S._url(vtt), "words_json": S._url(words_json)}
+        acc = base.parent / f"{base.name}_accurate.txt"
+        if acc.is_file():
+            files["accurate_txt"] = S._url(acc)
+        if accurate_note:
+            notes.insert(1, accurate_note)
         st._done(jid, job, files, txt, notes=notes, transcript=plain[:20000])
     finally:
         shutil.rmtree(work, ignore_errors=True)

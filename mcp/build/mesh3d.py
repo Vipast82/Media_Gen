@@ -35,7 +35,8 @@ S = None            # server module, set by register()
 HF = "https://huggingface.co"
 # role -> (folder, [accepted files, preferred first], file to download if none is there, repo, size GB)
 FILES = {
-    "birefnet": ("background_removal", ["birefnet.safetensors"], "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", 0.44),
+    "birefnet": ("background_removal", ["birefnet_v2_dis5k_bf16.safetensors", "birefnet.safetensors"], "Comfy-Org/BiRefNet-v2",
+                 "background_removal/birefnet_v2_dis5k_bf16.safetensors", 0.62),     # 5.49: v2 first (v1 still read if it is all there is)
     "trellis2": ("diffusion_models", ["trellis_2_bf16.safetensors", "trellis_2_int8_convrot.safetensors"],
                  "Comfy-Org/TRELLIS.2", "diffusion_models/trellis_2_int8_convrot.safetensors", 5.25),
     "pixal3d": ("diffusion_models", ["pixal3d_bf16.safetensors", "pixal3d_int8_convrot.safetensors"],

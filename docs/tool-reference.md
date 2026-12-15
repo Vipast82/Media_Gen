@@ -1109,6 +1109,44 @@ object (cars, trains, aircraft, engines, furniture, anatomy layers).
 7. **Outputs**: glb, viewer_html (three.js: a button per motion, layer toggles, explode slider), closed_png /
    open_png / exploded_png, joints_json (pivots and axes in metres, glTF axes), plan_json.
 
+Added in v5.48.5 and v5.49:
+- P3-SAM and X-Part meshes are lined up with the model (axis order, sign and box fit) before matching.
+- Side and roof parts whose region stops within 20% of the model's side or top are taken out to it.
+- **Parts found by name** (v5.49, optional: WeVisOne-VL on ComfyUI 0.49, plus the rig service's `faceviews` job).
+  Parts the segmentation didn't match are looked for by name ("the door of the car") on five views. Each view comes
+  with a face-index picture drawn from the same camera, so the masks are voted back onto the model's faces. A face goes
+  to a part when at least half the views that see it put it in that part's mask, within the plan's region grown by
+  25%. Side words are left out of the query, and the plan's region decides which door is which.
+- **Joint review** (v5.49): the model is drawn with every hinge open and the vision model is asked whether each part
+  opens from the right edge. A part it says is wrong, with a clear edge to use instead, is hinged again there; an
+  unclear answer is reported in the notes and the plan is kept. `joint_review=false` in the plan's params turns it off.
+- **Repeated spinning parts** (wheels, gears) cut from the model use the most complete cut, copied and mirrored to the
+  others.
+- **Inner panels**: each part cut out by its box gets a dark panel just behind it on the body, so opening it shows a
+  panel instead of a hole.
+- The closed sheet is drawn from the exported GLB, after a check that the GLB matches its parts.
+
+### New in v5.49 (ComfyUI 0.49)
+
+- `generate_music(engine="ace_flash")`: ACE-Music V1 Flash. It writes an ABC score and a plan (bpm, key, metre,
+  language), then the song: up to 600 s, 48 kHz stereo, 30 languages. Put style, tempo, key and vocal type in the
+  caption.
+- `remove_background(engine="rmbg3")`: RMBG 3.0, a soft alpha matte. Hair, fur, glass and veils stay partly
+  see-through; BiRefNet v2 stays the fast default.
+- `segment_image(image, query, library)`: WeVisOne-VL cuts out what the query names, giving a cut-out PNG and a mask PNG.
+- `remove_object_from_video(video, object, library, start_seconds?, size?, strength?, keep_audio?)`: LTX-2.3 with the
+  Obscura Remova IC-LoRA repaints about 4.8 s of the clip without the object. The prompt follows the LoRA card:
+  "Remove the {object} from the foreground."
+- Transcripts:
+  - `register_voice` transcripts come from Qwen3-ASR 1.7B when it is installed.
+  - `transcribe_media` adds `accurate_txt` (the Qwen3-ASR words) beside the faster-whisper timings.
+  - Speech jobs get a words check: each line is transcribed in the same run, and a take whose words differ by more
+    than 35% from the script gets a warning. `WORDS_WER_WARN` sets the limit; `ASR_ENGINE=whisper` turns Qwen3-ASR off.
+- Clean-up:
+  - BiRefNet v1 and the UltraTex metal/rough LoRA are out of the catalog (the Models page lists the files as unused,
+    to move to the trash).
+  - LATO.2 is no longer installed by default (`LATO2=1` installs it).
+
 ### 3D quality options (server v5.47)
 
 Taken from PixelArtistry's local character pipeline (concept to playable character on a 16 GB card, 2026-12) and
@@ -1135,7 +1173,7 @@ rig_3d_model:
   LLM writes the keyframes, Blender bakes them with the feet held by IK, and foot slide is reported per clip.
 
 Setup: `comfyui/addons/install.sh` now also installs ComfyUI-LATO2 (its own Python environment and 4.5 GB of weights;
-`LATO2=0` skips it) and ComfyUI-SkinTokens (`SKINTOKENS=0` skips it), and the updated ComfyUI-MediaGen pack
+off by default since v5.49; `LATO2=1` installs it) and ComfyUI-SkinTokens (`SKINTOKENS=0` skips it), and the updated ComfyUI-MediaGen pack
 (MediaGenD3DGuidance). The SkinTokens checkpoint (0.7 GB) is on the Models page. Rebuild media-rig as well (the
 "finish" and "clips" jobs).
 

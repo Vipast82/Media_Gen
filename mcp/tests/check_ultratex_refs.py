@@ -36,7 +36,7 @@ def main() -> None:
     g = ultratex.build({"variant": "int8"}, "p", names)
     classes = [n["class_type"] for n in g.values()]
     assert classes.count("KSampler") == 1, "one sampler pass (colour only)"
-    assert "SplitImageChannels" not in classes and ultratex.MR_LORA not in str(g), "no metallic/roughness pass"
+    assert "SplitImageChannels" not in classes and "metallic_roughness_lora" not in str(g), "no metallic/roughness pass"
     assert set(g["50"]["inputs"]) == {"mesh", "base_color"}, g["50"]["inputs"]
     assert g["27"]["inputs"]["extra_views"] == "off"
     g = ultratex.build({"variant": "int8"}, "p", {**names, "extra": {"right": "a.png", "back": "b.png", "junk": "c.png"}})
@@ -45,7 +45,7 @@ def main() -> None:
         "extra_views.right", "extra_views.back"}, ins
     f = ultratex.build_frame({}, "p", {"mesh": "m.glb"})
     assert f["7"]["inputs"]["count"] == 4 and f["4"]["inputs"]["camera_info"] == ["7", 0]
-    assert ultratex.MR_LORA not in ultratex.files()
+    assert not any("metallic_roughness_lora" in f for f in ultratex.files())
 
     # fitting the side drawings: the +X camera ("right" for UltraTex) shows the model's left side
     assert ultratex.DRAWING_FOR == {"right": "left", "back": "back", "left": "right"}

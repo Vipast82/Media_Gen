@@ -22,7 +22,7 @@ DRAMA_REPO="https://github.com/PedroMarinhoDev/ComfyUI-Drama3"
 DRAMA_REF="cb44d7cbbe80f51611153579df58da69ee9dc01f"
 HVF_REPO="https://github.com/phazei/ComfyUI-HunyuanVideo-Foley"
 HVF_REF="afd2960b8ad9036a9f55a15daf514112ff68e010"
-# 5.47.0 (on unless LATO2=0 / SKINTOKENS=0): LATO.2 low-poly remesh for generate_3d_model game_mesh="lato2" (its own
+# 5.47.0 (SkinTokens on unless SKINTOKENS=0; LATO.2 off since 5.49 unless LATO2=1: it lost the 5.47 A/B to decimation): LATO.2 low-poly remesh for generate_3d_model game_mesh="lato2" (its own
 # Python env and 4.5 GB of weights, set up by the pack's installer) and SkinTokens for rig_3d_model method="skintokens"
 # (no extra packages; its 0.7 GB checkpoint comes from the console's Models page)
 LATO2_REPO="https://github.com/sakalond/ComfyUI-LATO2"
@@ -182,7 +182,7 @@ if [ "${H3DPART:-1}" = "1" ]; then
         fi
     done
 fi
-if [ "${LATO2:-1}" = "1" ]; then
+if [ "${LATO2:-0}" = "1" ]; then
     say "LATO.2 low-poly remesh at ${LATO2_REF:0:7} (generate_3d_model game_mesh=\"lato2\"): its own Python env in"
     say "  custom_nodes/ComfyUI-LATO2/envs and 4.5 GB of weights in models/lato2; a few minutes the first time"
     pack ComfyUI-LATO2 "$LATO2_REPO" "$LATO2_REF"

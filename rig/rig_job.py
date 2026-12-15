@@ -84,7 +84,8 @@ def blender(mode: str, src: Path, out: Path, base: str, opts: dict) -> dict:
     label = {"finish": "Blender: game clean-up and export" + (" (R15 skeleton)" if opts.get("skeleton") == "r15" else ""),
              "convert": "Blender: quad remesh and texture bake" if opts.get("remesh") == "quad" else "Blender: converting", "animate": "Blender: building the animated model",
              "vehicle": "Blender: building the vehicle (wheels, arches, Roblox setup)",
-             "assembly": "Blender: assembling the parts, their hinges and motions"}[mode]
+             "assembly": "Blender: assembling the parts, their hinges and motions",
+             "faceviews": "Blender: drawing the model and its face map from a few sides"}[mode]
     try:
         step(label, [sys.executable, str(APP / "rig_blender.py"), mode, str(src), str(out), base, json.dumps(opts)],
              cwd=WORK, timeout=1800, env={"RIG_ERROR_FILE": str(err)})
@@ -239,6 +240,26 @@ def do_assembly(spec: dict) -> dict:
             "motions": rep.get("motions"), "report": rep.get("after")}
 
 
+def do_faceviews(spec: dict) -> dict:
+    """5.49.0, create_3d_assembly part naming: a zip of model.glb + ids.glb -> view_<i>.png and id_<i>.png per view
+    (rig_faceviews.py)."""
+    import zipfile
+    src = WORK / spec["input"]
+    root = WORK / "faceviews"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    with zipfile.ZipFile(src) as z:
+        for m in z.namelist():
+            if m not in ("model.glb", "ids.glb"):
+                raise RuntimeError(f"unexpected file in the face-view archive: {m}")
+        z.extractall(root)
+    out = WORK / "out"
+    rep = blender("faceviews", root / "model.glb", out, spec.get("base") or "model",
+                  {"views": spec.get("views"), "size": spec.get("size") or 768, "ids": "ids.glb"})
+    return {"files": {k: str(Path("out") / v) for k, v in rep["files"].items()}, "views": rep.get("views"),
+            "faces": rep.get("faces"), "size": rep.get("size")}
+
+
 def do_clips(spec: dict) -> dict:
     """The template rig with described clips added (the library clips too unless clips is "none")."""
     return do_template(spec)
@@ -291,7 +312,7 @@ def main() -> None:
     try:
         result = {"rig": do_rig, "convert": do_convert, "animate": do_animate,
                   "vehicle": do_vehicle, "template": do_template, "finish": do_finish,
-                  "clips": do_clips, "assembly": do_assembly}[spec["kind"]](spec)
+                  "clips": do_clips, "assembly": do_assembly, "faceviews": do_faceviews}[spec["kind"]](spec)
     except Exception as exc:  # noqa: BLE001
         log("failed:", exc)
         status(state="failed", error=str(exc)[:1000], progress=None)

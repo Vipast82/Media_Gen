@@ -47,7 +47,6 @@ UNETS = {"int8": "flux-2-klein-base-9b_int8_convrot.safetensors",     # 9.44 GB,
          "bf16": "flux-2-klein-base-9b_bf16.safetensors"}             # 18.16 GB: more than the 4060 Ti holds, offloads
 DISTILL_LORA = "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors"          # 1.96 GB, at 0.5 under albedo
 ALBEDO_LORA = "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors"                 # 478 MB
-MR_LORA = "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors"         # 478 MB; not used since 5.38.0
 EMPTY_PROMPT = "flux-2-klein-9b_empty_prompt.safetensors"                            # 25 MB, embeddings/
 VAE = "ultratex_flux2_vae_fp32.safetensors"                                          # 336 MB
 DISTILL_STRENGTH = 0.5

@@ -1,5 +1,34 @@
 # Changelog
 
+## 5.49.0 (2026-12-15)
+New engines (ComfyUI 0.49; each graph follows the official ComfyUI template and passes 0.49's own validate_prompt):
+- generate_music engine "ace_flash": ACE-Music V1 Flash (ABC score + plan, then the song; up to 600 s, 48 kHz stereo).
+- remove_background engine "rmbg3": RMBG 3.0 soft alpha mattes (fur, hair, glass).
+- segment_image: WeVisOne-VL text-prompted cut-out and mask.
+- remove_object_from_video: LTX-2.3 + the Obscura Remova IC-LoRA (core LTXVAddGuide with IC-LoRA parameters). The
+  catalog can now hold a direct download link (Civitai) as a source.
+3D assemblies:
+- Parts found by name: WeVisOne-VL masks on five views, voted onto the faces through face-index pictures that the rig
+  service's Blender draws from the same cameras (new rig job kind "faceviews", rig_faceviews.py; rebuild foundry/rig).
+- Joint review: the vision model checks each hinge on a render of the opened model; a clear "wrong edge" answer
+  re-hinges the part.
+- Repeated spinning parts share the most complete cut; box-cut parts get an inner panel on the body.
+Speech and transcripts:
+- register_voice uses Qwen3-ASR 1.7B for transcripts when it is installed (Whisper otherwise).
+- transcribe_media writes accurate_txt from Qwen3-ASR beside the faster-whisper timings.
+- Speech jobs check their words with Qwen3-ASR in the same run and warn on a take that differs from the script.
+Clean-up:
+- BiRefNet v1 and the UltraTex metallic/roughness LoRA (unused since 5.38) are out of the catalog, so the Models page
+  lists them as unused.
+- LATO.2 is no longer installed by default (it lost the 5.47 A/B to decimation).
+Kept on purpose:
+- LTX-2.3 stays: it is the base of the official IC-LoRAs (object removal, outpainting, union control) and of lip-sync.
+- Qwen-Image-Edit 2511 stays: the official multi-angle template still uses it.
+Not added yet:
+- LongCat-Video-Avatar: no official ComfyUI template yet.
+- LTX-2.5 DFR / temporal upscaler: only inside a large production graph.
+- Speaker-similarity scoring: needs a speaker-embedding model.
+
 ## 5.48.5 (2026-12-15)
 - create_3d_assembly: the closed preview sheet is drawn from the exported GLB itself, after a check that the GLB at
   rest has the same bounds and triangle count as its parts (a warning says what differs). The sheets used to come

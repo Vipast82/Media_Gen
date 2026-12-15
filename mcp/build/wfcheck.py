@@ -197,6 +197,16 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
     if "assembly_segment" in S.BUILDERS:  # 5.48.0: create_3d_assembly part segmentation
         out.append(("3D parts: P3-SAM segmentation + X-Part", "assembly_segment", {"seed": 1, "xpart": True},
                     {"model": "wfcheck_model.glb"}))
+    if "ace_flash" in S.BUILDERS:         # engines28 (5.49.0, ComfyUI 0.49)
+        out += [("song (ACE-Music V1 Flash)", "ace_flash", {"caption": "warm indie pop, piano, 96 BPM",
+                                                            "lyrics": "[Verse]\nHello there", "sung": True,
+                                                            "duration": 30.0, "seed": 1}, {}),
+                ("cut-out with a soft matte (RMBG 3.0)", "rmbg3", {"seed": 1}, {"image": "wfcheck_image.png"}),
+                ("mask from a text query (WeVisOne-VL)", "wevis_segment", {"query": "the person", "seed": 0},
+                 {"image": "wfcheck_image.png"}),
+                ("object removal (LTX-2.3 + Obscura Remova)", "remove_object",
+                 {"object": "the cup", "size": "landscape", "frames": 49, "strength": 2.0, "keep_audio": False,
+                  "has_audio": False, "seed": 1}, {"video": "wfcheck_video.mp4"})]
     if "skintokens" in S.BUILDERS:        # 5.47.0: rig_3d_model method="skintokens"
         out.append(("rig (SkinTokens)", "skintokens", {"seed": 1}, {"model": "wfcheck_model.glb"}))
     if "animate2" in S.BUILDERS:          # bodymotion (5.46.0): dance and whole-body singing
@@ -249,7 +259,13 @@ NEWER_ONLY = {"relayvsr_video": "needs a newer ComfyUI (0.46 or later has the Re
                           "until then",
               "ultratex_frame": "needs ComfyUI 0.46 or later (Render Mesh); only used by the UltraTex paint",
               "ideogram": "needs ComfyUI 0.48 or later (Ideogram 4.6 nodes); generate_image refuses model "
-                          "\"ideogram\" until then"}
+                          "\"ideogram\" until then",
+              "ace_flash": "needs ComfyUI 0.49 or later (ACE-Music Flash nodes); generate_music refuses engine "
+                           "\"ace_flash\" until then",
+              "rmbg3": "needs ComfyUI 0.49 for these 5.49 graphs; remove_background refuses engine \"rmbg3\" until then",
+              "wevis_segment": "needs ComfyUI 0.49 for these 5.49 graphs; segment_image refuses until then",
+              "remove_object": "needs ComfyUI 0.49 or later (IC-LoRA parameters on LTX Add Guide); "
+                               "remove_object_from_video refuses until then"}
 
 
 # ------------------------------------------------------------------ validation against /object_info

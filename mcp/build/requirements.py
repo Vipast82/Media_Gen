@@ -57,7 +57,6 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "krea2_darkbrush.safetensors": ("loras", "Comfy-Org/Krea-2", "loras/krea2_darkbrush.safetensors"),
     "krea2_style_reference.safetensors": ("loras", "Comfy-Org/Krea-2", "loras/krea2_style_reference.safetensors"),
     # BiRefNet, SeedVR2, FILM
-    "birefnet.safetensors": ("background_removal", "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors"),
     "seedvr2_7b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
     "seedvr2_3b_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SeedVR2", "diffusion_models/seedvr2_3b_int8_convrot.safetensors"),
     "seedvr2_ema_vae_fp16.safetensors": ("vae", "Comfy-Org/SeedVR2", "vae/seedvr2_ema_vae_fp16.safetensors"),
@@ -109,7 +108,6 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "flux-2-klein-base-9b_bf16.safetensors": ("diffusion_models", "Comfy-Org/UltraTex", "diffusion_models/flux-2-klein-base-9b_bf16.safetensors"),
     "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors"),
     "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors"),
-    "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors"),
     "flux-2-klein-9b_empty_prompt.safetensors": ("embeddings", "Comfy-Org/UltraTex", "embeddings/flux-2-klein-9b_empty_prompt.safetensors"),
     "ultratex_flux2_vae_fp32.safetensors": ("vae", "Comfy-Org/UltraTex", "vae/ultratex_flux2_vae_fp32.safetensors"),
 }
@@ -123,7 +121,7 @@ SETS = {
              "krea2_darkbrush.safetensors"],
     "krea_style": ["krea2_turbo_int8_convrot.safetensors", "qwen3vl_4b_fp8_scaled.safetensors", "qwen_image_vae.safetensors",
                    "krea2_style_reference.safetensors"],
-    "birefnet": ["birefnet.safetensors"],
+    "birefnet": ["birefnet_v2_dis5k_bf16.safetensors"],        # 5.49: v2 only (v1 retired; the Models page lists it as unused)
     "seedvr2_7b": ["seedvr2_7b_int8_convrot.safetensors", "seedvr2_ema_vae_fp16.safetensors"],
     "seedvr2_3b": ["seedvr2_3b_int8_convrot.safetensors", "seedvr2_ema_vae_fp16.safetensors"],
     "relayvsr_x2": ["relayvsr_x2_lightx2v_int8_convrot.safetensors", "relayvsr_flash_vae_x2_fp32.safetensors"],
@@ -140,7 +138,6 @@ SETS = {
               "ltx-2.5-audio-vae-bf16.safetensors", "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"],
     "ultratex": ["flux-2-klein-base-9b_int8_convrot.safetensors", "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors",
                  "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors",
-                 "ultratex_flux2_klein_9b_metallic_roughness_lora_bf16.safetensors",
                  "flux-2-klein-9b_empty_prompt.safetensors", "ultratex_flux2_vae_fp32.safetensors"],
     "qwen_angles": ["qwen_image_edit_2511_int8_convrot.safetensors", "qwen_2.5_vl_7b_fp8_scaled.safetensors",
                     "qwen_image_vae.safetensors", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
@@ -180,22 +177,28 @@ def needs(tool: str, args: dict) -> Optional[dict]:
                    "ideogram46" if m == "ideogram" else "klein")
         if _b(a, "transparent_background"):
             req.append("birefnet")
-            opt.append("birefnet2")
     elif tool == "edit_image":
         m = a.get("model")
         req.append("qwen21_turbo" if m == "qwen" else "qwen21" if m == "qwen_hq" else
                    "ideogram46" if m == "ideogram" else "klein")
     elif tool == "remove_background":
-        req.append("birefnet")
-        opt.append("birefnet2")
-        notes.append("BiRefNet v2 (cleaner edges) is used by itself on ComfyUI 0.48+ once installed.")
+        req.append("rmbg3" if a.get("engine") == "rmbg3" else "birefnet")
+    elif tool == "segment_image":
+        req.append("wevisone")
+        notes.append("WeVisOne-VL needs ComfyUI 0.49 or newer.")
+    elif tool == "remove_object_from_video":
+        req.append("obscura")
+        notes.append("Object removal runs on LTX-2.3 with the Obscura Remova IC-LoRA (from Civitai); it needs ComfyUI 0.49.")
     elif tool == "upscale_image":
         req.append("seedvr2_3b" if a.get("model") == "3b" else "seedvr2_7b")
     elif tool == "interpolate_video":
         req.append("film")
     elif tool == "generate_music":
         eng = a.get("engine") or "ace"
-        if eng == "minimax":
+        if eng == "ace_flash":
+            req.append("ace_flash")
+            notes.append("ACE-Music V1 Flash needs ComfyUI 0.49 or newer.")
+        elif eng == "minimax":
             req.append("minimax_music3")
         elif eng == "yue2":
             req.append("yue2_cover" if a.get("cover_of") else "yue2")
@@ -273,8 +276,10 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             notes.append("Part segmentation (Hunyuan3D-Part: P3-SAM + X-Part) is not installed: parts are cut out by "
                          "their place instead (open underneath). comfyui/addons/install.sh installs it; its models "
                          "download on the first run.")
-        notes.append("Needs the prompt LLM (planning, front check) and the rig service (Blender assembly); hidden parts "
-                     "use FLUX Klein and generate_3d_model.")
+        opt.append("wevisone")
+        notes.append("Needs the prompt LLM (planning, front check, joint review) and the rig service (Blender assembly); "
+                     "hidden parts use FLUX Klein and generate_3d_model. With WeVisOne-VL (optional, ComfyUI 0.49) "
+                     "parts segmentation misses are looked for by name before they are cut by their place.")
     elif tool == "rig_3d_model" and a.get("method") == "skintokens":
         req.append("skintokens")
         packs += _pack_missing(["SkinTokensModelLoader", "SkinTokensGenerator"])
@@ -440,17 +445,28 @@ def remote_files(repo: str, refresh: bool = False) -> dict:
 
 
 def file_url(name: str) -> str:
+    """The download link of a catalog file. A source whose "repo" is a full https:// link (a Civitai download, 5.49)
+    is used as it is."""
     folder, repo, path = SOURCES[name]
+    if repo.startswith("https://"):
+        return repo
     return f"{HF}/{repo}/resolve/main/{quote(path)}"
+
+
+def _remote_info(repo: str, path: str) -> dict:
+    """Size and sha256 of a Hugging Face file ({} for a direct link or when Hugging Face can't be reached)."""
+    if repo.startswith("https://"):
+        return {}
+    try:
+        return remote_files(repo).get(path) or {}
+    except RuntimeError:
+        return {}
 
 
 def queue_download(name: str, replace: bool = False) -> dict:
     """Queue a catalog file with the size and sha256 from Hugging Face's file list (checked after the download)."""
     folder, repo, path = SOURCES[name]
-    try:
-        info = remote_files(repo).get(path) or {}
-    except RuntimeError:
-        info = {}
+    info = _remote_info(repo, path)
     return M.add_download(file_url(name), folder, name, sha256=info.get("sha256"), size=info.get("size"), replace=replace)
 
 
@@ -460,10 +476,7 @@ def _entry(name: str, inst: dict, dls: dict) -> dict:
     dest = f"{folder}/{name}"
     dl = dls.get(dest)
     e = {"file": name, "folder": folder, "repo": repo, "installed": bool(listed), "url": file_url(name)}
-    try:
-        e["size"] = (remote_files(repo).get(path) or {}).get("size")
-    except RuntimeError:
-        e["size"] = None
+    e["size"] = _remote_info(repo, path).get("size")
     if dl and dl["status"] in ("queued", "downloading", "checking", "failed", "cancelled"):
         e["download"] = {k: dl.get(k) for k in ("id", "status", "done", "size", "speed", "error")}
         e["download"]["replacing"] = bool(dl.get("replace"))
@@ -694,6 +707,8 @@ def _targets() -> dict:
     Hugging Face file link (same repo and path) or a Civitai version (newer versions of the same model)."""
     out = {}
     for name, (folder, repo, path) in SOURCES.items():
+        if repo.startswith("https://"):          # a direct (Civitai) link: followed through the download history below
+            continue
         if (M.MODELS_DIR / folder / name).is_file():
             out[f"{folder}/{name}"] = {"file": name, "folder": folder, "kind": "hf", "repo": repo, "path": path,
                                        "url": file_url(name)}
@@ -1162,7 +1177,11 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
         return {"lip_sync": p.get("lip_sync")}
     if tool in ("upscale_image", "generate_bgm", "generate_sfx"):
         return {"model": p.get("model")}
+    if tool == "remove_background":
+        return {"engine": "rmbg3" if workflow == "rmbg3" else "birefnet"}
     if tool == "generate_music":
+        if workflow == "ace_flash":
+            return {"engine": "ace_flash"}
         if workflow in ("minimax_music", "yue2"):
             return {"engine": "minimax" if workflow == "minimax_music" else "yue2", "cover_of": p.get("cover_of")}
         return {"quality": p.get("quality")}
@@ -1200,10 +1219,7 @@ def check_job(tool: str, workflow: str, params: dict) -> None:
         return
     sizes = []
     for f in missing:
-        try:
-            sizes.append((remote_files(SOURCES[f][1]).get(SOURCES[f][2]) or {}).get("size") or 0)
-        except RuntimeError:
-            sizes.append(0)
+        sizes.append(_remote_info(SOURCES[f][1], SOURCES[f][2]).get("size") or 0)
     uses = " + ".join(SET_LABELS[s] for s in n["required"] if any(f in missing for f in SETS[s]))
     total = sum(sizes)
     raise ValueError(

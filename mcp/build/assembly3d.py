@@ -877,6 +877,245 @@ def _fit_into(m, box: tuple):
     return m
 
 
+def _completeness(m, box: tuple) -> float:
+    """How whole a cut copy of a repeated part looks: how much of its own box its geometry fills, times its share of
+    the face count (a wheel cut short at the body's edge, or thinned by the cut, scores lower)."""
+    try:
+        ext = np.maximum(m.extents, 1e-9)
+        want = np.maximum(box[1] - box[0], 1e-9)
+        fill = float(np.prod(np.minimum(ext / want, 1.0)))
+        return fill * float(len(m.faces))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: Optional[dict] = None) -> list:
+    """Repeated spinning parts (the wheels of a car, the gears of a set) cut from the model come out with different
+    detail. The most complete one is copied to the others, mirrored to the other side and fitted to where each one
+    really is. -> [(copied part id, source part id)]."""
+    groups: dict = {}
+    for q in parts:
+        if (q["id"] in meshes and q["id"] != root_id and q.get("group") and q.get("source") == "whole"
+                and q["joint"]["type"] == "spin" and "X-Part" not in (how or {}).get(q["id"], "")):
+            groups.setdefault(q["group"], []).append(q)
+    done = []
+    for qs in groups.values():
+        if len(qs) < 2:
+            continue
+        best = max(qs, key=lambda q: _completeness(meshes[q["id"]], boxes[q["id"]]))
+        src = meshes[best["id"]]
+        for q in qs:
+            if q is best:
+                continue
+            m = src.copy()
+            if np.sign(_centre(q["region"])[0] - 0.5) != np.sign(_centre(best["region"])[0] - 0.5):
+                m.apply_transform(np.diag([-1.0, 1, 1, 1]))         # (trimesh keeps the faces outward when mirroring)
+            lo, hi = meshes[q["id"]].bounds
+            meshes[q["id"]] = _fit_into(m, (lo, hi))
+            done.append((q["id"], best["id"]))
+    return done
+
+
+def backing_part(q: dict, mesh, depth: float, root_id: str):
+    """(part, mesh) of a dark inner panel just behind a part cut out of the model by its box, fixed to the body, so
+    that opening the part shows a panel instead of a hole into the model."""
+    import trimesh
+    b = mesh.copy()
+    try:
+        b.vertices = b.vertices - b.vertex_normals * depth
+    except Exception:  # noqa: BLE001
+        return None
+    cols = None
+    try:
+        cols = b.visual.to_color().vertex_colors
+    except Exception:  # noqa: BLE001
+        pass
+    base = np.asarray(cols[:, :3], float) if cols is not None and len(cols) == len(b.vertices) else \
+        np.full((len(b.vertices), 3), 90.0)
+    dark = np.clip(base * 0.3, 0, 255)
+    b.visual = trimesh.visual.ColorVisuals(b, vertex_colors=np.column_stack([dark, np.full(len(dark), 255)]).astype(np.uint8))
+    part = {"id": f"{q['id']}_backing", "name": f"{q['name']}Backing", "parent": root_id, "source": "backing",
+            "look": f"the inner panel behind the {q['name']}", "region": q["region"], "layer": q.get("layer") or "exterior",
+            "joint": {"type": "fixed"}}
+    return part, b
+
+
+JOINT_REVIEW_SYSTEM = """You check the moving parts of a 3D model of a real object. The pictures show the model with
+every part opened. For each listed part, say whether it opens the way it does on the real object (a car's hood is
+hinged at the windscreen end, doors at their front edge, a boot lid at its top). Answer JSON only:
+{"parts": [{"id": "<part id>", "ok": "yes" | "no" | "unsure", "hinge_edge": "<where the hinge should be, from:
+front, back, top, bottom, left, right, inner, outer, or two of them like 'back top'>", "why": "<a few words>"}]}"""
+
+
+def review_joints(obj: str, pics: list, hinged: list) -> list:
+    """Ask the vision model whether each hinged part opens from the right edge. -> [{id, ok, hinge_edge, why}]."""
+    import mesh3d
+    lines = "\n".join(f"- {q['id']} ({q['name']}): hinged at its {q['joint'].get('edge') or 'auto'} edge, opens "
+                      f"{q['joint'].get('opens') or 'out'}" for q in hinged)
+    content = [mesh3d._img_part(Path(x), 768) for x in pics] + [{"type": "text", "text":
+               f"The object: {obj}.\nThe parts:\n{lines}\nCheck each one."}]
+    data = S._llm_json(JOINT_REVIEW_SYSTEM, content, max_tokens=1500, temperature=0.1)
+    out = []
+    for r in (data or {}).get("parts") or []:
+        if isinstance(r, dict) and r.get("id"):
+            out.append({"id": str(r["id"]), "ok": str(r.get("ok") or "unsure").lower(),
+                        "hinge_edge": str(r.get("hinge_edge") or "").lower(), "why": str(r.get("why") or "")[:120]})
+    return out
+
+
+EDGE_WORDS = {"front", "back", "rear", "top", "upper", "bottom", "lower", "left", "right", "outer", "outside", "inner",
+              "inside"}
+
+
+def _edge_ok(edge: str) -> bool:
+    words = re.findall(r"[a-z]+", edge.lower())
+    return bool(words) and all(w in EDGE_WORDS for w in words) and len(words) <= 3
+
+
+# ------------------------------------------------------------------ 5.49: parts found by name (WeVisOne-VL)
+NAME_VIEWS = [[35, 22], [325, 22], [145, 22], [215, 22], [0, 70]]   # four three-quarter views and one from above
+NAME_SIZE = 768
+NAME_MIN_SCORE = 0.5            # a face goes to a part when at least half the views that see it put it in the mask
+NAME_BOX_GROW = 0.25            # the plan's region, grown by this share each way, bounds where a name can claim faces
+NAME_MIN_FACES = 24
+_SIDE = re.compile(r"(?i)(?:^|_)(?:left|right|front|rear|back|fl|fr|rl|rr|l|r|upper|lower)(?=_|$)")
+
+
+def part_query(q: dict, obj: str) -> str:
+    """The words WeVisOne-VL is asked to find: the part's name without its side ("DoorLeft" -> "door"; which door is
+    decided by where the plan puts it), in the object."""
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", q.get("name") or q["id"]).lower()
+    words = _SIDE.sub("", words.replace("-", "_")).strip("_")
+    base = " ".join(w for w in words.split("_") if w) or q["id"].replace("_", " ")
+    return f"the {base} of the {obj}" if obj else f"the {base}"
+
+
+def _ids_mesh(m):
+    """The model with every triangle on its own three vertices, in face order (the face-index pictures' input)."""
+    import trimesh
+    v = m.vertices[m.faces].reshape(-1, 3)
+    return trimesh.Trimesh(v, np.arange(len(v)).reshape(-1, 3), process=False)
+
+
+def decode_ids(png_bytes: bytes) -> np.ndarray:
+    """A face-index picture -> face index per pixel (-1 where no face)."""
+    from PIL import Image
+    a = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB")).astype(np.int64)
+    return a[..., 0] + a[..., 1] * 256 + a[..., 2] * 65536 - 1
+
+
+def vote_faces(id_maps: list, masks: list, n_faces: int) -> np.ndarray:
+    """Per face: the share of the views that see it whose mask covers it (0 where no view sees it)."""
+    seen = np.zeros(n_faces)
+    hit = np.zeros(n_faces)
+    for ids, mask in zip(id_maps, masks):
+        vis = ids >= 0
+        f_all = np.unique(ids[vis])
+        f_all = f_all[f_all < n_faces]
+        seen[f_all] += 1
+        if mask is None:
+            continue
+        on = vis & (mask > 0.5)
+        f_in = np.unique(ids[on])
+        f_in = f_in[f_in < n_faces]
+        hit[f_in] += 1
+    return np.where(seen > 0, hit / np.maximum(seen, 1), 0.0)
+
+
+def _grown(box: tuple, grow: float) -> tuple:
+    lo, hi = np.asarray(box[0], float), np.asarray(box[1], float)
+    pad = (hi - lo) * grow
+    return lo - pad, hi + pad
+
+
+def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes: dict) -> dict:
+    """{part id: face indices}: each part takes the faces its name scored on, inside its grown box; a face two parts
+    could take goes to the one whose box centre is nearer."""
+    best = {}
+    for qtext, qids in queries.items():
+        sc = scores_by_query.get(qtext)
+        if sc is None:
+            continue
+        for qid in qids:
+            lo, hi = _grown(boxes[qid], NAME_BOX_GROW)
+            inside = np.all((centres >= lo) & (centres <= hi), axis=1)
+            cand = np.nonzero(inside & (sc >= NAME_MIN_SCORE))[0]
+            c = (np.asarray(boxes[qid][0]) + np.asarray(boxes[qid][1])) / 2
+            for f in cand:
+                d = float(np.linalg.norm(centres[f] - c))
+                if f not in best or d < best[f][1]:
+                    best[f] = (qid, d)
+    out: dict = {}
+    for f, (qid, _) in best.items():
+        out.setdefault(qid, []).append(f)
+    return {qid: np.array(sorted(fs)) for qid, fs in out.items() if len(fs) >= NAME_MIN_FACES}
+
+
+def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj: str) -> dict:
+    """Find the planned parts by their names on pictures of the model (WeVisOne-VL), and vote the masks back onto the
+    model's faces through face-index pictures drawn from the same cameras (the rig service's Blender).
+    -> {part id: face indices}."""
+    import zipfile
+    import mesh_tools as MT
+    import engines28
+    pack = work / "faceviews.zip"
+    whole.export(work / "fv_model.glb")
+    _ids_mesh(whole).export(work / "fv_ids.glb")
+    with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(work / "fv_model.glb", "model.glb")
+        z.write(work / "fv_ids.glb", "ids.glb")
+    rid = f"{jid}fv"
+    try:
+        res = MT.rig_run(None, rid, {"kind": "faceviews", "base": "fv", "views": NAME_VIEWS, "size": NAME_SIZE}, pack)
+        loc = res["local"]
+        views = [Path(loc[f"view_{i}"]) for i in range(len(NAME_VIEWS))]
+        id_maps = [decode_ids(Path(loc[f"id_{i}"]).read_bytes()) for i in range(len(NAME_VIEWS))]
+    finally:
+        MT.rig_cleanup(rid)
+    queries: dict = {}
+    for q in todo:
+        queries.setdefault(part_query(q, obj), []).append(q["id"])
+    qtexts = list(queries)
+    ups = [S._comfy_upload(client, v, f"mcp_{jid}_fv{i}.png", jid) for i, v in enumerate(views)]
+
+    def graph():
+        g = engines28._G()
+        imgs = [g.n(f"v{i}", "LoadImage", image=u) for i, u in enumerate(ups)]
+        batch = imgs[0]
+        for i, im in enumerate(imgs[1:], 1):
+            batch = g.n(f"b{i}", "ImageBatch", image1=batch, image2=im)
+        for k, (qt, mask) in enumerate(engines28.wevis_nodes(g, batch, qtexts)):
+            g.n(f"m{k}", "MaskToImage", mask=mask)
+            g.n(f"s{k}", "SaveImage", images=[f"m{k}", 0], filename_prefix=f"mcp/{jid}/names_q{k}")
+        return dict(g)
+
+    entry = S._comfy_exec(client, jid, "assembly_names", graph) or {}
+    from PIL import Image
+    scores = {}
+    centres = whole.triangles_center
+    for k, qt in enumerate(qtexts):
+        imgs = ((entry.get("outputs") or {}).get(f"s{k}") or {}).get("images") or []
+        masks = []
+        for im in imgs[:len(views)]:
+            raw = _view(client, im["filename"], im.get("subfolder") or "")
+            masks.append(np.asarray(Image.open(io.BytesIO(raw)).convert("L")).astype(float) / 255.0)
+        while len(masks) < len(views):
+            masks.append(None)
+        scores[qt] = vote_faces(id_maps, masks, len(whole.faces))
+    return claim_faces(scores, queries, centres, boxes)
+
+
+def can_name_parts() -> bool:
+    """WeVisOne-VL installed on a ComfyUI 0.49 and the rig service able to draw face maps."""
+    try:
+        import engines28
+        import mesh_tools as MT
+        h = MT.rig_health() or {}
+        return bool(h.get("faceviews")) and engines28.ready() and engines28.WEVIS in S._available_models("text_encoders")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _export_matches(glb_path, parts_path, tol: float = 0.02):
     """True when the exported GLB, at rest, has the same bounds (within 2% of its size) and triangle count as the
     parts it was built from; else a warning that says what differs."""
@@ -1062,6 +1301,26 @@ def run_assembly(client, jid: str) -> None:
                 how[qid] = "segmented (P3-SAM labels)"
         notes.append(f"P3-SAM found {len(np.unique(flab[flab >= 0]))} parts; "
                      f"{sum(1 for q in want_whole if q['id'] in meshes)} of {len(want_whole)} planned parts matched")
+    # 5.49: parts still missing are looked for by name (not after X-Part: its closed parts already cover the model)
+    if (not (seg is not None and seg.get("parts")) and p.get("name_parts", True) and engine != "region"
+            and any(q["id"] not in meshes for q in want_whole) and can_name_parts()):
+        todo = [q for q in want_whole if q["id"] not in meshes]
+        try:
+            S._update(jid, progress="finding the parts by name")
+            found = name_parts(client, jid, whole, todo, boxes, work, plan.get("object") or "")
+            for qid, fl in found.items():
+                fl = fl[~taken[fl]]
+                if len(fl) < NAME_MIN_FACES:
+                    continue
+                meshes[qid] = whole.submesh([fl], append=True)
+                taken[fl] = True
+                how[qid] = "found by name (WeVisOne-VL on five views)"
+            notes.append(f"parts found by name: {sum(1 for q in todo if q['id'] in meshes)} of {len(todo)} "
+                         "(the rest are cut by their place)")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            warns.append(f"finding the parts by name failed ({str(exc)[:160]}); they were cut by their place")
     # region cut for whole-source parts still missing (smallest boxes first, so a lens comes off before its pod)
     remaining = None
     if root_id not in meshes:
@@ -1131,6 +1390,22 @@ def run_assembly(client, jid: str) -> None:
     for qid, m in list(meshes.items()):
         meshes[qid] = _simplify(m, _budget(float(m.area), total_area, qid == root_id))
 
+    # 5.49: repeated spinning parts share the best copy; box-cut parts get an inner panel behind them
+    if p.get("reuse_instances", True):
+        for qid, src in reuse_instances(parts, meshes, boxes, root_id, how):
+            how[qid] = f"a copy of {byid[src]['name']} (repeated part, the most complete cut)"
+    if p.get("backing", True):
+        depth = 0.012 * float(np.max(hi - lo))
+        for q in list(parts):
+            if how.get(q["id"], "").startswith("cut out by its box") and q["id"] in meshes:
+                made = backing_part(q, meshes[q["id"]], depth, root_id)
+                if made:
+                    bp, bm = made
+                    parts.append(bp)
+                    byid[bp["id"]] = bp
+                    meshes[bp["id"]] = bm
+                    how[bp["id"]] = "an inner panel behind its box-cut part"
+
     # 5. joints and motions
     S._update(jid, progress="placing the hinges and writing the motions")
     obj_lo, obj_hi = lo, hi
@@ -1149,6 +1424,42 @@ def run_assembly(client, jid: str) -> None:
         tracks_by_part[q["id"]] = tr
         finals[q["id"]] = pose
         jinfo[q["id"]] = info
+    # 5.49: the joint review: draw the model with every hinge open and ask the vision model whether each part opens
+    # from the right edge (the first Corvette's hood opened from the front); a part it says is wrong, with a clear edge
+    # to use instead, is hinged again there
+    hinged = [q for q in parts if q["id"] in tracks_by_part and q["joint"]["type"] in ("hinge", "slide")]
+    if hinged and p.get("joint_review", True) and not p.get("plan_given_joints_final"):
+        try:
+            S._update(jid, progress="checking the hinges against the object")
+            sc = []
+            for q in parts:
+                if q["id"] not in meshes:
+                    continue
+                mm = meshes[q["id"]].copy()
+                if q["id"] in finals and not jinfo[q["id"]].get("loop"):
+                    mm.apply_transform(finals[q["id"]])
+                sc.append(mm)
+            g_open = work / "joint_review.glb"
+            trimesh.Scene(sc).export(g_open)
+            pics = MT.render(MT._as_glb(g_open, work), work / "jr", 0, 768, "#c0c2c6", orbits=[(45, 70), (300, 65)])
+            for r in review_joints(plan.get("object") or "the object", pics, hinged):
+                q = byid.get(r["id"])
+                if not q or q["id"] not in tracks_by_part or r["ok"] != "no":
+                    continue
+                if not _edge_ok(r["hinge_edge"]) or r["hinge_edge"] == (q["joint"].get("edge") or ""):
+                    notes.append(f"joint review: {q['name']} may open the wrong way ({r['why']}); left as planned")
+                    continue
+                old_edge = q["joint"].get("edge") or "auto"
+                q["joint"]["edge"] = r["hinge_edge"]
+                m = meshes[q["id"]]
+                piv, tr, pose, info = joint_track(q, *m.bounds, m.centroid, obj_lo, obj_hi)
+                pivots[q["id"]], tracks_by_part[q["id"]], finals[q["id"]], jinfo[q["id"]] = piv, tr, pose, info
+                notes.append(f"joint review: {q['name']} hinged at its {r['hinge_edge']} edge instead of "
+                             f"{old_edge} ({r['why']})")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.info("job %s: joint review skipped: %s", jid, exc)
     motions, open_pose, explode_pose = [], {}, {}
     depth = {}
     for q in parts:

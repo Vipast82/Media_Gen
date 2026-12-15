@@ -32,7 +32,7 @@ MODELS = ROOT / "models"
 PORT = int(os.environ.get("PORT", "8198"))
 UNIRIG_DIR = Path(os.environ.get("UNIRIG_DIR", "/opt/unirig"))
 HF_HOME = Path(os.environ.get("HF_HOME", "/rig/hf-cache"))
-KINDS = ("rig", "convert", "animate", "vehicle", "template", "finish", "clips", "assembly")
+KINDS = ("rig", "convert", "animate", "vehicle", "template", "finish", "clips", "assembly", "faceviews")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _lock = threading.Lock()
 _busy: dict = {"id": None, "proc": None}
@@ -120,6 +120,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "busy": busy, "unirig": commit, "blender": blender, "models": models,
                                         "template": (Path(__file__).parent / "rig_template.py").is_file(),
                                         "finish": True, "clips": True, "assembly": (Path(__file__).parent / "rig_assembly.py").is_file(),
+                                        "faceviews": (Path(__file__).parent / "rig_faceviews.py").is_file(),
                                         "note": "models download on the first rig job (about 2 GB)"})
         if self.path.startswith("/status/"):
             j = self.jid("/status/")

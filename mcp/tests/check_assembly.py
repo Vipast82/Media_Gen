@@ -6,6 +6,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "build"))
 import trimesh
 from PIL import Image
+import io
 import server as S
 import assembly3d as A
 import mesh_tools as MT
@@ -146,6 +147,12 @@ else:           # the stand-in export is the whole model, not the parts: the che
 jj = json.loads(Path(files["joints_json"]).read_text())
 check(any(p["joint"]["type"] == "hinge" for p in jj["parts"]), "joints json")
 check(any("Engine" in n and "built" in n for n in j["notes"]), "engine built from its own picture")
+madeA = {pp["name"]: pp.get("made") for pp in json.loads(Path(j["files"]["joints_json"]).read_text())["parts"]}
+check(sum(1 for v in madeA.values() if v and v.startswith("a copy of")) == 3,
+      f"box-cut wheels: the most complete one copied to the other three ({madeA})")
+check(any(n.endswith("Backing") for n in madeA) and all(madeA[n] == "an inner panel behind its box-cut part"
+                                                         for n in madeA if n.endswith("Backing")),
+      "box-cut parts get an inner panel on the body")
 if RIG_PY:
     import struct
     b = Path(files["glb"]).read_bytes(); n = struct.unpack("<I", b[12:16])[0]; g = json.loads(b[20:20 + n])
@@ -246,4 +253,99 @@ moved_ = box_.copy(); moved_.apply_translation([0, 0.5, 0]); moved_.export(gdir 
 check(A._export_matches(gdir / "a.glb", gdir / "b.glb") is True, "an export that matches its parts passes")
 bad = A._export_matches(gdir / "c.glb", gdir / "a.glb")
 check(isinstance(bad, str) and "does not match" in bad, f"an export shifted from its parts is flagged ({bad})")
+print(f"check_assembly (all): {ok} checks passed")
+
+# 5.49: the joint review moves a hinge the vision model says is on the wrong edge
+check(A._edge_ok("back top") and A._edge_ok("front") and not A._edge_ok("the windscreen end")
+      and not A._edge_ok(""), "hinge edges the pivot code understands")
+_rev = A.review_joints
+A.review_joints = lambda obj, pics, hinged: [{"id": "hood", "ok": "no", "hinge_edge": "front top", "why": "test"}]
+store["a3"] = json.loads(json.dumps({k: v for k, v in store["a1"].items() if not k.startswith("_")}))
+store["a3"].update(id="a3", status="queued", prod={}, children=[], files={}, notes=[], warning=None)
+store["a3"]["params"]["plan"] = json.loads(json.dumps(PLAN))
+A.run_assembly(None, "a3")
+j3 = store["a3"]
+check(any("joint review: Hood hinged at its front top edge" in n for n in j3.get("notes") or []),
+      f"the review's edge is used ({[n for n in j3.get('notes') or [] if 'joint' in n]})")
+hood3 = next(pp for pp in j3["_spec"]["parts"] if pp["name"] == "Hood")
+hm3 = trimesh.load(str(tmp / "rigwork" / "assembly" / "parts" / "hood.glb"), force="mesh")
+check(abs(hood3["pivot"][2] - hm3.bounds[1][2]) < 1e-3, "the hood now pivots at its front edge")
+A.review_joints = lambda obj, pics, hinged: [{"id": "hood", "ok": "no", "hinge_edge": "near the glass", "why": "x"}]
+store["a4"] = json.loads(json.dumps({k: v for k, v in store["a3"].items() if not k.startswith("_")}))
+store["a4"].update(id="a4", status="queued", prod={}, children=[], files={}, notes=[], warning=None)
+store["a4"]["params"]["plan"] = json.loads(json.dumps(PLAN))
+A.run_assembly(None, "a4")
+check(any("may open the wrong way" in n for n in store["a4"].get("notes") or []),
+      "an unclear answer is reported, the plan kept")
+A.review_joints = _rev
+print(f"check_assembly (all): {ok} checks passed")
+
+# 5.49: parts found by name. Real Blender draws the views and face maps; a stand-in for WeVisOne-VL answers with the
+# faces each name should find (so the votes, the side-free names and the claiming are what is tested)
+check(A.part_query({"id": "door_left", "name": "DoorLeft"}, "car") == "the door of the car"
+      and A.part_query({"id": "t", "name": "TTopLeft"}, "") == "the t top", "names lose their side words")
+ids_a = np.array([[0, 1, -1], [2, 2, -1]]); ids_b = np.array([[0, 3, 3], [-1, -1, 2]])
+sc = A.vote_faces([ids_a, ids_b], [np.array([[1, 0, 0], [1, 1, 0]]), np.array([[0, 0, 0], [0, 0, 1]])], 5)
+check(np.allclose(sc, [0.5, 0, 1.0, 0, 0]), f"votes are hits over views that see a face ({sc})")
+if RIG_PY:
+    _rr = MT.rig_run
+    def rr2(client, jid, spec, src):
+        if spec.get("kind") != "faceviews":
+            return _rr(client, jid, spec, src)
+        root = tmp / "fvwork"; shutil.rmtree(root, ignore_errors=True); root.mkdir()
+        zipfile.ZipFile(src).extractall(root)
+        out = root / "out"
+        r = subprocess.run([RIG_PY, str(RIG / "rig_blender.py"), "faceviews", str(root / "model.glb"), str(out), "fv",
+                            json.dumps({"views": spec["views"], "size": 256, "ids": "ids.glb"})],
+                           capture_output=True, text=True, timeout=600, cwd=str(RIG))
+        assert "RESULT" in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
+        res = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("RESULT "))[7:])
+        res["local"] = {k: str(out / v) for k, v in res["files"].items()}
+        return res
+    MT.rig_run = rr2
+    A.can_name_parts = lambda: True
+    S._comfy_upload = lambda client, path, name, jid=None: name
+    shown = {}
+    def fake_exec(client, jid, key, make):
+        g = make()
+        whole_m = trimesh.load(str(tmp / "fvwork" / "model.glb"), force="mesh", process=False)
+        cen = whole_m.triangles_center
+        outs = {}
+        for nid, nd in g.items():
+            if nd["class_type"] != "WeVisOneDetect":
+                continue
+            k = nid[1:]
+            qtext = nd["inputs"]["query"]
+            if "hood" in qtext:
+                want = cen[:, 1] > 1.18                      # the hood slab on top (canonical frame, metres)
+            elif "wheel" in qtext:
+                want = cen[:, 1] < 0.5                       # the wheels at the bottom
+            else:
+                want = np.zeros(len(cen), bool)
+            imgs = []
+            for i in range(len(A.NAME_VIEWS)):
+                ids = A.decode_ids((tmp / "fvwork" / "out" / f"id_{i}.png").read_bytes())
+                m = np.isin(ids, np.nonzero(want)[0]).astype(np.uint8) * 255
+                fn = f"q{k}_{i}.png"
+                buf = io.BytesIO(); Image.fromarray(m).save(buf, "PNG"); shown[fn] = buf.getvalue()
+                imgs.append({"filename": fn, "subfolder": ""})
+            outs[f"s{int(k) - 20}"] = {"images": imgs}
+        return {"outputs": outs}
+    S._comfy_exec = fake_exec
+    _view0 = A._view
+    A._view = lambda client, name, sub="": shown[name]
+    store["a5"] = json.loads(json.dumps({k: v for k, v in store["a1"].items() if not k.startswith("_")}))
+    store["a5"].update(id="a5", status="queued", prod={}, children=[], files={}, notes=[], warning=None)
+    store["a5"]["params"]["plan"] = json.loads(json.dumps(PLAN))
+    store["a5"]["params"]["joint_review"] = False
+    mesh3d.nodes_ready = lambda classes, ttl=300: False          # no segmentation: naming is what finds the parts
+    A.run_assembly(None, "a5")
+    j5 = store["a5"]
+    made5 = {pp["name"]: pp.get("made") for pp in json.loads(Path(j5["files"]["joints_json"]).read_text())["parts"]}
+    check(made5.get("Hood", "").startswith("found by name"), f"the hood found by its name ({made5})")
+    check(sum(1 for n, v in made5.items() if n.startswith("Wheel") and v and ("found by name" in v or "a copy" in v)) == 4,
+          f"the four wheels found by name (and the best one copied) ({made5})")
+    check(any(n.startswith("parts found by name: ") for n in j5["notes"]), "a note says how many were found by name")
+    A._view = _view0
+    MT.rig_run = _rr
 print(f"check_assembly (all): {ok} checks passed")

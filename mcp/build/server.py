@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.48.5"
+SERVER_VERSION = "5.49.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2919,6 +2919,47 @@ def _speech_save(g: dict, nid: str, audio_link: list, prefix: str) -> None:
 
 
 def build_speech(p: dict, prefix: str, names: dict) -> dict:
+    """The speech graph, plus (5.49) a words check: when Qwen3-ASR is installed each line is transcribed in the same
+    run, and finish_speech warns about a take that doesn't say the words as written (the TTSDS2 study found an ASR
+    check good for rejecting bad takes, not for ranking good ones)."""
+    g = _build_speech_core(p, prefix, names)
+    if p.get("check_words", True) and engines27 is not None and p.get("asr") == "qwen3":
+        g["asr_load"] = {"class_type": "Qwen3ASRLoader", "inputs": {"model_name": engines27.QWEN3_ASR}}
+        for nid in [k for k in g if g[k].get("class_type") == "SaveAudioAdvanced" and k.isdigit() and 300 <= int(k) < 400]:
+            i = int(nid) - 300
+            g[f"asr{i}"] = {"class_type": "Qwen3ASRTranscribe", "inputs": {
+                "model": ["asr_load", 0], "audio": g[nid]["inputs"]["audio"], "language": "auto", "context": "",
+                "max_new_tokens": 1024}}
+            g[f"asrp{i}"] = {"class_type": "PreviewAny", "inputs": {"source": [f"asr{i}", 0]}}
+    return g
+
+
+_TAG = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
+
+
+def _words(text: str) -> list[str]:
+    t = _TAG.sub(" ", text or "").lower()
+    return re.findall(r"[a-z0-9']+|[^\W\d_]+", t)
+
+
+def word_error_rate(said: str, heard: str) -> float:
+    """Word error rate of `heard` against `said` (style tags in brackets left out): edits / words said."""
+    a, b = _words(said), _words(heard)
+    if not a:
+        return 0.0
+    prev = list(range(len(b) + 1))
+    for i, wa in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, wb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (wa != wb))
+        prev = cur
+    return prev[-1] / len(a)
+
+
+WORDS_WER_WARN = float(os.environ.get("WORDS_WER_WARN", "0.35"))
+
+
+def _build_speech_core(p: dict, prefix: str, names: dict) -> dict:
     """One graph for all lines of a job (so the voice model loads once). Line i: node 200+i, save node 300+i."""
     g: dict = {}
     loaders: dict = {}
@@ -2985,7 +3026,46 @@ def build_speech(p: dict, prefix: str, names: dict) -> dict:
     return g
 
 
+def asr_engine() -> str:
+    """5.49: "qwen3" when Qwen3-ASR 1.7B is installed (about 5.4-5.8% word error rate on the Open ASR board against
+    7.8% for Whisper large-v3 turbo, and half Whisper's error on sung vocals), else "whisper". ASR_ENGINE=whisper keeps
+    Whisper. Used where only the words matter (voice transcripts); captions and word timing stay on faster-whisper,
+    which gives timestamps."""
+    if os.environ.get("ASR_ENGINE", "auto").strip().lower() == "whisper" or engines27 is None:
+        return "whisper"
+    try:
+        return "qwen3" if engines27.QWEN3_ASR in _available_models("asr") else "whisper"
+    except Exception:  # noqa: BLE001
+        return "whisper"
+
+
+ASR_LABELS = {"qwen3": "Qwen3-ASR 1.7B", "whisper": "whisper-large-v3-turbo"}
+
+
+def asr_text(client, jid: str, audio_path, language: str = "auto", context: str = "") -> str:
+    """The words of a clip from Qwen3-ASR (one ComfyUI run; no timestamps). Raises when it is not installed."""
+    if asr_engine() != "qwen3":
+        raise RuntimeError("Qwen3-ASR is not installed")
+    up = _comfy_upload(client, audio_path, f"asr_{jid}_{Path(audio_path).name}", jid)
+    lang = {"en": "English", "es": "Spanish", "de": "German", "fr": "French", "it": "Italian", "pt": "Portuguese",
+            "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "ru": "Russian"}.get((language or "auto").lower(), "auto")
+    entry = _comfy_exec(client, jid, "asr", lambda: build_transcribe(
+        {"asr": "qwen3", "language": lang, "context": context}, "", {"audio": up})) or {}
+    texts = [t for out in (entry.get("outputs") or {}).values() for t in (out.get("text") or []) if isinstance(t, str)]
+    return (texts[0] if texts else "").strip()
+
+
 def build_transcribe(p: dict, prefix: str, names: dict) -> dict:
+    if p.get("asr") == "qwen3" and engines27 is not None:
+        return {
+            "1": {"class_type": "LoadAudio", "inputs": {"audio": names["audio"]}},
+            "2": {"class_type": "Qwen3ASRLoader", "inputs": {"model_name": engines27.QWEN3_ASR}},
+            "3": {"class_type": "Qwen3ASRTranscribe", "inputs": {"model": ["2", 0], "audio": ["1", 0],
+                                                                 "language": p.get("language") or "auto",
+                                                                 "context": p.get("context") or "",
+                                                                 "max_new_tokens": 4096}},
+            "4": {"class_type": "PreviewAny", "inputs": {"source": ["3", 0]}},
+        }
     return {
         "1": {"class_type": "LoadAudio", "inputs": {"audio": names["audio"]}},
         "2": {"class_type": "BreezeWhisperTranscribe", "inputs": {
@@ -3031,7 +3111,15 @@ def finish_speech(jid: str, entry: dict) -> None:
         game_srcs.append(keep if game_src != master else master)
         for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
             tmp.unlink(missing_ok=True)
-        line_info.append({"speaker": line.get("speaker"), "text": line["text"], "seconds": levels.get("duration")})
+        info = {"speaker": line.get("speaker"), "text": line["text"], "seconds": levels.get("duration")}
+        heard = [t for t in ((entry.get("outputs", {}).get(f"asrp{i}") or {}).get("text") or []) if isinstance(t, str)]
+        if heard:
+            wer = word_error_rate(line["text"], heard[0])
+            info.update(heard=heard[0][:400], word_error=round(wer, 3))
+            if wer > WORDS_WER_WARN:
+                warnings.append(f"line {i + 1}: the words check heard \"{heard[0][:120]}\" ({wer:.0%} of the words "
+                                "differ from the script) - generate this line again (another seed) before using it")
+        line_info.append(info)
     if len(lines) > 1:  # the whole scene in one file, with pauses between turns
         pause = float(p.get("pause", 0.35))
         inputs, chains = [], []
@@ -3061,10 +3149,11 @@ def finish_transcribe(jid: str, entry: dict) -> None:
     texts = [t for out in entry.get("outputs", {}).values() for t in (out.get("text") or []) if isinstance(t, str)]
     transcript = (texts[0] if texts else "").strip()
     if not transcript:
-        raise RuntimeError("Whisper returned an empty transcript (is the clip speech?)")
+        raise RuntimeError("the speech recogniser returned an empty transcript (is the clip speech?)")
     rec = _load_voice(job["library"], job["params"]["voice_name"])
     if rec:
-        rec.update(transcript=transcript, transcript_source="whisper-large-v3-turbo", status="ready")
+        rec.update(transcript=transcript, transcript_source=ASR_LABELS.get(job["params"].get("asr") or "whisper"),
+                   status="ready")
         _save_voice(rec)
     _update(jid, status="done", finished=now(), files={}, transcript=transcript)
 
@@ -4280,8 +4369,10 @@ seed: optional, for reproducible results. name: optional short file name.
 engine: "auto" (default: MiniMax Music 3 for a sung English song up to 240 s when it is installed - ACE-Step's
   vocals sound scratchy next to it - and ACE-Step for instrumentals, quality="high", other languages or longer songs),
   "ace" (ACE-Step 1.5 XL - fast, about a minute, follows bpm/key/time signature), "minimax" (MiniMax Music 3 - the
-  strongest songs: production, vocals and long-form structure; about 4-8 minutes per song, up to 240 s) or "yue2"
-  (YuE2 3B - writes a score first, then sings it; up to 360 s). For minimax and yue2 put tempo, key, language and
+  strongest songs: production, vocals and long-form structure; about 4-8 minutes per song, up to 240 s), "yue2"
+  (YuE2 3B - writes a score first, then sings it; up to 360 s) or "ace_flash" (ACE-Music V1 Flash - writes a score
+  and a plan, then the song; up to 600 s, 48 kHz stereo, 30 languages; about 15 s of compute per 30 s of song on a
+  fast card; needs ComfyUI 0.49). For minimax, yue2 and ace_flash put tempo, key, language and
   vocal type in the caption ("English, warm female vocal, indie pop, 96 BPM, piano"); bpm/key/time_signature/
   quality/temperature only apply to ace.
 cover_of: yue2 only - a song (upload:, job_id or URL) whose MELODY the new song follows, with your lyrics and the
@@ -4343,7 +4434,7 @@ def generate_music(
     library: str = "game",
     seed: Optional[int] = None,
     name: Optional[str] = None,
-    engine: Literal["auto", "ace", "minimax", "yue2"] = "auto",
+    engine: Literal["auto", "ace", "ace_flash", "minimax", "yue2"] = "auto",
     cover_of: Optional[str] = None,
 ) -> str:
     caption = _check_text("caption", caption, 512)
@@ -4352,6 +4443,9 @@ def generate_music(
         engine = music_auto_engine(lyrics, instrumental, duration_seconds, language, quality, cover_of)
     if cover_of and engine != "yue2":
         raise ValueError('cover_of works with engine="yue2" only')
+    if engine == "ace_flash":
+        return _music_ace_flash(caption, lyrics, instrumental, duration_seconds, bpm, key, variations, library, seed,
+                                name)
     if engine in ("minimax", "yue2"):
         return _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations,
                                library, seed, name)
@@ -4423,6 +4517,22 @@ def music_auto_engine(lyrics: str, instrumental, duration_seconds, language: str
         return "minimax" if engines26.MINIMAX_DIT in have else "ace"
     except Exception:  # noqa: BLE001
         return "ace"
+
+
+def _music_ace_flash(caption, lyrics, instrumental, duration_seconds, bpm, key, variations, library, seed, name) -> str:
+    """generate_music with ACE-Music V1 Flash (engines28, ComfyUI 0.49)."""
+    if engines28 is None:
+        raise ValueError('engine "ace_flash" is not available in this build')
+    engines28._need_comfy('engine "ace_flash"')
+    duration = round(_check_range("duration_seconds", duration_seconds, 10, engines28.ACE_FLASH_MAX_SECONDS), 1)
+    sung = bool(lyrics) and lyrics.strip().lower() != "[instrumental]" and not instrumental
+    if bpm is not None and not 30 <= int(bpm) <= 300:
+        raise ValueError("bpm must be between 30 and 300")
+    params = {"caption": caption, "lyrics": lyrics if sung else "[Instrumental]", "bpm": int(bpm) if bpm else None,
+              "key": key or None, "sung": sung, "duration": duration, "seed": _seed(seed), "post": {"normalize": True}}
+    return submit(tool="generate_music", workflow="ace_flash", kind="music", library=_check_library(library),
+                  name=slug(name or caption), params=params, model_label="ACE-Music V1 Flash", variations=variations,
+                  eta="about 1-3 minutes per song")
 
 
 def _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations, library,
@@ -4692,12 +4802,22 @@ def edit_image(
                   eta="about 40-90 seconds per image")
 
 
-@mcp.tool(description="""Remove the background of an image (BiRefNet) and save it as a PNG with transparency.
+@mcp.tool(description="""Remove the background of an image and save it as a PNG with transparency.
 Good for game icons, sprites, character cut-outs and UI art. image: one image reference.
+engine: "birefnet" (default: BiRefNet v2, a few seconds, crisp edges) or "rmbg3" (RMBG 3.0, a soft alpha matte that
+keeps hair, fur, glass and veils partly see-through; 10-30 s; needs ComfyUI 0.49).
 """+LIBRARY_NOTE+"\nname: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
-def remove_background(image: str, library: str, name: Optional[str] = None) -> str:
+def remove_background(image: str, library: str, engine: Literal["birefnet", "rmbg3"] = "birefnet",
+                      name: Optional[str] = None) -> str:
     local = _media(image, "image", "image")
     params = {"inputs": {"image": local}, "seed": 0}
+    if engine == "rmbg3":
+        if engines28 is None:
+            raise ValueError('engine "rmbg3" is not available in this build')
+        engines28._need_comfy('engine "rmbg3"')
+        return submit(tool="remove_background", workflow="rmbg3", kind="image", library=_check_library(library),
+                      name=slug(name or Path(local).stem + "_cutout", "cutout"), params=params, model_label="RMBG 3.0",
+                      eta="10-30 seconds")
     return submit(tool="remove_background", workflow="birefnet", kind="image", library=_check_library(library),
                   name=slug(name or Path(local).stem + "_cutout", "cutout"), params=params, model_label="BiRefNet",
                   eta="a few seconds")
@@ -5141,7 +5261,8 @@ SPEECH_LABELS = {"voxcpm": "VoxCPM2", "breeze": "Breeze TTS 2", "ming": "Ming-3.
 def _speech_common(engine: str, quality: str, cfg: float) -> dict:
     if quality not in VOX_QUALITY:
         raise ValueError('quality must be "standard" or "high"')
-    return {"engine": engine, "quality": quality, "cfg": round(_check_range("cfg", cfg, 1.0, 5.0), 2)}
+    return {"engine": engine, "quality": quality, "cfg": round(_check_range("cfg", cfg, 1.0, 5.0), 2),
+            "asr": asr_engine()}             # 5.49: the words check (Qwen3-ASR) when installed
 
 
 DOC_SPEECH = """Speak one line of text: game dialogue, narration, character barks, announcer lines, personal voice-overs.
@@ -5336,8 +5457,10 @@ def register_voice(
     _save_voice(rec)
     if rec["transcript"]:
         return f"Voice '{name}' saved in the {library} library ({dur:.1f} s clip). Use voice=\"{name}\"."
+    asr = asr_engine()
     jid = _enqueue(tool="register_voice", workflow="transcribe", kind="transcribe", library=library, name=key,
-                   params={"inputs": {"audio": str(wav)}, "voice_name": name, "seed": 0}, model_label="Whisper large-v3 turbo")
+                   params={"inputs": {"audio": str(wav)}, "voice_name": name, "seed": 0, "asr": asr},
+                   model_label=ASR_LABELS[asr])
     return (f"Voice '{name}' saved in the {library} library. It can be used with engine 'voxcpm' right away; "
             f"the transcript (needed for 'breeze' and for best cloning) is being made by job {jid}.")
 
@@ -6497,6 +6620,15 @@ except ImportError as exc:
     engines27 = None
     log.warning("engines27.py not loaded (%s); Ming-3.0, Drama 3, generate_foley and the built-in Direct3D-V3 "
                 "refiner are off", exc)
+
+# ---------------------------------------------------------------- ComfyUI 0.49 engines (engines28.py, 5.49.0)
+try:
+    import engines28  # noqa: E402
+    engines28.register(sys.modules[__name__])
+except ImportError as exc:
+    engines28 = None
+    log.warning("engines28.py not loaded (%s); ACE-Music Flash, RMBG 3.0, segment_image and remove_object_from_video "
+                "are off", exc)
 
 # ---------------------------------------------------------------- whole-body dance and singing (bodymotion.py, 5.46.0)
 try:
