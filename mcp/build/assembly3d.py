@@ -37,6 +37,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import zipfile
@@ -506,7 +507,15 @@ def explode_track(centre, obj_centre, obj_size, depth: int) -> tuple:
 
 
 # ------------------------------------------------------------------ segmentation (Hunyuan3D-Part, optional)
+# ComfyUI's output folder inside the comfyui container (entrypoint.sh: --output-directory /outputs). The isolated
+# node packs (comfy-env) save into the folder they were given as a path, so the segmentation saves to an absolute path
+# there and media-mcp reads it from its own mount of the same folder (OUTPUT_ROOT/COMFY_OUTPUT_SUBDIR). On the first
+# 5.48.1 run a relative path landed somewhere /view could not see (HTTP 404).
+COMFY_CONTAINER_OUT = os.environ.get("COMFY_CONTAINER_OUTPUT", "/outputs").rstrip("/")
+
+
 def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int) -> dict:
+    out_path = prefix if prefix.startswith("/") else f"{COMFY_CONTAINER_OUT}/{prefix}"
     g = {
         # the path loader: GeomPackLoadMesh's file list is fixed when ComfyUI starts (its isolated environment
         # caches the node's choices), so a file uploaded later was refused (HTTP 400 on the first GPU test)
@@ -519,8 +528,10 @@ def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int)
         "5": {"class_type": "P3SAMSegmentMesh", "inputs": {"mesh_with_features": ["3", 0], "p3sam_config": ["4", 0],
                                                            "prompt_num": 400, "threshold": 0.95, "post_process": True,
                                                            "batch_size": 8}},
-        "6": {"class_type": "GeomPackSaveMesh", "inputs": {"trimesh": ["5", 0], "file_path": f"{prefix}_segments",
+        "6": {"class_type": "GeomPackSaveMesh", "inputs": {"trimesh": ["5", 0], "file_path": f"{out_path}_segments",
                                                            "format": "ply"}},
+        # where the file really went (the save node returns its full path)
+        "10": {"class_type": "PreviewAny", "inputs": {"source": ["6", 0]}},
     }
     if xpart:
         g.update({
@@ -532,8 +543,39 @@ def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int)
                 "mesh_with_features": ["7", 0], "bounding_boxes": ["5", 1], "xpart_config": ["8", 0],
                 "octree_resolution": octree, "num_inference_steps": 25, "guidance_scale": -1.0, "seed": seed,
                 "pc_size": 40960, "num_sdf_chunks": 30000, "output_coordinate_system": "Y-up (default)"}},
+            # XPartGenerateParts is not an output node, so without something reading it ComfyUI skipped it (the
+            # 5.48.1 run finished in 90 s with no parts). This also reports where it saved its GLB.
+            "11": {"class_type": "PreviewAny", "inputs": {"source": ["9", 1]}},
         })
     return g
+
+
+def _ui_text(entry: dict, node: str) -> str:
+    try:
+        t = (entry.get("outputs") or {}).get(node, {}).get("text") or []
+        return str(t[0]) if t else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _read_out(client, path: str, fallback_name: str, fallback_sub: str = "") -> bytes:
+    """Read a file a ComfyUI node saved: through media-mcp's mount of ComfyUI's output folder when the path is under
+    it, else through /view."""
+    if path:
+        p = path.strip()
+        if p.startswith(COMFY_CONTAINER_OUT + "/"):
+            local = S.OUTPUT_ROOT / S.COMFY_OUTPUT_SUBDIR / p[len(COMFY_CONTAINER_OUT) + 1:]
+            if local.is_file():
+                data = local.read_bytes()
+                try:
+                    local.unlink()
+                except OSError:
+                    pass
+                return data
+    try:
+        return _view(client, fallback_name, fallback_sub)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"{exc}; the node said it saved to {path or 'nothing'}") from None
 
 
 def _view(client, name: str, subfolder: str = "") -> bytes:
@@ -578,13 +620,13 @@ def segment(client, jid: str, glb: Path, work: Path, seed: int, xpart: bool, oct
     S._comfy_free(client)
     up = S._comfy_upload(client, glb, f"mcp_{jid}_whole.glb")
     prefix = f"mcp/{jid}/seg"
-    S._comfy_exec(client, jid, "assembly_segment", lambda: seg_graph(up, seed, prefix, xpart, octree))
-    seg, lab = _read_labels(_view(client, "seg_segments.ply", f"mcp/{jid}"))
+    entry = S._comfy_exec(client, jid, "assembly_segment", lambda: seg_graph(up, seed, prefix, xpart, octree)) or {}
+    seg, lab = _read_labels(_read_out(client, _ui_text(entry, "10"), "seg_segments.ply", f"mcp/{jid}"))
     np.savez(cache, v=seg.vertices, f=seg.faces, lab=lab)
     parts = None
     if xpart:
         try:
-            parts_glb.write_bytes(_view(client, f"xpart_parts_{seed}.glb"))
+            parts_glb.write_bytes(_read_out(client, _ui_text(entry, "11"), f"xpart_parts_{seed}.glb"))
             parts = [g for g in trimesh.load(str(parts_glb), force="scene", process=False).dump()]
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: X-Part output not read: %s", jid, exc)

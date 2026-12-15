@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.48.3 (2026-12-15)
+- create_3d_assembly segmentation, second GPU test: the job ran but its parts file was not found (HTTP 404), so the
+  parts were cut by their boxes again. The segmentation now saves to an absolute path under ComfyUI's output folder
+  (COMFY_CONTAINER_OUTPUT, default /outputs) and media-mcp reads it through its own mount of that folder, with /view
+  as the fallback. Errors name where the node said it saved.
+- X-Part never ran: XPartGenerateParts is not an output node and nothing read its result, so ComfyUI skipped it
+  (the step took 90 s). A text preview of its save path now keeps it in the graph and reports the file.
+
 ## 5.48.2 (2026-12-15)
 - generate_3d_model: game_mesh "auto" takes LATO.2 only for face budgets it can reach (10,000 or less). LATO.2 places
   at most 5000 vertices, so on the 5.47 King test at a 20k budget it stopped at 8.5k faces in 161 loose pieces, with

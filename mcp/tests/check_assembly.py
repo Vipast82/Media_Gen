@@ -176,3 +176,29 @@ check(made.get("Hood", "").startswith("segmented") and made.get("Wheel_RL", "").
 hm2 = trimesh.load(str(tmp / "rigwork" / "assembly" / "parts" / "hood.glb"), force="mesh")
 check(hm2.visual.kind == "vertex" and hm2.bounds[0][2] > 0, "X-Part hood lined up at the front and coloured")
 print(f"check_assembly (with segmentation): {ok} checks passed")
+
+# 5.48.3: the segmentation saves to an absolute path under ComfyUI's output folder, X-Part is kept by an output node,
+# and media-mcp reads the files through its own mount of that folder
+g = A.seg_graph("mcp_x_whole.glb", 7, "mcp/j9/seg", True, 256)
+check(g["6"]["inputs"]["file_path"] == A.COMFY_CONTAINER_OUT + "/mcp/j9/seg_segments", "absolute save path")
+check(g["10"]["class_type"] == "PreviewAny" and g["11"]["inputs"]["source"] == ["9", 1],
+      "save path and X-Part reported by output nodes (X-Part is no longer skipped)")
+check("11" not in A.seg_graph("m.glb", 7, "mcp/j9/seg", False, 256), "no X-Part node when off")
+outs = Path(tempfile.mkdtemp())
+S.OUTPUT_ROOT = outs
+(outs / S.COMFY_OUTPUT_SUBDIR / "mcp" / "j9").mkdir(parents=True)
+f = outs / S.COMFY_OUTPUT_SUBDIR / "mcp" / "j9" / "seg_segments.ply"
+f.write_bytes(b"ply-bytes")
+entry = {"outputs": {"10": {"text": [A.COMFY_CONTAINER_OUT + "/mcp/j9/seg_segments.ply"]}}}
+check(A._read_out(None, A._ui_text(entry, "10"), "seg_segments.ply", "mcp/j9") == b"ply-bytes" and not f.exists(),
+      "read through the output mount and tidied")
+class _C:
+    def get(self, url, params=None):
+        class R: status_code = 404; content = b""
+        return R()
+try:
+    A._read_out(_C(), "/somewhere/else/x.glb", "x.glb")
+    check(False, "a file outside the mount must fail")
+except RuntimeError as exc:
+    check("/somewhere/else/x.glb" in str(exc), f"error names where the node saved ({exc})")
+print(f"check_assembly (all): {ok} checks passed")
