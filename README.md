@@ -81,7 +81,7 @@ Requirements: Docker with the NVIDIA runtime, one NVIDIA GPU with 16 GB of VRAM,
 3. Open `http://SERVER_IP:8190/`. The Health page shows what is reachable; Models fetches model files; Connect has copy-ready setup for MCP clients and a live self-test.
 4. Point your MCP client at `http://SERVER_IP:8190/mcp` (streamable HTTP; `/sse` for older clients).
 
-To update: pull, rebuild `foundry/media-mcp:local`, and recreate the `media-mcp` container.
+To update: unpack the release (or pull) and run `bash deploy.sh` from its folder. With no arguments it rebuilds and restarts `media-mcp` only, which is all most releases need. Name the other parts when the changelog says they changed: `bash deploy.sh mcp rig`, `bash deploy.sh mcp comfyui`, `bash deploy.sh addons` (installs the ComfyUI add-on node packs), or `bash deploy.sh all`. Set `MG_COMPOSE` and `MG_PROJECT` if your compose file or project name differ from the TrueNAS app's.
 
 ### Main settings (environment variables of `media-mcp`)
 
