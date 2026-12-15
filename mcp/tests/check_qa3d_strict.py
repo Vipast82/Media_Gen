@@ -32,6 +32,27 @@ def check(cond, what):
         fails.append(what)
 
 
+def stand_in(view: str, size: int) -> "Image.Image":
+    """Without the audited tiles: a plain four-legged outline on the render grey, so the head finder has a head to
+    cut out (on blank grey tiles the eye question was never asked and these checks failed)."""
+    from PIL import ImageDraw
+    im = Image.new("RGB", (size, size), (192, 194, 198))
+    d = ImageDraw.Draw(im)
+    k, ink = size / 768, (120, 80, 50)
+    if view in ("left", "right", "ground-left", "ground-right", "back-left", "back-right"):
+        head_x = 600 if view in ("right", "ground-right", "back-left") else 168
+        d.ellipse([200 * k, 330 * k, 568 * k, 500 * k], fill=ink)                      # body
+        for x in (230, 300, 470, 530):
+            d.rectangle([x * k, 480 * k, (x + 30) * k, 620 * k], fill=ink)             # legs
+        d.ellipse([(head_x - 75) * k, 230 * k, (head_x + 75) * k, 380 * k], fill=ink)  # head, up at one end
+    else:
+        d.ellipse([234 * k, 330 * k, 534 * k, 560 * k], fill=ink)
+        d.ellipse([309 * k, 200 * k, 459 * k, 350 * k], fill=ink)
+        for x in (270, 470):
+            d.rectangle([x * k, 540 * k, (x + 30) * k, 640 * k], fill=ink)
+    return im
+
+
 def tiles_of(asset: str, size: int = 768) -> list:
     """The 16 review views of an audited build at the size the server renders them (768 px), or grey stand-ins."""
     d = tmp / f"tiles_{asset}_{size}"
@@ -44,7 +65,7 @@ def tiles_of(asset: str, size: int = 768) -> list:
             if src.is_file():
                 Image.open(src).convert("RGB").resize((size, size), Image.LANCZOS).save(p)
             else:
-                Image.new("RGB", (64, 64), (192, 194, 198)).save(p)
+                stand_in(v, size).save(p)
         out.append((v, p))
     return out
 

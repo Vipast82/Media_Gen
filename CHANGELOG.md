@@ -1,6 +1,8 @@
 # Changelog
 
 ## 5.48.5 (2026-12-15)
+- Tests: check_qa3d_strict now passes everywhere. Without the audited render tiles its stand-in tiles were blank grey,
+  so no head was found and the eye question was never asked; they now show a plain four-legged outline. (Test only.)
 From the 5.48.3 Corvette (P3-SAM found 15 parts, but 0 of 12 planned parts matched, and the parts were box-cut):
 - create_3d_assembly: P3-SAM's and X-Part's meshes are lined up with the model before matching. They work on a
   normalised copy (centred, unit size, axes possibly swapped), so their boxes were in the wrong place. Every axis
