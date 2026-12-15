@@ -72,6 +72,16 @@ elif [ ! -d "$APP/custom_nodes/ComfyUI-Manager" ]; then
     "$VENV/bin/pip" install -r "$APP/custom_nodes/ComfyUI-Manager/requirements.txt"
 fi
 
+# Node packs that run in their own environment (comfy-env: Hunyuan3D-Part, GeometryPack) save into ComfyUI's default
+# output folder, not the --output-directory below, so X-Part's parts landed in $APP/output where media-mcp cannot read
+# them (5.48.3 Corvette test). Point that folder at $OUT. The old folder is kept, renamed, never deleted.
+if [ -d "$APP/output" ] && [ ! -L "$APP/output" ]; then
+    old="$APP/output.pre-5.48.4"
+    [ -e "$old" ] && old="$APP/output.pre-5.48.4-$(date +%s)"
+    mv "$APP/output" "$old" && echo "[boot] kept the old output folder as $old"
+fi
+[ -e "$APP/output" ] || ln -s "$OUT" "$APP/output"
+
 echo "[boot] starting ComfyUI"
 cd "$APP"
 # shellcheck disable=SC2086

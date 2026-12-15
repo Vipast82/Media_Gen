@@ -192,6 +192,9 @@ f.write_bytes(b"ply-bytes")
 entry = {"outputs": {"10": {"text": [A.COMFY_CONTAINER_OUT + "/mcp/j9/seg_segments.ply"]}}}
 check(A._read_out(None, A._ui_text(entry, "10"), "seg_segments.ply", "mcp/j9") == b"ply-bytes" and not f.exists(),
       "read through the output mount and tidied")
+f.write_bytes(b"glb-bytes")
+check(A._read_out(None, A.COMFY_APP_OUT + "/mcp/j9/seg_segments.ply", "x") == b"glb-bytes",
+      "ComfyUI's default output folder maps to the same mount (5.48.4 link)")
 class _C:
     def get(self, url, params=None):
         class R: status_code = 404; content = b""

@@ -512,6 +512,9 @@ def explode_track(centre, obj_centre, obj_size, depth: int) -> tuple:
 # there and media-mcp reads it from its own mount of the same folder (OUTPUT_ROOT/COMFY_OUTPUT_SUBDIR). On the first
 # 5.48.1 run a relative path landed somewhere /view could not see (HTTP 404).
 COMFY_CONTAINER_OUT = os.environ.get("COMFY_CONTAINER_OUTPUT", "/outputs").rstrip("/")
+# ComfyUI's own default output folder: the isolated packs save there whatever path ComfyUI was started with (X-Part
+# did on the 5.48.3 test). Since 5.48.4 entrypoint.sh makes it a link to /outputs, so it maps to the same mount.
+COMFY_APP_OUT = os.environ.get("COMFY_APP_OUTPUT", "/data/ComfyUI/output").rstrip("/")
 
 
 def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int) -> dict:
@@ -563,8 +566,10 @@ def _read_out(client, path: str, fallback_name: str, fallback_sub: str = "") -> 
     it, else through /view."""
     if path:
         p = path.strip()
-        if p.startswith(COMFY_CONTAINER_OUT + "/"):
-            local = S.OUTPUT_ROOT / S.COMFY_OUTPUT_SUBDIR / p[len(COMFY_CONTAINER_OUT) + 1:]
+        for root in (COMFY_CONTAINER_OUT, COMFY_APP_OUT):
+            if not p.startswith(root + "/"):
+                continue
+            local = S.OUTPUT_ROOT / S.COMFY_OUTPUT_SUBDIR / p[len(root) + 1:]
             if local.is_file():
                 data = local.read_bytes()
                 try:

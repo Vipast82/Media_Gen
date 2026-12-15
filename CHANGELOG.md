@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.48.4 (2026-12-15)
+- create_3d_assembly, third GPU test (5.48.3): P3-SAM's segments were read, and X-Part ran (6 minutes), but it saved
+  its parts to ComfyUI's default output folder (/data/ComfyUI/output), not the --output-directory, because the
+  isolated node packs ignore that flag. comfyui/entrypoint.sh now turns that folder into a link to /outputs (the old
+  folder is kept, renamed output.pre-5.48.4), and media-mcp maps paths under either folder to its own mount
+  (COMFY_APP_OUTPUT, default /data/ComfyUI/output). Needs the comfyui image rebuilt.
+
 ## 5.48.3 (2026-12-15)
 - generate_3d_model: game_mesh "auto" now always decimates; LATO.2 is opt-in (game_mesh="lato2"). The rest of the
   5.47 GPU A/B agreed with the King: the Bear at 20k (LATO.2 7.9k faces in 64 pieces, jagged vest edges) and the
