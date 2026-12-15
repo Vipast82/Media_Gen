@@ -279,6 +279,26 @@ def _load(path) -> "trimesh.Trimesh":
     return meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
 
 
+SNAP = 0.2             # a region edge this close to the object's side (or top) is taken to reach it
+
+
+def _snap_region(q: dict, root_id: str) -> tuple:
+    """-> (region, changed). The planner places a side part's region a little inside the model's box (the 5.48.3
+    Corvette's doors stopped 15% short of the car's side and the wheels' outer faces stayed in the body), so a cut
+    part on one side whose outer edge is near that side is taken out to it; likewise a roof part's top edge."""
+    if q["id"] == root_id or q.get("source") != "whole":
+        return q["region"], False
+    r = {k: list(v) for k, v in q["region"].items()}
+    lr, bt = r["left_right"], r["bottom_top"]
+    if 0 < lr[0] <= SNAP and lr[1] <= 0.5:
+        lr[0] = 0.0
+    if 1 > lr[1] >= 1 - SNAP and lr[0] >= 0.5:
+        lr[1] = 1.0
+    if 1 > bt[1] >= 1 - SNAP and bt[0] >= 0.5:
+        bt[1] = 1.0
+    return r, r != q["region"]
+
+
 def _box_of(region: dict, lo: np.ndarray, hi: np.ndarray) -> tuple:
     """A plan region (the object's own left-right etc.) -> an axis-aligned box in glTF coordinates."""
     size = hi - lo
@@ -294,6 +314,41 @@ def _inside_share(blo, bhi, rlo, rhi) -> float:
     inter = np.clip(np.minimum(bhi, rhi) - np.maximum(blo, rlo), 0, None)
     vol = np.prod(np.maximum(bhi - blo, 1e-9))
     return float(np.prod(inter) / vol)
+
+
+def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.ndarray:
+    """Bring points from a segmentation model's own frame into the source model's frame. P3-SAM and X-Part work on a
+    normalised copy (centred, unit size, possibly with the axes swapped), so the 5.48.3 Corvette's 15 P3-SAM parts
+    matched none of the 12 planned ones: their boxes were in the wrong place. Each axis order and sign is tried with
+    a box fit, and the one whose points sit closest to the source surface wins."""
+    from itertools import permutations, product
+    from scipy.spatial import cKDTree
+    v = np.asarray(v, float)
+    src = np.asarray(src, float)
+    rng = np.random.default_rng(0)
+    vs = v[rng.choice(len(v), min(samples, len(v)), replace=False)] if len(v) else v
+    tree = cKDTree(src[rng.choice(len(src), min(samples * 4, len(src)), replace=False)])
+    s_lo, s_hi = src.min(0), src.max(0)
+    size = float(np.max(s_hi - s_lo)) or 1.0
+    best, best_err = None, np.inf
+    for perm in permutations(range(3)):
+        for signs in product((1.0, -1.0), repeat=3):
+            def fit(x, perm=perm, signs=signs):
+                y = x[:, perm] * np.array(signs)
+                lo, hi = y.min(0), y.max(0)
+                return (y - lo) * ((s_hi - s_lo) / np.maximum(hi - lo, 1e-9)) + s_lo, (lo, hi)
+            if not len(vs):
+                break
+            y, _ = fit(vs)
+            err = float(np.mean(tree.query(y)[0])) / size
+            if err < best_err:
+                best, best_err = (perm, signs), err
+    if best is None:
+        return v
+    perm, signs = best
+    y = v[:, perm] * np.array(signs)
+    lo, hi = y.min(0), y.max(0)
+    return (y - lo) * ((s_hi - s_lo) / np.maximum(hi - lo, 1e-9)) + s_lo
 
 
 def _vertex_colours_from(part, whole) -> None:
@@ -763,7 +818,22 @@ def viewer_html(title: str, sub: str, glb_name: str, labels: dict) -> str:
 BUILD_PROMPT = ("Draw only the {name} of the {obj} in this picture, on its own as a single separate part: {look}. "
                 "Centred, the whole part visible, a three-quarter view from the front left, plain light grey "
                 "background, soft even studio light, the same colours, materials and style as the picture. No other "
-                "parts, no text, no people.")
+                "parts, no text, no people.{without}")
+
+
+def _without(q: dict, parts: list) -> str:
+    """" Leave out the wheels, doors, ..." for a built part's picture: the 5.48.3 Corvette's chassis came back as a
+    rolling chassis with its own wheels, so a second set of wheels sat under the car."""
+    import re
+    names = []
+    for o in parts:
+        if o["id"] == q["id"] or (o.get("group") and o.get("group") == q.get("group")):
+            continue
+        n = re.sub(r"(?i)(_|\b)(fl|fr|rl|rr|left|right|front|rear|l|r)$", "", o["id"]).replace("_", " ").strip()
+        n = n.replace("shell", "").strip() or o["id"].replace("_", " ")
+        if n and n not in names and n != q["id"].replace("_", " "):
+            names.append(n)
+    return (" Leave out these other parts, they are made separately: " + ", ".join(names[:12]) + ".") if names else ""
 
 
 def _child(client, jid: str, prod: dict, key: str, tool: str, label: str, **kw) -> dict:
@@ -790,14 +860,19 @@ def _budget(area: float, total: float, root: bool) -> int:
     return int(max(PART_FACES_MIN, min(PART_FACES_MAX, PART_FACES_MAX * 3.0 * share)))
 
 
+STRETCH_MAX = 1.5      # how far a built part may stretch along one axis beyond its own proportions to fill its box
+
+
 def _fit_into(m, box: tuple):
-    """Scale a built part uniformly into its box and centre it there."""
+    """Scale a built part into its box and centre it there: uniformly to the tightest axis, then each axis may stretch
+    up to STRETCH_MAX more to fill the box (a picture-built chassis came out 1.7 m long in a 4.2 m box)."""
     lo, hi = m.bounds
     size = np.maximum(hi - lo, 1e-9)
     want = np.maximum(box[1] - box[0], 1e-9)
-    s = float(np.min(want / size))
+    ratio = want / size
+    s = float(np.min(ratio))
     m.apply_translation(-(lo + hi) / 2)
-    m.apply_scale(s)
+    m.apply_scale(np.minimum(ratio, s * STRETCH_MAX))
     m.apply_translation((box[0] + box[1]) / 2)
     return m
 
@@ -847,6 +922,7 @@ def run_assembly(client, jid: str) -> None:
         whole_path = _file(cj, "glb")
     whole = _load(whole_path)
     src_lo, src_hi = whole.bounds[0].copy(), whole.bounds[1].copy()      # the model's own frame (X-Part's too)
+    src_v = whole.vertices.copy()                                         # for lining up the segmentation
 
     # 3. orientation, size, ground
     S._update(jid, progress="lining the model up (front, up, size)")
@@ -883,7 +959,14 @@ def run_assembly(client, jid: str) -> None:
     M[:3, 3] = off
     M = M @ G @ T                                     # source frame -> canonical frame
     lo, hi = whole.bounds
-    boxes = {q["id"]: _box_of(q["region"], lo, hi) for q in parts}
+    boxes, snapped = {}, []
+    for q in parts:
+        reg, moved = _snap_region(q, root_id)
+        boxes[q["id"]] = _box_of(reg, lo, hi)
+        if moved:
+            snapped.append(q["name"])
+    if snapped:
+        notes.append("taken out to the model's side or top (the plan stopped short): " + ", ".join(snapped))
 
     # 4. parts
     meshes: dict = {}
@@ -910,11 +993,10 @@ def run_assembly(client, jid: str) -> None:
     if seg is not None and seg.get("parts"):
         # X-Part: closed parts; line their union up with the model, colour them from it, match them to the plan
         xs = [g for g in seg["parts"] if isinstance(g, trimesh.Trimesh) and len(g.faces)]
-        allv = np.concatenate([g.vertices for g in xs])
-        x_lo, x_hi = allv.min(0), allv.max(0)
-        k = (src_hi - src_lo) / np.maximum(x_hi - x_lo, 1e-9)
-        for g in xs:
-            g.vertices = (g.vertices - x_lo) * k + src_lo        # X-Part's frame -> the model's own frame
+        sizes = np.cumsum([0] + [len(g.vertices) for g in xs])
+        allv = _align_to_source(np.concatenate([g.vertices for g in xs]), src_v)   # X-Part's frame -> the model's
+        for i, g in enumerate(xs):
+            g.vertices = allv[sizes[i]:sizes[i + 1]]
             g.apply_transform(M)                                  # -> the canonical frame
             gl, gh = g.bounds
             best, score = root_id, MATCH_MIN
@@ -935,6 +1017,7 @@ def run_assembly(client, jid: str) -> None:
     elif seg is not None:
         # P3-SAM labels: split the textured model's faces
         sm = seg["seg_mesh"].copy()
+        sm.vertices = _align_to_source(sm.vertices, src_v)        # P3-SAM's frame -> the model's own frame
         sm.apply_transform(M)
         lab = seg["labels"]
         tree = cKDTree(sm.triangles_center)
@@ -999,7 +1082,8 @@ def run_assembly(client, jid: str) -> None:
                             library=lib, images=[ref], enhance_prompt=False, name=f"{name}_{g}_pic",
                             seed=int(p.get("seed") or 0) + len(done_groups) + 1,
                             prompt=BUILD_PROMPT.format(name=q["name"].replace("_", " ").lower(),
-                                                       obj=plan.get("object") or "object", look=q["look"]))
+                                                       obj=plan.get("object") or "object", look=q["look"],
+                                                       without=_without(q, parts)))
                 pic = _file(ij, "png", "webp", "jpg")
                 pref = __import__("reuse")._as_upload(pic, f"{jid}_{g}_pic{pic.suffix.lower()}")
                 mj = _child(client, jid, prod, f"model_{g}", "generate_3d_model", f"building the {q['name']} in 3D",

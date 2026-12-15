@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.48.5 (2026-12-15)
+From the 5.48.3 Corvette (P3-SAM found 15 parts, but 0 of 12 planned parts matched, and the parts were box-cut):
+- create_3d_assembly: P3-SAM's and X-Part's meshes are lined up with the model before matching. They work on a
+  normalised copy (centred, unit size, axes possibly swapped), so their boxes were in the wrong place. Every axis
+  order and sign is tried with a box fit, and the closest fit to the model's surface wins.
+- Side and roof parts reach the model's side or top. The planner put the doors and wheels about 15% inside the car's
+  sides, so the outer wheel faces stayed in the body (a second set of wheels) and the doors came out as 10 cm glass
+  strips. A cut part on one side whose edge is within 20% of that side is taken out to it, and likewise a roof
+  part's top edge. The plan itself is left as written; the notes list what moved.
+- Built parts: the picture prompt names the other planned parts to leave out (the chassis was drawn as a rolling
+  chassis with its own wheels), and a built part may stretch up to 1.5x along an axis to fill its box (the chassis
+  came out 1.7 m long in a 4.2 m box).
+
 ## 5.48.4 (2026-12-15)
 - create_3d_assembly, third GPU test (5.48.3): P3-SAM's segments were read, and X-Part ran (6 minutes), but it saved
   its parts to ComfyUI's default output folder (/data/ComfyUI/output), not the --output-directory, because the

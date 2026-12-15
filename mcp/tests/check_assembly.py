@@ -205,3 +205,29 @@ try:
 except RuntimeError as exc:
     check("/somewhere/else/x.glb" in str(exc), f"error names where the node saved ({exc})")
 print(f"check_assembly (all): {ok} checks passed")
+
+# 5.48.5: segmentation frame, built-part prompt and fit, side snapping (from the 5.48.3 Corvette)
+import trimesh as _tm
+src = _tm.creation.box(extents=[2.0, 1.3, 4.6]); src.apply_translation([0.1, 0.65, -0.2])
+bump = _tm.creation.box(extents=[0.6, 0.4, 0.8]); bump.apply_translation([0.8, 1.2, 1.6])   # lopsided, like a car
+src = _tm.util.concatenate([src.subdivide().subdivide(), bump.subdivide().subdivide()])
+norm = src.vertices.copy(); norm = (norm - norm.mean(0)) / np.max(np.ptp(norm, 0))   # P3-SAM's unit copy
+norm = norm[:, [2, 0, 1]] * np.array([1.0, -1.0, 1.0])                               # axes swapped, one flipped
+back = A._align_to_source(norm, src.vertices)
+check(float(np.abs(back - src.vertices).max()) < 1e-6, "a normalised, axis-swapped segmentation lines up with the model")
+parts_ = [{"id": "body_shell", "group": None}, {"id": "chassis_frame", "group": None},
+          {"id": "wheel_fl", "group": "wheel"}, {"id": "wheel_rr", "group": "wheel"}, {"id": "door_left", "group": None}]
+w = A._without(parts_[1], parts_)
+check("wheel" in w and "door" in w and "chassis" not in w and w.count("wheel") == 1, f"build prompt leaves out the rest ({w})")
+m_ = _tm.creation.box(extents=[1.0, 0.5, 1.0])
+A._fit_into(m_, (np.array([-0.5, 0, -2.0]), np.array([0.5, 0.33, 2.0])))
+e = m_.extents
+check(abs(e[1] - 0.33) < 1e-6 and abs(e[2] - 0.66 * 1.5) < 1e-6, f"a built part stretches up to 1.5x to fill its box ({e})")
+door = {"id": "door_left", "source": "whole", "region": {"left_right": [0.15, 0.45], "bottom_top": [0.25, 0.75], "back_front": [0.4, 0.65]}}
+wheel_r = {"id": "wheel_fr", "source": "whole", "region": {"left_right": [0.72, 0.85], "bottom_top": [0.0, 0.35], "back_front": [0.75, 0.9]}}
+ttop = {"id": "ttop", "source": "whole", "region": {"left_right": [0.35, 0.48], "bottom_top": [0.75, 0.95], "back_front": [0.45, 0.65]}}
+lamp = {"id": "lamp", "source": "whole", "region": {"left_right": [0.25, 0.4], "bottom_top": [0.45, 0.6], "back_front": [0.85, 0.95]}}
+check(A._snap_region(door, "body")[0]["left_right"] == [0.0, 0.45] and A._snap_region(wheel_r, "body")[0]["left_right"] == [0.72, 1.0]
+      and A._snap_region(ttop, "body")[0]["bottom_top"] == [0.75, 1.0] and not A._snap_region(lamp, "body")[1]
+      and door["region"]["left_right"] == [0.15, 0.45], "side and roof parts reach the model's side/top; the plan is untouched")
+print(f"check_assembly (all): {ok} checks passed")
