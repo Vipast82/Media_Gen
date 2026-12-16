@@ -176,6 +176,25 @@ if [ "${H3DPART:-1}" = "1" ]; then
         pack "$1" "$2" "$3"
         if "$PY" -m pip install -q -r "$NODES/$1/requirements.txt" && (cd "$NODES/$1" && "$PY" install.py); then
             say "  $1 ready"
+            if [ "$1" = "ComfyUI-Hunyuan3D-Part" ]; then
+                # 5.51: P3-SAM and X-Part run in their own worker process; its models stay on the card after a job
+                # (7.1 GB seen on 12-16, starving every later ComfyUI job). The pack's Clear All Model Caches node only
+                # drops its own list, so the worker's model manager kept them loaded: unload them there too.
+                "$PY" - "$NODES/$1/nodes/memory.py" <<'PYEOF'
+import sys, pathlib
+path = pathlib.Path(sys.argv[1])
+src = path.read_text(encoding="utf-8")
+old = "            # Clear GPU cache\n            gc.collect()\n"
+new = ("            # Clear GPU cache\n"
+       "            comfy.model_management.unload_all_models()  # media-gen: the worker's loaded models too\n"
+       "            gc.collect()\n")
+if new not in src:
+    if src.count(old) != 1:
+        sys.exit(f"{path} has changed: can't make Clear All Model Caches unload the worker's models")
+    path.write_text(src.replace(old, new, 1), encoding="utf-8")
+    print("patched", path)
+PYEOF
+            fi
         else
             say "  $1 setup failed (the rest is installed); create_3d_assembly cuts parts by their place until it works."
             say "  Run it again later with: cd $NODES/$1 && $PY -m pip install -r requirements.txt && $PY install.py"

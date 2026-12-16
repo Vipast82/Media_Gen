@@ -283,7 +283,9 @@ print(f"check_assembly (all): {ok} checks passed")
 # 5.49: parts found by name. Real Blender draws the views and face maps; a stand-in for WeVisOne-VL answers with the
 # faces each name should find (so the votes, the side-free names and the claiming are what is tested)
 check(A.part_query({"id": "door_left", "name": "DoorLeft"}, "car") == "the door of the car"
-      and A.part_query({"id": "t", "name": "TTopLeft"}, "") == "the t top", "names lose their side words")
+      and A.part_query({"id": "t", "name": "TTopLeft"}, "") == "the t-top"
+      and A.part_query({"id": "rear_hatch", "name": "RearHatch"}, "car") == "the rear hatch of the car",
+      "names lose their side words, keep front and rear")
 ids_a = np.array([[0, 1, -1], [2, 2, -1]]); ids_b = np.array([[0, 3, 3], [-1, -1, 2]])
 sc = A.vote_faces([ids_a, ids_b], [np.array([[1, 0, 0], [1, 1, 0]]), np.array([[0, 0, 0], [0, 0, 1]])], 5)
 check(np.allclose(sc, [0.5, 0, 1.0, 0, 0]), f"votes are hits over views that see a face ({sc})")

@@ -1152,6 +1152,11 @@ Changed in v5.50 (from the root-cause pass on the Corvette runs, claude/media-ge
   - A panel over a built part (the hood over the engine) goes below it as the bay's floor instead of hiding it.
   - Hidden parts are built at 512 voxels from the start.
 
+Changed in v5.51 (name finder):
+- Only side words are taken out of a part's name ("rear hatch" stays; "hatch" alone marked the roof). A part the name misses gets a second try from its look.
+- Votes are counted per part, from views whose mask covers at most 60% of the object and touches the part's box. Mirror pairs reach the middle, and a found piece may run past a misplaced box when it starts inside it.
+- After the P3-SAM / X-Part cut the pack's worker releases its models (it kept 7.1 GB on the card).
+
 ### New in v5.49 (ComfyUI 0.49)
 
 - `generate_music(engine="ace_flash")`: ACE-Music V1 Flash. It writes an ABC score and a plan (bpm, key, metre,
@@ -1250,8 +1255,8 @@ Licences: UniRig code and weights MIT; Blender (bpy) GPL, used as a separate pro
 All five are GPU-lane jobs that run several ComfyUI prompts in a row; each finished step is remembered, so a restart of media-mcp resumes the job where it was.
 
 **generate_texture**(prompt, library, material="auto", size=1024, normal_strength=1, repair=true, seed, name). About 2-3 minutes.
-1. FLUX 3 Klein draws the surface with a texture prompt (flat, top-down, even light, filling every edge).
-2. Offset and cut (CPU): the picture is shifted by half its width so its edges meet in the middle; inside a band there, two minimum-error paths (dynamic programming over the colour difference, Efros & Freeman) decide which copy to keep, so the cut runs where the copies agree. Then the same top to bottom, with the horizontal cut starting and ending on one row so it wraps too. The result tiles both ways; only the cut lines are new.
+1. FLUX 3 Klein draws the surface with a texture prompt (flat, top-down, even light, filling every edge). Since v5.51 it draws with ComfyUI 0.49's Seamless Tiling on the model and its VAE, so the picture already wraps; when its wrap matches (within 1.5x of its own pixel-to-pixel change), steps 2 and 3 are skipped.
+2. Offset and cut (CPU, when the picture does not wrap yet): the picture is shifted by half its width so its edges meet in the middle; inside a band there, two minimum-error paths (dynamic programming over the colour difference, Efros & Freeman) decide which copy to keep, so the cut runs where the copies agree. Then the same top to bottom, with the horizontal cut starting and ending on one row so it wraps too. The result tiles both ways; only the cut lines are new.
 3. Repair (repair=true): Klein repaints only the cut lines, through a soft mask (SetLatentNoiseMask + DifferentialDiffusion, denoise 0.55). The repaint is colour-matched to its surroundings and blended in only inside the mask, which fades out near the edges, so the wrap stays exact.
 4. Maps (CPU, all wrap-aware so they tile too): colour (slow light gradients removed), height (band-pass luminance), normal (OpenGL / Y+, what Roblox SurfaceAppearance and MaterialVariant accept), roughness (material base plus detail and cavities), metalness (metal family only), AO. Plus a 3x3 tiled preview, a lit material ball (`material_glb` and `preview_png`) and a zip of the maps.
 5. The seam check in the notes compares the jump across the edges with the texture's own pixel-to-pixel change (1.0 = invisible).
@@ -1549,6 +1554,7 @@ All jobs share one RTX 4060 Ti and run one at a time, so wait time = your job + 
 | Tool call times out after 60 s, even media\_check\_job | Foundry Router is loading Foundry-Chat (about 5 min); the call never reached media-gen | Wait for a normal chat reply, call media\_list\_jobs, then retry |
 | "model not available" or a job fails at a model step | ComfyUI still starting (about 45 s after an app save) or a model missing | curl http://SERVER_IP:8190/health and check comfyui and workflows |
 | health shows levo unreachable | media-levo container down | docker ps; start the media-gen app |
+| Everything slow; Klein or Ideogram pictures take 10+ min; a job note says "Another process holds X GB of the graphics card" | something outside ComfyUI's main process holds VRAM (before v5.51: the Hunyuan3D-Part worker after an assembly) | `nvidia-smi` on the host shows which process; v5.51 asks the 3D part worker to let go by itself; `docker restart media-comfyui` frees it at once |
 | Video job out of memory | other GPU users or leftover voice models | voice models are freed automatically; stop steam-headless during long renders |
 | Video render crashes the X display (Xid 8) | steam-headless watchdog on the shared GPU | stop steam-headless while rendering video |
 | New tools missing in chat | Foundry Router still has the old tool list | press test on Media\_Gen in Foundry Router, start a new chat |

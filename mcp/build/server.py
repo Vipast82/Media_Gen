@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.50.1"
+SERVER_VERSION = "5.51.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -193,7 +193,7 @@ EXPECTED_NODES = {
         "52:31": "PrimitiveStringMultiline", "52:6": "CLIPTextEncode", "52:7": "CLIPTextEncode",
         "52:11": "EmptyLatentAudio", "52:34": "ComfySwitchNode", "52:36": "PrimitiveFloat", "52:3": "KSampler",
         "52:35": "PrimitiveBoolean", "52:43": "CustomCombo", "52:25": "CheckpointLoaderSimple",
-        "52:28": "TextGenerate", "57": "SaveAudioAdvanced",
+        "52:28": "TextGenerateV2", "57": "SaveAudioAdvanced",
     },
     "klein_t2i.json": {
         "18:17": "PrimitiveStringMultiline", "18:16": "ComfySwitchNode", "18:7": "KSampler",
@@ -205,10 +205,10 @@ EXPECTED_NODES = {
     },
     "krea_t2i.json": {
         "30:19": "PrimitiveStringMultiline", "30:24": "PrimitiveBoolean", "30:23": "PrimitiveBoolean",
-        "30:16": "TextGenerate", "30:3": "KSampler", "30:8": "VAEDecode", "49": "ResolutionSelector", "29": "SaveImage",
+        "30:16": "TextGenerateV2", "30:3": "KSampler", "30:8": "VAEDecode", "49": "ResolutionSelector", "29": "SaveImage",
     },
     "krea_style.json": {
-        "30:19": "PrimitiveStringMultiline", "30:24": "PrimitiveBoolean", "30:16": "TextGenerate",
+        "30:19": "PrimitiveStringMultiline", "30:24": "PrimitiveBoolean", "30:16": "TextGenerateV2",
         "30:63": "RandomNoise", "30:15": "LoraLoaderModelOnly", "30:62": "VAEDecode", "69": "LoadImage",
         "71": "ResolutionSelector", "29": "SaveImage",
     },
@@ -467,14 +467,30 @@ def _save_image(g: dict, node: str, image_link: list, prefix: str, cutout: bool)
     g[node]["inputs"]["filename_prefix"] = prefix
 
 
+# 5.51: the official Klein templates let the Qwen 3.5 upsampler write up to 3584 tokens with greedy decoding; an
+# upsampled prompt is a few hundred tokens, and a run that never stops costs many minutes on a 16 GB card.
+KLEIN_UPSAMPLE_TOKENS = int(os.environ.get("KLEIN_UPSAMPLE_TOKENS", "1024"))
+
+
+def _cap_upsampler(g: dict, node: str) -> None:
+    inp = g[node]["inputs"]
+    inp["max_length"] = min(int(inp.get("max_length") or KLEIN_UPSAMPLE_TOKENS), KLEIN_UPSAMPLE_TOKENS)
+
+
 def build_klein_t2i(p: dict, prefix: str, names: dict) -> dict:
     g = load_workflow("klein_t2i.json")
     g["18:17"]["inputs"]["value"] = p["prompt"]
     g["18:16"]["inputs"]["switch"] = bool(p["enhance"])          # true = Qwen 3.5 9B prompt upsampler
+    _cap_upsampler(g, "18:11")
     g["19"]["inputs"]["aspect_ratio"] = ASPECTS[p["aspect"]]
     g["19"]["inputs"]["megapixels"] = float(p["megapixels"])
     g["19"]["inputs"]["multiple"] = 16
     g["18:7"]["inputs"]["seed"] = int(p["seed"])
+    if p.get("seamless"):              # 5.51: ComfyUI 0.49's seamless tiling (attention and VAE wrap at the edges)
+        g["970"] = {"class_type": "SeamlessTiling", "inputs": {"model": ["18:1", 0], "tile_x": True, "tile_y": True}}
+        g["971"] = {"class_type": "SeamlessTilingVAE", "inputs": {"vae": ["18:3", 0], "tile_x": True, "tile_y": True}}
+        g["18:7"]["inputs"]["model"] = ["970", 0]
+        g["18:8"]["inputs"]["vae"] = ["971", 0]
     _save_image(g, "9", ["18:8", 0], prefix, p.get("cutout", False))
     return g
 
@@ -483,6 +499,7 @@ def build_klein_edit(p: dict, prefix: str, names: dict) -> dict:
     g = load_workflow("klein_edit.json")
     g["49"]["inputs"]["value"] = p["prompt"]
     g["51"]["inputs"]["switch"] = not p["enhance"]               # in this template false = upsampled prompt
+    _cap_upsampler(g, "47")
     refs = [names[k] for k in sorted(names) if k.startswith("image")]
     g["11"]["inputs"]["image"] = refs[0]
     for i, ref in enumerate(refs[1:], start=1):
@@ -2206,15 +2223,65 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
 COMFY_MIN_FREE_RAM_GB = float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "10"))
 
 
+# 5.51: other processes on the card (a node pack's own worker, a desktop session, a transcode) leave ComfyUI too little room; a
+# language model step (prompt enhancement) then streams its weights over the PCIe link for every word it writes.
+VRAM_OUTSIDE_WARN_GB = float(os.environ.get("VRAM_OUTSIDE_WARN_GB", "3"))
+
+
+def vram_outside_gb(stats: dict) -> tuple[float, float]:
+    """(GB of the graphics card held outside ComfyUI, GB ComfyUI can use) from /system_stats; (0, 0) if unknown.
+    ComfyUI reports vram_free = free on the card + free inside its own pool, and torch_vram_total = its pool."""
+    try:
+        d = (stats.get("devices") or [])[0]
+        total, pool = float(d["vram_total"]), float(d["torch_vram_total"])
+        card_free = float(d["vram_free"]) - float(d.get("torch_vram_free") or 0)
+        outside = max(0.0, total - card_free - pool)
+        return outside / 1e9, (total - outside) / 1e9
+    except Exception:  # noqa: BLE001
+        return 0.0, 0.0
+
+
+VRAM_NOTE = "Another process holds {out:.1f} GB of the graphics card (ComfyUI can use {mine:.1f} GB)"
+
+
+_worker_release = {"at": 0.0, "busy": False}
+
+
+def _release_workers(client: httpx.Client, jid: str) -> None:
+    """When part of the card is held outside ComfyUI, first ask the node packs that run in their own worker process
+    (Hunyuan3D-Part: P3-SAM, X-Part) to let go of their models; at most every 10 minutes."""
+    if _worker_release["busy"] or time.time() - _worker_release["at"] < 600:
+        return
+    mod = sys.modules.get("assembly3d")
+    if mod is None or not hasattr(mod, "release_part_models"):
+        return
+    _worker_release.update(busy=True, at=time.time())
+    try:
+        if mod.release_part_models(client, jid):
+            log.info("job %s: asked the 3D part worker to release its models", jid)
+    finally:
+        _worker_release["busy"] = False
+
+
 def _ram_guard(client: httpx.Client, jid: str) -> None:
     """Before a prompt: when the box has less than COMFY_MIN_FREE_RAM_GB of RAM available (ComfyUI keeps every model
     it loaded in RAM, and Strata shares the box), release ComfyUI's models first. 5.45.3 test: with 1.5 GB free a
-    20 s short film took over 80 minutes, the clips crawling while memory was swapped."""
-    if COMFY_MIN_FREE_RAM_GB <= 0:
-        return
+    20 s short film took over 80 minutes, the clips crawling while memory was swapped. 5.51: also notes on the job
+    when another program holds part of the graphics card."""
     try:
-        free = float(client.get("/system_stats", timeout=10).json()["system"]["ram_free"]) / 1e9
+        stats = client.get("/system_stats", timeout=10).json()
+        free = float(stats["system"]["ram_free"]) / 1e9
     except Exception:  # noqa: BLE001
+        return
+    out, mine = vram_outside_gb(stats)
+    if VRAM_OUTSIDE_WARN_GB > 0 and out >= VRAM_OUTSIDE_WARN_GB:
+        notes = list(_get(jid).get("notes") or [])
+        if not any(str(n).startswith("Another process holds") for n in notes):
+            note = VRAM_NOTE.format(out=out, mine=mine) + ": steps run slower; nvidia-smi on the host shows which one."
+            log.warning("job %s: %s", jid, note)
+            _update(jid, notes=notes + [note])
+        _release_workers(client, jid)
+    if COMFY_MIN_FREE_RAM_GB <= 0:
         return
     if free < COMFY_MIN_FREE_RAM_GB:
         log.info("job %s: only %.1f GB of RAM available; releasing ComfyUI's models before the next step", jid, free)
@@ -6261,15 +6328,21 @@ async def health_info() -> tuple[dict, bool]:
             try:                                    # 5.46.1: memory and the fast-attention option at a glance
                 sysd = (r.json() or {}).get("system") or {}
                 free, total = float(sysd.get("ram_free") or 0) / 2 ** 30, float(sysd.get("ram_total") or 0) / 2 ** 30
+                out_gb, mine_gb = vram_outside_gb(r.json() or {})
+                if VRAM_OUTSIDE_WARN_GB > 0 and out_gb >= VRAM_OUTSIDE_WARN_GB:
+                    info["graphics_card"] = (VRAM_NOTE.format(out=out_gb, mine=mine_gb) + " - jobs run slower, and "
+                                             "prompt enhancement much slower; nvidia-smi on the host shows which one")
                 if total:
-                    low = free < max(12.0, 1.5 * float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "10")))
+                    low = free < max(12.0, 1.5 * COMFY_MIN_FREE_RAM_GB)
                     info["memory"] = (f"{free:.0f} of {total:.0f} GB free" + (
                         " - low: big models load slowly and jobs wait for memory; check the ZFS ARC cap and what "
                         "else runs on the host" if low else ""))
                 ra = await c.get("/object_info/ModelAttentionBackend")
                 spec = ((ra.json() or {}).get("ModelAttentionBackend") or {}) if ra.status_code == 200 else {}
                 req_ = (spec.get("input") or {}).get("required") or {}
-                opts = req_.get("attention", [[]])[0] if isinstance(req_.get("attention"), list) else []
+                at = req_.get("attention") if isinstance(req_.get("attention"), list) else [[]]
+                opts = at[0] if isinstance(at[0], list) else (    # 5.51: ComfyUI 0.49 sends ["COMBO", {options}]
+                    (at[1] or {}).get("options") if len(at) > 1 and isinstance(at[1], dict) else [])
                 info["fast_attention"] = ("INT8 (Comfy Kitchen) on for the video models"
                                           if any("kitchen" in str(o).lower() for o in (opts or [])) else
                                           "not offered by this ComfyUI (video runs on PyTorch attention)" if spec else

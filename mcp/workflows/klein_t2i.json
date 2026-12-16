@@ -79,7 +79,7 @@
     0
    ]
   },
-  "class_type": "TextGenerate",
+  "class_type": "TextGenerateV2",
   "_meta": {
    "title": "Generate Text"
   }

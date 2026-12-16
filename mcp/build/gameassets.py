@@ -226,8 +226,9 @@ def _comfy_step(client, jid: str, key: str, builder, params: dict, inputs: dict,
 
 
 def _klein_t2i(client, jid: str, key: str, prompt: str, seed: int, cutout: bool = False, aspect: str = "1:1",
-               enhance: bool = False) -> Path:
-    p = {"prompt": prompt, "enhance": enhance, "aspect": aspect, "megapixels": 1.0, "seed": seed, "cutout": cutout}
+               enhance: bool = False, seamless: bool = False) -> Path:
+    p = {"prompt": prompt, "enhance": enhance, "aspect": aspect, "megapixels": 1.0, "seed": seed, "cutout": cutout,
+         "seamless": seamless}
     return _comfy_step(client, jid, key, S.build_klein_t2i, p, {})
 
 
@@ -280,6 +281,25 @@ def _alpha_box(im: Image.Image) -> Optional[tuple]:
 
 
 # ================================================================== generate_texture
+SEAMLESS_OK = 1.5        # a natively tiled picture whose wrap is within 1.5x its own pixel-to-pixel change is kept as is
+_seam_cache = {"at": 0.0, "ok": False}
+
+
+def _seamless_nodes(client) -> bool:
+    """ComfyUI 0.49's SeamlessTiling and SeamlessTilingVAE nodes are there (checked once every 10 minutes)."""
+    import time as _t
+    if _t.time() - _seam_cache["at"] < 600:
+        return _seam_cache["ok"]
+    ok = False
+    try:
+        info = client.get("/object_info/SeamlessTiling", timeout=10).json()
+        ok = "SeamlessTiling" in info
+    except Exception:  # noqa: BLE001
+        ok = False
+    _seam_cache.update(at=_t.time(), ok=ok)
+    return ok
+
+
 TEXTURE_PROMPT = ("Seamless tileable texture: {p}. Flat top-down orthographic view straight onto the surface, the "
                   "pattern fills the whole square evenly to every edge, even soft diffuse lighting with no cast shadows, "
                   "no light falloff or vignette, no perspective, no horizon, no objects, no text, no border.")
@@ -292,16 +312,22 @@ def run_texture(client, jid: str) -> None:
         S._update(jid, status="running", started=S.now())
     prompt = TEXTURE_PROMPT.format(p=p["prompt"])
     work = _studio()._work(jid)
-    _progress(jid, "step 1 of 4: drawing the texture (FLUX 3 Klein)")
-    src = _klein_t2i(client, jid, "base", prompt, p["seed"], enhance=False)
-    _progress(jid, "step 2 of 4: making it tile (offset and cut)")
+    _progress(jid, "step 1 of 4: drawing the texture (FLUX 3 Klein, seamless tiling)")
+    native = _seamless_nodes(client)
+    src = _klein_t2i(client, jid, "base", prompt, p["seed"], enhance=False, seamless=native)
     img = T.load_rgb(src)
     before = T.wrap_seam_score(img)
-    tile, seam = T.make_seamless(img)
+    notes = []
+    if native and before <= SEAMLESS_OK:
+        # 5.51: drawn tileable by the model itself: no offset-and-cut, so no cut lines to repaint
+        tile, seam = img, None
+        notes.append("drawn seamless by FLUX 3 Klein with ComfyUI's Seamless Tiling (no cut or repaint needed)")
+    else:
+        _progress(jid, "step 2 of 4: making it tile (offset and cut)")
+        tile, seam = T.make_seamless(img)
     tile0 = work / "tile0.png"
     T.to_png(tile, tile0)
-    notes = []
-    if p.get("repair", True):
+    if seam is not None and p.get("repair", True):
         mask = T.repaint_mask(seam)
         mpath = work / "mask.png"
         T.to_png(mask, mpath)

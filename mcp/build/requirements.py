@@ -989,9 +989,13 @@ def usage_report() -> dict:
             tools_of.setdefault(f, set()).add(SET_LABELS[set_name])
     m3 = _sys.modules.get("mesh3d")
     if m3:
+        have = {f["name"] for g in inst.get("folders", []) for f in g.get("files", []) if not f.get("partial")}
         for role, (folder, accepted, *_r) in m3.FILES.items():
-            for f in accepted:
-                tools_of.setdefault(f, set()).add("3D models")
+            # 5.51: only the name the 3D tools actually load (the first one installed) is in use; an older
+            # fallback beside it (BiRefNet v1 next to v2) shows as unused, so the clean-up can take it
+            chosen = next((f for f in accepted if f in have), accepted[0] if accepted else None)
+            if chosen:
+                tools_of.setdefault(chosen, set()).add("3D models")
     presets_of: dict[str, set] = {}
     pv = _sys.modules.get("private")
     if pv:

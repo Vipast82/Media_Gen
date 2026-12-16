@@ -1,5 +1,42 @@
 # Changelog
 
+## 5.51.0 (2026-12-16)
+The closing release of the 12-16 deep dive. Deploy media-mcp and the add-ons: `bash deploy.sh mcp addons` (the add-on
+step restarts ComfyUI).
+- **The VRAM leak behind the slow pictures.** The Hunyuan3D-Part pack (P3-SAM and X-Part for create_3d_assembly) runs
+  in its own worker process and kept its models on the card after every assembly: 7.1 GB, which ComfyUI's own free
+  can't reach. Every later job ran on half the card. Klein and Ideogram pictures with prompt enhancement took 14–20
+  minutes instead of 1–3, because their language models streamed over the x4 link word by word.
+  - After each cut, the assembly runs the pack's Clear All Model Caches node, even when the cut fails.
+  - install.sh patches that node so it also unloads the models inside the worker. As written, it only dropped its
+    own list.
+  - When part of the card is held outside ComfyUI, a job first asks that worker to let go, at most every 10 minutes.
+    The job also gets a note ("Another process holds X GB of the graphics card"), and /api/health shows the same
+    under graphics_card.
+- **Deprecated ComfyUI nodes are gone.** Generate Text is now TextGenerateV2 in the Klein, Klein edit, Krea, Krea
+  style and Stable Audio 3 graphs, as in the 0.49 templates; the edit's picture input becomes images.image1. The
+  assembly's name finder batches its views with Batch Images instead of the deprecated ImageBatch. The live 0.49
+  node list was checked against every graph: none uses a deprecated node.
+- The Klein prompt writer stops at 1,024 tokens (KLEIN_UPSAMPLE_TOKENS). The template allows 3,584 with greedy
+  decoding; an enhanced prompt is a few hundred tokens.
+- **generate_texture draws seamless natively.** It uses ComfyUI 0.49's Seamless Tiling nodes on Klein and its VAE.
+  When the wrap already matches, the offset cut and the seam repaint are skipped; otherwise the old route runs.
+- **Assembly name finder (the Corvette's T-tops, hatch and headlights).**
+  - Only side words are taken out of a part's name, so "rear hatch" stays "rear hatch". "Hatch" alone marked the
+    roof.
+  - A part the name misses gets a second try from its look ("the front pop-up headlight pod").
+  - Votes are counted per part. A view counts only when its mask covers at most 60% of the object and touches the
+    part's box.
+  - Mirror pairs reach the middle.
+  - A found piece may run past a misplaced box, as long as it starts inside it.
+  - Replayed on the v9 Corvette with live WeVisOne masks:
+    - T-tops: 0.13 → 0.56 m² each, the whole black roof.
+    - Rear hatch: 0.05 → 0.47 m², the rear slope.
+    - Headlights: found (they were missing).
+- The model clean-up counts only the 3D file actually loaded as used, so BiRefNet v1 shows as unused next to v2.
+- The health check reads ComfyUI 0.49's attention choices. It said "not offered", although jobs did use Comfy
+  Kitchen attention.
+
 ## 5.50.1 (2026-12-16)
 From the first 5.50 run (Corvette v10, reusing v9's model; 2 min 20 s instead of 76 min). On the same model, the body
 went from 1,595 pieces to 3, the V8 from 460 to 1, the wheels from up to 146 to 1, and the doors and hood from 28–49

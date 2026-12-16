@@ -7,6 +7,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "build"))
 import numpy as np
 import trimesh
+import tempfile as _tf
+os.environ.setdefault("STATE_DIR", _tf.mkdtemp(prefix="mg550state_"))
+os.environ.setdefault("WORKFLOW_DIR", str(Path(__file__).resolve().parent.parent / "workflows"))
 import server as S
 import assembly3d as A
 A.init(S)
@@ -229,4 +232,121 @@ under = A._underside(tub)
 check(np.allclose(under(np.array([[0.0, 0.0], [0.5, 1.5], [3.0, 0.0]])), 0.2, atol=0.02),
       "the body's underside is found under every point (the nearest cell outside it)")
 check("under(v[:, [0, 2]]) + depth" in src, "the dropped panel is lifted to the body's underside where it would poke out")
+
+# 5.51: the finder's words, its votes per part, mirror pairs and reach past a misplaced box
+check(A.look_query({"look": "Front Left pop-up headlight pod, rectangular housing with glass lens."}, "car")
+      == "the front pop-up headlight pod of the car"
+      and A.look_query({"look": "Removable black tinted glass T-top panel for driver side."}, "")
+      == "the removable black tinted glass t-top panel", "a part's look gives a second wording without its side")
+idsv = np.array([[0, 1, 2, -1]])
+inbox = np.array([True, False, False])
+empty = np.zeros((1, 4))
+allon = np.array([[1.0, 1.0, 1.0, 0.0]])
+part_only = np.array([[1.0, 0.0, 0.0, 0.0]])
+v = A.part_votes([idsv, idsv, idsv], [part_only, empty, allon], 3, None, inbox)
+check(abs(v[0] - 1.0) < 1e-9, f"views whose mask misses the part's box, or covers everything, are no evidence ({v})")
+bx = {"l": (np.array([0.2, 0, 0]), np.array([0.5, 1, 1])), "r": (np.array([-0.5, 0, 0]), np.array([-0.2, 1, 1]))}
+pb = A.pair_boxes({"the panel": ["l", "r"]}, bx)
+check(pb["l"][0][0] == 0.0 and pb["r"][1][0] == 0.0 and pb["l"][1][0] == 0.5, "a mirror pair's boxes reach the middle")
+# a cap found by its mask past its (misplaced) box, as long as it starts inside it
+capbox = {"cap": (np.array([-0.3, 0.75, -0.3]), np.array([0.3, 1.0, 0.3]))}
+got = A.claim_faces({"cap": np.where(c[:, 1] > 0.3, 1.0, 0.0)}, {"the cap": ["cap"]}, c, capbox, surf)
+check(float(c[got["cap"], 1].min()) < 0.6, f"a found piece reaches past a box that sits off ({c[got['cap'], 1].min():.2f})")
+far = {"cap": (np.array([-0.3, -1.0, -0.3]), np.array([0.3, -0.75, 0.3]))}
+got = A.claim_faces({"cap": np.where(c[:, 1] > 0.3, 1.0, 0.0)}, {"the cap": ["cap"]}, c, far, surf)
+check("cap" not in got, "a scored piece that never touches the part's box is not taken")
+import requirements as RQ
+src_r = Path(RQ.__file__).read_text()
+check("chosen = next((f for f in accepted if f in have)" in src_r, "only the 3D file actually loaded counts as used")
+
+# 5.51: generate_texture draws seamless with ComfyUI 0.49's tiling nodes
+g = S.build_klein_t2i({"prompt": "moss", "enhance": False, "aspect": "1:1", "megapixels": 1.0, "seed": 1,
+                       "seamless": True}, "mcp/x", {})
+check(g["970"]["class_type"] == "SeamlessTiling" and g["18:7"]["inputs"]["model"] == ["970", 0]
+      and g["971"]["class_type"] == "SeamlessTilingVAE" and g["18:8"]["inputs"]["vae"] == ["971", 0],
+      "the texture graph patches Klein and its VAE for tiling")
+g0 = S.build_klein_t2i({"prompt": "moss", "enhance": False, "aspect": "1:1", "megapixels": 1.0, "seed": 1}, "mcp/x", {})
+check("970" not in g0 and g0["18:7"]["inputs"]["model"] == ["18:1", 0], "other pictures are untouched")
+oi_path = Path(os.environ.get("OI_STATIC_490", "") or "/nonexistent")
+if oi_path.is_file():
+    oi = json.loads(oi_path.read_text())
+    check(all(set(g[k]["inputs"]) <= set(oi[g[k]["class_type"]]) for k in ("970", "971")),
+          "the tiling nodes' inputs match ComfyUI 0.49")
+import gameassets as GA
+gsrc = Path(GA.__file__).read_text()
+check("native and before <= SEAMLESS_OK" in gsrc and "seam is not None and p.get(\"repair\", True)" in gsrc,
+      "a natively seamless texture skips the cut and the repaint")
+# the slow pictures of 12-16 came from another program holding 7.9 GB of the card, not from RAM: the RAM guard stays at
+# 10 GB (the ZFS cache counts as used, so a higher bar would unload every model before every step)
+check(S.COMFY_MIN_FREE_RAM_GB == 10.0 or os.environ.get("COMFY_MIN_FREE_RAM_GB"), "the RAM guard stays at 10 GB")
+# 5.51: ComfyUI 0.49 marks TextGenerate and ImageBatch deprecated; nothing Media_Gen sends uses them
+import glob as _glob
+for wf in sorted(_glob.glob(str(Path(S.WORKFLOW_DIR) / "*.json"))):
+    gw = json.loads(Path(wf).read_text())
+    cls = {v.get("class_type") for v in gw.values() if isinstance(v, dict)}
+    check(not cls & {"TextGenerate", "ImageBatch"}, f"{Path(wf).name} uses no deprecated node")
+for name in ("klein_edit.json",):
+    gw = json.loads((Path(S.WORKFLOW_DIR) / name).read_text())
+    check("images.image1" in gw["47"]["inputs"] and "image" not in gw["47"]["inputs"],
+          "the Klein edit upsampler sees the pictures through Generate Text's new images input")
+asrc = Path(A.__file__).read_text()
+check('"ImageBatch"' not in asrc and '"BatchImagesNode"' in asrc, "the name finder batches its views with Batch Images")
+gk = S.build_klein_t2i({"prompt": "moss", "enhance": True, "aspect": "1:1", "megapixels": 1.0, "seed": 1}, "mcp/x", {})
+check(gk["18:11"]["class_type"] == "TextGenerateV2" and gk["18:11"]["inputs"]["max_length"] <= S.KLEIN_UPSAMPLE_TOKENS,
+      "the Klein prompt upsampler is capped")
+ge = S.build_klein_edit({"prompt": "make it red", "enhance": True, "megapixels": 1.0, "seed": 1}, "mcp/x",
+                        {"image": "a.png"})
+check(ge["47"]["inputs"]["max_length"] <= S.KLEIN_UPSAMPLE_TOKENS, "the Klein edit upsampler is capped")
+
+# 5.51: another program on the graphics card is named, not guessed at
+st = {"devices": [{"vram_total": 16.72e9, "vram_free": 2.19e9, "torch_vram_total": 7.99e9, "torch_vram_free": 1.30e9}]}
+out_, mine_ = S.vram_outside_gb(st)
+check(abs(out_ - 7.84) < 0.02 and abs(mine_ - 8.88) < 0.02, f"VRAM held outside ComfyUI is worked out ({out_:.2f}, {mine_:.2f})")
+check(S.vram_outside_gb({}) == (0.0, 0.0), "no device, no claim")
+class _FakeC:
+    def get(self, url, timeout=None):
+        class R:
+            def json(self_inner):
+                return {"system": {"ram_free": 60e9}, **st}
+        return R()
+(S.STATE_DIR / "jobs").mkdir(parents=True, exist_ok=True)
+jid_ = "vramtest0001"
+S._jobs[jid_] = {"id": jid_, "status": "running", "notes": []}
+S._ram_guard(_FakeC(), jid_)
+S._ram_guard(_FakeC(), jid_)
+nn = S._jobs[jid_].get("notes") or []
+check(len(nn) == 1 and nn[0].startswith("Another process holds 7.8 GB"), f"the job gets one note about it ({nn})")
+S._jobs.pop(jid_, None)
+fa = Path(S.__file__).read_text()
+check('(at[1] or {}).get("options")' in fa, "health reads the 0.49 attention choices")
+
+# 5.51: the Hunyuan3D-Part worker lets go of P3-SAM / X-Part after the cut (it held 7.1 GB on 12-16)
+_sent = []
+_orig_has, _orig_exec = S.comfy_has_node, S._comfy_exec
+S.comfy_has_node = lambda c, cls: cls == "ClearAllModelCaches"
+S._comfy_exec = lambda c, j, key, mk: _sent.append((key, mk())) or {}
+check(A.release_part_models(None, "x") and A.release_part_models(None, "x"), "the release runs")
+check(_sent[0][1]["1"]["class_type"] == "ClearAllModelCaches"
+      and _sent[0][1]["1"]["inputs"]["trigger"] != _sent[1][1]["1"]["inputs"]["trigger"],
+      "Clear All Model Caches with a flipped trigger each time (never answered from the cache)")
+_sent.clear()
+def _boom(c, j, key, mk):
+    _sent.append(key)
+    if key == "assembly_segment":
+        raise RuntimeError("P3-SAM failed")
+    return {}
+S._comfy_exec = _boom
+S._comfy_free = lambda c: None
+S._comfy_upload = lambda c, path, name, jid=None: name
+S._update = lambda *a, **k: None
+_w = Path(tempfile.mkdtemp())
+try:
+    A.segment(None, "segtest", _w / "whole.glb", _w, 1, False, 256)
+except RuntimeError:
+    pass
+check(_sent[0] == "assembly_segment" and _sent[1].startswith("assembly_release"), f"released even when the cut fails ({_sent})")
+S.comfy_has_node, S._comfy_exec = _orig_has, _orig_exec
+inst = (Path(__file__).resolve().parents[2] / "comfyui" / "addons" / "install.sh").read_text()
+check("comfy.model_management.unload_all_models()  # media-gen" in inst, "install.sh makes the pack's clear node unload the worker's models")
+
 print(f"check_550 (all): {ok} checks passed")

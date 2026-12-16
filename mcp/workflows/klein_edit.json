@@ -207,16 +207,16 @@
     "46",
     0
    ],
-   "image": [
-    "50",
-    0
-   ],
    "system_prompt": [
     "48",
     0
+   ],
+   "images.image1": [
+    "50",
+    0
    ]
   },
-  "class_type": "TextGenerate",
+  "class_type": "TextGenerateV2",
   "_meta": {
    "title": "Generate Text"
   }

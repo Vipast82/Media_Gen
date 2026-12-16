@@ -633,6 +633,27 @@ def seg_graph(model_name: str, seed: int, prefix: str, xpart: bool, octree: int)
     return g
 
 
+_release = {"n": 0}
+
+
+def release_part_models(client, jid: str) -> bool:
+    """5.51: P3-SAM, Sonata and X-Part run in the Hunyuan3D-Part pack's own worker process, which kept them on the card
+    after the job (7.1 GB on 12-16; ComfyUI's own free can't reach it, so every later job ran short of VRAM). Run the
+    pack's Clear All Model Caches node (patched by install.sh to unload the worker's models too). The trigger flips
+    each time so ComfyUI never answers it from its cache."""
+    if not S.comfy_has_node(client, "ClearAllModelCaches"):
+        return False
+    _release["n"] += 1
+    flip = bool(_release["n"] % 2)
+    try:
+        S._comfy_exec(client, jid, f"assembly_release_{_release['n']}",
+                      lambda: {"1": {"class_type": "ClearAllModelCaches", "inputs": {"trigger": flip}}})
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: the part models were not released: %s", jid, exc)
+        return False
+
+
 def _ui_text(entry: dict, node: str) -> str:
     try:
         t = (entry.get("outputs") or {}).get(node, {}).get("text") or []
@@ -705,7 +726,10 @@ def segment(client, jid: str, glb: Path, work: Path, seed: int, xpart: bool, oct
     S._comfy_free(client)
     up = S._comfy_upload(client, glb, f"mcp_{jid}_whole.glb")
     prefix = f"mcp/{jid}/seg"
-    entry = S._comfy_exec(client, jid, "assembly_segment", lambda: seg_graph(up, seed, prefix, xpart, octree)) or {}
+    try:
+        entry = S._comfy_exec(client, jid, "assembly_segment", lambda: seg_graph(up, seed, prefix, xpart, octree)) or {}
+    finally:
+        release_part_models(client, jid)
     seg, lab = _read_labels(_read_out(client, _ui_text(entry, "10"), "seg_segments.ply", f"mcp/{jid}"))
     np.savez(cache, v=seg.vertices, f=seg.faces, lab=lab)
     parts = None
@@ -1043,15 +1067,39 @@ CREASE_DEG = 30.0               # smoothing fades across a fold this sharp (a pa
 KEEP_SHARE = 0.15               # a part keeps the connected pieces of at least this share of its largest piece
 HOLE_SHARE = 0.25               # holes in a part smaller than this share of it are filled
 _SIDE = re.compile(r"(?i)(?:^|_)(?:left|right|front|rear|back|fl|fr|rl|rr|l|r|upper|lower)(?=_|$)")
+# 5.51: the finder's words keep front, rear, upper and lower (they say what the part is: a rear hatch, a front
+# bumper); only the side a copy is on goes (left, right, FL ...). "the hatch" found the Corvette's roof.
+_LATERAL = re.compile(r"(?i)(?:^|_)(?:left|right|fl|fr|rl|rr|l|r|lh|rh|driver|passenger)(?=_|$)")
+SKIP_COVER = 0.6                # a view whose mask covers more of the object than this is no evidence (it marked it all)
+NAME_REACH = 1.0                # with a surface, a found piece may reach this share of its box past it each way
 
 
 def part_query(q: dict, obj: str) -> str:
     """The words WeVisOne-VL is asked to find: the part's name without its side ("DoorLeft" -> "door"; which door is
     decided by where the plan puts it), in the object."""
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", q.get("name") or q["id"]).lower()
-    words = _SIDE.sub("", words.replace("-", "_")).strip("_")
-    base = " ".join(w for w in words.split("_") if w) or q["id"].replace("_", " ")
+    words = _LATERAL.sub("", words.replace("-", "_")).strip("_")
+    ws = [w for w in words.split("_") if w]
+    out = []
+    for w in ws:                                   # "t top" -> "t-top"
+        if out and len(out[-1]) == 1 and out[-1].isalpha():
+            out[-1] = f"{out[-1]}-{w}"
+        else:
+            out.append(w)
+    base = " ".join(out) or q["id"].replace("_", " ")
     return f"the {base} of the {obj}" if obj else f"the {base}"
+
+
+def look_query(q: dict, obj: str) -> str:
+    """A second wording for a part its name did not find: its look from the plan, without the side and cut to the
+    first phrase ("Front Left pop-up headlight pod, rectangular housing" -> "the front pop-up headlight pod")."""
+    look = re.split(r"[,.;(]", str(q.get("look") or ""), maxsplit=1)[0]
+    look = re.sub(r"(?i)(?:\b(?:for|on|at)\s+(?:the\s+)?)?\b(left|right|driver|passenger)(?:'s)?\b(?:\s+side)?", " ",
+                  look)
+    look = re.sub(r"\s+", " ", look).strip().lower()
+    if not look or len(look.split()) > 8:
+        return ""
+    return f"the {look} of the {obj}" if obj else f"the {look}"
 
 
 def _ids_mesh(m):
@@ -1082,6 +1130,8 @@ def vote_faces(id_maps: list, masks: list, n_faces: int, normals: Optional[np.nd
     num = np.zeros(n_faces)
     den = np.zeros(n_faces)
     for i, (ids, mask) in enumerate(zip(id_maps, masks)):
+        if mask is None:                          # no mask, or one that is no evidence for this part: skipped
+            continue
         ok = (ids >= 0) & (ids < n_faces)
         px = np.bincount(ids[ok], minlength=n_faces)[:n_faces].astype(float)
         seen = px > 0
@@ -1091,8 +1141,6 @@ def vote_faces(id_maps: list, masks: list, n_faces: int, normals: Optional[np.nd
         else:
             w = np.ones(n_faces)
         den[seen] += w[seen]
-        if mask is None:
-            continue
         inm = np.bincount(ids[ok & (mask > 0.5)], minlength=n_faces)[:n_faces].astype(float)
         num[seen] += w[seen] * inm[seen] / px[seen]
     return np.where(den > 0, num / np.maximum(den, 1e-12), 0.0)
@@ -1211,37 +1259,60 @@ def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes
     its grown box, competes for each face: the face goes to the highest score at or above NAME_MIN_SCORE, two parts of
     one name (the doors) by the nearer box centre. Then a smaller part its name did not find keeps the faces inside
     its own box for the box cut, and each part is cleaned (crumbs dropped, holes filled)."""
-    ids, rows, raws = [], [], []
+    ids, rows, raws, seeds = [], [], [], []
     smoothed: dict = {}
     n = len(centres)
     for qtext, qids in queries.items():
-        sc = scores_by_query.get(qtext)
-        if sc is None:
-            continue
-        if surface is not None:
-            if qtext not in smoothed:
-                smoothed[qtext] = surface.smooth(sc)
-            sc = smoothed[qtext]
         for qid in qids:
+            key = qid if qid in scores_by_query else qtext       # a part's own votes (5.51), else its name's
+            sc = scores_by_query.get(key)
+            if sc is None:
+                continue
+            if surface is not None:
+                if key not in smoothed:
+                    smoothed[key] = surface.smooth(sc)
+                sc = smoothed[key]
             lo, hi = _grown(boxes[qid], NAME_BOX_GROW)
             inside = np.all((centres >= lo) & (centres <= hi), axis=1)
+            # 5.51: with a surface, a part may reach past its planned box (up to NAME_REACH of it each way) as
+            # long as its piece starts inside the grown box: the Corvette's T-top masks scored 1.0 over the whole
+            # roof, which sits 0.5 m behind where the plan put the T-tops
+            if surface is not None:
+                lo2, hi2 = _grown(boxes[qid], NAME_REACH)
+                reach = np.all((centres >= lo2) & (centres <= hi2), axis=1)
+            else:
+                reach = inside
             c = (np.asarray(boxes[qid][0]) + np.asarray(boxes[qid][1])) / 2
             d = np.linalg.norm(centres - c, axis=1)
             ids.append(qid)
-            raws.append(np.where(inside, np.asarray(sc, float), -1.0))
+            seeds.append(inside)
+            raws.append(np.where(reach, np.asarray(sc, float), -1.0))
             rows.append(raws[-1] - 1e-6 * d)                      # ties (one name, two doors): the nearer box
     if not ids:
         return {}
     M = np.vstack(rows)
-    best = np.argmax(M, axis=0)
-    on = np.vstack(raws)[best, np.arange(n)] >= NAME_MIN_SCORE
-    if taken is not None:
-        on &= ~taken
+    R = np.vstack(raws)
     found = {}
-    for i, qid in enumerate(ids):
-        fs = np.nonzero(on & (best == i))[0]
-        if len(fs) >= NAME_MIN_FACES:
-            found[qid] = fs
+    for _ in range(3):                    # pieces that never touch the part's own box are offered to the others
+        best = np.argmax(M, axis=0)
+        on = R[best, np.arange(n)] >= NAME_MIN_SCORE
+        if taken is not None:
+            on &= ~taken
+        found, dropped = {}, False
+        for i, qid in enumerate(ids):
+            sel = on & (best == i)
+            if surface is not None and sel.any():
+                for f in surface.pieces(sel):
+                    if not seeds[i][f].any():
+                        sel[f] = False
+                        M[i, f] = -2.0
+                        R[i, f] = -2.0
+                        dropped = True
+            fs = np.nonzero(sel)[0]
+            if len(fs) >= NAME_MIN_FACES:
+                found[qid] = fs
+        if not dropped:
+            break
     # a smaller part its name did not find keeps the faces inside its own box for the box cut: on the 5.49.4 Corvette
     # the hood's mask covered the closed pop-up headlights and left them 22 and 13 triangles
     vol = {qid: float(np.prod(np.asarray(boxes[qid][1]) - np.asarray(boxes[qid][0]))) for qid in boxes}
@@ -1269,11 +1340,53 @@ def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes
     return {qid: fs for qid, fs in found.items() if len(fs) >= NAME_MIN_FACES}
 
 
+def part_votes(id_maps: list, masks: list, n_faces: int, normals, inbox: np.ndarray) -> np.ndarray:
+    """One part's vote: views are used only when their mask marks something inside the part's grown box (a view
+    whose mask found nothing there is no evidence against it: the Corvette's pop-up headlights were marked in the two
+    front three-quarter views and missed in the top and front views, and stayed at 0.45 < 0.5), and never when the
+    mask covers most of the object (the top view marked the whole car as "t-top")."""
+    use = []
+    for ids, m in zip(id_maps, masks):
+        if m is None:
+            use.append(None)
+            continue
+        ok = ids >= 0
+        on = ok & (m > 0.5)
+        cover = float(on.sum()) / max(float(ok.sum()), 1.0)
+        f = ids[on]
+        f = f[f < n_faces]
+        use.append(m if (cover <= SKIP_COVER and len(f) and inbox[f].any()) else None)
+    return vote_faces(id_maps, use, n_faces, normals, NAME_VIEWS)
+
+
+def pair_boxes(queries: dict, boxes: dict) -> dict:
+    """Two parts asked for by one name on either side (the doors, the T-tops) share the width between them: each box
+    reaches the middle, and the nearer box decides each face (the planned T-top boxes covered 0.28 m of a 0.5 m
+    panel)."""
+    out = dict(boxes)
+    for qids in queries.values():
+        if len(qids) != 2:
+            continue
+        a, b = qids
+        ca = (out[a][0][0] + out[a][1][0]) / 2
+        cb = (out[b][0][0] + out[b][1][0]) / 2
+        if ca * cb >= 0:
+            continue
+        for q in (a, b):
+            lo, hi = np.array(out[q][0], float), np.array(out[q][1], float)
+            if lo[0] > 0:
+                lo[0] = 0.0
+            if hi[0] < 0:
+                hi[0] = 0.0
+            out[q] = (lo, hi)
+    return out
+
+
 def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj: str,
                surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None) -> dict:
     """Find the planned parts by their names on pictures of the model (WeVisOne-VL), and vote the masks back onto the
-    model's faces through face-index pictures drawn from the same cameras (the rig service's Blender).
-    -> {part id: face indices}."""
+    model's faces through face-index pictures drawn from the same cameras (the rig service's Blender). Parts the
+    name does not find are asked for again by their look. -> {part id: face indices}."""
     import zipfile
     import mesh_tools as MT
     import engines28
@@ -1284,6 +1397,8 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
         z.write(work / "fv_model.glb", "model.glb")
         z.write(work / "fv_ids.glb", "ids.glb")
     rid = f"{jid}fv"
+    dbg = work / "debug"
+    dbg.mkdir(exist_ok=True)
     try:
         res = MT.rig_run(None, rid, {"kind": "faceviews", "base": "fv", "views": NAME_VIEWS, "size": NAME_SIZE}, pack)
         loc = res["local"]
@@ -1291,51 +1406,80 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
         for i in range(len(NAME_VIEWS)):            # copied out: the rig folder is removed below (5.49.2 lost them)
             dst = work / f"fv_view_{i}.png"
             shutil.copyfile(loc[f"view_{i}"], dst)
+            shutil.copyfile(loc[f"id_{i}"], dbg / f"id_{i}.png")
             views.append(dst)
         id_maps = [decode_ids(Path(loc[f"id_{i}"]).read_bytes()) for i in range(len(NAME_VIEWS))]
     finally:
         MT.rig_cleanup(rid)
+    for i, v in enumerate(views):
+        shutil.copyfile(v, dbg / f"view_{i}.png")
+    ups = [S._comfy_upload(client, v, f"mcp_{jid}_fv{i}.png", jid) for i, v in enumerate(views)]
+    from PIL import Image
+    centres = whole.triangles_center
+    normals = surface.normals if surface is not None else None
+    n = len(whole.faces)
+    byid = {q["id"]: q for q in todo}
+
+    def masks_for(qtexts: list, tag: str) -> dict:
+        def graph():
+            g = engines28._G()
+            imgs = [g.n(f"v{i}", "LoadImage", image=u) for i, u in enumerate(ups)]
+            # 5.51: ImageBatch is deprecated in ComfyUI 0.49; Batch Images takes every view at once
+            batch = g.n("batch", "BatchImagesNode", **{f"images.image{i}": im for i, im in enumerate(imgs)})
+            for k, (qt, mask) in enumerate(engines28.wevis_nodes(g, batch, qtexts)):
+                g.n(f"m{k}", "MaskToImage", mask=mask)
+                g.n(f"s{k}", "SaveImage", images=[f"m{k}", 0], filename_prefix=f"mcp/{jid}/names_{tag}{k}")
+            return dict(g)
+        entry = S._comfy_exec(client, jid, f"assembly_names_{tag}", graph) or {}
+        out = {}
+        for k, qt in enumerate(qtexts):
+            imgs = ((entry.get("outputs") or {}).get(f"s{k}") or {}).get("images") or []
+            ms = []
+            for i, im in enumerate(imgs[:len(views)]):
+                raw = _view(client, im["filename"], im.get("subfolder") or "")
+                (dbg / f"mask_{tag}{k}_v{i}.png").write_bytes(raw)
+                ms.append(np.asarray(Image.open(io.BytesIO(raw)).convert("L")).astype(float) / 255.0)
+            while len(ms) < len(views):
+                ms.append(None)
+            out[qt] = ms
+        return out
+
+    def votes(queries: dict, masks: dict, bx: dict) -> dict:
+        sc = {}
+        for qt, qids in queries.items():
+            for qid in qids:
+                lo, hi = _grown(bx[qid], NAME_BOX_GROW)
+                inbox = np.all((centres >= lo) & (centres <= hi), axis=1)
+                sc[qid] = part_votes(id_maps, masks[qt], n, normals, inbox)
+        return sc
+
     queries: dict = {}
     for q in todo:
         queries.setdefault(part_query(q, obj), []).append(q["id"])
-    qtexts = list(queries)
-    ups = [S._comfy_upload(client, v, f"mcp_{jid}_fv{i}.png", jid) for i, v in enumerate(views)]
-
-    def graph():
-        g = engines28._G()
-        imgs = [g.n(f"v{i}", "LoadImage", image=u) for i, u in enumerate(ups)]
-        batch = imgs[0]
-        for i, im in enumerate(imgs[1:], 1):
-            batch = g.n(f"b{i}", "ImageBatch", image1=batch, image2=im)
-        for k, (qt, mask) in enumerate(engines28.wevis_nodes(g, batch, qtexts)):
-            g.n(f"m{k}", "MaskToImage", mask=mask)
-            g.n(f"s{k}", "SaveImage", images=[f"m{k}", 0], filename_prefix=f"mcp/{jid}/names_q{k}")
-        return dict(g)
-
-    entry = S._comfy_exec(client, jid, "assembly_names", graph) or {}
-    from PIL import Image
-    scores = {}
-    centres = whole.triangles_center
-    normals = surface.normals if surface is not None else None
-    dbg = work / "debug"
-    dbg.mkdir(exist_ok=True)
-    for k, qt in enumerate(qtexts):
-        imgs = ((entry.get("outputs") or {}).get(f"s{k}") or {}).get("images") or []
-        masks = []
-        for i, im in enumerate(imgs[:len(views)]):
-            raw = _view(client, im["filename"], im.get("subfolder") or "")
-            (dbg / f"mask_q{k}_v{i}.png").write_bytes(raw)
-            masks.append(np.asarray(Image.open(io.BytesIO(raw)).convert("L")).astype(float) / 255.0)
-        while len(masks) < len(views):
-            masks.append(None)
-        scores[qt] = vote_faces(id_maps, masks, len(whole.faces), normals, NAME_VIEWS)
-    for i, v in enumerate(views):
-        shutil.copyfile(v, dbg / f"view_{i}.png")
-    np.savez_compressed(dbg / "name_scores.npz", **{f"q{k}": scores[qt].astype(np.float32)
-                                                    for k, qt in enumerate(qtexts)})
-    (dbg / "name_queries.json").write_text(json.dumps({f"q{k}": [qt, queries[qt]] for k, qt in enumerate(qtexts)},
-                                                     indent=1))
-    return claim_faces(scores, queries, centres, boxes, surface, taken)
+    bx = pair_boxes(queries, boxes)
+    masks = masks_for(list(queries), "q")
+    scores = votes(queries, masks, bx)
+    found = claim_faces(scores, queries, centres, bx, surface, taken)
+    log_q = {f"q{k}": [qt, queries[qt]] for k, qt in enumerate(queries)}
+    # a second wording, from the plan's look, for the parts the name missed
+    missing = [byid[qid] for qid in byid if qid not in found]
+    again: dict = {}
+    for q in missing:
+        lq = look_query(q, obj)
+        if lq and lq not in queries:
+            again.setdefault(lq, []).append(q["id"])
+    if again:
+        masks2 = masks_for(list(again), "l")
+        scores.update(votes(again, masks2, pair_boxes(again, boxes)))
+        queries2 = {**{qt: [x for x in qids if x not in {i for v in again.values() for i in v}]
+                       for qt, qids in queries.items()}, **again}
+        queries2 = {qt: qids for qt, qids in queries2.items() if qids}
+        bx = pair_boxes(queries2, boxes)
+        found = claim_faces(scores, queries2, centres, bx, surface, taken)
+        log_q.update({f"l{k}": [qt, again[qt]] for k, qt in enumerate(again)})
+    np.savez_compressed(dbg / "name_scores.npz", **{qid: s.astype(np.float32) for qid, s in scores.items()})
+    (dbg / "name_queries.json").write_text(json.dumps(log_q, indent=1))
+    return found
 
 
 def can_name_parts() -> bool:

@@ -6,7 +6,7 @@
 "52:29":{"class_type":"CLIPLoader","inputs":{"clip_name":"qwen3.5_2b_bf16.safetensors","type":"stable_diffusion","device":"default"}},
 "52:6":{"class_type":"CLIPTextEncode","inputs":{"text":["52:34",0],"clip":["52:26",0]}},
 "52:34":{"class_type":"ComfySwitchNode","inputs":{"switch":["52:35",0],"on_false":["52:31",0],"on_true":["52:28",0]}},
-"52:28":{"class_type":"TextGenerate","inputs":{"prompt":"x","max_length":256,"sampling_mode":"on","sampling_mode.temperature":0.7,"sampling_mode.top_k":64,"sampling_mode.top_p":0.95,"sampling_mode.min_p":0.05,"sampling_mode.repetition_penalty":1.05,"sampling_mode.presence_penalty":0.0,"sampling_mode.seed":0,"clip":["52:29",0]}},
+"52:28":{"class_type":"TextGenerateV2","inputs":{"prompt":"x","max_length":256,"sampling_mode":"on","sampling_mode.temperature":0.7,"sampling_mode.top_k":64,"sampling_mode.top_p":0.95,"sampling_mode.min_p":0.05,"sampling_mode.repetition_penalty":1.05,"sampling_mode.presence_penalty":0.0,"sampling_mode.seed":0,"clip":["52:29",0]}},
 "52:31":{"class_type":"PrimitiveStringMultiline","inputs":{"value":"x"}},
 "52:43":{"class_type":"CustomCombo","inputs":{"choice":"SFX","index":2,"option1":"Music","option2":"Instrument","option3":"SFX","option4":"One-shot","option5":""}},
 "52:35":{"class_type":"PrimitiveBoolean","inputs":{"value":true}},
