@@ -187,4 +187,12 @@ check('shutil.copyfile(loc[f"view_{i}"], dst)' in _asrc, "the name finder copies
 check('or "plan_raw" not in p)' in _asrc, "the joint review does not re-hinge a supplied plan")
 _msrc = (Path(__file__).parent.parent / "build" / "mesh3d.py").read_text()
 check('"resolution": 512 if p.get("shape_512") else 1024' in _msrc, "the 512-voxel fallback remeshes at 512 too")
+
+# 5.49.5: a part its name missed keeps its own box's faces from a bigger name-found part
+_cen = _np.array([[0.5, 1.0, 1.5]] * 40 + [[0.9, 1.0, 1.9]] * 30)        # hood faces, then faces where a headlight sits
+_bx = {"hood": (_np.array([0.0, 0.8, 1.0]), _np.array([1.0, 1.2, 2.0])),
+       "hl": (_np.array([0.8, 0.9, 1.8]), _np.array([1.0, 1.1, 2.0]))}
+_got = _A.claim_faces({"the hood": _np.ones(70), "the headlight": _np.zeros(70)},
+                      {"the hood": ["hood"], "the headlight": ["hl"]}, _cen, _bx)
+check(len(_got.get("hood", [])) == 40 and "hl" not in _got, f"the hood's mask leaves the headlight's box alone ({ {k: len(v) for k, v in _got.items()} })")
 print(f"check_549 (all): {ok} checks passed")

@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.49.5 (2026-12-16)
+3D assemblies (from the 5.49.4 Corvette: 23 parts, backing panels behind every opening, no warnings):
+- A part its name did not find keeps the faces inside its own box from a bigger part's name mask, for the box cut.
+  The hood's mask had covered the closed pop-up headlights and left them 22 and 13 triangles.
+- The closing note describes the backing panels instead of saying cut-out parts are open underneath.
+
 ## 5.49.4 (2026-12-16)
 3D assemblies (from the 5.49.3 Corvette: textured, 17 parts, 6 of 8 found by name):
 - Parts found by name get a backing panel too (the doors, hood and hatch opened onto bare holes).

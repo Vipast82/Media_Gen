@@ -1059,7 +1059,19 @@ def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes
     out: dict = {}
     for f, (qid, _) in best.items():
         out.setdefault(qid, []).append(f)
-    return {qid: np.array(sorted(fs)) for qid, fs in out.items() if len(fs) >= NAME_MIN_FACES}
+    found = {qid: np.array(sorted(fs)) for qid, fs in out.items() if len(fs) >= NAME_MIN_FACES}
+    # a smaller part its name did not find keeps the faces inside its own box for the box cut: on the 5.49.4 Corvette
+    # the hood's mask covered the closed pop-up headlights and left them 22 and 13 triangles
+    vol = {qid: float(np.prod(np.asarray(boxes[qid][1]) - np.asarray(boxes[qid][0]))) for qid in boxes}
+    missing = [qid for qids in queries.values() for qid in qids if qid not in found]
+    for m in missing:
+        lo, hi = (np.asarray(v) for v in boxes[m])
+        for qid in list(found):
+            if vol[m] < vol[qid]:
+                fs = found[qid]
+                keep = ~np.all((centres[fs] >= lo) & (centres[fs] <= hi), axis=1)
+                found[qid] = fs[keep]
+    return {qid: fs for qid, fs in found.items() if len(fs) >= NAME_MIN_FACES}
 
 
 def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj: str) -> dict:
@@ -1359,7 +1371,7 @@ def run_assembly(client, jid: str) -> None:
             continue
         meshes[q["id"]] = piece
         remaining = rest_m
-        how[q["id"]] = "cut out by its box (open underneath)"
+        how[q["id"]] = "cut out by its box"
     if root_id not in meshes:
         meshes[root_id] = remaining if remaining is not None and len(remaining.faces) else whole.copy()
         how[root_id] = "the model minus the cut parts"
@@ -1629,9 +1641,14 @@ def run_assembly(client, jid: str) -> None:
                     f"{len(motions)} motions ({', '.join(m['name'] for m in motions) or 'none'}).")
     notes.append("parts: " + "; ".join(f"{byid[qid]['name']} ({how.get(qid)}, {tris(qid):,} triangles)"
                                        for qid in meshes))
-    if any("box" in (h or "") for h in how.values()):
-        notes.append("Parts cut out by their box are open underneath (the body under them shows a hole when they "
-                     "open). The Hunyuan3D-Part nodes (comfyui/addons/install.sh) segment and close them instead.")
+    if any((h or "").startswith(("cut out by its box", "found by name")) for h in how.values()):
+        if p.get("backing", True):
+            notes.append("Cut-out parts are surface pieces: each has a dark inner panel behind it, so an opened door "
+                         "shows a panel, not a hole. complete_parts=true (X-Part) rebuilds them closed, without the "
+                         "texture.")
+        else:
+            notes.append("Cut-out parts are open underneath (the body under them shows a hole when they open); "
+                         "backing=true adds an inner panel behind each.")
     notes.append("viewer_html plays every motion (buttons), toggles layers and explodes the parts; joints_json lists "
                  "each pivot and axis (metres, glTF axes: +Y up, +Z front); plan_json is the part plan: edit it and "
                  "pass it back as plan= to change a hinge, a part or a motion without re-planning.")
