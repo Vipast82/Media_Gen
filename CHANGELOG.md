@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.49.4 (2026-12-16)
+3D assemblies (from the 5.49.3 Corvette: textured, 17 parts, 6 of 8 found by name):
+- Parts found by name get a backing panel too (the doors, hood and hatch opened onto bare holes).
+- The exported-GLB check compares against the triangle counts after the rig service's decimation; it warned on every
+  run since 5.49.3 and the closed sheet was drawn from the parts instead of the GLB.
+
 ## 5.49.3 (2026-12-15)
 3D assemblies (from the 5.49.2 Corvette run: 23 parts and 7 motions, but white parts):
 - Part triangle budgets are applied in the rig service's Blender (Decimate, collapse), which keeps UVs and vertex

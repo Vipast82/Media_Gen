@@ -150,7 +150,7 @@ check(any("Engine" in n and "built" in n for n in j["notes"]), "engine built fro
 madeA = {pp["name"]: pp.get("made") for pp in json.loads(Path(j["files"]["joints_json"]).read_text())["parts"]}
 check(sum(1 for v in madeA.values() if v and v.startswith("a copy of")) == 3,
       f"box-cut wheels: the most complete one copied to the other three ({madeA})")
-check(any(n.endswith("Backing") for n in madeA) and all(madeA[n] == "an inner panel behind its box-cut part"
+check(any(n.endswith("Backing") for n in madeA) and all(madeA[n] == "an inner panel behind its cut-out part"
                                                          for n in madeA if n.endswith("Backing")),
       "box-cut parts get an inner panel on the body")
 if RIG_PY:
@@ -353,6 +353,9 @@ if RIG_PY:
     check(sum(1 for n, v in made5.items() if n.startswith("Wheel") and v and ("found by name" in v or "a copy" in v)) == 4,
           f"the four wheels found by name (and the best one copied) ({made5})")
     check(any(n.startswith("parts found by name: ") for n in j5["notes"]), "a note says how many were found by name")
+    check("HoodBacking" in made5, f"a part found by name gets a backing panel too ({sorted(made5)})")
+    check(not (j5.get("warning") or "").startswith("the exported GLB does not match"),
+          f"the decimated GLB is not flagged against the undecimated parts ({j5.get('warning')})")
     A._view = _view0
     MT.rig_run = _rr
 print(f"check_assembly (all): {ok} checks passed")

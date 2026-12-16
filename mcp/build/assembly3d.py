@@ -1131,9 +1131,10 @@ def can_name_parts() -> bool:
         return False
 
 
-def _export_matches(glb_path, parts_path, tol: float = 0.02):
+def _export_matches(glb_path, parts_path, tol: float = 0.02, expect_faces: Optional[int] = None):
     """True when the exported GLB, at rest, has the same bounds (within 2% of its size) and triangle count as the
-    parts it was built from; else a warning that says what differs."""
+    parts it was built from; else a warning that says what differs. expect_faces: the count after the rig service's
+    decimation (5.49.3 compared against the undecimated parts and warned on every run)."""
     import trimesh
     try:
         a = trimesh.load(str(glb_path), force="scene")
@@ -1142,7 +1143,7 @@ def _export_matches(glb_path, parts_path, tol: float = 0.02):
         size = float(np.max(bb[1] - bb[0])) or 1.0
         off = float(np.max(np.abs(ba - bb))) / size
         fa = sum(len(g.faces) for g in a.dump()) if hasattr(a, "dump") else 0
-        fb = sum(len(g.faces) for g in b.dump()) if hasattr(b, "dump") else 0
+        fb = expect_faces or (sum(len(g.faces) for g in b.dump()) if hasattr(b, "dump") else 0)
     except Exception as exc:  # noqa: BLE001
         return f"the exported GLB could not be checked against its parts ({str(exc)[:120]})"
     if off > tol or (fb and abs(fa - fb) > 0.01 * fb):
@@ -1417,14 +1418,16 @@ def run_assembly(client, jid: str) -> None:
     if p.get("backing", True):
         depth = 0.012 * float(np.max(hi - lo))
         for q in list(parts):
-            if how.get(q["id"], "").startswith("cut out by its box") and q["id"] in meshes:
+            # name-found parts too: on the 5.49.3 Corvette the doors, hood and hatch were found by name and opened
+            # onto bare holes
+            if how.get(q["id"], "").startswith(("cut out by its box", "found by name")) and q["id"] in meshes:
                 made = backing_part(q, meshes[q["id"]], depth, root_id)
                 if made:
                     bp, bm = made
                     parts.append(bp)
                     byid[bp["id"]] = bp
                     meshes[bp["id"]] = bm
-                    how[bp["id"]] = "an inner panel behind its box-cut part"
+                    how[bp["id"]] = "an inner panel behind its cut-out part"
 
     # 5. joints and motions
     S._update(jid, progress="placing the hinges and writing the motions")
@@ -1586,7 +1589,9 @@ def run_assembly(client, jid: str) -> None:
         sheets = {"closed": {}, "open": open_pose, "exploded": explode_pose}
         # the closed sheet is drawn from the exported GLB itself, so what the viewer and game get is what is checked
         # (the sheets used to come from the parts here only, and looked right while Victor's viewer did not)
-        glb_ok = _export_matches(glb_out, posed({}, tmpw / "closed_parts.glb"))
+        glb_ok = _export_matches(glb_out, posed({}, tmpw / "closed_parts.glb"),
+                                 expect_faces=sum(tris(q["id"]) for q in parts if q["id"] in meshes) if rig_tris
+                                 else None)
         if glb_ok is not True:
             warns.append(glb_ok)
         for label, poses in sheets.items():
