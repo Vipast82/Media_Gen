@@ -945,6 +945,30 @@ def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: O
     return done
 
 
+def _underside(body, cell: float = 0.05):
+    """-> f(xz points) = the height of the body's lowest surface above each point (from the nearest cell of a
+    cell-sized grid of its face centres)."""
+    import trimesh
+    from scipy.spatial import cKDTree
+    try:                                      # points over the whole surface: a big underside face has one centre
+        c, _ = trimesh.sample.sample_surface(body, 200_000, seed=0)
+    except Exception:  # noqa: BLE001
+        c = np.asarray(body.triangles_center)
+    c = np.asarray(c, float)
+    key = np.floor(c[:, [0, 2]] / cell).astype(np.int64)
+    order = np.lexsort((c[:, 1], key[:, 1], key[:, 0]))
+    k = key[order]
+    first = np.r_[True, np.any(k[1:] != k[:-1], axis=1)]
+    cells = k[first]
+    low = c[order][first, 1]
+    tree = cKDTree((cells + 0.5) * cell)
+
+    def f(xz):
+        _, i = tree.query(np.asarray(xz, float))
+        return low[i]
+    return f
+
+
 def backing_part(q: dict, mesh, depth: float, root_id: str, drop: float = 0.0):
     """(part, mesh) of a dark inner panel just behind a part cut out of the model, fixed to the body, so that opening
     the part shows a panel instead of a hole into the model. The panel is pushed in along the normals of the joined
@@ -1368,7 +1392,7 @@ def glb_report(glb_path) -> dict:
         vis = g.visual
         tex = bool(getattr(vis, "kind", None) == "texture" and getattr(vis, "uv", None) is not None
                    and getattr(getattr(vis, "material", None), "baseColorTexture", None) is not None)
-        col = getattr(vis, "kind", None) == "vertex"
+        col = getattr(vis, "kind", None) == "vertex" or "color" in (getattr(vis, "vertex_attributes", None) or {})
         out[nm[:-4] if nm.endswith("_Geo") else nm] = {"faces": int(len(g.faces)), "pieces": int(len(sizes)),
                                                        "crumbs": int((sizes < CRUMB_FACES).sum()),
                                                        "textured": tex or col}
@@ -1711,6 +1735,7 @@ def run_assembly(client, jid: str) -> None:
     if p.get("backing", True):
         depth = 0.012 * float(np.max(hi - lo))
         built = [boxes[x["id"]] for x in parts if how.get(x["id"]) == "built from its own picture"]
+        under = None
         for q in list(parts):
             # name-found parts too: on the 5.49.3 Corvette the doors, hood and hatch were found by name and opened
             # onto bare holes
@@ -1725,6 +1750,14 @@ def run_assembly(client, jid: str) -> None:
                         # the panel's top to the built part's bottom, but never under the ground
                         drop = max(drop, min(float(mhi[1] - blo[1]), float(mlo[1]) - depth - 0.01))
                 made = backing_part(q, meshes[q["id"]], depth, root_id, drop)
+                if made and drop > 0 and root_id in meshes:
+                    # ... but kept inside the body: each point no lower than the body's underside there (5.50.0's
+                    # floor under the V8 poked out below the Corvette's nose)
+                    if under is None:
+                        under = _underside(meshes[root_id])
+                    v = made[1].vertices.copy()
+                    v[:, 1] = np.maximum(v[:, 1], under(v[:, [0, 2]]) + depth)
+                    made[1].vertices = v
                 if made:
                     bp, bm = made
                     parts.append(bp)

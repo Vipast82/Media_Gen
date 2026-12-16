@@ -218,4 +218,15 @@ os._exit(0)                     # (the bpy module can crash while shutting down)
           f"Blender decimates a seamed, textured mesh into one piece with its texture ({rep})")
 else:
     print("check_550: Blender check skipped (RIG_PYTHON not set)")
+# 5.50.1: vertex colours count as colour; the engine-bay floor stays inside the body
+sc2 = trimesh.Scene()
+sc2.add_geometry(bp[1], geom_name="DBacking_Geo")
+sc2.export(tmp / "c.glb")
+check(A.glb_report(tmp / "c.glb")["DBacking"]["textured"], "a vertex-coloured panel is not called bare")
+tub = trimesh.creation.box((2.0, 1.0, 4.0))
+tub.apply_translation([0, 0.7, 0])                          # a body whose underside is at 0.2
+under = A._underside(tub)
+check(np.allclose(under(np.array([[0.0, 0.0], [0.5, 1.5], [3.0, 0.0]])), 0.2, atol=0.02),
+      "the body's underside is found under every point (the nearest cell outside it)")
+check("under(v[:, [0, 2]]) + depth" in src, "the dropped panel is lifted to the body's underside where it would poke out")
 print(f"check_550 (all): {ok} checks passed")

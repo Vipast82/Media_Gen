@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.50.1 (2026-12-16)
+From the first 5.50 run (Corvette v10, reusing v9's model; 2 min 20 s instead of 76 min). On the same model, the body
+went from 1,595 pieces to 3, the V8 from 460 to 1, the wheels from up to 146 to 1, and the doors and hood from 28–49
+to 1–2.
+- The floor panel under the V8 (the hood's backing dropped below the engine) is lifted to the body's underside where
+  it would poke out (it hung below the nose).
+- The GLB report counts vertex colours stored with a material as colour (it wrongly called the backing panels bare).
+
 ## 5.50.0 (2026-12-16)
 3D assemblies: one release for the root causes found across the Corvette runs (report:
 claude/media-gen-assembly-root-causes-2026-12-16.md in the project).
