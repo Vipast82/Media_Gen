@@ -1,5 +1,29 @@
 # Changelog
 
+## 5.50.0 (2026-12-16)
+3D assemblies: one release for the root causes found across the Corvette runs (report:
+claude/media-gen-assembly-root-causes-2026-12-16.md in the project).
+- **One surface (speckle, broken body).** The cutting works on the faces joined across UV islands. rig_assembly joins
+  the vertices before Decimate: the 5.49.3–5.49.5 bodies came out in up to 1,634 pieces with cracks (reproduced
+  offline: 1,265 pieces without the join, 1 piece with it, UVs kept). Backing panels use the joined normals.
+- **Clean part masks (ragged edges, crumbs, hinge lines, swallowed parts).**
+  - Nine views instead of five (both sides, the front and the back added).
+  - Votes are weighted by how squarely a view sees the face, and by the share of its pixels in the mask.
+  - Scores are smoothed over the surface, fading across creases.
+  - Parts are decided across all of them per face.
+  - Crumbs are dropped and small holes filled, for name-found and P3-SAM parts alike.
+- **Measured results.**
+  - Notes give each cut's pieces and edge ratio, and every delivered mesh's triangles and pieces.
+  - Warnings flag ragged or broken cuts, broken-up GLB parts and untextured parts.
+  - debug_zip holds the views, masks, scores, segmentation and boxes.
+- **reuse_from**: an earlier assembly's whole model, built parts, segmentation, picture, plan and seed are reused, so a
+  rerun takes minutes.
+- **Plans.** plan_json leaves out the backing panels, and a passed plan that has them drops them (they were cut out as
+  parts). Side-named repeats form a group, so the wheels share the best cut.
+- A backing panel over a built part becomes the floor under it (the hood's panel hid the V8).
+- Hidden parts are built at 512 voxels from the start (the V8 lost about 30 minutes to two out-of-memory tries).
+- Deploy media-mcp and the rig: `bash deploy.sh mcp rig`.
+
 ## 5.49.5 (2026-12-16)
 3D assemblies (from the 5.49.4 Corvette: 23 parts, backing panels behind every opening, no warnings):
 - A part its name did not find keeps the faces inside its own box from a bigger part's name mask, for the box cut.

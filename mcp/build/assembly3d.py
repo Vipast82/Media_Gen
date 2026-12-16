@@ -156,7 +156,9 @@ def normalise_plan(plan: dict) -> dict:
         plan["length_m"] = None
     raw, seen = [], set()
     for p in plan["parts"]:
-        if not isinstance(p, dict):
+        # the backing panels are made, not planned: up to 5.49.5 plan_json listed them, and a plan passed back with
+        # them turned each panel into a part cut out of the model by its box
+        if not isinstance(p, dict) or str(p.get("source")).lower() == "backing":
             continue
         pid = _slug(p.get("id") or p.get("name"))
         while pid in seen:
@@ -205,6 +207,18 @@ def normalise_plan(plan: dict) -> dict:
             c = _centre(q["region"])
             q["parent"] = min(groups[q["parent"]], key=lambda gid: np.linalg.norm(
                 _centre(next(x for x in parts if x["id"] == gid)["region"]) - c))
+    # repeats written out one by one (WheelFL, WheelFR, ...) form a group too, so the best cut can be shared: a plan
+    # without "instances" left the Corvette's four wheels ungrouped
+    by_base: dict = {}
+    for q in parts:
+        if not q.get("group") and q["parent"]:
+            base = _SIDE.sub("", q["id"]).strip("_")
+            if base and base != q["id"]:
+                by_base.setdefault((base, q["joint"]["type"], q["source"]), []).append(q)
+    for (base, _jt, _src), qs in by_base.items():
+        if len(qs) >= 2:
+            for q in qs:
+                q["group"] = base
     if len(parts) > MAX_PARTS:
         moving = [q for q in parts if q["joint"]["type"] != "fixed" or q["parent"] is None]
         rest = [q for q in parts if q not in moving]
@@ -847,10 +861,14 @@ def _without(q: dict, parts: list) -> str:
     return (" Leave out these other parts, they are made separately: " + ", ".join(names[:12]) + ".") if names else ""
 
 
-def _child(client, jid: str, prod: dict, key: str, tool: str, label: str, **kw) -> dict:
+def _child(client, jid: str, prod: dict, key: str, tool: str, label: str, params_extra: Optional[dict] = None,
+           **kw) -> dict:
     job = S._get(jid) or {}
     if not prod.get(key):
-        prod[key] = S.create_child(jid, S.capture_job(tool, **kw))
+        cap = S.capture_job(tool, **kw)
+        if params_extra:
+            cap["params"] = {**(cap.get("params") or {}), **params_extra}
+        prod[key] = S.create_child(jid, cap)
         S._update(jid, prod=prod, children=list(job.get("children") or []) + [prod[key]])
     S._update(jid, progress=label)
     return S.run_child(client, prod[key], label)
@@ -927,24 +945,29 @@ def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: O
     return done
 
 
-def backing_part(q: dict, mesh, depth: float, root_id: str):
-    """(part, mesh) of a dark inner panel just behind a part cut out of the model by its box, fixed to the body, so
-    that opening the part shows a panel instead of a hole into the model."""
+def backing_part(q: dict, mesh, depth: float, root_id: str, drop: float = 0.0):
+    """(part, mesh) of a dark inner panel just behind a part cut out of the model, fixed to the body, so that opening
+    the part shows a panel instead of a hole into the model. The panel is pushed in along the normals of the joined
+    surface (5.49 used the normals of the UV-island soup, and the panels came out in 100+ pieces). drop: how far to
+    lower it besides (a hood over a built engine: the panel becomes the floor of the engine bay)."""
     import trimesh
-    b = mesh.copy()
-    try:
-        b.vertices = b.vertices - b.vertex_normals * depth
-    except Exception:  # noqa: BLE001
-        return None
     cols = None
     try:
-        cols = b.visual.to_color().vertex_colors
+        cols = mesh.visual.to_color().vertex_colors
     except Exception:  # noqa: BLE001
         pass
-    base = np.asarray(cols[:, :3], float) if cols is not None and len(cols) == len(b.vertices) else \
-        np.full((len(b.vertices), 3), 90.0)
+    base = np.asarray(cols[:, :3], float) if cols is not None and len(cols) == len(mesh.vertices) else \
+        np.full((len(mesh.vertices), 3), 90.0)
     dark = np.clip(base * 0.3, 0, 255)
-    b.visual = trimesh.visual.ColorVisuals(b, vertex_colors=np.column_stack([dark, np.full(len(dark), 255)]).astype(np.uint8))
+    b = trimesh.Trimesh(np.asarray(mesh.vertices), np.asarray(mesh.faces), process=False,
+                        vertex_colors=np.column_stack([dark, np.full(len(dark), 255)]).astype(np.uint8))
+    try:
+        b.merge_vertices(merge_tex=True, merge_norm=True)
+        b.vertices = b.vertices - b.vertex_normals * depth
+        if drop > 0:
+            b.vertices = b.vertices - np.array([0.0, drop, 0.0])
+    except Exception:  # noqa: BLE001
+        return None
     part = {"id": f"{q['id']}_backing", "name": f"{q['name']}Backing", "parent": root_id, "source": "backing",
             "look": f"the inner panel behind the {q['name']}", "region": q["region"], "layer": q.get("layer") or "exterior",
             "joint": {"type": "fixed"}}
@@ -984,11 +1007,17 @@ def _edge_ok(edge: str) -> bool:
 
 
 # ------------------------------------------------------------------ 5.49: parts found by name (WeVisOne-VL)
-NAME_VIEWS = [[35, 22], [325, 22], [145, 22], [215, 22], [0, 70]]   # four three-quarter views and one from above
+# four three-quarter views, one from above, both sides, the front and the back (5.50: the five views of 5.49 never saw
+# the doors or the roof squarely, and the T-tops came out a third of their size)
+NAME_VIEWS = [[35, 22], [325, 22], [145, 22], [215, 22], [0, 70], [90, 6], [270, 6], [0, 10], [180, 10]]
 NAME_SIZE = 768
-NAME_MIN_SCORE = 0.5            # a face goes to a part when at least half the views that see it put it in the mask
+NAME_MIN_SCORE = 0.5            # a face goes to a part when its (smoothed, view-weighted) mask score reaches this
 NAME_BOX_GROW = 0.25            # the plan's region, grown by this share each way, bounds where a name can claim faces
 NAME_MIN_FACES = 24
+SMOOTH_ITERS = 6                # passes of score smoothing over neighbouring faces
+CREASE_DEG = 30.0               # smoothing fades across a fold this sharp (a panel gap, the edge of a hood)
+KEEP_SHARE = 0.15               # a part keeps the connected pieces of at least this share of its largest piece
+HOLE_SHARE = 0.25               # holes in a part smaller than this share of it are filled
 _SIDE = re.compile(r"(?i)(?:^|_)(?:left|right|front|rear|back|fl|fr|rl|rr|l|r|upper|lower)(?=_|$)")
 
 
@@ -1015,22 +1044,135 @@ def decode_ids(png_bytes: bytes) -> np.ndarray:
     return a[..., 0] + a[..., 1] * 256 + a[..., 2] * 65536 - 1
 
 
-def vote_faces(id_maps: list, masks: list, n_faces: int) -> np.ndarray:
-    """Per face: the share of the views that see it whose mask covers it (0 where no view sees it)."""
-    seen = np.zeros(n_faces)
-    hit = np.zeros(n_faces)
-    for ids, mask in zip(id_maps, masks):
-        vis = ids >= 0
-        f_all = np.unique(ids[vis])
-        f_all = f_all[f_all < n_faces]
-        seen[f_all] += 1
+def cam_dir(az: float, el: float) -> np.ndarray:
+    """From the model towards a faceviews camera (glTF axes; az 0 = from the front, 90 = from the model's left)."""
+    a, e = math.radians(az), math.radians(el)
+    return np.array([math.sin(a) * math.cos(e), math.sin(e), math.cos(a) * math.cos(e)])
+
+
+def vote_faces(id_maps: list, masks: list, n_faces: int, normals: Optional[np.ndarray] = None,
+               views: Optional[list] = None) -> np.ndarray:
+    """Per face: how much of it the masks cover, over the views that see it. Each view counts the share of the face's
+    own pixels inside its mask, weighted by how squarely it sees the face (with normals and views; 5.49 counted a face
+    seen edge-on in one pixel as fully as one seen face-on). 0 where no view sees it."""
+    num = np.zeros(n_faces)
+    den = np.zeros(n_faces)
+    for i, (ids, mask) in enumerate(zip(id_maps, masks)):
+        ok = (ids >= 0) & (ids < n_faces)
+        px = np.bincount(ids[ok], minlength=n_faces)[:n_faces].astype(float)
+        seen = px > 0
+        if normals is not None and views is not None and i < len(views):
+            w = np.clip(np.asarray(normals, float) @ cam_dir(*views[i]), 0.0, 1.0)
+            w = np.maximum(w, 0.05)
+        else:
+            w = np.ones(n_faces)
+        den[seen] += w[seen]
         if mask is None:
             continue
-        on = vis & (mask > 0.5)
-        f_in = np.unique(ids[on])
-        f_in = f_in[f_in < n_faces]
-        hit[f_in] += 1
-    return np.where(seen > 0, hit / np.maximum(seen, 1), 0.0)
+        inm = np.bincount(ids[ok & (mask > 0.5)], minlength=n_faces)[:n_faces].astype(float)
+        num[seen] += w[seen] * inm[seen] / px[seen]
+    return np.where(den > 0, num / np.maximum(den, 1e-12), 0.0)
+
+
+class Surface:
+    """The model's faces joined into one surface: a GLB keeps a separate vertex for every UV island (the Corvette had
+    1,293), so neighbouring faces on two islands share no vertex and every step that walks from face to face (pieces,
+    holes, smoothing, normals) saw a soup. Same faces, same order as the textured mesh."""
+
+    def __init__(self, m):
+        import trimesh
+        from scipy import sparse
+        w = trimesh.Trimesh(np.asarray(m.vertices), np.asarray(m.faces), process=False)
+        w.merge_vertices(merge_tex=True, merge_norm=True)
+        self.mesh = w
+        self.n = len(w.faces)
+        self.area = np.asarray(w.area_faces, float)
+        self.normals = np.asarray(w.face_normals, float)
+        self.centres = np.asarray(w.triangles_center, float)
+        adj = np.asarray(w.face_adjacency, int).reshape(-1, 2)
+        ang = np.asarray(w.face_adjacency_angles, float) if len(adj) else np.zeros(0)
+        self.adj = adj
+        wt = np.exp(-(ang / math.radians(CREASE_DEG)) ** 2)
+        self.W = sparse.coo_matrix((np.r_[wt, wt], (np.r_[adj[:, 0], adj[:, 1]], np.r_[adj[:, 1], adj[:, 0]])),
+                                   shape=(self.n, self.n)).tocsr()
+        self.deg = np.asarray(self.W.sum(axis=1)).ravel()
+
+    def smooth(self, s: np.ndarray, iters: int = SMOOTH_ITERS) -> np.ndarray:
+        """Average each face's score with its neighbours', fading across creases: a mask's ragged rim settles onto
+        the panel and stops at the fold of a panel gap."""
+        s = np.asarray(s, float)
+        for _ in range(iters):
+            s = (s + self.W @ s) / (1.0 + self.deg)
+        return s
+
+    def _labels(self, sel: np.ndarray) -> np.ndarray:
+        """Piece label per face of a bool face set (-1 outside it)."""
+        from scipy import sparse
+        from scipy.sparse.csgraph import connected_components
+        e = self.adj[sel[self.adj[:, 0]] & sel[self.adj[:, 1]]]
+        g = sparse.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(self.n, self.n))
+        _, lab = connected_components(g, directed=False)
+        return np.where(sel, lab, -1)
+
+    def pieces(self, sel: np.ndarray) -> list:
+        """Connected pieces of a set of faces (bool mask) -> [face index arrays], largest area first."""
+        lab = self._labels(sel)
+        idx = np.nonzero(sel)[0]
+        if not len(idx):
+            return []
+        order = np.argsort(lab[idx], kind="stable")
+        li = lab[idx][order]
+        cuts = np.nonzero(np.diff(li))[0] + 1
+        out = np.split(idx[order], cuts)
+        return sorted(out, key=lambda f: -float(self.area[f].sum()))
+
+    def clean(self, faces: np.ndarray, blocked: Optional[np.ndarray] = None) -> np.ndarray:
+        """A part's faces made whole: the pieces of at least KEEP_SHARE of its largest piece kept (stray crumbs went
+        back to the body and no longer stretch its box, which places the hinge), and the holes smaller than
+        HOLE_SHARE of it filled. blocked: faces it may not take."""
+        sel = np.zeros(self.n, bool)
+        sel[np.asarray(faces, int)] = True
+        ps = self.pieces(sel)
+        if not ps:
+            return np.zeros(0, int)
+        big = float(self.area[ps[0]].sum())
+        sel[:] = False
+        for f in ps:
+            if float(self.area[f].sum()) >= KEEP_SHARE * big:
+                sel[f] = True
+        total = float(self.area[sel].sum())
+        free = ~sel if blocked is None else (~sel & ~blocked)
+        lab = self._labels(free)
+        a, b = self.adj[:, 0], self.adj[:, 1]
+        # a free piece is a hole when every face across its rim belongs to this part
+        rim_a = (lab[a] >= 0) & (lab[b] < 0)
+        rim_b = (lab[b] >= 0) & (lab[a] < 0)
+        lab_r = np.r_[lab[a][rim_a], lab[b][rim_b]]
+        other = np.r_[b[rim_a], a[rim_b]]
+        if not len(lab_r):
+            return np.nonzero(sel)[0]
+        bad = np.zeros(int(lab.max()) + 1, bool)
+        np.logical_or.at(bad, lab_r, ~sel[other])
+        has_rim = np.zeros_like(bad)
+        has_rim[lab_r] = True
+        area = np.bincount(lab[free], weights=self.area[free], minlength=len(bad))
+        holes = np.nonzero(has_rim & ~bad & (area < HOLE_SHARE * total))[0]
+        if len(holes):
+            sel |= np.isin(lab, holes)
+        return np.nonzero(sel)[0]
+
+    def report(self, faces: np.ndarray) -> dict:
+        """Pieces, open edge (metres) and area of a set of faces."""
+        sel = np.zeros(self.n, bool)
+        sel[np.asarray(faces, int)] = True
+        ps = self.pieces(sel)
+        e = self.adj
+        cut = e[sel[e[:, 0]] ^ sel[e[:, 1]]]
+        v = self.mesh.vertices
+        edges = np.asarray(self.mesh.face_adjacency_edges, int)[sel[e[:, 0]] ^ sel[e[:, 1]]] if len(cut) else \
+            np.zeros((0, 2), int)
+        rim = float(np.linalg.norm(v[edges[:, 0]] - v[edges[:, 1]], axis=1).sum()) if len(edges) else 0.0
+        return {"pieces": len(ps), "rim_m": rim, "area": float(self.area[sel].sum())}
 
 
 def _grown(box: tuple, grow: float) -> tuple:
@@ -1039,42 +1181,72 @@ def _grown(box: tuple, grow: float) -> tuple:
     return lo - pad, hi + pad
 
 
-def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes: dict) -> dict:
-    """{part id: face indices}: each part takes the faces its name scored on, inside its grown box; a face two parts
-    could take goes to the one whose box centre is nearer."""
-    best = {}
+def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes: dict,
+                surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None) -> dict:
+    """{part id: face indices}. Every part's mask score (smoothed over the surface when one is given), kept inside
+    its grown box, competes for each face: the face goes to the highest score at or above NAME_MIN_SCORE, two parts of
+    one name (the doors) by the nearer box centre. Then a smaller part its name did not find keeps the faces inside
+    its own box for the box cut, and each part is cleaned (crumbs dropped, holes filled)."""
+    ids, rows, raws = [], [], []
+    smoothed: dict = {}
+    n = len(centres)
     for qtext, qids in queries.items():
         sc = scores_by_query.get(qtext)
         if sc is None:
             continue
+        if surface is not None:
+            if qtext not in smoothed:
+                smoothed[qtext] = surface.smooth(sc)
+            sc = smoothed[qtext]
         for qid in qids:
             lo, hi = _grown(boxes[qid], NAME_BOX_GROW)
             inside = np.all((centres >= lo) & (centres <= hi), axis=1)
-            cand = np.nonzero(inside & (sc >= NAME_MIN_SCORE))[0]
             c = (np.asarray(boxes[qid][0]) + np.asarray(boxes[qid][1])) / 2
-            for f in cand:
-                d = float(np.linalg.norm(centres[f] - c))
-                if f not in best or d < best[f][1]:
-                    best[f] = (qid, d)
-    out: dict = {}
-    for f, (qid, _) in best.items():
-        out.setdefault(qid, []).append(f)
-    found = {qid: np.array(sorted(fs)) for qid, fs in out.items() if len(fs) >= NAME_MIN_FACES}
+            d = np.linalg.norm(centres - c, axis=1)
+            ids.append(qid)
+            raws.append(np.where(inside, np.asarray(sc, float), -1.0))
+            rows.append(raws[-1] - 1e-6 * d)                      # ties (one name, two doors): the nearer box
+    if not ids:
+        return {}
+    M = np.vstack(rows)
+    best = np.argmax(M, axis=0)
+    on = np.vstack(raws)[best, np.arange(n)] >= NAME_MIN_SCORE
+    if taken is not None:
+        on &= ~taken
+    found = {}
+    for i, qid in enumerate(ids):
+        fs = np.nonzero(on & (best == i))[0]
+        if len(fs) >= NAME_MIN_FACES:
+            found[qid] = fs
     # a smaller part its name did not find keeps the faces inside its own box for the box cut: on the 5.49.4 Corvette
     # the hood's mask covered the closed pop-up headlights and left them 22 and 13 triangles
     vol = {qid: float(np.prod(np.asarray(boxes[qid][1]) - np.asarray(boxes[qid][0]))) for qid in boxes}
     missing = [qid for qids in queries.values() for qid in qids if qid not in found]
+    reserved = {qid: np.zeros(n, bool) for qid in found}
     for m in missing:
         lo, hi = (np.asarray(v) for v in boxes[m])
+        in_m = np.all((centres >= lo) & (centres <= hi), axis=1)
         for qid in list(found):
             if vol[m] < vol[qid]:
                 fs = found[qid]
-                keep = ~np.all((centres[fs] >= lo) & (centres[fs] <= hi), axis=1)
-                found[qid] = fs[keep]
+                found[qid] = fs[~in_m[fs]]
+                reserved[qid] |= in_m                  # and the hole it leaves is not filled again below
+    if surface is not None:
+        owner = np.full(n, -1)
+        for i, qid in enumerate(found):
+            owner[found[qid]] = i
+        for i, qid in enumerate(list(found)):
+            blocked = ((owner >= 0) & (owner != i)) | reserved[qid]
+            if taken is not None:
+                blocked |= taken
+            found[qid] = surface.clean(found[qid], blocked)
+            owner[owner == i] = -1
+            owner[found[qid]] = i
     return {qid: fs for qid, fs in found.items() if len(fs) >= NAME_MIN_FACES}
 
 
-def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj: str) -> dict:
+def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj: str,
+               surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None) -> dict:
     """Find the planned parts by their names on pictures of the model (WeVisOne-VL), and vote the masks back onto the
     model's faces through face-index pictures drawn from the same cameras (the rig service's Blender).
     -> {part id: face indices}."""
@@ -1120,16 +1292,26 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
     from PIL import Image
     scores = {}
     centres = whole.triangles_center
+    normals = surface.normals if surface is not None else None
+    dbg = work / "debug"
+    dbg.mkdir(exist_ok=True)
     for k, qt in enumerate(qtexts):
         imgs = ((entry.get("outputs") or {}).get(f"s{k}") or {}).get("images") or []
         masks = []
-        for im in imgs[:len(views)]:
+        for i, im in enumerate(imgs[:len(views)]):
             raw = _view(client, im["filename"], im.get("subfolder") or "")
+            (dbg / f"mask_q{k}_v{i}.png").write_bytes(raw)
             masks.append(np.asarray(Image.open(io.BytesIO(raw)).convert("L")).astype(float) / 255.0)
         while len(masks) < len(views):
             masks.append(None)
-        scores[qt] = vote_faces(id_maps, masks, len(whole.faces))
-    return claim_faces(scores, queries, centres, boxes)
+        scores[qt] = vote_faces(id_maps, masks, len(whole.faces), normals, NAME_VIEWS)
+    for i, v in enumerate(views):
+        shutil.copyfile(v, dbg / f"view_{i}.png")
+    np.savez_compressed(dbg / "name_scores.npz", **{f"q{k}": scores[qt].astype(np.float32)
+                                                    for k, qt in enumerate(qtexts)})
+    (dbg / "name_queries.json").write_text(json.dumps({f"q{k}": [qt, queries[qt]] for k, qt in enumerate(qtexts)},
+                                                     indent=1))
+    return claim_faces(scores, queries, centres, boxes, surface, taken)
 
 
 def can_name_parts() -> bool:
@@ -1164,6 +1346,35 @@ def _export_matches(glb_path, parts_path, tol: float = 0.02, expect_faces: Optio
     return True
 
 
+CRUMB_FACES = 20          # a loose piece smaller than this is a crumb
+SHATTER_CRUMBS = 40       # a delivered part with more crumbs than this is called broken up
+RIM_RATIO_WARN = 5.0      # a cut part whose open edge is this many times a clean outline of its area is called ragged
+
+
+def glb_report(glb_path) -> dict:
+    """What the delivered GLB holds, per mesh: {name: {"faces", "pieces", "crumbs", "textured"}}, the pieces counted
+    with the vertices joined across UV islands (5.49.3 to 5.49.5 delivered a body of 1,634 pieces and nothing said
+    so)."""
+    import trimesh
+    out = {}
+    sc = trimesh.load(str(glb_path), force="scene", process=False)
+    for nm, g in sc.geometry.items():
+        if not isinstance(g, trimesh.Trimesh) or not len(g.faces):
+            continue
+        w = trimesh.Trimesh(np.asarray(g.vertices), np.asarray(g.faces), process=False)
+        w.merge_vertices(digits_vertex=6)
+        lab = trimesh.graph.connected_component_labels(w.face_adjacency, node_count=len(w.faces))
+        sizes = np.bincount(lab)
+        vis = g.visual
+        tex = bool(getattr(vis, "kind", None) == "texture" and getattr(vis, "uv", None) is not None
+                   and getattr(getattr(vis, "material", None), "baseColorTexture", None) is not None)
+        col = getattr(vis, "kind", None) == "vertex"
+        out[nm[:-4] if nm.endswith("_Geo") else nm] = {"faces": int(len(g.faces)), "pieces": int(len(sizes)),
+                                                       "crumbs": int((sizes < CRUMB_FACES).sum()),
+                                                       "textured": tex or col}
+    return out
+
+
 def run_assembly(client, jid: str) -> None:
     import trimesh
     from scipy.spatial import cKDTree
@@ -1176,6 +1387,35 @@ def run_assembly(client, jid: str) -> None:
     work = S.STATE_DIR / "assembly" / jid
     work.mkdir(parents=True, exist_ok=True)
     notes, warns = [], []
+    # 5.50: reuse_from: the whole model, the built parts and the segmentation of an earlier assembly, so trying a fix
+    # takes minutes (every Corvette run rebuilt the same model from the same picture and seed: 60 of its 70 minutes)
+    if p.get("reuse_from") and not prod.get("reused_from"):
+        old = S._get(str(p["reuse_from"])) or {}
+        op, oprod = dict(old.get("params") or {}), dict(old.get("prod") or {})
+        if old.get("tool") != "create_3d_assembly" or not oprod.get("whole"):
+            raise RuntimeError(f"reuse_from: job {p['reuse_from']} is not an assembly with a whole model to reuse")
+        for k, v in oprod.items():
+            cj = S._get(v) if isinstance(v, str) else None
+            ok = bool(cj and cj.get("status") == "done" and any(
+                (S._url_to_path(u) or Path("/nonexistent")).is_file() for u in (cj.get("files") or {}).values()))
+            if (k == "whole" or k.startswith(("pic_", "model_"))) and ok:
+                prod.setdefault(k, v)
+        old_work = S.STATE_DIR / "assembly" / old["id"]
+        for fn in ("segments.npz", "xpart_parts.glb"):
+            if (old_work / fn).is_file() and not (work / fn).is_file() and prod.get("whole") == oprod.get("whole"):
+                shutil.copyfile(old_work / fn, work / fn)
+        if not p["inputs"].get("image") and (op.get("inputs") or {}).get("image"):
+            p["inputs"]["image"] = op["inputs"]["image"]
+        if not p.get("plan") and op.get("plan"):
+            p["plan"] = op["plan"]
+            if op.get("plan_raw"):
+                p["plan_raw"] = op["plan_raw"]
+        p["seed"] = op.get("seed", p.get("seed"))
+        prod["reused_from"] = old["id"]
+        S._update(jid, prod=prod, params=p)
+        notes.append(f"reused from job {old['id']}: " + ", ".join(
+            k for k in ("whole", *sorted(x for x in prod if x.startswith(("pic_", "model_")))) if prod.get(k))
+            + (", the segmentation" if (work / "segments.npz").is_file() else ""))
     image = Path(p["inputs"]["image"]) if p["inputs"].get("image") else None
     lib = job["library"]
     name = job.get("name") or "assembly"
@@ -1246,6 +1486,8 @@ def run_assembly(client, jid: str) -> None:
     M[:3, 3] = off
     M = M @ G @ T                                     # source frame -> canonical frame
     lo, hi = whole.bounds
+    surface = Surface(whole)          # the faces joined across UV islands, for pieces, holes and smoothing
+    part_faces: dict = {}             # part id -> the whole model's face indices it was cut from
     boxes, snapped = {}, []
     for q in parts:
         reg, moved = _snap_region(q, root_id)
@@ -1327,10 +1569,20 @@ def run_assembly(client, jid: str) -> None:
                     best, score = q["id"], s
             if best:
                 assigned[best].append(np.nonzero(fm)[0])
-        for qid, fl in assigned.items():
+        owner = np.full(len(whole.faces), -1)
+        for i, (qid, fl) in enumerate(assigned.items()):
             if fl:
-                f = np.concatenate(fl)
+                owner[np.concatenate(fl)] = i
+        for i, (qid, fl) in enumerate(assigned.items()):
+            if fl:
+                # cleaned on the joined surface: the v8 wheels were 13 to 84 pieces each
+                f = surface.clean(np.concatenate(fl), (owner >= 0) & (owner != i))
+                owner[owner == i] = -1
+                owner[f] = i
+                if len(f) < NAME_MIN_FACES:
+                    continue
                 meshes[qid] = whole.submesh([f], append=True)
+                part_faces[qid] = f
                 taken[f] = True
                 how[qid] = "segmented (P3-SAM labels)"
         notes.append(f"P3-SAM found {len(np.unique(flab[flab >= 0]))} parts; "
@@ -1341,12 +1593,13 @@ def run_assembly(client, jid: str) -> None:
         todo = [q for q in want_whole if q["id"] not in meshes]
         try:
             S._update(jid, progress="finding the parts by name")
-            found = name_parts(client, jid, whole, todo, boxes, work, plan.get("object") or "")
+            found = name_parts(client, jid, whole, todo, boxes, work, plan.get("object") or "", surface, taken)
             for qid, fl in found.items():
                 fl = fl[~taken[fl]]
                 if len(fl) < NAME_MIN_FACES:
                     continue
                 meshes[qid] = whole.submesh([fl], append=True)
+                part_faces[qid] = fl
                 taken[fl] = True
                 how[qid] = "found by name (WeVisOne-VL on five views)"
             notes.append(f"parts found by name: {sum(1 for q in todo if q['id'] in meshes)} of {len(todo)} "
@@ -1402,7 +1655,10 @@ def run_assembly(client, jid: str) -> None:
                             library=lib, image=pref, name=f"{name}_{g}", route="single", game_mesh="decimate",
                             game_faces=8000, texture=True, texture_size=1024, keep_detail=False, part_check=False,
                             fix_pose=False, leg_retry=False, qa=False, seed=int(p.get("seed") or 0) + 7,
-                            description=q["look"])
+                            description=q["look"],
+                            # 512 voxels from the start: a hidden part is 8,000 triangles, and the Corvette's V8 ran
+                            # out of memory twice at 1024 (about 15 minutes each) before falling back to 512
+                            params_extra={"shape_512": True})
                 done_groups[g] = _load(_file(mj, "glb"))
             except S.JobCancelled:
                 raise
@@ -1423,17 +1679,52 @@ def run_assembly(client, jid: str) -> None:
     # decimation drops both, so once 5.49.2 installed it the Corvette's body and wheels came out white
     budgets = {qid: _budget(float(m.area), total_area, qid == root_id) for qid, m in meshes.items()}
 
+    # 5.50: how clean each cut is (pieces, and its open edge against a clean outline of the same area)
+    cut_notes, ragged = [], []
+    for qid, fl in part_faces.items():
+        if qid not in meshes:
+            continue
+        r = surface.report(fl)
+        ratio = r["rim_m"] / max(2.0 * math.sqrt(math.pi * max(r["area"], 1e-9)), 1e-9)
+        cut_notes.append(f"{byid[qid]['name']} {r['pieces']} piece{'s' if r['pieces'] != 1 else ''}, "
+                         f"edge x{ratio:.1f}")
+        if ratio > RIM_RATIO_WARN or r["pieces"] > 6:
+            ragged.append(byid[qid]["name"])
+    if cut_notes:
+        notes.append("cut check (pieces; open edge against a clean outline of the same area): " + "; ".join(cut_notes))
+    if ragged:
+        warns.append("ragged or broken cuts: " + ", ".join(ragged))
+    try:                                            # what the cutting saw, for replaying it offline
+        dbg = work / "debug"
+        dbg.mkdir(exist_ok=True)
+        (dbg / "boxes.json").write_text(json.dumps({k: [np.asarray(v[0]).tolist(), np.asarray(v[1]).tolist()]
+                                                    for k, v in boxes.items()}, indent=1))
+        np.savez_compressed(dbg / "part_faces.npz", **{k: np.asarray(v, np.int32) for k, v in part_faces.items()})
+        np.save(dbg / "to_canonical.npy", M)
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: debug data not saved: %s", jid, exc)
+
     # 5.49: repeated spinning parts share the best copy; box-cut parts get an inner panel behind them
     if p.get("reuse_instances", True):
         for qid, src in reuse_instances(parts, meshes, boxes, root_id, how):
             how[qid] = f"a copy of {byid[src]['name']} (repeated part, the most complete cut)"
     if p.get("backing", True):
         depth = 0.012 * float(np.max(hi - lo))
+        built = [boxes[x["id"]] for x in parts if how.get(x["id"]) == "built from its own picture"]
         for q in list(parts):
             # name-found parts too: on the 5.49.3 Corvette the doors, hood and hatch were found by name and opened
             # onto bare holes
             if how.get(q["id"], "").startswith(("cut out by its box", "found by name")) and q["id"] in meshes:
-                made = backing_part(q, meshes[q["id"]], depth, root_id)
+                # a built part under it (the V8 under the hood): the panel goes below it, as the bay's floor, instead
+                # of hiding it (5.49.4)
+                mlo, mhi = meshes[q["id"]].bounds
+                drop = 0.0
+                for blo, bhi in built:
+                    over = np.all(np.minimum(mhi[[0, 2]], bhi[[0, 2]]) > np.maximum(mlo[[0, 2]], blo[[0, 2]]))
+                    if over and bhi[1] <= mhi[1] + 0.05 and blo[1] < mlo[1]:
+                        # the panel's top to the built part's bottom, but never under the ground
+                        drop = max(drop, min(float(mhi[1] - blo[1]), float(mlo[1]) - depth - 0.01))
+                made = backing_part(q, meshes[q["id"]], depth, root_id, drop)
                 if made:
                     bp, bm = made
                     parts.append(bp)
@@ -1606,6 +1897,19 @@ def run_assembly(client, jid: str) -> None:
                                  else None)
         if glb_ok is not True:
             warns.append(glb_ok)
+        # 5.50: measure what was delivered, part by part
+        try:
+            rep = glb_report(glb_out)
+            broken = [f"{n} ({r['pieces']} pieces)" for n, r in rep.items() if r["crumbs"] > SHATTER_CRUMBS]
+            bare = [n for n, r in rep.items() if not r["textured"]]
+            if broken:
+                warns.append("broken into loose pieces in the GLB: " + ", ".join(broken))
+            if bare:
+                warns.append("no texture or colour in the GLB: " + ", ".join(bare))
+            notes.append("delivered: " + "; ".join(f"{n} {r['faces']:,} triangles, {r['pieces']} "
+                                                   f"piece{'s' if r['pieces'] != 1 else ''}" for n, r in rep.items()))
+        except Exception as exc:  # noqa: BLE001
+            log.info("job %s: GLB report skipped: %s", jid, exc)
         for label, poses in sheets.items():
             if label != "closed" and not poses:
                 continue
@@ -1634,7 +1938,7 @@ def run_assembly(client, jid: str) -> None:
     jpath.write_text(json.dumps(joints, indent=1))
     files["joints_json"] = S._url(jpath)
     ppath = folder / f"{base}_plan.json"
-    ppath.write_text(json.dumps(plan, indent=1))
+    ppath.write_text(json.dumps({**plan, "parts": [q for q in parts if q.get("source") != "backing"]}, indent=1))
     files["plan_json"] = S._url(ppath)
     # notes
     notes.insert(0, f"{plan.get('object') or 'object'} ({plan['category']}): {len(spec_parts)} parts, "
@@ -1652,6 +1956,19 @@ def run_assembly(client, jid: str) -> None:
     notes.append("viewer_html plays every motion (buttons), toggles layers and explodes the parts; joints_json lists "
                  "each pivot and axis (metres, glTF axes: +Y up, +Z front); plan_json is the part plan: edit it and "
                  "pass it back as plan= to change a hinge, a part or a motion without re-planning.")
+    if p.get("debug", True):
+        try:
+            dz = folder / f"{base}_debug.zip"
+            with zipfile.ZipFile(dz, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in sorted((work / "debug").glob("*")):
+                    z.write(f, f.name)
+                if (work / "segments.npz").is_file():
+                    z.write(work / "segments.npz", "segments.npz")
+                z.writestr("plan.json", json.dumps(plan, indent=1))
+                z.writestr("notes.json", json.dumps({"notes": notes, "warnings": warns}, indent=1))
+            files["debug_zip"] = S._url(dz)
+        except Exception as exc:  # noqa: BLE001
+            log.info("job %s: debug pack skipped: %s", jid, exc)
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes,
               warning="; ".join(warns) if warns else None, prod=prod)
     shutil.rmtree(work / "pack", ignore_errors=True)
@@ -1680,6 +1997,8 @@ image: the picture of the object (a photo, render or drawing). model: instead of
   existing 3D model down (a generate_3d_model job_id, an upload: or a /files/ link); the image is still used for
   hidden parts if given.
 plan: a part plan (the plan_json of an earlier run, edited) instead of planning again.
+reuse_from: the job id of an earlier create_3d_assembly: its whole model, hidden parts, segmentation, picture, plan and
+  seed are reused (a plan given here wins), so a new try of the cutting and joints takes minutes instead of an hour.
 category: "auto" (default) or vehicle, train, aircraft, boat, machine, engine, anatomy, furniture, building, creature,
   character, other.
 parts_engine: "auto" (default): segmentation when the Hunyuan3D-Part nodes are installed, else cut by place;
@@ -1691,7 +2010,8 @@ max_build: how many hidden parts may be built separately (default 6; each takes 
 formats: "glb" (default) and/or "fbx".
 Gives: glb (the assembly: a node per part at its pivot, one animation per motion, layers as extras), viewer_html
 (open it: buttons for every motion, layer toggles, explode slider), closed_png / open_png / exploded_png (10 views
-each), joints_json, plan_json, preview_png."""
+each), joints_json, plan_json, preview_png, debug_zip (what the cutting saw, for replaying it). The notes measure each
+cut ("cut check") and what the GLB holds ("delivered")."""
 
 
 def register(server) -> None:
@@ -1711,14 +2031,21 @@ def register(server) -> None:
                                "furniture", "building", "creature", "character", "other"] = "auto",
                            parts_engine: Literal["auto", "segment", "region"] = "auto", complete_parts: bool = False,
                            max_build: int = 6, formats: Optional[list[Literal["glb", "fbx"]]] = None,
-                           seed: Optional[int] = None, name: Optional[str] = None) -> str:
+                           reuse_from: Optional[str] = None, seed: Optional[int] = None,
+                           name: Optional[str] = None) -> str:
         import mesh_tools as MT
         lib = S._check_library(library)
         if not (prompt or "").strip():
             raise ValueError("prompt: say what to make and which parts should move")
-        if not image and not model and not plan:
+        if reuse_from:
+            old = S._get(str(reuse_from).strip())
+            if not old or old.get("tool") != "create_3d_assembly" or not (old.get("prod") or {}).get("whole"):
+                raise ValueError("reuse_from: give the job id of an earlier create_3d_assembly that built its whole "
+                                 "model. Nothing was queued.")
+            reuse_from = old["id"]
+        if not image and not model and not plan and not reuse_from:
             raise ValueError("give image (a picture of the object), or model (a 3D model to break down)")
-        if not S._llm_ready() and not plan:
+        if not S._llm_ready() and not plan and not reuse_from:
             raise ValueError("planning the parts needs the prompt LLM (PROMPT_LLM_URL); or pass a plan")
         if not MT.RIG_URL:
             raise ValueError("assembling the parts needs the rig service (RIG_URL). Nothing was queued.")
@@ -1744,7 +2071,7 @@ def register(server) -> None:
             plan = normalise_plan(json.loads(json.dumps(plan)))
         params = {"prompt": prompt.strip()[:2000], "inputs": inputs, "plan": plan, "category": category,
                   "parts_engine": parts_engine, "complete_parts": bool(complete_parts), "max_build": max_build,
-                  "formats": fmts, "seed": S._seed(seed)}
+                  "formats": fmts, "seed": S._seed(seed), **({"reuse_from": reuse_from} if reuse_from else {})}
         return S.submit(tool="create_3d_assembly", workflow="assembly3d", kind="model3d_assembly", library=lib,
                         name=S.slug(name or "assembly", "assembly"), params=params,
                         model_label="assembly: plan + generate_3d_model + parts + Blender",

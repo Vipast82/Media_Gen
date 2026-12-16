@@ -76,6 +76,17 @@ def _decimate(obj, faces) -> None:
     tris = sum(len(f.vertices) - 2 for f in obj.data.polygons)
     if tris <= int(faces):
         return
+    # 5.50: join the vertices first. The glTF import keeps one vertex per UV island (the Corvette had 1,293 islands),
+    # and Decimate collapsed each island on its own: the body came out in 1,634 pieces with cracks between them (the
+    # speckle). Joined, the UVs stay per corner and the seams stay seams.
+    import bmesh
+    me = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    size = max(obj.dimensions) or 1.0
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=size * 1e-6)
+    bm.to_mesh(me)
+    bm.free()
     mod = obj.modifiers.new("Budget", "DECIMATE")
     mod.decimate_type = "COLLAPSE"
     mod.ratio = max(0.001, min(1.0, float(faces) / tris * 0.98))

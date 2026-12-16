@@ -1085,7 +1085,7 @@ Licences: TRELLIS.2, Pixal3D, MoGe and BiRefNet are MIT. Hi3D is under the Hi3D 
 ### 3D assemblies with moving parts (server v5.48)
 
 `create_3d_assembly(prompt, library, image | model, plan?, category?, parts_engine?, complete_parts?, max_build?,
-formats?)` makes a model broken into named parts with working joints and one animation per motion, for any kind of
+formats?, reuse_from?)` makes a model broken into named parts with working joints and one animation per motion, for any kind of
 object (cars, trains, aircraft, engines, furniture, anatomy layers).
 
 1. **Plan**: the prompt LLM reads the picture and the request and writes the part tree: each part's parent, its place
@@ -1125,6 +1125,32 @@ Added in v5.48.5 and v5.49:
 - **Inner panels**: each part cut out by its box gets a dark panel just behind it on the body, so opening it shows a
   panel instead of a hole.
 - The closed sheet is drawn from the exported GLB, after a check that the GLB matches its parts.
+
+Changed in v5.50 (from the root-cause pass on the Corvette runs, claude/media-gen-assembly-root-causes-2026-12-16.md):
+- **One surface.** A GLB keeps a vertex per UV island, so face-to-face steps saw a soup. The cutting now works on the
+  faces joined across islands (pieces, holes, smoothing, panel normals), and the rig service joins the vertices before
+  Decimate. The 5.49 body came out in 1,634 pieces with cracks between them (the speckle).
+- **Clean part masks.**
+  - Nine views: the five before, plus both sides, the front and the back.
+  - Each view's vote is weighted by how squarely it sees the face.
+  - Scores are smoothed over neighbouring faces, fading across folds sharper than 30 degrees.
+  - Every part competes for each face (two parts of one name go by the nearer box).
+  - Each part keeps the pieces of at least 15% of its largest piece, and holes under 25% of it are filled. P3-SAM's
+    parts are cleaned the same way.
+  - On the v8 Corvette's faces, the doors went from 11–27 pieces to 1, with half the ragged edge.
+- **Measured.**
+  - The notes give each cut's pieces and its open edge against a clean outline of its area ("cut check").
+  - They list the delivered GLB part by part ("delivered").
+  - Warnings flag ragged cuts, parts broken into loose pieces, and parts without texture or colour.
+  - `debug_zip` holds the views, masks, face scores, segmentation and boxes, for replaying a run offline.
+- **`reuse_from=<job id>`** reuses an earlier assembly's whole model, hidden parts, segmentation, picture, plan and
+  seed (a plan given here wins), so a new try of the cutting and joints takes minutes.
+- **Plans.**
+  - plan_json no longer lists the backing panels, and a plan that does has them dropped.
+  - Side-named repeats (WheelFL/FR/RL/RR) form a group, so they share the best cut.
+- **Panels and hidden parts.**
+  - A panel over a built part (the hood over the engine) goes below it as the bay's floor instead of hiding it.
+  - Hidden parts are built at 512 voxels from the start.
 
 ### New in v5.49 (ComfyUI 0.49)
 
