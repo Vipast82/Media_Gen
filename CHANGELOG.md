@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.49.1 (2026-12-15)
+- The media-mcp image now copies engines28.py (5.49.0 left it out of the Dockerfile's file list, so ACE-Music Flash,
+  RMBG 3.0, segment_image and remove_object_from_video were off and the Models page failed on them with a KeyError).
+- Tests: check_549 fails when a server or rig module is missing from its Dockerfile.
+
 ## 5.49.0 (2026-12-15)
 New engines (ComfyUI 0.49; each graph follows the official ComfyUI template and passes 0.49's own validate_prompt):
 - generate_music engine "ace_flash": ACE-Music V1 Flash (ABC score + plan, then the song; up to 600 s, 48 kHz stereo).

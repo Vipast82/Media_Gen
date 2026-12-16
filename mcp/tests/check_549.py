@@ -150,3 +150,15 @@ try:
 except Exception as exc:  # noqa: BLE001
     check(False, f"speech graph with the words check ({exc})")
 print(f"check_549: {ok} checks passed")
+
+# every server module is copied into the media-mcp image (5.49.0 shipped without engines28.py)
+import glob as _glob, re as _re
+_df = (Path(__file__).parent.parent / "build" / "Dockerfile").read_text()
+_missing = sorted(Path(f).name for f in _glob.glob(str(Path(__file__).parent.parent / "build" / "*.py"))
+                  if Path(f).name not in set(_re.findall(r"[A-Za-z0-9_]+\.py", _df)))
+check(not _missing, f"the Dockerfile copies every server module ({_missing})")
+_rdf = (Path(__file__).parent.parent.parent / "rig" / "Dockerfile").read_text()
+_rmissing = sorted(Path(f).name for f in _glob.glob(str(Path(__file__).parent.parent.parent / "rig" / "rig_*.py"))
+                   if Path(f).name not in _rdf)
+check(not _rmissing, f"the rig Dockerfile copies every rig module ({_rmissing})")
+print(f"check_549 (all): {ok} checks passed")
