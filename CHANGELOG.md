@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.49.2 (2026-12-15)
+3D assemblies (from the 5.49.1 Corvette run, which came back with 3 parts and no texture):
+- Segments are matched to plan parts with a forgiving score: the plan's box grown by a quarter each way, and the share
+  of the part's box the segment covers (geometric mean). The four P3-SAM wheels sat 30 cm off their planned boxes and
+  matched none; they match now, while the whole body and the sill strips still do not take a door.
+- X-Part is opt-in (complete_parts now defaults to false). Its rebuilt parts carry only vertex colours, so the body
+  lost its texture; P3-SAM's labels split the textured model, and missing parts go on to the name finder and the box
+  cut (with backing panels).
+- With X-Part on, parts no segment matched are cut out of the rest by their boxes instead of staying in the body.
+- The media-mcp image installs fast_simplification, so assembly parts are decimated (the body was 216k triangles).
+generate_3d_model:
+- The 512-voxel out-of-memory fallback also runs its remeshes at 512 (the clean-up at 384). The Corvette's V8 ran out
+  in RemeshMesh on all three tries.
+
 ## 5.49.1 (2026-12-15)
 - The media-mcp image now copies engines28.py (5.49.0 left it out of the Dockerfile's file list, so ACE-Music Flash,
   RMBG 3.0, segment_image and remove_object_from_video were off and the Models page failed on them with a KeyError).

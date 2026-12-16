@@ -469,7 +469,9 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
         n("34", "SaveGLB", mesh=["33", 0], filename_prefix=f"{prefix}_coarse")
 
     # two solid remeshes clean stair-steps and broken thin parts before Hi3D (AeroX's advice)
-    remesh = {"resolution": 1024, "sign_mode": "solid", "sign_mode.fill": 20.0, "sign_mode.qef": False, "band": 1.0,
+    # after two out-of-memory runs the remeshes go down to 512 as well: the 5.49.1 Corvette's V8 engine ran out at
+    # RemeshMesh (14.5 GB in use, 1.8 GB more asked) on all three tries, the 512-voxel shape included
+    remesh = {"resolution": 512 if p.get("shape_512") else 1024, "sign_mode": "solid", "sign_mode.fill": 20.0, "sign_mode.qef": False, "band": 1.0,
               "project_back": 0.0, "fix_poles": False, "smooth_iters": 0, "drop_small_components": 0.01,
               "precluster_max_verts": 20_000_000}
     n("35", "RemeshMesh", mesh=["33", 0], **remesh)
@@ -532,7 +534,8 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             # self-intersected, and up to 41 % of a model's 20 000 triangles sat where no view can see them, so the
             # unwrap cut the atlas into up to 1500 islands. Solid mode closes it into one skin and drops the crumbs;
             # the triangle budget then goes to surface that shows, and the bakes read this clean mesh, not the shards
-            n("55", "RemeshMesh", mesh=mesh, resolution=int(p.get("clean_resolution") or CLEAN_RES),
+            n("55", "RemeshMesh", mesh=mesh, resolution=min(int(p.get("clean_resolution") or CLEAN_RES),
+                                                           384 if p.get("shape_512") else 4096),
               **{"sign_mode": "solid", "sign_mode.fill": 20.0,
                                                                       "sign_mode.qef": False},
               band=1.0, project_back=0.0, fix_poles=True, smooth_iters=2, drop_small_components=0.01,

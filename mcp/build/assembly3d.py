@@ -62,7 +62,8 @@ PART_FACES_MIN = 600
 SEG_NODES = ["GeomPackLoadMeshPath", "GeomPackSaveMesh", "LoadSonataEncoder", "ComputeMeshFeatures", "LoadP3SAMSegmentor",
              "P3SAMSegmentMesh"]
 XPART_NODES = ["LoadXPartModels", "XPartGenerateParts"]
-MATCH_MIN = 0.45                    # a segment goes to a plan part when this much of its box lies in the part's box
+MATCH_MIN = 0.45                    # a segment goes to a plan part when its match score (_match_score) reaches this
+MATCH_GROW = 0.25                   # the plan's box, grown by this share each way, for the forgiving half of the score
 EASE_SAMPLES = 13
 
 PLAN_SYSTEM = """You plan a 3D model that is broken into separate parts that move like the real thing. You see a
@@ -314,6 +315,26 @@ def _inside_share(blo, bhi, rlo, rhi) -> float:
     inter = np.clip(np.minimum(bhi, rhi) - np.maximum(blo, rlo), 0, None)
     vol = np.prod(np.maximum(bhi - blo, 1e-9))
     return float(np.prod(inter) / vol)
+
+
+def _match_score(slo, shi, rlo, rhi, grow: float = MATCH_GROW) -> float:
+    """How well a segment's box fits a plan part's box, 0..1. The plan's boxes are the LLM's estimate from one picture
+    and sit off by a fraction of a part: on the 5.49.1 Corvette each P3-SAM wheel lay 30 cm behind and 30 cm above
+    its planned box, only 35 % of it inside, so the strict inside-share test matched none of the four wheels. Half the
+    score is how much of the segment lies in the part's box grown by `grow` each way; the other half is how much of
+    the part's own box the segment covers, so a large body panel that happens to contain a small part's box does not
+    win it (the whole 151 000-face body held both door boxes). The score is the geometric mean of the two halves, so
+    both must be fair; the segment's centre must lie in the grown box and at least half of it inside that box."""
+    slo, shi, rlo, rhi = (np.asarray(a, float) for a in (slo, shi, rlo, rhi))
+    pad = (rhi - rlo) * grow
+    glo, ghi = rlo - pad, rhi + pad
+    c = (slo + shi) / 2
+    if np.any(c < glo) or np.any(c > ghi):
+        return 0.0
+    a = _inside_share(slo, shi, glo, ghi)
+    if a < 0.5:
+        return 0.0
+    return float(np.sqrt(a * _inside_share(rlo, rhi, slo, shi)))
 
 
 def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.ndarray:
@@ -1237,7 +1258,10 @@ def run_assembly(client, jid: str) -> None:
     if want_whole and engine in ("auto", "segment"):
         have = __import__("mesh3d").nodes_ready(SEG_NODES)
         if have:
-            xp = bool(p.get("complete_parts", True)) and __import__("mesh3d").nodes_ready(XPART_NODES)
+            # 5.49.2: off by default. X-Part's rebuilt parts carry no texture (only vertex colours taken from the
+            # model), so the 5.49.1 Corvette came back as flat colour blocks; P3-SAM's labels split the textured
+            # model itself, and the parts still missing go on to the name finder and the box cut
+            xp = bool(p.get("complete_parts", False)) and __import__("mesh3d").nodes_ready(XPART_NODES)
             try:
                 seg = segment(client, jid, whole_path, work, int(p.get("seed") or 0) % (2 ** 31), xp,
                               int(p.get("xpart_octree") or 256))
@@ -1260,7 +1284,7 @@ def run_assembly(client, jid: str) -> None:
             gl, gh = g.bounds
             best, score = root_id, MATCH_MIN
             for q in want_whole:
-                s = _inside_share(gl, gh, *boxes[q["id"]])
+                s = _match_score(gl, gh, *boxes[q["id"]])
                 if s > score or (abs(s - score) < 1e-6 and best != root_id and
                                  np.prod(boxes[q["id"]][1] - boxes[q["id"]][0]) < np.prod(boxes[best][1] - boxes[best][0])):
                     best, score = q["id"], s
@@ -1271,6 +1295,9 @@ def run_assembly(client, jid: str) -> None:
                 meshes[qid] = trimesh.util.concatenate(gs)
                 how[qid] = "segmented and completed (P3-SAM + X-Part)"
         taken[:] = True
+        # what no plan part took stays the root, and the parts still missing are cut out of it by their boxes below
+        # (5.49.1 left them in the body: the doors, T-tops and hatch of the Corvette never came off)
+        xp_rest = meshes.pop(root_id, None)
         notes.append(f"P3-SAM found {len(xs)} parts; X-Part rebuilt each one closed; "
                      f"{sum(1 for q in want_whole if assigned[q['id']])} of {len(want_whole)} planned parts matched")
     elif seg is not None:
@@ -1288,7 +1315,7 @@ def run_assembly(client, jid: str) -> None:
             gl, gh = c.min(0), c.max(0)
             best, score = None, MATCH_MIN
             for q in want_whole:
-                s = _inside_share(gl, gh, *boxes[q["id"]])
+                s = _match_score(gl, gh, *boxes[q["id"]])
                 if s > score:
                     best, score = q["id"], s
             if best:
@@ -1323,14 +1350,13 @@ def run_assembly(client, jid: str) -> None:
             warns.append(f"finding the parts by name failed ({str(exc)[:160]}); they were cut by their place")
     # region cut for whole-source parts still missing (smallest boxes first, so a lens comes off before its pod)
     remaining = None
-    if root_id not in meshes:
+    if seg is not None and seg.get("parts"):
+        remaining = xp_rest
+    elif root_id not in meshes:
         rest = np.nonzero(~taken)[0]
         remaining = whole.submesh([rest], append=True) if len(rest) else None
     for q in sorted(want_whole, key=lambda q: np.prod(boxes[q["id"]][1] - boxes[q["id"]][0])):
         if q["id"] in meshes:
-            continue
-        if seg is not None and seg.get("parts"):
-            warns.append(f"{q['name']}: no segment matched its place, so it is part of {byid[q['parent']]['name']}")
             continue
         piece, rest_m = _box_split(remaining, boxes[q["id"]], whole) if remaining is not None else (None, None)
         if piece is None or len(piece.faces) < 8:
@@ -1632,7 +1658,9 @@ category: "auto" (default) or vehicle, train, aircraft, boat, machine, engine, a
   character, other.
 parts_engine: "auto" (default): segmentation when the Hunyuan3D-Part nodes are installed, else cut by place;
   "segment" requires them; "region" always cuts by place.
-complete_parts: (default true) with segmentation, X-Part rebuilds each part closed (no hole under a door).
+complete_parts: (default false) with segmentation, X-Part rebuilds each part closed (no hole under a door), but the
+  rebuilt parts lose the texture (vertex colours only). Off, P3-SAM's labels split the textured model and each cut-out
+  part gets a backing panel.
 max_build: how many hidden parts may be built separately (default 6; each takes 10-20 minutes).
 formats: "glb" (default) and/or "fbx".
 Gives: glb (the assembly: a node per part at its pivot, one animation per motion, layers as extras), viewer_html
@@ -1655,7 +1683,7 @@ def register(server) -> None:
                            plan: Optional[dict] = None, category: Literal[
                                "auto", "vehicle", "train", "aircraft", "boat", "machine", "engine", "anatomy",
                                "furniture", "building", "creature", "character", "other"] = "auto",
-                           parts_engine: Literal["auto", "segment", "region"] = "auto", complete_parts: bool = True,
+                           parts_engine: Literal["auto", "segment", "region"] = "auto", complete_parts: bool = False,
                            max_build: int = 6, formats: Optional[list[Literal["glb", "fbx"]]] = None,
                            seed: Optional[int] = None, name: Optional[str] = None) -> str:
         import mesh_tools as MT

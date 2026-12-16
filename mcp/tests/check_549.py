@@ -161,4 +161,25 @@ _rdf = (Path(__file__).parent.parent.parent / "rig" / "Dockerfile").read_text()
 _rmissing = sorted(Path(f).name for f in _glob.glob(str(Path(__file__).parent.parent.parent / "rig" / "rig_*.py"))
                    if Path(f).name not in _rdf)
 check(not _rmissing, f"the rig Dockerfile copies every rig module ({_rmissing})")
+
+# 5.49.2: forgiving segment matching, texture kept, unmatched parts cut by box, decimation module, 512 remesh fallback
+import numpy as _np
+import assembly3d as _A
+_wheel_box = (_np.array([0.47, 0.0, 1.17]), _np.array([1.07, 0.45, 1.88]))        # the 5.49.1 Corvette's front-left
+_wheel_seg = (_np.array([0.46, 0.0, 0.87]), _np.array([1.04, 0.76, 1.62]))        # and P3-SAM's wheel beside it
+check(_A._inside_share(*_wheel_seg, *_wheel_box) < _A.MATCH_MIN < _A._match_score(*_wheel_seg, *_wheel_box),
+      "a wheel segment off its planned box still matches")
+_body = (_np.array([-1.07, 0.1, -2.35]), _np.array([1.07, 1.28, 2.35]))
+_door = (_np.array([0.11, 0.32, -0.47]), _np.array([1.07, 0.96, 0.7]))
+_sill = (_np.array([0.49, 0.15, -0.92]), _np.array([0.88, 0.33, 0.76]))
+check(_A._match_score(*_body, *_door) < _A.MATCH_MIN and _A._match_score(*_sill, *_door) < _A.MATCH_MIN,
+      "the whole body and a sill strip do not win a door")
+_asrc = (Path(__file__).parent.parent / "build" / "assembly3d.py").read_text()
+check('p.get("complete_parts", False)' in _asrc and "complete_parts: bool = False" in _asrc,
+      "X-Part is opt-in (P3-SAM labels keep the texture)")
+check("no segment matched its place" not in _asrc and "remaining = xp_rest" in _asrc,
+      "with X-Part, unmatched parts are still cut out by their boxes")
+check("fast_simplification" in _df, "the media-mcp image has fast_simplification (assembly decimation)")
+_msrc = (Path(__file__).parent.parent / "build" / "mesh3d.py").read_text()
+check('"resolution": 512 if p.get("shape_512") else 1024' in _msrc, "the 512-voxel fallback remeshes at 512 too")
 print(f"check_549 (all): {ok} checks passed")
