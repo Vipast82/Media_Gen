@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.49.3 (2026-12-15)
+3D assemblies (from the 5.49.2 Corvette run: 23 parts and 7 motions, but white parts):
+- Part triangle budgets are applied in the rig service's Blender (Decimate, collapse), which keeps UVs and vertex
+  colours. trimesh's decimation dropped the texture, so the body, doors and wheels came out white. The 5.49.2
+  fast_simplification dependency is gone again. Rebuild foundry/rig (`bash deploy.sh mcp rig`).
+- The name finder copies its five views out of the rig job's folder before that folder is removed (5.49.2 failed
+  with "No such file ... view_0.png" and fell back to box cuts).
+- The joint review no longer re-hinges parts of a plan passed in with plan=; it only notes its doubts. It had moved
+  the C3's rear glass from its roof hinge to the tail.
+
 ## 5.49.2 (2026-12-15)
 3D assemblies (from the 5.49.1 Corvette run, which came back with 3 parts and no texture):
 - Segments are matched to plan parts with a forgiving score: the plan's box grown by a quarter each way, and the share

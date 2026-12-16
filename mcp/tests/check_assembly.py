@@ -303,8 +303,15 @@ if RIG_PY:
         res["local"] = {k: str(out / v) for k, v in res["files"].items()}
         return res
     MT.rig_run = rr2
+    _rc = MT.rig_cleanup
+    def rc2(jid):                                    # like the real one: the rig job's files go (5.49.2 lost its views)
+        if jid.endswith("fv") and (tmp / "fvwork" / "out").is_dir():
+            shutil.rmtree(tmp / "fvwork" / "gone", ignore_errors=True)
+            (tmp / "fvwork" / "out").rename(tmp / "fvwork" / "gone")
+        return _rc(jid)
+    MT.rig_cleanup = rc2
     A.can_name_parts = lambda: True
-    S._comfy_upload = lambda client, path, name, jid=None: name
+    S._comfy_upload = lambda client, path, name, jid=None: (Path(path).read_bytes(), name)[1]
     shown = {}
     def fake_exec(client, jid, key, make):
         g = make()
@@ -324,7 +331,7 @@ if RIG_PY:
                 want = np.zeros(len(cen), bool)
             imgs = []
             for i in range(len(A.NAME_VIEWS)):
-                ids = A.decode_ids((tmp / "fvwork" / "out" / f"id_{i}.png").read_bytes())
+                ids = A.decode_ids((tmp / "fvwork" / "gone" / f"id_{i}.png").read_bytes())
                 m = np.isin(ids, np.nonzero(want)[0]).astype(np.uint8) * 255
                 fn = f"q{k}_{i}.png"
                 buf = io.BytesIO(); Image.fromarray(m).save(buf, "PNG"); shown[fn] = buf.getvalue()

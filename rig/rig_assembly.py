@@ -68,6 +68,24 @@ def _import_part(path: Path, name: str):
     return obj
 
 
+def _decimate(obj, faces) -> None:
+    """Bring a part down to its triangle budget with Blender's Decimate (collapse), which keeps the UVs and vertex
+    colours (5.49.3: media-mcp's trimesh decimation dropped them and the parts came out white)."""
+    if not faces:
+        return
+    tris = sum(len(f.vertices) - 2 for f in obj.data.polygons)
+    if tris <= int(faces):
+        return
+    mod = obj.modifiers.new("Budget", "DECIMATE")
+    mod.decimate_type = "COLLAPSE"
+    mod.ratio = max(0.001, min(1.0, float(faces) / tris * 0.98))
+    mod.use_collapse_triangulate = True
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+
+
 def _vertex_colour_material(obj) -> None:
     """A part cut from the whole model carries its colours per vertex: make its material use them."""
     me = obj.data
@@ -109,6 +127,7 @@ def build(spec: dict, root: Path) -> dict:
     pivots, info = {}, {}
     for p in order:
         geo = _import_part(root / p["file"], p["name"])
+        _decimate(geo, p.get("faces"))
         piv = bpy.data.objects.new(p["name"], None)
         piv.empty_display_type = "ARROWS"
         piv.empty_display_size = 0.05

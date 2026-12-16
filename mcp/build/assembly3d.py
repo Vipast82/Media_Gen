@@ -404,16 +404,6 @@ def _vertex_colours_from(part, whole) -> None:
     part.visual = trimesh.visual.ColorVisuals(part, vertex_colors=rgba)
 
 
-def _simplify(m, faces: int):
-    if len(m.faces) <= faces:
-        return m
-    try:
-        return m.simplify_quadric_decimation(face_count=int(faces))
-    except Exception as exc:  # noqa: BLE001
-        log.info("assembly: decimation skipped: %s", exc)
-        return m
-
-
 def _box_split(m, box: tuple, colour_from=None) -> tuple:
     """Cut a mesh along the six planes of a box: -> (the part inside, the rest outside), with clean straight edges
     (no saw teeth along the cut). Either may be None."""
@@ -1089,7 +1079,11 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
     try:
         res = MT.rig_run(None, rid, {"kind": "faceviews", "base": "fv", "views": NAME_VIEWS, "size": NAME_SIZE}, pack)
         loc = res["local"]
-        views = [Path(loc[f"view_{i}"]) for i in range(len(NAME_VIEWS))]
+        views = []
+        for i in range(len(NAME_VIEWS)):            # copied out: the rig folder is removed below (5.49.2 lost them)
+            dst = work / f"fv_view_{i}.png"
+            shutil.copyfile(loc[f"view_{i}"], dst)
+            views.append(dst)
         id_maps = [decode_ids(Path(loc[f"id_{i}"]).read_bytes()) for i in range(len(NAME_VIEWS))]
     finally:
         MT.rig_cleanup(rid)
@@ -1412,9 +1406,9 @@ def run_assembly(client, jid: str) -> None:
         meshes[q["id"]] = _fit_into(m, boxes[q["id"]])
         how[q["id"]] = "built from its own picture"
 
-    # face budgets
-    for qid, m in list(meshes.items()):
-        meshes[qid] = _simplify(m, _budget(float(m.area), total_area, qid == root_id))
+    # face budgets: applied in the rig service's Blender (Decimate keeps the UVs and vertex colours). trimesh's
+    # decimation drops both, so once 5.49.2 installed it the Corvette's body and wheels came out white
+    budgets = {qid: _budget(float(m.area), total_area, qid == root_id) for qid, m in meshes.items()}
 
     # 5.49: repeated spinning parts share the best copy; box-cut parts get an inner panel behind them
     if p.get("reuse_instances", True):
@@ -1472,7 +1466,11 @@ def run_assembly(client, jid: str) -> None:
                 q = byid.get(r["id"])
                 if not q or q["id"] not in tracks_by_part or r["ok"] != "no":
                     continue
-                if not _edge_ok(r["hinge_edge"]) or r["hinge_edge"] == (q["joint"].get("edge") or ""):
+                # a plan passed in (plan=) was written or checked by a person: the review only reports on it. On
+                # the 5.49.2 Corvette it moved the C3's rear glass from its roof hinge to the tail, and called the
+                # front-hinged doors (correct) rear-hinged
+                if (not _edge_ok(r["hinge_edge"]) or r["hinge_edge"] == (q["joint"].get("edge") or "")
+                        or "plan_raw" not in p):
                     notes.append(f"joint review: {q['name']} may open the wrong way ({r['why']}); left as planned")
                     continue
                 old_edge = q["joint"].get("edge") or "auto"
@@ -1541,7 +1539,8 @@ def run_assembly(client, jid: str) -> None:
             par = byid[par].get("parent")
         spec_parts.append({"name": q["name"], "file": f, "parent": byid[par]["name"] if par else None,
                            "pivot": [float(v) for v in pivots.get(q["id"], np.zeros(3))], "layer": q["layer"],
-                           "role": q["joint"]["type"], "label": q["look"][:120]})
+                           "role": q["joint"]["type"], "label": q["look"][:120],
+                           "faces": int(budgets.get(q["id"]) or PART_FACES_MAX)})
     (pack / "assembly.json").write_text(json.dumps({"parts": spec_parts, "motions": [
         {k: v for k, v in m.items() if k != "label"} for m in motions]}, indent=1))
     zpath = work / "assembly.zip"
@@ -1559,6 +1558,11 @@ def run_assembly(client, jid: str) -> None:
         files[{"assembly_glb": "glb", "assembly_fbx": "fbx"}.get(key, key)] = S._url(out)
     MT.rig_cleanup(jid)
     glb_out = Path(S._url_to_path(files["glb"]))
+    rig_tris = {n: int(v.get("triangles") or 0) for n, v in (res.get("parts") or {}).items() if isinstance(v, dict)}
+
+    def tris(qid: str) -> int:
+        """Triangles as delivered (after the rig service's decimation), else as cut."""
+        return rig_tris.get(byid[qid]["name"]) or int(len(meshes[qid].faces))
 
     # 7. previews, viewer, joints JSON, plan
     S._update(jid, progress="drawing the previews")
@@ -1605,7 +1609,7 @@ def run_assembly(client, jid: str) -> None:
     joints = {"object": plan.get("object"), "category": plan["category"], "units": "metres",
               "parts": [{"name": sp["name"], "parent": sp["parent"], "pivot": sp["pivot"], "layer": sp["layer"],
                          "joint": jinfo.get(q["id"], {"type": "fixed"}), "made": how.get(q["id"]),
-                         "triangles": int(len(meshes[q["id"]].faces))}
+                         "triangles": tris(q["id"])}
                         for sp, q in zip(spec_parts, [q for q in parts if q["id"] in meshes])],
               "motions": [{"name": m["name"], "label": m.get("label"), "seconds": m["seconds"], "loop": m["loop"],
                            "parts": [t["part"] for t in m["tracks"]]} for m in motions]}
@@ -1618,7 +1622,7 @@ def run_assembly(client, jid: str) -> None:
     # notes
     notes.insert(0, f"{plan.get('object') or 'object'} ({plan['category']}): {len(spec_parts)} parts, "
                     f"{len(motions)} motions ({', '.join(m['name'] for m in motions) or 'none'}).")
-    notes.append("parts: " + "; ".join(f"{byid[qid]['name']} ({how.get(qid)}, {len(meshes[qid].faces):,} triangles)"
+    notes.append("parts: " + "; ".join(f"{byid[qid]['name']} ({how.get(qid)}, {tris(qid):,} triangles)"
                                        for qid in meshes))
     if any("box" in (h or "") for h in how.values()):
         notes.append("Parts cut out by their box are open underneath (the body under them shows a hole when they "

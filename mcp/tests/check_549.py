@@ -179,7 +179,12 @@ check('p.get("complete_parts", False)' in _asrc and "complete_parts: bool = Fals
       "X-Part is opt-in (P3-SAM labels keep the texture)")
 check("no segment matched its place" not in _asrc and "remaining = xp_rest" in _asrc,
       "with X-Part, unmatched parts are still cut out by their boxes")
-check("fast_simplification" in _df, "the media-mcp image has fast_simplification (assembly decimation)")
+check("simplify_quadric_decimation" not in _asrc and '"faces": int(budgets.get(q["id"])' in _asrc,
+      "part budgets go to the rig service's Blender (trimesh's decimation dropped the texture)")
+_rsrc = (Path(__file__).parent.parent.parent / "rig" / "rig_assembly.py").read_text()
+check('_decimate(geo, p.get("faces"))' in _rsrc and '"COLLAPSE"' in _rsrc, "Blender decimates each part to its budget")
+check('shutil.copyfile(loc[f"view_{i}"], dst)' in _asrc, "the name finder copies its views before the rig folder goes")
+check('or "plan_raw" not in p)' in _asrc, "the joint review does not re-hinge a supplied plan")
 _msrc = (Path(__file__).parent.parent / "build" / "mesh3d.py").read_text()
 check('"resolution": 512 if p.get("shape_512") else 1024' in _msrc, "the 512-voxel fallback remeshes at 512 too")
 print(f"check_549 (all): {ok} checks passed")
