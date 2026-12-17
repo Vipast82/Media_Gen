@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.2"
+SERVER_VERSION = "5.51.3"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2355,7 +2355,10 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
     return entry
 
 
-COMFY_MIN_FREE_RAM_GB = float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "10"))
+# 5.51.3: 5, was 10. ComfyUI 0.49 caches models until only its --cache-ram headroom is left (10 GB by default on this
+# box), so free RAM normally sits near 10 GB; a 10 GB guard here then released every model before nearly every step
+# and each step reloaded them from disk. The guard is for emergencies only; set ComfyUI's own headroom with --cache-ram.
+COMFY_MIN_FREE_RAM_GB = float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "5"))
 
 
 # 5.51: other processes on the card (a node pack's own worker, a desktop session, a transcode) leave ComfyUI too little room; a
@@ -6837,10 +6840,11 @@ async def health_info() -> tuple[dict, bool]:
                     info["graphics_card"] = (VRAM_NOTE.format(out=out_gb, mine=mine_gb) + " - jobs run slower, and "
                                              "prompt enhancement much slower; nvidia-smi on the host shows which one")
                 if total:
-                    low = free < max(12.0, 1.5 * COMFY_MIN_FREE_RAM_GB)
+                    low = free < max(4.0, COMFY_MIN_FREE_RAM_GB)
                     info["memory"] = (f"{free:.0f} of {total:.0f} GB free" + (
-                        " - low: big models load slowly and jobs wait for memory; check the ZFS ARC cap and what "
-                        "else runs on the host" if low else ""))
+                        " - low: ComfyUI will drop its cached models before the next step (slower loads); check what "
+                        "else runs on the host" if low else
+                        " (ComfyUI keeps models cached down to its --cache-ram headroom; that is normal)"))
                 ra = await c.get("/object_info/ModelAttentionBackend")
                 spec = ((ra.json() or {}).get("ModelAttentionBackend") or {}) if ra.status_code == 200 else {}
                 req_ = (spec.get("input") or {}).get("required") or {}

@@ -12,9 +12,11 @@ services:
     environment:
       COMFYUI_REF: v0.49.0        # the tested tag (5.51); '' follows the moving default branch
       EXPECT_GPU: '4060'          # refuse to start on any other card (5.45.2 image); pin the card in NVIDIA_VISIBLE_DEVICES
+      # --cache-ram 14: ComfyUI drops cached models when less than 14 GB of RAM is free (default 10), leaving room
+      # for Strata and the host; media-gen's own guard (COMFY_MIN_FREE_RAM_GB, default 5) is only for emergencies
       COMFY_ARGS: >-
         --disable-dynamic-vram --disable-async-offload --disable-pinned-memory
-        --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2
+        --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2 --cache-ram 14
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       CUDA_VISIBLE_DEVICES: '0'
       HF_HOME: /data/hf-cache

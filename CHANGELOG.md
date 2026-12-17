@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.51.3 (2026-12-17)
+Deploy media-mcp: `bash deploy.sh`. Then add `--cache-ram 14` to ComfyUI's COMFY_ARGS in the TrueNAS app.
+
+- **Steps no longer reload every model from disk when RAM is tight.** ComfyUI 0.49 keeps models cached until only
+  10 GB of RAM is free (its default --cache-ram headroom), so on this box free RAM sat near 9-10 GB. Media_Gen's
+  guard released ComfyUI's models whenever less than 10 GB was free, so before nearly every step it emptied the
+  cache and the next step reloaded its models from disk. The guard is now an emergency stop at 5 GB
+  (COMFY_MIN_FREE_RAM_GB), and ComfyUI's own headroom is set with --cache-ram (14 GB in the example compose).
+- The health line no longer calls 9-10 GB free "low": that is ComfyUI's cache working as designed.
+
 ## 5.51.2 (2026-12-17)
 Fixes from the live parody check on 5.51.1. Deploy media-mcp only: `bash deploy.sh`.
 

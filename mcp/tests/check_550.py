@@ -279,7 +279,7 @@ check("native and before <= SEAMLESS_OK" in gsrc and "seam is not None and p.get
       "a natively seamless texture skips the cut and the repaint")
 # the slow pictures of 12-16 came from another program holding 7.9 GB of the card, not from RAM: the RAM guard stays at
 # 10 GB (the ZFS cache counts as used, so a higher bar would unload every model before every step)
-check(S.COMFY_MIN_FREE_RAM_GB == 10.0 or os.environ.get("COMFY_MIN_FREE_RAM_GB"), "the RAM guard stays at 10 GB")
+check(S.COMFY_MIN_FREE_RAM_GB == 5.0 or os.environ.get("COMFY_MIN_FREE_RAM_GB"), "the RAM guard is an emergency stop at 5 GB (below ComfyUI's own 10 GB cache headroom)")
 # 5.51: ComfyUI 0.49 marks TextGenerate and ImageBatch deprecated; nothing Media_Gen sends uses them
 import glob as _glob
 for wf in sorted(_glob.glob(str(Path(S.WORKFLOW_DIR) / "*.json"))):
