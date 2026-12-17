@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.3"
+SERVER_VERSION = "5.51.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3903,8 +3903,10 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
         files[f"shot{i + 1:02d}_mp4"] = _url(Path(steps[i]["clip"]))
         files[f"shot{i + 1:02d}_keyframe"] = _url(Path(steps[i]["keyframe"]))
     _sidecar(out, job, video=info, shots_folder=str(folder))
-    mv_notes = (["the performance shots lip-sync to the vocals alone (split from the song); the soundtrack is the full "
-                 "mix"] if (_get(jid) or {}).get("mv_drive") == "vocals" else [])
+    given_voc = (job.get("params") or {}).get("inputs", {}).get("vocals")
+    mv_notes = ([f"the performance shots lip-sync to the vocals alone ("
+                 f"{'the song’s own vocal track' if given_voc else 'split from the song'}); the soundtrack is the full mix"]
+                if (_get(jid) or {}).get("mv_drive") == "vocals" else [])
     mv_notes = list((_get(jid) or {}).get("notes") or []) + mv_notes
     extra: dict = {}
     voc = (_get(jid) or {}).get("mv_vocals")

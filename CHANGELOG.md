@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.51.4 (unreleased)
+- A music video given the song's own vocal track says so in its notes (it said "split from the song").
+
 ## 5.51.3 (2026-12-17)
 Deploy media-mcp: `bash deploy.sh`. Then add `--cache-ram 14` to ComfyUI's COMFY_ARGS in the TrueNAS app.
 
