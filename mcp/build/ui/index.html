@@ -220,6 +220,13 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .card .pv{aspect-ratio:4/3;background:#121417;display:grid;place-items:center;overflow:hidden;cursor:pointer}
 /* the picture sits inside the 4:3 box (a grid row would grow to a portrait picture's height and crop it) */
 .card .pv{position:relative}
+/* job page: the main result, large, in its own shape */
+.hero-res{margin-bottom:18px;border:1px solid var(--line);border-radius:var(--r,10px);background:#0e0f12;overflow:hidden}
+.hero-media{display:grid;place-items:center;padding:10px;min-height:160px}
+.hero-media video,.hero-media img{display:block;max-width:100%;max-height:min(70vh,820px);width:auto;height:auto;object-fit:contain;border-radius:6px}
+.hero-media video{background:#000}
+.hero-bar{padding:10px 14px;border-top:1px solid var(--line);gap:8px;background:var(--panel)}
+.hero-bar b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .card .pv>img,.card .pv>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .card .pv.audio{aspect-ratio:auto;padding:16px 10px;cursor:default}
 .f.missing{outline:2px solid var(--slag,#d9534f);outline-offset:6px;border-radius:6px}
@@ -313,7 +320,7 @@ pre.json{background:var(--bg);border:1px solid var(--line);border-radius:var(--r
 .pres{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
 .pres a{display:block;border:1px solid var(--line);border-radius:var(--r-m);overflow:hidden;background:var(--panel);text-decoration:none;color:inherit}
 .pres .th{aspect-ratio:16/9;background:#0e0f12;display:flex;align-items:center;justify-content:center;overflow:hidden}
-.pres .th img{width:100%;height:100%;object-fit:cover}
+.pres .th img{width:100%;height:100%;object-fit:contain}
 .pres .bd{padding:9px 11px;font-size:13.5px}
 .tabs span.n{margin-left:7px;font-size:12px;color:var(--bg);background:var(--molten);border-radius:9px;padding:0 7px;font-weight:700}
 .logs{background:#111317;border:1px solid var(--line);border-radius:var(--r-s);padding:12px 14px;font-family:var(--mono);font-size:12.5px;line-height:1.55;height:calc(100vh - 250px);min-height:300px;overflow:auto;white-space:pre-wrap;word-break:break-word}
@@ -358,7 +365,7 @@ details.more>summary{cursor:pointer;color:var(--muted);font-weight:550;margin-bo
 .pick button{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-s);padding:0;text-align:left;cursor:pointer;overflow:hidden}
 .pick button:hover{border-color:var(--molten)}
 .pick .pv{height:96px;background:#121417;display:grid;place-items:center;overflow:hidden}
-.pick .pv img,.pick .pv video{width:100%;height:100%;object-fit:cover}
+.pick .pv img,.pick .pv video{width:100%;height:100%;object-fit:contain}   /* whole picture, portrait or wide */
 .pick .cap{padding:6px 8px;font-size:12.5px}
 .pick .cap b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .toasts{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:8px;z-index:60}
@@ -2142,6 +2149,7 @@ async function pgJob(main, [jid]) {
     const shots = j.params && Array.isArray(j.params.shots) ? j.params.shots : null;
     const steps = Array.isArray(j.steps) && shots ? j.steps : null;
     const timeline = [["Created", j.created], ["Started", j.started], ["Finished", j.finished]].filter(x => x[1]);
+    const groups = groupFiles(d.files.map(f => ({...f, path: f.url.replace(/^\/files\//, "")})));
     main.innerHTML = `<div class="head"><div><p class="sub" style="margin:0 0 6px"><a href="#/jobs" class="muted">Jobs</a> / <span class="mono">${esc(j.id)}</span></p>
         <h1>${esc(j.name)}</h1><p class="sub">${esc(toolName(j.tool))} · ${esc(j.model || "")} ${libTag(j.library)}${projTag(j.project)} ${pill(j.status)}</p></div>
       <div class="row">
@@ -2152,11 +2160,13 @@ async function pgJob(main, [jid]) {
       ${j.warning ? `<div class="warn" style="margin-bottom:18px">${esc(j.warning)}</div>` : ""}
       ${d.parent ? `<div class="panel" style="margin-bottom:18px">This is a step of <a href="#/job/${esc(d.parent.id)}"><b>${esc(d.parent.name)}</b></a> (${esc(toolName(d.parent.tool))}, ${esc(d.parent.status)}).</div>` : ""}
       ${j.tool === "review_playthrough" && j.status === "done" ? `<div class="panel" style="margin-bottom:18px"><a class="btn primary" href="#/playthrough/${esc(j.id)}">Open the review page</a> <span class="muted">check and fix the issues before handing the report to a coding agent</span></div>` : ""}
+      ${j.status === "running" ? `<section class="pour" style="margin-bottom:18px"><div class="what">Running</div><div class="clock"><b data-since="${esc(j.started)}">${fmtClock(s.run_s)}</b><span>elapsed</span></div><div class="progress-line" style="margin-top:4px;max-width:70%">${esc(j.progress || "Working on it")}</div><div class="meter"><i></i></div></section>` : ""}
+      ${j.status === "queued" ? `<div class="panel" style="margin-bottom:18px">Waiting in the queue at position <b>${s.position}</b> for ${fmtDur(s.wait_s)}.</div>` : ""}
+      ${heroResult(j, groups)}
+      <section style="margin-bottom:18px"><h2>Files</h2>${d.files.length ? `<div class="cards">${groups.map(f => fileCard(f, false)).join("")}</div>` : `<div class="empty">${active ? "Files appear when the job finishes." : "This job has no files."}</div>`}</section>
       ${(j.notes || []).length ? `<section class="panel" style="margin-bottom:18px"><h2>Notes</h2><ul style="margin:0;padding-left:20px">${j.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></section>` : ""}
       ${qualityPanel(j)}
       ${wordCheck(j)}
-      ${j.status === "running" ? `<section class="pour" style="margin-bottom:18px"><div class="what">Running</div><div class="clock"><b data-since="${esc(j.started)}">${fmtClock(s.run_s)}</b><span>elapsed</span></div><div class="progress-line" style="margin-top:4px;max-width:70%">${esc(j.progress || "Working on it")}</div><div class="meter"><i></i></div></section>` : ""}
-      ${j.status === "queued" ? `<div class="panel" style="margin-bottom:18px">Waiting in the queue at position <b>${s.position}</b> for ${fmtDur(s.wait_s)}.</div>` : ""}
       <div class="grid2">
         <section class="panel"><h2>Timing</h2><dl class="kv">${timeline.map(([k, v]) => `<dt>${k}</dt><dd>${esc(fullTime(v))}</dd>`).join("")}
           <dt>Waited</dt><dd>${fmtDur(s.wait_s) || "–"}</dd><dt>Ran</dt><dd>${fmtDur(s.run_s) || "–"}</dd>
@@ -2170,7 +2180,6 @@ async function pgJob(main, [jid]) {
         ${steps ? `<section class="panel"><h2>Shots</h2><ul class="steps">${shots.map((sh, i) => { const st = steps[i] || {}; const state = st.clip ? "clip ready" : st.keyframe ? "keyframe ready" : "waiting";
           return `<li><span class="st faint">${i + 1}</span><span class="grow">${esc(sh.type)} · ${esc(sh.start)}–${esc(sh.end)} s<div class="muted" style="font-size:13px">${esc((sh.scene || "").slice(0, 110))}</div></span><span class="${st.clip ? "s-done" : st.keyframe ? "s-running" : "faint"}" style="font-size:13px;white-space:nowrap">${state}</span></li>`; }).join("")}</ul></section>` : ""}
       </div>
-      <section style="margin-top:18px"><h2>Files</h2>${d.files.length ? `<div class="cards">${groupFiles(d.files.map(f => ({...f, path: f.url.replace(/^\/files\//, "")}))).map(f => fileCard(f, false)).join("")}</div>` : `<div class="empty">${active ? "Files appear when the job finishes." : "This job has no files."}</div>`}</section>
       <section class="panel" style="margin-top:18px"><details id="rawrec" ${openRaw ? "open" : ""}><summary style="cursor:pointer;font-weight:600">Parameters and raw job record</summary><pre class="json" style="margin-top:12px">${esc(JSON.stringify(j, null, 2))}</pre></details></section>`;
     bindCards(main);
     $("#cp").onclick = () => { navigator.clipboard?.writeText(j.id); toast("Copied " + j.id); };
@@ -2198,6 +2207,23 @@ async function pgJob(main, [jid]) {
       if (!still) stopTimer();
     }
   });
+}
+// the job's main result, shown large at the top of a finished job: the first video, else picture, else 3D model;
+// it keeps its own shape (a portrait clip is tall, not cropped) and opens in the resizable viewer
+function heroResult(j, groups) {
+  if (j.status !== "done") return "";
+  const pick = ["video", "image", "model"].map(k => groups.find(f => f.kind === k && f.exists !== false
+    && (k !== "model" || /\.glb$/i.test(f.url)) && !/_contact\.|contact_sheet/.test(f.url))).find(Boolean);
+  if (!pick) return "";
+  const media = pick.kind === "video"
+    ? `<video src="${esc(pick.url)}" controls playsinline preload="metadata" poster="${esc(thumbUrl(pick.url))}"></video>`
+    : pick.kind === "image" ? `<img src="${esc(pick.url)}" alt="${esc(pick.name)}" loading="lazy">`
+    : `<img src="${esc(thumbUrl(pick.url))}" alt="${esc(pick.name)} (3D model)" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'muted',textContent:'3D model: open it to turn it'}))">`;
+  return `<section class="hero-res" aria-label="Result">
+    <div class="hero-media">${media}</div>
+    <div class="row hero-bar"><b>${esc(pick.name)}</b><span class="grow"></span>
+      <button class="btn sm" type="button" data-view="${esc(pick.url)}" data-view-kind="${esc(pick.kind)}" data-view-name="${esc(pick.name)}">${pick.kind === "model" ? "View in 3D" : "Open larger"}</button>
+      <a class="btn ghost sm" href="${esc(pick.url)}" download>Download</a></div></section>`;
 }
 function prefillFrom(j) {
   // best effort: job params are stored after validation, so copy the keys that match the tool's arguments
