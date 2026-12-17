@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -609,6 +610,31 @@ def run_dance_music(client, jid: str) -> None:
 
 
 # ------------------------------------------------------------------ sing with the whole body (Wan 2.2 S2V)
+def _first_singing(vocals: Path, threshold_db: float = -32.0, hold: float = 0.4) -> Optional[float]:
+    """Seconds where a split vocal track first holds a voice for `hold` s (50 ms windows above threshold_db, relative
+    to the track's loudest window); None when it never does (an instrumental, or a silent split)."""
+    import numpy as np
+    res = subprocess.run(["ffmpeg", "-v", "error", "-i", str(vocals), "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                         capture_output=True, timeout=300)
+    a = np.frombuffer(res.stdout or b"", np.float32)
+    w = 800
+    n = len(a) // w
+    if n < 4:
+        return None
+    rms = np.sqrt((a[: n * w].reshape(n, w).astype(np.float64) ** 2).mean(axis=1))
+    db = 20 * np.log10(rms + 1e-9)
+    if db.max() < -50:
+        return None
+    on = db > db.max() + threshold_db
+    need = max(1, int(hold / 0.05))
+    run = 0
+    for i, v in enumerate(on):
+        run = run + 1 if v else 0
+        if run >= need:
+            return (i - need + 1) * 0.05
+    return None
+
+
 def run_s2v(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -617,12 +643,52 @@ def run_s2v(client, jid: str) -> None:
     work = _work(jid)
     photo = _prep_photo(client, jid, p)
     start, secs = float(p.get("audio_start") or 0), float(p["seconds"])
+    prod = dict((S._get(jid) or {}).get("prod") or {})
+    pre_notes = []
+    if p.get("auto_start") and p.get("vocal_stem", "auto") != "off" and not p.get("clean_drive"):
+        # 5.51: split the whole song once, start at its first sung phrase (the sweep's song opened on a ukulele
+        # intro, so 6 s from 0 had nothing to sing), and cut the body's drive from the same vocals
+        if prod.get("vocals_full") and Path(prod["vocals_full"]).is_file():
+            vfull = Path(prod["vocals_full"])
+        else:
+            vfull = None
+            full = work / "full.wav"
+            S._ffmpeg_ok("-i", p["inputs"]["audio"], "-ar", "44100", "-ac", "2", str(full), what="reading the song")
+            try:
+                import engines26 as e26
+                S._update(jid, progress="finding where the singing starts (splitting the vocals)")
+                v = e26.vocal_drive(client, jid, full)
+                vfull = Path(v) if v else None
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: vocal split for the start skipped: %s", jid, exc)
+            if vfull:
+                prod["vocals_full"] = str(vfull)
+                S._update(jid, prod=prod)
+        if vfull:
+            onset = _first_singing(vfull)
+            length = float(S._probe(p["inputs"]["audio"]).get("duration") or 0)
+            if onset is None:
+                pre_notes.append("no singing was found in the audio (the vocal split is silent): the body follows the "
+                                 "music from the start")
+            else:
+                start = max(0.0, onset - 0.3)
+                if length:
+                    secs = round(min(secs, max(1.0, length - start)), 2)
+                pre_notes.append(f"started at {start:.1f} s, where the singing starts (audio_start_seconds sets it)")
+            drv = work / "drive.wav"
+            if not drv.is_file():
+                S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{secs + 0.5:.3f}", "-i", str(vfull), "-ar", "44100",
+                             "-ac", "2", str(drv), what="cutting the vocals")
+            prod["drive"] = str(drv)
+            S._update(jid, prod=prod)
+            p = dict(p, audio_start=start, seconds=secs)
     seg = work / "segment.wav"
     if not seg.is_file():
         S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{secs + 0.5:.3f}", "-i", p["inputs"]["audio"], "-ar", "44100",
                      "-ac", "2", str(seg), what="cutting the audio")
     drive = seg
-    prod = dict((S._get(jid) or {}).get("prod") or {})
     if p.get("vocal_stem", "auto") != "off" and not p.get("clean_drive"):
         if prod.get("drive") and Path(prod["drive"]).is_file():
             drive = Path(prod["drive"])
@@ -660,6 +726,10 @@ def run_s2v(client, jid: str) -> None:
              "whole body moves with the voice" + ("; smoothed to 32 fps (FILM)" if smooth else "")]
     if drive != seg:
         notes.append("the body was driven by the vocals alone (split from the mix); the soundtrack is the original mix")
+        if _first_singing(drive) is None:
+            notes.append("this part of the song has almost no singing, so the mouth barely moves; pick a sung part "
+                         "with audio_start_seconds")
+    notes = pre_notes + notes
     _finish(jid, job, smooth or Path(got), notes, str(seg), 0.0, secs)
     shutil.rmtree(work, ignore_errors=True)
 
@@ -689,7 +759,8 @@ posture move with the voice, not just the lips. For close-ups and long takes use
 photo: the person (full body or waist up). likeness_consent: default true (the owner's photos, personal use); false
   refuses. Public figures and anyone under 18 are refused either way.
 audio: the song or vocal (job_id, job_id#vocals_flac, upload: or link). audio_start_seconds / seconds pick the part
-  (up to 40 s). vocal_stem: "auto" (split the vocals off a full mix so the music doesn't move the body; default),
+  (up to 40 s); without audio_start_seconds it starts where the singing starts (the vocals are split off the whole
+  song first, so an instrumental intro is skipped). vocal_stem: "auto" (split the vocals off a full mix so the music doesn't move the body; default),
   "on" or "off".
 prompt: optional, the scene and action ("she sings joyfully on a porch, swaying").
 size: vertical (default), landscape, square. smooth: interpolate 16 -> 32 fps (default true).
@@ -786,7 +857,7 @@ def register(server) -> None:
 
     @S.mcp.tool(description=DOC_SING + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
     def generate_singing_video(photo: str, audio: str, library: str, likeness_consent: bool = True,
-                               audio_start_seconds: float = 0.0, seconds: Optional[float] = None,
+                               audio_start_seconds: Optional[float] = None, seconds: Optional[float] = None,
                                vocal_stem: Literal["auto", "on", "off"] = "auto",
                                size: Literal["vertical", "landscape", "square"] = "vertical",
                                prompt: Optional[str] = None, smooth: bool = True,
@@ -795,7 +866,8 @@ def register(server) -> None:
         aud = S._media(audio, "audio", "audio")
         w, h = _size(size)
         length = float(S._probe(aud).get("duration") or 0)
-        start = float(S._check_range("audio_start_seconds", audio_start_seconds, 0, 36000))
+        auto_start = audio_start_seconds is None   # 5.51: start where the singing starts, not in the intro
+        start = 0.0 if auto_start else float(S._check_range("audio_start_seconds", audio_start_seconds, 0, 36000))
         if length and start >= length - 0.5:
             raise ValueError(f"audio_start_seconds is past the end of the audio ({length:.1f} s)")
         avail = (length - start) if length else S2V_MAX_SECONDS
@@ -804,6 +876,7 @@ def register(server) -> None:
         text = S._check_text("prompt", prompt or "", 600, required=False) or \
             "The person sings expressively to the camera, natural body movement, realistic"
         params = {"prompt": text, "width": w, "height": h, "seconds": secs, "audio_start": start,
+                  "auto_start": auto_start, "seconds_given": seconds is not None,
                   "vocal_stem": vocal_stem, "smooth": bool(smooth), "seed": S._seed(seed),
                   "inputs": {"image": img, "audio": aud}, "likeness_consent": True}
         return S.submit(tool="generate_singing_video", workflow="s2v_long", kind="video",

@@ -1769,7 +1769,7 @@ def run_assembly(client, jid: str) -> None:
                 meshes[qid] = whole.submesh([fl], append=True)
                 part_faces[qid] = fl
                 taken[fl] = True
-                how[qid] = "found by name (WeVisOne-VL on five views)"
+                how[qid] = f"found by name (WeVisOne-VL on {len(NAME_VIEWS)} views)"
             notes.append(f"parts found by name: {sum(1 for q in todo if q['id'] in meshes)} of {len(todo)} "
                          "(the rest are cut by their place)")
         except S.JobCancelled:

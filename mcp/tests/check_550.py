@@ -490,4 +490,15 @@ check("trimmed silence" in _steps and abs(S._decoded_seconds(_src) - 2.3) < 0.05
 check("silenceremove=" not in Path(S.__file__).read_text().split("def _game_ready")[1].split("def _url")[0],
       "no silenceremove in the game copies")
 
+# 5.51: singing starts where the singing starts (an instrumental intro is skipped)
+import bodymotion as BM
+_v = _wd / "vocals.flac"
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                "anullsrc=r=16000:cl=mono:d=3.0[a];sine=f=440:r=16000:d=2.0[b];[a][b]concat=n=2:v=0:a=1", str(_v)], check=True)
+_on = BM._first_singing(_v)
+check(_on is not None and abs(_on - 3.0) < 0.1, f"the first sung phrase is found ({_on})")
+_sil = _wd / "silent.flac"
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=3.0", str(_sil)], check=True)
+check(BM._first_singing(_sil) is None, "a silent vocal split has no singing")
+
 print(f"check_550 (all): {ok} checks passed")

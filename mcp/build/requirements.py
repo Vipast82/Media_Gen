@@ -1005,6 +1005,7 @@ def usage_report() -> dict:
         for f in files:
             tools_of.setdefault(f, set()).add(SET_LABELS[set_name])
     m3 = _sys.modules.get("mesh3d")
+    superseded: set = set()
     if m3:
         have = {f["name"] for g in inst.get("folders", []) for f in g.get("files", []) if not f.get("partial")}
         for role, (folder, accepted, *_r) in m3.FILES.items():
@@ -1013,6 +1014,7 @@ def usage_report() -> dict:
             chosen = next((f for f in accepted if f in have), accepted[0] if accepted else None)
             if chosen:
                 tools_of.setdefault(chosen, set()).add("3D models")
+                superseded.update(f for f in accepted[accepted.index(chosen) + 1:] if f != chosen)
     presets_of: dict[str, set] = {}
     pv = _sys.modules.get("private")
     if pv:
@@ -1032,6 +1034,8 @@ def usage_report() -> dict:
         _strings(j.get("params") or {}, names)
         when = j.get("created") or ""
         for n in names:
+            if n in superseded and n not in tools_of:
+                continue                    # an older job's fallback file, replaced since (it would never age out)
             if when > jobs_of.get(n, ""):
                 jobs_of[n] = when
     dls = {d["dest"] for d in M.list_downloads() if d["status"] in ("queued", "downloading", "checking")}

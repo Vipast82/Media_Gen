@@ -92,6 +92,13 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
   for personal use. An explicit false still refuses. The public-figure and under-18 photo checks are unchanged.
 - **The model trash empties itself** after `TRASH_KEEP_DAYS` (7 by default; 0 keeps it until emptied by hand), so
   the space comes back on its own. The usage report says how long the trash is kept.
+- **generate_singing_video starts where the singing starts:** without audio_start_seconds, the vocals are split off
+  the whole song first and the clip begins at the first sung phrase. The body is driven by that same split, so the
+  song is separated once. In the sweep, the song's ukulele intro ran 12.5 s, so a 6 s clip from 0 had nothing to
+  sing. A part with almost no singing gets a note.
+- The model clean-up no longer counts an old job's fallback file as in use. BiRefNet v1, picked by a 5.48 job, stayed
+  "used" for ever next to v2.
+- Assembly notes say how many views the name finder used (they said five).
 - The model clean-up counts only the 3D file actually loaded as used, so BiRefNet v1 shows as unused next to v2.
 - The health check reads ComfyUI 0.49's attention choices. It said "not offered", although jobs did use Comfy
   Kitchen attention.
