@@ -10,7 +10,8 @@ BakeAmbientOcclusion, the UltraTex / voxel colour bake) can fail the same quiet 
 - UV layout: island count, share of the texture used, overlap and stretch.
 
 A broken normal or occlusion map is taken off the material (repair), because a model without it looks right and a
-model with a black AO or an inverted normal map looks wrong in Roblox; the notes say so. The colour map is never
+model with a black AO or an inverted normal map looks wrong; the notes say so. A good AO map is then multiplied
+into the colour map (5.51: Roblox has no AO slot). The colour map is never
 removed: a flat one is reported for a human.
 
 Pure numpy / PIL / OpenCV on the CPU, a second or two for a 20k-triangle, 1024 px model."""
@@ -234,6 +235,49 @@ def check(glb, repair: bool = False) -> dict:
             out["removed"].append(kind)
         T._write_glb(glb, gltf, binary, {})
     return out
+
+
+AO_IN_COLOUR = float(__import__("os").environ.get("AO_IN_COLOUR", "0.6"))
+
+
+def ao_into_colour(glb, strength: float = AO_IN_COLOUR) -> Optional[str]:
+    """5.51: Roblox's SurfaceAppearance has no ambient-occlusion slot (colour, normal, roughness, metalness only), so
+    the baked AO was dropped on import and creases rendered flat. Multiply it into the colour map (1 - strength *
+    (1 - ao)) and take the AO map off the material, so no viewer darkens the model twice. -> a note, or None."""
+    if strength <= 0:
+        return None
+    import texproject as T
+    glb = Path(glb)
+    gltf, binary = T._read_glb(glb)
+    best = _textured_primitive(gltf)
+    if best is None:
+        return None
+    mat = gltf["materials"][best[2]["material"]]
+    cref = (mat.get("pbrMetallicRoughness") or {}).get("baseColorTexture")
+    oref = mat.get("occlusionTexture")
+    colour, ao = _image(gltf, binary, cref), _image(gltf, binary, oref)
+    if colour is None or ao is None:
+        return None
+    src = gltf["textures"][cref["index"]]["source"]
+    im = gltf["images"][src]
+    bv = gltf["bufferViews"][im["bufferView"]]
+    raw = Image.open(io.BytesIO(binary[bv.get("byteOffset", 0): bv.get("byteOffset", 0) + bv["byteLength"]]))
+    alpha = raw.getchannel("A") if raw.mode in ("RGBA", "LA") else None
+    occ = ao[..., 0]
+    if occ.shape != colour.shape[:2]:
+        occ = np.asarray(Image.fromarray((occ * 255).astype(np.uint8)).resize(colour.shape[1::-1], Image.BILINEAR),
+                         np.float32) / 255.0
+    out = np.clip(colour * (1.0 - strength * (1.0 - occ))[..., None], 0, 1)
+    pic = Image.fromarray((out * 255 + 0.5).astype(np.uint8), "RGB")
+    if alpha is not None:
+        pic.putalpha(alpha)
+    buf = io.BytesIO()
+    pic.save(buf, "PNG")
+    for m in gltf.get("materials", []):
+        m.pop("occlusionTexture", None)
+    T._write_glb(glb, gltf, binary, {src: (buf.getvalue(), "image/png")})
+    return (f"the ambient occlusion is baked into the colour map ({strength:g} strength): Roblox has no AO slot, so it "
+            "was lost on import (AO_IN_COLOUR=0 keeps a separate AO map)")
 
 
 def summary(res: dict) -> Optional[str]:

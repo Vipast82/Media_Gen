@@ -385,7 +385,7 @@ Create an image from a text prompt: concept art, game icons, textures, UI graphi
 - `model`: "klein" (default; FLUX 3 Klein - best prompt following, lettering and photoreal) or "krea" (Krea 2 Turbo - stronger artistic/illustrative looks).
 - `aspect_ratio`: "1:1" (default), "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9".
 - `megapixels`: 0.25-2.0 (default 1.0, about 1024x1024). Use upscale\_image for larger results.
-- `enhance_prompt`: let a language model expand the prompt first (default true; turn off for exact wording).
+- `enhance_prompt`: let a language model expand the prompt first (default true; turn off for exact wording). Klein, Krea and Ideogram use their own prompt writers in ComfyUI; for Qwen-Image (v5.51) the server's prompt LLM rewrites it, keeping quoted lettering word for word.
 - `style_reference`: an image whose STYLE (palette, rendering, brushwork) should be copied - keeps a set of icons, cards or concept art consistent. Uses Krea 2 Style Reference. style\_strength 0.3-1.5 (default 1.0).
 - `sketch_style`: Krea only - muted minimalist sketch look (darkbrush LoRA).
 - `transparent_background`: cut the subject out (BiRefNet) and save a PNG with alpha - ideal for icons, sprites and UI.
@@ -415,7 +415,7 @@ Edit an image, or combine reference images (instruction based): FLUX 3 Klein (de
 - `images`: list of 1-4 image references (the first one is the main image).
 - `aspect_ratio`: leave empty to keep the first image's shape, or "1:1", "16:9", "9:16", "4:3", ... to change it.
 - `megapixels`: 0.25-2.0 (default 1.0).
-- `enhance_prompt`: a vision-language model rewrites the instruction while looking at the images (default true).
+- `enhance_prompt`: a vision-language model rewrites the instruction while looking at the images (default true). For Qwen-Image (v5.51) the server's prompt LLM rewrites the instruction from its words alone.
 - `transparent_background`: cut out the result (PNG with alpha).
 - `variations`: 1-4.
 
@@ -1062,7 +1062,7 @@ Part fixes (5.39.0), after the paint, on `glb` and `glb_hi3d`, each skipped when
 
 `shaded_render` (optional, default false): redraws the picture first as a shaded 3D-style render (three-quarter view, soft studio light, same design and colours). TRELLIS.2 reads depth from shading, so a flat cartoon, line art or pixel art comes out as an even-thickness relief without it. Works alone or with `change_picture`. Every finished model reports `depth_ratio` (thinnest / largest side of the game GLB); under 0.12 the job's warning says the model came out flat and suggests `shaded_render`.
 
-One picture of a single object or character in, GLB files out. BiRefNet cuts the subject out; TRELLIS.2 (`model="trellis2"`, the all-rounder) or Pixal3D (`"pixal3d"`, follows the picture's camera more closely and needs MoGe) builds the coarse shape; two solid remeshes clean it; Hi3D 1.0 refines it in passes up to `detail` (512, 1024, or 1536, which has 8-17 million faces). The game version is decimated to `game_faces` triangles, UV-unwrapped, textured with colour, metal and roughness from TRELLIS.2's texture stage, and given a normal map and ambient occlusion baked from the Hi3D mesh. `game_faces=0` skips it and keeps only the detailed mesh; `texture=false` gives a grey model with the normal and AO maps.
+One picture of a single object or character in, GLB files out. BiRefNet cuts the subject out; TRELLIS.2 (`model="trellis2"`, the all-rounder) or Pixal3D (`"pixal3d"`, follows the picture's camera more closely and needs MoGe) builds the coarse shape; two solid remeshes clean it; Hi3D 1.0 refines it in passes up to `detail` (512, 1024, or 1536, which has 8-17 million faces). The game version is decimated to `game_faces` triangles, UV-unwrapped, textured with colour, metal and roughness from TRELLIS.2's texture stage, and given a normal map and ambient occlusion baked from the Hi3D mesh (since v5.51 the AO is multiplied into the colour map at 0.6, `AO_IN_COLOUR`, because Roblox has no AO slot; the separate AO map is then left off). `game_faces=0` skips it and keeps only the detailed mesh; `texture=false` gives a grey model with the normal and AO maps.
 
 Files: `glb` (the game version, or the detailed mesh when there is none) and `glb_detail`. Square pictures with one subject on a plain background work best. Typical time on the 4060 Ti: 10-25 minutes (not yet measured).
 
@@ -1272,7 +1272,7 @@ material sets roughness and metalness: stone, brick, wood, metal, fabric, ground
 - engine klein: FLUX 3 Klein edit with a turn-around instruction per view; less reliable at turning the camera. "auto" uses Qwen once its files are installed.
 - Files: `sheet_png` (labelled, white), one PNG per view (`front_png`, `right_png`...), `views_zip`. `<job_id>#1` is the front view (the sheet is #0), a clean input for generate_3d_model.
 
-**upscale_video**(video, library, scale=2, target, max_seconds, engine="auto", seed, name). engine "auto" uses RelayVSR when ComfyUI has its nodes and its files are installed, else SeedVR2; "seedvr2" or "relayvsr" force one. *RelayVSR* (Comfy-Org/RelayVSR, Apache-2.0; v5.27): one step, a Wan-based model paints every 15th frame and the Flash decoder carries it to all frames, much quicker than SeedVR2. Its factor is fixed by the checkpoint pair (`relayvsr_x2_lightx2v_int8_convrot` + `relayvsr_flash_vae_x2_fp32`, or the x4 pair, about 5.3 GB each pair); a target between is reached by sizing each part first (e.g. 720p to 1080p: scaled to 540p, then 2x). It needs a ComfyUI that has the `RelayVSRConditioning` and `VSRDecode` core nodes (0.46.3 has them, 0.42 does not); forcing it on an older ComfyUI is refused with that message. *SeedVR2*: SeedVR2 3B int8 (ComfyUI's `utility_seedvr2_3b_int8_upscale_video`) with temporal chunking on ("auto": the largest chunk that fits free VRAM, 2 latent frames crossfaded). media-mcp cuts the video into parts of at most about 240 frames at 1080p equivalent (decoded frames sit in system RAM), upscales each, joins them and lays the original sound back (H.264 CRF 16). scale 2 or 4, or target 1080p/1440p/2160p (the shorter side); at most 3840 px on the long side and 120 s.
+**upscale_video**(video, library, scale=2, target, max_seconds, engine="auto", seed, name). engine "auto" uses RelayVSR when ComfyUI has its nodes and its files are installed, else SeedVR2; "seedvr2" or "relayvsr" force one. *RelayVSR* (Comfy-Org/RelayVSR, Apache-2.0; v5.27): one step, a Wan-based model paints every 15th frame and the Flash decoder carries it to all frames, much quicker than SeedVR2. Its factor is fixed by the checkpoint pair (`relayvsr_x2_lightx2v_int8_convrot` + `relayvsr_flash_vae_x2_fp32`, or the x4 pair, about 5.3 GB each pair); a target between is reached by sizing each part first (e.g. 720p to 1080p: scaled to 540p, then 2x). It needs a ComfyUI that has the `RelayVSRConditioning` and `VSRDecode` core nodes (0.46.3 has them, 0.42 does not); forcing it on an older ComfyUI is refused with that message. *SeedVR2*: SeedVR2 3B int8 (ComfyUI's `utility_seedvr2_3b_int8_upscale_video`) with temporal chunking on ("auto": the largest chunk that fits free VRAM, 2 latent frames crossfaded). media-mcp cuts the video into parts of at most about 240 frames at 1080p equivalent (decoded frames sit in system RAM), upscales each, joins them and lays the original sound back (H.264 CRF 16). scale 2 or 4, or target 1080p/1440p/2160p (the shorter side); at most 3840 px on the long side and 600 s (UPSCALE_VIDEO_MAX_SECONDS; since v5.46.1 the parts make longer videos possible).
 
 Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apache-2.0, Qwen-Image-Edit 2511 and both LoRAs Apache-2.0.
 
@@ -1547,7 +1547,7 @@ All jobs share one RTX 4060 Ti and run one at a time, so wait time = your job + 
 | create\_music\_video, 3 shots / 20 s at 480p | about 20 min | measured |
 | create\_music\_video, 2 min at 720p | 1.5-3 h | server estimate |
 
-**Limits.** Queue: 20 jobs. Uploads and downloaded inputs: 500 MB each. Video clips: 2-10 s in one go (setting, up to 20), up to 60 s as joined clips. Music-video shots: 1-10 s, songs 5-600 s. Upscale: 4096 px longest side. Variations: 1-4 per call.
+**Limits.** Queue: 20 jobs (a pipeline's own steps don't count, since v5.51). Uploads and downloaded inputs: 500 MB each. Video clips: 2-10 s in one go (setting, up to 20), up to 60 s as joined clips. Music-video shots: 1-10 s, songs 5-600 s. Upscale: 4096 px longest side. Variations: 1-4 per call.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |

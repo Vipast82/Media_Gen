@@ -60,7 +60,16 @@ def split_script(script: str, max_words: int = 34) -> list[str]:
     chunks = []
     for para in re.split(r"\n\s*\n", script.strip()):
         cur = ""
-        for s in _sentences(para):
+        sents = []
+        for s in _sentences(para):                 # 5.51: a run-on sentence is cut at commas, then by words
+            words = s.split()
+            while len(words) > max_words * 2:
+                cut = next((i + 1 for i in range(max_words, min(len(words) - 1, max_words * 2))
+                            if words[i].endswith((",", ";", ":"))), max_words)
+                sents.append(" ".join(words[:cut]))
+                words = words[cut:]
+            sents.append(" ".join(words))
+        for s in sents:
             if cur and len((cur + " " + s).split()) > max_words:
                 chunks.append(cur)
                 cur = s
@@ -98,7 +107,7 @@ def _llm_json(system: str, user: str, max_tokens: int = 5000, temperature: float
     body = {"model": S.PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
     try:
-        body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+        body.update(S.llm_extra())                 # 5.51: only a JSON object, never the messages
     except json.JSONDecodeError:
         pass
     headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}

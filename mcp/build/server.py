@@ -108,6 +108,16 @@ SPEECH_LUFS = float(os.environ.get("SPEECH_TARGET_LUFS", "-18"))
 VOICE_DIR = STATE_DIR / "voices"
 PROMPT_LLM_EXTRA = os.environ.get("PROMPT_LLM_EXTRA", '{"chat_template_kwargs": {"enable_thinking": false}}')
 
+
+def llm_extra() -> dict:
+    """PROMPT_LLM_EXTRA as extra request fields; anything but a JSON object is ignored (5.51: a list crashed the
+    callers), and it can't replace the messages."""
+    try:
+        extra = json.loads(PROMPT_LLM_EXTRA or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return {k: v for k, v in extra.items() if k != "messages"} if isinstance(extra, dict) else {}
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("media-mcp")
 LOG_BUFFER: "deque[str]" = deque(maxlen=int(os.environ.get("LOG_BUFFER_LINES", "3000")))
@@ -417,14 +427,38 @@ def sa3_prompt_text(prompt: str, category: str, duration: float, bpm: Optional[i
     return f"{text}. Length: {max(1, round(duration))} seconds."
 
 
+_sa3_systems: dict = {}
+
+
+def sa3_expander_text(prompt: str, category: str, duration: float) -> Optional[str]:
+    """5.51: the text the official template builds for its prompt expander (StringReplace x3): the category's system
+    prompt, the user's words and the target length. The captured graph had lost that chain, so the expander was fed
+    the placeholder "x" and the sound followed whatever it made of that. None when the prompts file is missing."""
+    if not _sa3_systems:
+        try:
+            _sa3_systems.update(json.loads((WORKFLOW_DIR / "stable_audio_3_prompts.json").read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            return None
+    system = _sa3_systems.get(category)
+    if not system:
+        return None
+    return f"{system}\n\nInput: {prompt}\nTarget audio length: {duration:g} seconds.\nOutput:"
+
+
 def build_sa3(p: dict, prefix: str, names: dict) -> dict:
     g = load_workflow(SA3_FILE)
     duration = float(p["duration"])
     pad = float(p.get("tail_pad", 0))
-    # 52:36 feeds the prompt expander ("Target audio length") -> the real length
+    expand = bool(p["expand_prompt"])
+    exp_text = sa3_expander_text(p["prompt"], p["category"], duration) if expand else None
+    if expand and exp_text is None:
+        expand = False                           # no system prompts: the literal prompt, never the placeholder
+    if expand:
+        g["52:28"]["inputs"]["prompt"] = exp_text
+    # 52:36 feeds the latent length -> the real length
     g["52:36"]["inputs"]["value"] = duration
-    g["52:31"]["inputs"]["value"] = p["prompt"] if p["expand_prompt"] else sa3_prompt_text(p["prompt"], p["category"], duration, p.get("bpm"))
-    g["52:35"]["inputs"]["value"] = bool(p["expand_prompt"])
+    g["52:31"]["inputs"]["value"] = p["prompt"] if expand else sa3_prompt_text(p["prompt"], p["category"], duration, p.get("bpm"))
+    g["52:35"]["inputs"]["value"] = expand
     combo = g["52:43"]["inputs"]
     combo["choice"] = p["category"]
     combo["index"] = SA3_CATEGORIES.index(p["category"])
@@ -482,6 +516,13 @@ def build_klein_t2i(p: dict, prefix: str, names: dict) -> dict:
     g["18:17"]["inputs"]["value"] = p["prompt"]
     g["18:16"]["inputs"]["switch"] = bool(p["enhance"])          # true = Qwen 3.5 9B prompt upsampler
     _cap_upsampler(g, "18:11")
+    if p["enhance"]:
+        # 5.51: the official upsampler prompt reads an optional "TARGET CANVAS: W:H" first line to compose for the
+        # shape (wide spreads sideways, tall stacks); nothing sent it. Only the upsampler sees it, never the model.
+        g["975"] = {"class_type": "StringConcatenate",
+                    "inputs": {"string_a": f"TARGET CANVAS: {p['aspect']}", "string_b": g["18:11"]["inputs"]["prompt"],
+                               "delimiter": "\n"}}
+        g["18:11"]["inputs"]["prompt"] = ["975", 0]
     g["19"]["inputs"]["aspect_ratio"] = ASPECTS[p["aspect"]]
     g["19"]["inputs"]["megapixels"] = float(p["megapixels"])
     g["19"]["inputs"]["multiple"] = 16
@@ -853,8 +894,10 @@ def load_state() -> None:
 
 
 def _active_count() -> int:
+    """Jobs waiting or running, as the queue limit counts them. 5.51: a pipeline's own steps (they have a parent) are
+    not counted: one short film's 30 steps used to fill the 20-job queue for everyone else."""
     with _lock:
-        return sum(1 for j in _jobs.values() if j["status"] in ("queued", "running"))
+        return sum(1 for j in _jobs.values() if j["status"] in ("queued", "running") and not j.get("parent"))
 
 
 def _position(jid: str) -> int:
@@ -2006,7 +2049,7 @@ def _llm_video_prompt(prompt: str, image: Optional[str] = None) -> str:
     body = {"model": PROMPT_LLM_MODEL, "temperature": 0.7, "max_tokens": 3000,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
     try:
-        body.update(json.loads(PROMPT_LLM_EXTRA or "{}"))
+        body.update(llm_extra())
     except json.JSONDecodeError:
         log.warning("PROMPT_LLM_EXTRA is not valid JSON; ignored")
     headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
@@ -2073,7 +2116,12 @@ def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
             state = resp.json()
             status = state.get("status")
             if status == "completed":
-                return client.get(f"/history/{pid}").json()[pid]
+                for _ in range(5):                   # 5.51: the history entry can lag the status by a moment
+                    hist = client.get(f"/history/{pid}").json() or {}
+                    if pid in hist:
+                        return hist[pid]
+                    time.sleep(1)
+                raise RuntimeError("ComfyUI finished this step but kept no record of its outputs; run the job again")
             if status == "failed":
                 err = state.get("execution_error") or {}
                 raise RuntimeError(
@@ -2695,6 +2743,28 @@ def keep_outline(path) -> Optional[str]:
         return None
 
 
+def _upscale_alpha(job: dict, out: Path) -> None:
+    """5.51: SeedVR2 works in RGB, so a cut-out came back on a solid background. Give the result the source's
+    transparency, scaled up to match. Also refuse a black result (a known SeedVR2 int8 failure)."""
+    from PIL import Image
+    src = Path(((job.get("params") or {}).get("inputs") or {}).get("image") or "")
+    with Image.open(out) as im:
+        res = im.convert("RGB")
+    if max(res.convert("L").getextrema()) < 8:
+        out.unlink(missing_ok=True)
+        raise RuntimeError("SeedVR2 returned a black picture; run it again, or with model 3b")
+    if not src.is_file():
+        return
+    with Image.open(src) as s_im:
+        if s_im.mode not in ("RGBA", "LA") and not (s_im.mode == "P" and "transparency" in s_im.info):
+            return
+        alpha = s_im.convert("RGBA").getchannel("A")
+    if alpha.getextrema()[0] >= 255:
+        return
+    res.putalpha(alpha.resize(res.size, Image.LANCZOS))
+    res.save(out)
+
+
 def finish_image(jid: str, entry: dict) -> None:
     job = _get(jid)
     images = _outputs(entry, "images")
@@ -2706,12 +2776,13 @@ def finish_image(jid: str, entry: dict) -> None:
     for i, item in enumerate(images):
         out = _take(item, dest_dir / (f"{base}.png" if i == 0 else f"{base}_{i + 1}.png"))
         files["png" if i == 0 else f"png{i + 1}"] = _url(out)
+    if job.get("tool") == "upscale_image":
+        _upscale_alpha(job, dest_dir / f"{base}.png")
     if job.get("tool") == "remove_background" or (job.get("params") or {}).get("cutout"):
         for k in list(files):
             note = keep_outline(_url_to_path(files[k]))
-            if note:
-                job.setdefault("params", {}).setdefault("notes", []).append(note)
-                _update(jid, params=job["params"])
+            if note:                                # 5.51: a job note the user sees (it went into params, unseen)
+                _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [note])
     info = _probe(dest_dir / f"{base}.png")
     enhanced = _enhanced_prompts(entry)
     _sidecar(dest_dir / f"{base}.png", job, size=[info.get("width"), info.get("height")], enhanced_prompt=enhanced[-1:] or None)
@@ -2825,10 +2896,10 @@ def fit_picture(client: httpx.Client, jid: str, src_path: str, tw: int, th: int,
         out = UPLOAD_DIR / f"{jid}_{key}_extended.png"
         Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)).save(out)
         j = _get(jid) or {}
-        notes = list((j.get("params") or {}).get("notes") or [])
+        notes = list(j.get("notes") or [])          # 5.51: a job note the user sees (it went into params, unseen)
         notes.append(f"the picture ({W}x{H}) was extended to {cw}x{ch} by FLUX 3 Klein to fit the video's shape "
                      "instead of being cropped (START_EXTEND=off turns this off)")
-        _update(jid, params=dict(j.get("params") or {}, notes=notes))
+        _update(jid, notes=notes)
         for pth in (gin, gm):
             pth.unlink(missing_ok=True)
         return str(out)
@@ -2871,6 +2942,8 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
             if key == "audio" and job["params"].get("pad_audio"):
                 src = str(_pad_audio(local, UPLOAD_DIR / f"{jid}_padded.wav"))
             names[key] = _comfy_upload(client, src, f"mcp_{jid}_{key}{Path(src).suffix.lower()}")
+            if src != local:                         # 5.51: the padded copy is on ComfyUI now (it piled up here)
+                Path(src).unlink(missing_ok=True)
         prefix = f"mcp/{jid}/{'image' if job['kind'] == 'image' else job['kind']}"
         return BUILDERS[job["workflow"]](job["params"], prefix, names)
 
@@ -2936,6 +3009,8 @@ def _retry_for_text(client: httpx.Client, jid: str, job: dict, entry: dict, make
             return BUILDERS[rj["workflow"]](rj["params"], f"mcp/{jid}/image", names)
         try:
             e = _comfy_exec(client, jid, f"text{tries}", graph)
+        except JobCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: text retry %d failed: %s", jid, tries, exc)
             break
@@ -3004,14 +3079,28 @@ def build_speech(p: dict, prefix: str, names: dict) -> dict:
 _TAG = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
 
 
-def _words(text: str) -> list[str]:
-    t = _TAG.sub(" ", text or "").lower()
-    return re.findall(r"[a-z0-9']+|[^\W\d_]+", t)
+_NUMBER_WORDS = set("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+                    "sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety "
+                    "hundred thousand million billion".split())
+
+
+def _words(text: str, drop_numbers: bool = False) -> list[str]:
+    """Words for the words check. 5.51: accented letters stay in their word (Café, Müller split in two), curly
+    apostrophes count as apostrophes (don't). drop_numbers leaves digits and number words out (word_error_rate sets it
+    when either side has digits: a script's "2026" and the transcript's "twenty twenty-six" are the same words)."""
+    import unicodedata
+    t = _TAG.sub(" ", text or "").lower().replace("\u2019", "'").replace("\u2018", "'")
+    t = "".join(c for c in unicodedata.normalize("NFKD", t) if not unicodedata.combining(c))   # café = cafe
+    words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", t)
+    if not drop_numbers:
+        return words
+    return [w for w in words if not re.fullmatch(r"\d+(st|nd|rd|th|s)?", w) and w not in _NUMBER_WORDS]
 
 
 def word_error_rate(said: str, heard: str) -> float:
     """Word error rate of `heard` against `said` (style tags in brackets left out): edits / words said."""
-    a, b = _words(said), _words(heard)
+    nums = bool(re.search(r"\d", f"{said} {heard}"))
+    a, b = _words(said, nums), _words(heard, nums)
     if not a:
         return 0.0
     prev = list(range(len(b) + 1))
@@ -3075,7 +3164,8 @@ def _build_speech_core(p: dict, prefix: str, names: dict) -> dict:
                 g[nid] = {"class_type": "VoxCPM2_TTS", "inputs": dict(common, voice_description=desc)}
         else:
             bseed = seed % 2147483646 + 1
-            sampling = {"max_new_tokens": 1500, "temperature": 0.9, "top_k": 50, "top_p": 1.0,
+            sampling = {"max_new_tokens": 3000, "temperature": 0.9,   # 5.51: 240 s (12.5 frames/s); 1500 cut off long lines
+                         "top_k": 50, "top_p": 1.0,
                         "repetition_penalty": 1.1, "depth_temperature": 0.9, "depth_top_k": 50,
                         "depth_top_p": 1.0, "seed": bseed}
             base = {"breeze_model": ["10", 0], "text": line["text"]}
@@ -3489,6 +3579,7 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
                 _update(jid, mv_drive="vocals")
         padded = _pad_audio(drive, UPLOAD_DIR / f"{jid}_song_padded.wav")
         song_name = _comfy_upload(client, padded, f"mcp_{jid}_song.wav")
+        Path(padded).unlink(missing_ok=True)        # 5.51: uploaded; it piled up in the uploads folder
 
     # 1) every keyframe first (Klein), so the 22B video model is loaded once for all the clips
     for i, shot in enumerate(shots):
@@ -3951,7 +4042,7 @@ def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float =
     body = {"model": PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
     try:
-        body.update(json.loads(PROMPT_LLM_EXTRA or "{}"))
+        body.update(llm_extra())
     except json.JSONDecodeError:
         pass
     headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
@@ -4183,6 +4274,7 @@ def run_long_video(client: httpx.Client, jid: str) -> None:
                     part.with_suffix(".json").unlink(missing_ok=True)
             _update(cid, files={}, discarded=True)
     shutil.rmtree(work, ignore_errors=True)
+    notes = [n for n in (_get(jid).get("notes") or []) if n not in notes] + notes    # 5.51: keep notes from the run
     _update(jid, status="done", finished=now(), files={"mp4": _url(out)}, video=info, duration=info.get("duration"),
             notes=notes, warning="; ".join(warn) or None, progress=None, prod=prod)
     log.info("job %s done: %s", jid, out.name)
@@ -4288,8 +4380,12 @@ def worker(q: "queue.Queue[str]" = _queue, slot: str = "id") -> None:
         except Exception as exc:  # noqa: BLE001
             log.exception("job %s failed", jid)
             _finish_quietly(client, jid, "failed", str(exc)[:800])
-        except BaseException:  # noqa: BLE001  (never let a lane's worker thread end)
+        except (KeyboardInterrupt, SystemExit):  # shutting down: the job resumes on the next start
+            log.info("job %s stopped by shutdown", jid)
+        except BaseException as exc:  # noqa: BLE001  (never let a lane's worker thread end)
             log.exception("job %s stopped", jid)
+            # 5.51: it stayed "running" for ever (counted against the queue, resumed on every restart)
+            _finish_quietly(client, jid, "failed", f"stopped unexpectedly: {type(exc).__name__}: {str(exc)[:300]}")
         finally:
             CURRENT_JOB[slot] = None
             if slot == "id":

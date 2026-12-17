@@ -936,7 +936,12 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 bad = "the map check found: " + "; ".join(mapchk["problems"])
                 warning = f"{warning}; {bad}" if warning else bad
             notes.extend(mapchk.get("notes") or [])
-            if mapchk.get("removed"):
+            if "occlusion" not in (mapchk.get("removed") or []):
+                ao_note = bakecheck.ao_into_colour(S._url_to_path(files["glb"]))
+                if ao_note:
+                    notes.append(ao_note)
+                    mapchk.setdefault("removed", [])
+            if mapchk.get("removed") is not None:
                 sizes["glb"] = Path(S._url_to_path(files["glb"])).stat().st_size
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: map check failed: %s", jid, exc)

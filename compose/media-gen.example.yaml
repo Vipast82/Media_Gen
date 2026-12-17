@@ -10,11 +10,11 @@ services:
               count: all
               driver: nvidia
     environment:
-      COMFYUI_REF: v0.48.2        # a tested tag (docs/COMFYUI_UPGRADE_0482.md); '' follows the moving default branch
+      COMFYUI_REF: v0.49.0        # the tested tag (5.51); '' follows the moving default branch
       EXPECT_GPU: '4060'          # refuse to start on any other card (5.45.2 image); pin the card in NVIDIA_VISIBLE_DEVICES
       COMFY_ARGS: >-
         --disable-dynamic-vram --disable-async-offload --disable-pinned-memory
-        --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2.5
+        --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       CUDA_VISIBLE_DEVICES: '0'
       HF_HOME: /data/hf-cache

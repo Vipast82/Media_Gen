@@ -610,7 +610,7 @@ def wan_prompt(prompt: str, image: Optional[str] = None) -> str:
     body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.6, "max_tokens": 500,
             "messages": [{"role": "system", "content": WAN_PROMPT_SYSTEM}, {"role": "user", "content": content}]}
     try:
-        body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+        body.update(S.llm_extra())
     except json.JSONDecodeError:
         pass
     headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
@@ -1078,7 +1078,7 @@ def _llm(system: str, content, max_tokens: int = 1200, temperature: float = 0.5)
     body = {"model": S.PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
     try:
-        body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+        body.update(S.llm_extra())
     except json.JSONDecodeError:
         pass
     headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}

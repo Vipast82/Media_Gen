@@ -207,8 +207,11 @@ def build_qwen21_edit(p: dict, prefix: str, names: dict) -> dict:
     for i, ref in enumerate(_refs(names)[:QWEN21_MAX_REFS], start=1):
         g.n(f"4{i:02d}", "LoadImage", image=ref)
         imgs[f"images.image_{i}"] = [f"4{i:02d}", 0]
+    # 5.51: the references are sized to the job's megapixels (the template's 0 kept each at its own size, so a 12 MP
+    # phone photo went in whole and the result came out at that size); the aspect stays the picture's
+    side = max(512, min(2048, -(-int((float(p.get("megapixels") or 1.0) * 1048576) ** 0.5) // 32) * 32))
     g.n("5", "TextEncodeQwenImage21", clip=clip, vae=vae, prompt=p["prompt"], negative_prompt=p.get("negative") or "",
-        resolution=0, **imgs)
+        resolution=side, **imgs)
     if p.get("aspect"):
         w, h = _size(g, "6", p)
         latent = g.n("7", "EmptyLatentImage", width=w, height=h, batch_size=1)
@@ -222,6 +225,16 @@ def build_qwen21_edit(p: dict, prefix: str, names: dict) -> dict:
 
 
 # ------------------------------------------------------------------ Ideogram 4.6 Dev
+# 5.51: single quotes count too ("a poster that says 'Night Market'" got invented dates and a menu), but not the
+# apostrophes inside words (it's, dog's)
+_QUOTED = re.compile(r"[\"\u201c][^\"\u201d\n]{2,60}[\"\u201d]"
+                     r"|(?:^|(?<=[\s(:]))['\u2018][^'\u2019\n]{2,60}['\u2019](?=$|[\s.,!?;:)])")
+
+
+def _quoted_lettering(text: str) -> bool:
+    return bool(_QUOTED.search(text or ""))
+
+
 def build_ideogram(p: dict, prefix: str, names: dict) -> dict:
     """Text-to-image, or an edit with 1-4 reference pictures (then the result keeps the first picture's size and
     Ideogram46Snapback puts back what the instruction did not change). Magic Prompt rewrites the prompt when
@@ -241,7 +254,7 @@ def build_ideogram(p: dict, prefix: str, names: dict) -> dict:
     else:
         w, h = _size(g, "16", p)
     text = p["prompt"]
-    if re.search(r"[\"\u201c][^\"\u201d]{2,60}[\"\u201d]", text) and "no other text" not in text.lower():
+    if _quoted_lettering(text) and "no other text" not in text.lower():
         # Magic Prompt invents shop names, dates and addresses around quoted lettering (5.45.3 test: "EST. 1947",
         # "123 MAIN ST" on a "FRESH BREAD DAILY" poster): keep the lettering to the quoted words
         text += " The only lettering in the picture is the quoted text: no other text, names, dates or addresses."
@@ -694,6 +707,43 @@ def run_it_long(client, jid: str) -> None:
     log.info("job %s done: %s (%d windows)", jid, out.name, len(wins))
 
 
+# 5.51: enhance_prompt did nothing for Qwen-Image (its graphs have no prompt writer); the server's prompt LLM rewrites
+# the prompt the way Qwen-Image's own prompt enhancer does: a fuller description, quoted lettering kept word for word
+QWEN_PROMPT_SYSTEM = (
+    "You rewrite a short image request into one prompt for the Qwen-Image model. Keep the user's subject, intent and "
+    "every detail they gave. Add what a good photographer or illustrator would decide: the main subject's look, the "
+    "setting, composition and framing, lighting, colours, and the style or medium (photo, illustration, 3D render...). "
+    "Any text the picture must show stays exactly as written, inside double quotes, and you say where it appears; add "
+    "no other words, signs, logos or captions. Do not add people, brands or objects that change the request. Write "
+    "plain English, 60-180 words, one paragraph. Answer with the prompt only.")
+QWEN_EDIT_SYSTEM = (
+    "You rewrite an image-editing instruction for the Qwen-Image edit model. Say exactly what to change, where, and how "
+    "it should look, then say what must stay the same (the subject's identity, pose, framing, background and lighting "
+    "unless the instruction changes them). Text to write stays exactly as given, inside double quotes. One short "
+    "paragraph, at most 80 words, plain English. Answer with the instruction only.")
+
+
+def _qwen_rewriter(system: str):
+    def rewrite(prompt: str, image=None) -> str:
+        import httpx
+        body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.5, "max_tokens": 600,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+        body.update(S.llm_extra())
+        headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
+        r = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers,
+                       timeout=max(S.PROMPT_LLM_TIMEOUT, 120))
+        r.raise_for_status()
+        text = re.sub(r"<think>.*?</think>", "", r.json()["choices"][0]["message"].get("content") or "", flags=re.S)
+        text = re.sub(r"\s+", " ", text).strip().strip('"')
+        if len(text) < 10 or text[:1] in "{[`":
+            raise RuntimeError("the answer was not a plain prompt")
+        for q in re.findall(r"[\"\u201c]([^\"\u201d]{1,80})[\"\u201d]", prompt):   # lettering must survive word for word
+            if q not in text:
+                raise RuntimeError(f'the rewrite changed the quoted text "{q}"')
+        return text[:2400]
+    return rewrite
+
+
 BUILDERS = {"qwen21_t2i": build_qwen21_t2i, "qwen21_edit": build_qwen21_edit, "ideogram": build_ideogram,
             "minimax_music": build_minimax_music, "yue2": build_yue2, "infinitetalk": build_infinitetalk}
 
@@ -702,6 +752,8 @@ def register(server) -> None:
     global S
     S = server
     S.BUILDERS.update(BUILDERS)
+    S.PROMPT_REWRITERS.setdefault("qwen21_t2i", _qwen_rewriter(QWEN_PROMPT_SYSTEM))
+    S.PROMPT_REWRITERS.setdefault("qwen21_edit", _qwen_rewriter(QWEN_EDIT_SYSTEM))
     S.FINISHERS["it_frames"] = finish_frames
     S.LOCAL_RUNNERS["it_long"] = run_it_long
     S.RUN_TIMEOUTS["it_long"] = max(S.JOB_TIMEOUT, 12 * 3600)

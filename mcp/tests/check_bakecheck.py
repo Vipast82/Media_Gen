@@ -54,4 +54,19 @@ flat = np.full((S, S, 3), 128, np.uint8)
 r4 = B.check(make("flat.glb", flat, good_nrm, good_ao))
 check(any("flat colour" in x or "empty" in x for x in r4["problems"]), f"flat colour map found {r4['problems']}")
 check("islands" in (B.summary(r) or ""), "summary line")
+# 5.51: the AO goes into the colour map (Roblox has no AO slot) and comes off the material
+col_flat = np.full((S, S, 3), 200, np.uint8)
+ao_half = np.full((S, S, 3), 255, np.uint8); ao_half[:, : S // 2] = 0
+p5 = make("ao.glb", col_flat, good_nrm, ao_half)
+note = B.ao_into_colour(p5, 0.5)
+import texproject as T
+g5, b5 = T._read_glb(p5)
+mat5 = g5["materials"][0]
+c5 = B._image(g5, b5, mat5["pbrMetallicRoughness"]["baseColorTexture"])
+check(note and "occlusionTexture" not in mat5, "AO baked in and taken off the material")
+check(abs(c5[:, : S // 4].mean() - 100 / 255) < 0.03 and abs(c5[:, -S // 4:].mean() - 200 / 255) < 0.03,
+      f"occluded half darkened by the strength, open half kept ({c5[:, :S//4].mean():.3f}, {c5[:, -S//4:].mean():.3f})")
+check(B.ao_into_colour(p5, 0.5) is None, "a second pass finds no AO and changes nothing")
+check(B.ao_into_colour(p5, 0) is None, "AO_IN_COLOUR=0 turns it off")
+
 print(f"check_bakecheck: {ok} checks passed")

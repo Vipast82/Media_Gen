@@ -33,6 +33,44 @@ step restarts ComfyUI).
     - T-tops: 0.13 → 0.56 m² each, the whole black roof.
     - Rear hatch: 0.05 → 0.47 m², the rear slope.
     - Headlights: found (they were missing).
+- **Final audit (nine parallel checks of every pipeline against the official templates, model cards and code):**
+  - **Stable Audio 3 (generate_bgm / generate_sfx):** the prompt expander was fed the placeholder "x". The captured
+    graph had lost the template's StringReplace chain, so with expand_prompt on (the default under 12 words) the
+    sound followed the expander's guess at "x". It now gets the category's official system prompt, the user's
+    words and the target length (workflows/stable_audio_3_prompts.json, from the template).
+  - **Qwen-Image:** enhance_prompt did nothing (its graphs have no prompt writer). The server's prompt LLM now
+    rewrites the prompt or edit instruction the way Qwen-Image's own enhancer does, and quoted lettering must come
+    back word for word, else the prompt is used as written. Edit references are sized to the job's megapixels; a
+    12 MP photo went in, and came out, whole.
+  - **Klein:** the prompt writer is told the canvas ("TARGET CANVAS: 16:9", a line its official system prompt
+    reads and nothing sent). Only the writer sees it.
+  - **Ideogram:** the lettering guard sees single-quoted text too. "a poster that says 'Night Market'" got
+    invented opening hours and a menu.
+  - **3D for Roblox:** the baked ambient occlusion is multiplied into the colour map (strength 0.6,
+    `AO_IN_COLOUR`), because Roblox's SurfaceAppearance has no AO slot and dropped it on import. The AO map then
+    comes off the material, so no viewer darkens the model twice.
+  - **upscale_image:** a cut-out keeps its transparency (SeedVR2 works in RGB), and a black result (a known SeedVR2
+    int8 failure) is refused instead of delivered.
+  - **paint_image:** a mask painted on a transparent sheet is read from its alpha; read as grey, its strokes
+    repainted at about 30%.
+  - **Speech words check:** accented letters stay in their word, curly apostrophes count, and when either side has
+    digits, numbers are left out on both sides. "Café", "don't" and "2026" read as errors, so good takes were flagged for a redo.
+  - **Breeze TTS 2:** lines may run to 240 s (max_new_tokens 3000); 1500 cut off lines near the 2000-character
+    limit.
+  - **Job machinery:**
+    - A job stopped by an unusual exception now ends failed. It stayed "running" for ever, held a queue slot and
+      was resumed on every restart.
+    - A cancel during the text read-back retry is no longer swallowed.
+    - A pipeline's own steps no longer count against the 20-job queue: one short film's steps filled it for
+      everyone.
+    - Notes added while a job runs survive its finish. The keep-outline and picture-extended notes reach the job
+      (they went into params, unseen).
+    - The padded lip-sync audio is deleted once uploaded; it piled up in the uploads folder.
+    - A finished ComfyUI step whose history lags is waited for, not failed with a bare KeyError.
+    - A run-on script sentence is split into scenes instead of failing at 1,200 characters.
+    - PROMPT_LLM_EXTRA must be a JSON object, and it can no longer replace the messages.
+  - Docs: upscale_video's limit is 600 s (it said 120 s). The compose example pins ComfyUI v0.49.0 with
+    --reserve-vram 2, as running.
 - The model clean-up counts only the 3D file actually loaded as used, so BiRefNet v1 shows as unused next to v2.
 - The health check reads ComfyUI 0.49's attention choices. It said "not offered", although jobs did use Comfy
   Kitchen attention.

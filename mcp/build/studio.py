@@ -125,6 +125,8 @@ def _ts_srt(t: float, sep: str = ",") -> str:
 
 def _done(jid: str, job: dict, files: dict, main: Path, notes: Optional[list] = None, **extra) -> None:
     notes = list(notes or []) + [n for n in (LEVEL_NOTES.get() or []) if n not in (notes or [])]
+    # 5.51: keep the notes added while it ran (another process on the graphics card, text read-back...)
+    notes = [n for n in ((S._get(jid) or {}).get("notes") or []) if n not in notes] + notes
     info = S._probe(main) if main.suffix.lower() in (".mp4", ".mov", ".webm") else {}
     S._sidecar(main, job, **({"video": info} if info else {}), **extra)
     S._update(jid, status="done", finished=S.now(), files=files, progress=None, notes=notes or [],

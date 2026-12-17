@@ -1219,7 +1219,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.8, "max_tokens": 6000,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         try:
-            body.update(json.loads(S.PROMPT_LLM_EXTRA or "{}"))
+            body.update(S.llm_extra())
         except json.JSONDecodeError:
             pass
         headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}

@@ -747,7 +747,14 @@ def run_paint(client, jid: str) -> None:
         inner[ex["top"] + f:ex["top"] + H - f, ex["left"] + f:ex["left"] + W - f] = 1.0
         mask = 1.0 - inner
     if p.get("inputs", {}).get("mask"):
-        m = Image.open(p["inputs"]["mask"]).convert("L").resize((W, H), Image.BILINEAR)
+        src_m = Image.open(p["inputs"]["mask"])
+        if src_m.mode in ("RGBA", "LA", "PA") or (src_m.mode == "P" and "transparency" in src_m.info):
+            a = src_m.convert("RGBA").getchannel("A")
+            # 5.51: strokes on a transparent sheet: the painted part is where the alpha is (as grey it read ~30%)
+            m = a if a.getextrema()[0] < 250 else src_m.convert("L")
+        else:
+            m = src_m.convert("L")
+        m = m.resize((W, H), Image.BILINEAR)
         mm = np.zeros((canvas_h, canvas_w), dtype=np.float32)
         mm[ex["top"]:ex["top"] + H, ex["left"]:ex["left"] + W] = np.asarray(m, dtype=np.float32) / 255.0
         mask = np.maximum(mask, mm)

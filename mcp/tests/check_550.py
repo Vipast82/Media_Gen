@@ -349,4 +349,65 @@ S.comfy_has_node, S._comfy_exec = _orig_has, _orig_exec
 inst = (Path(__file__).resolve().parents[2] / "comfyui" / "addons" / "install.sh").read_text()
 check("comfy.model_management.unload_all_models()  # media-gen" in inst, "install.sh makes the pack's clear node unload the worker's models")
 
+# 5.51: Ideogram's lettering guard sees single quotes too, but not apostrophes
+import engines26 as E26
+check(E26._quoted_lettering("a retro poster that says 'Night Market'") and E26._quoted_lettering('a sign "OPEN"')
+      and not E26._quoted_lettering("it's the dog's toy"), "quoted lettering is found with single or double quotes")
+
+# ---- 5.51 final audit fixes
+S._comfy_exec, S.comfy_has_node = _orig_exec, _orig_has
+g = S.build_sa3({"prompt": "a door creaks open", "duration": 4.0, "category": "SFX", "model": "small",
+                 "expand_prompt": True, "seed": 3}, "audio/x", {})
+t = g["52:28"]["inputs"]["prompt"]
+check(t != "x" and "Input: a door creaks open" in t and "Target audio length: 4 seconds." in t
+      and "sound design" in t and g["52:35"]["inputs"]["value"] is True,
+      "the Stable Audio expander gets the category's system prompt, the words and the length (it was fed 'x')")
+g = S.build_sa3({"prompt": "a door creaks open", "duration": 4.0, "category": "SFX", "model": "small",
+                 "expand_prompt": False, "seed": 3}, "audio/x", {})
+check(g["52:35"]["inputs"]["value"] is False and "Length: 4 seconds." in g["52:31"]["inputs"]["value"], "literal route kept")
+gk = S.build_klein_t2i({"prompt": "a castle", "enhance": True, "aspect": "16:9", "megapixels": 1.0, "seed": 1}, "x", {})
+check(gk["975"]["inputs"]["string_a"] == "TARGET CANVAS: 16:9" and gk["18:11"]["inputs"]["prompt"] == ["975", 0]
+      and gk["975"]["inputs"]["string_b"] == ["18:17", 0], "the Klein upsampler is told the canvas")
+gk0 = S.build_klein_t2i({"prompt": "a castle", "enhance": False, "aspect": "16:9", "megapixels": 1.0, "seed": 1}, "x", {})
+check("975" not in gk0, "no canvas line without enhancement")
+check(S._words("Café Müller, don’t stop in 2026", True) == ["cafe", "muller", "don't", "stop", "in"]
+      and S.word_error_rate("In 2026 the café opened.", "in twenty twenty six the cafe opened") == 0.0,
+      "the words check keeps accents, curly apostrophes and numbers from counting as errors")
+S._jobs["kid000000001"] = {"id": "kid000000001", "status": "queued", "parent": "x"}
+S._jobs["top000000001"] = {"id": "top000000001", "status": "queued"}
+n_act = S._active_count()
+S._jobs.pop("kid000000001"); S._jobs.pop("top000000001")
+check(n_act == S._active_count() + 1, "a pipeline's steps don't count against the queue limit")
+src = Path(S.__file__).read_text()
+check('_finish_quietly(client, jid, "failed", f"stopped unexpectedly' in src, "a job stopped by an odd exception ends failed")
+check("except JobCancelled:\n            raise\n        except Exception as exc:  # noqa: BLE001\n            log.warning(\"job %s: text retry" in src,
+      "a cancel during the text retry is not swallowed")
+import json as _j
+S.PROMPT_LLM_EXTRA = "[1, 2]"
+check(S.llm_extra() == {}, "a non-object PROMPT_LLM_EXTRA is ignored")
+S.PROMPT_LLM_EXTRA = '{"top_p": 0.9, "messages": []}'
+check(S.llm_extra() == {"top_p": 0.9}, "PROMPT_LLM_EXTRA can't replace the messages")
+from PIL import Image as _I
+_t = Path(tempfile.mkdtemp())
+srcp = _t / "src.png"; outp = _t / "out.png"
+im_ = _I.new("RGBA", (16, 16), (255, 0, 0, 0)); im_.paste((255, 0, 0, 255), (4, 4, 12, 12)); im_.save(srcp)
+_I.new("RGB", (32, 32), (250, 10, 10)).save(outp)
+S._upscale_alpha({"params": {"inputs": {"image": str(srcp)}}}, outp)
+with _I.open(outp) as r_:
+    check(r_.mode == "RGBA" and r_.getpixel((0, 0))[3] < 10 and r_.getpixel((16, 16))[3] > 245,
+          "an upscaled cut-out keeps its transparency")
+_I.new("RGB", (32, 32), (0, 0, 0)).save(outp)
+try:
+    S._upscale_alpha({"params": {"inputs": {"image": str(srcp)}}}, outp); black_ok = False
+except RuntimeError:
+    black_ok = True
+check(black_ok, "a black SeedVR2 result is refused")
+import engines26 as E26b
+ge = E26b.build_qwen21_edit({"prompt": "red", "seed": 1, "megapixels": 1.0}, "x", {"image": "a.png"})
+check(ge["5"]["inputs"]["resolution"] == 1024, "Qwen edit references are sized to the megapixels, not kept whole")
+check("qwen21_t2i" in S.PROMPT_REWRITERS and "qwen21_edit" in S.PROMPT_REWRITERS, "Qwen-Image prompts are rewritten")
+import producer as PR
+check(max(len(x.split()) for x in PR.split_script(" ".join(["word"] * 150) + ".")) <= 68,
+      "a run-on script sentence is split into scenes")
+
 print(f"check_550 (all): {ok} checks passed")
