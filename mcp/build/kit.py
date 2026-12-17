@@ -139,8 +139,9 @@ def finish_parody_video(client, jid: str) -> None:
     for n_ in (video.get("notes") or []):
         if n_.startswith(("shots follow the singing", "lip check", "performance shot(s) fall")) or "listens there" in n_:
             notes.append(n_)
-    if video.get("warning") and not job.get("warning"):
-        S._update(jid, warning=video["warning"])
+    warn = song.get("warning") or video.get("warning")
+    if warn and not job.get("warning"):
+        S._update(jid, warning=warn)
     notes.append(f"steps: song {prod['song_job']}, video {prod['video_job']}"
                  + (f", captions {prod['captions_job']}" if prod.get("captions_job") else ""))
     notes.append("Each step is its own job: retry the song or the video on its own and run add_captions again if one "

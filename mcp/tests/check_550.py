@@ -628,4 +628,21 @@ check('v["vocals"] = f"{prod[\'song_job\']}#vocal_only_flac"' in open(_KIT.__fil
 _t = S.mcp._tool_manager.get_tool("create_music_video")
 check("vocals" in _t.parameters["properties"], "create_music_video takes vocals")
 
+# 5.51.1: a parody from an analysis that heard few real words is refused (it re-sings gibberish)
+S._jobs["anbad0000001"] = {"id": "anbad0000001", "tool": "analyze_song", "status": "done", "name": "x", "params": {},
+                           "analysis": {"words_heard": 0.08, "lines": [{"n": 1, "start": 1, "end": 2, "text": "Morning"}]}}
+import asyncio as _aio
+_ps0 = S.mcp._tool_manager.get_tool("generate_parody_song").fn
+_ps = lambda **k: _aio.run(_ps0(**k)) if _aio.iscoroutinefunction(_ps0) else _ps0(**k)
+_su_was, S.SINGER_URL = S.SINGER_URL, "http://singer.test"
+try:
+    _ps(analysis="anbad0000001", voice="nobody", lyrics="Little cat sleeps")
+    check(False, "an 8 % analysis is refused")
+except ValueError as e:
+    check("heard only 8%" in str(e) and "Nothing was queued" in str(e), f"an 8 % analysis is refused ({str(e)[:80]})")
+S._jobs.pop("anbad0000001", None)
+S.SINGER_URL = _su_was
+_src = open(Path(S.__file__)).read()
+check('"none of the new lines were sung: the song keeps the original words"' in _src, "a parody that sang no new line warns")
+
 print(f"check_550 (all): {ok} checks passed")

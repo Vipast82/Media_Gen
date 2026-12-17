@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.1"
+SERVER_VERSION = "5.51.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4246,6 +4246,15 @@ def run_singer(client: httpx.Client, jid: str) -> None:
     an_job = _get(p.get("analysis") or "") or {}
     heard = (an_job.get("analysis") or {}).get("words_heard")
     an_note = []
+    report = result.get("lines") or []
+    asked = [str(k) for k, v in (p.get("lines") or {}).items() if v not in ("=", "-")]
+    sung_new = [r for r in report if str(r.get("n")) in asked and not r.get("kept")]
+    if p.get("mode") == "parody" and asked and not sung_new and not warning:
+        # 5.51.1: none of the new lines made it in; the song re-sang the original words and still said "done"
+        why = next((r.get("error") for r in report if str(r.get("n")) in asked and r.get("error")), None)
+        warning = ("none of the new lines were sung: the song keeps the original words"
+                   + (f" ({why})" if why else "") + ". Shorten the new lines or give them to longer lines "
+                   "('12: new words')")
     if heard is not None and heard < 0.6:
         # 5.51: the sweep's parody sat on an analysis that heard 8 % of the words, and nothing on the parody said so
         an_note = [f"the analysis heard only {heard:.0%} of the original words, so its line times and the words "
@@ -6283,6 +6292,15 @@ def generate_parody_song(
     lines_info = (an.get("analysis") or {}).get("lines") or []
     if not lines_info:
         raise ValueError("that analysis found no sung lines, so there is nothing to re-sing")
+    heard0 = (an.get("analysis") or {}).get("words_heard")
+    if heard0 is not None and heard0 < 0.3:
+        # 5.51.1: the sweep's parody re-sang this analysis' guesses ("Morning like treating down me lying left") and
+        # sounded like gibberish; its new line didn't fit either, because the line splits were wrong too
+        raise ValueError(f"that analysis heard only {heard0:.0%} of the song's real words, so its sung lines (where "
+                         "each line starts, how many notes it has, and the words kept from the original) are guesses: "
+                         "a parody or cover made from it re-sings gibberish. Analyse a song with clearer singing "
+                         "(generate_music with quality \"high\", another seed, or a studio recording) and use that "
+                         "analysis. Nothing was queued.")
     try:
         vpath = _resolve_voice(voice, "personal", "voxcpm", None, "voice")["path"]
     except ValueError as exc:

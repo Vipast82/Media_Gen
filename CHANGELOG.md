@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.51.2 (2026-12-17)
+Fixes from the live parody check on 5.51.1. Deploy media-mcp only: `bash deploy.sh`.
+
+- **Parodies refuse an analysis that heard few of the real words.** The sweep's analysis heard 8 % of the song's
+  words, so its sung lines were guesses ("Morning like treating down me lying left"). The parody's new line didn't
+  fit the 0.2 s "line" it was given, and every other line re-sang those guesses: incoherent words. Under 30 %
+  heard, generate_parody_song (and the parody video) now stops with the reason and what to do instead.
+- **A parody that sang none of its new lines says so.** It finished "done" with no warning; now its warning names
+  why (e.g. too many words for the line), and the parody video carries the song's warning.
+
 ## 5.51.1 (2026-12-17)
 Fixes found by the live checks after deploying 5.51.0. Deploy media-mcp only: `bash deploy.sh`.
 
