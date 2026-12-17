@@ -7,6 +7,10 @@ Fixes from the live parody check on 5.51.1. Deploy media-mcp only: `bash deploy.
   words, so its sung lines were guesses ("Morning like treating down me lying left"). The parody's new line didn't
   fit the 0.2 s "line" it was given, and every other line re-sang those guesses: incoherent words. Under 30 %
   heard, generate_parody_song (and the parody video) now stops with the reason and what to do instead.
+- Checked live on 5.51.1: the parody music video now lip-syncs to its own new vocal (scene shots over the intro,
+  the singer listening, then lip-synced singing; lip check 3 of 4 sung frames open). With a clear analysis (YuE2
+  song, 88 % of words heard) both new lines were sung clearly ("Little cat sleeps in the afternoon light",
+  "dreaming of fishes left and right"; word check 2 of 2 clear).
 - **A parody that sang none of its new lines says so.** It finished "done" with no warning; now its warning names
   why (e.g. too many words for the line), and the parody video carries the song's warning.
 
