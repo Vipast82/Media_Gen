@@ -571,8 +571,12 @@ check(all(1.0 <= x["end"] - x["start"] <= S.LTX_MAX_SECONDS for x in _vs) and _v
 check(any("cat on a sofa" in x["scene"] for x in _vs if x["type"] == "broll"), "b-roll uses broll_concept")
 check(not any("cat on a sofa" in x["scene"] for x in _vs if x["use_singer"]), "the singer's shots don't (no diptych)")
 _q = [x for x in _vs if x.get("quiet")]
-check(not _q or S._mv_clip_params({"resolution": "480p", "fps": 24, "seed": 1, "style": None}, _q[0], 0, 0)["mode"] == "i2v",
-      "a quiet singer shot is not lip-synced")
+_qp = S._mv_clip_params({"resolution": "480p", "fps": 24, "seed": 1, "style": None}, _q[0], 0, 0) if _q else {}
+check(not _q or _qp["mode"] == "i2v", "a quiet singer shot is not lip-synced")
+check(not _q or S.video_engine(_qp) == "ltx2.3", "a quiet singer shot stays on LTX-2.3 (keeps her face, like the lip-sync shots)")
+_bp = S._mv_clip_params({"resolution": "480p", "fps": 24, "seed": 1, "style": None},
+                        next(x for x in _vs if x["type"] == "broll"), 0, 0)
+check("engine" not in _bp, "b-roll scenes keep the default engine (LTX-2.5 when installed)")
 check("no split screen" in S.MV_NO_TEXT, "keyframes ask for one scene")
 # a planned performance shot over the intro is marked quiet
 _jid = "mvfit0000001"

@@ -3635,7 +3635,11 @@ def _mv_clip_params(p: dict, shot: dict, i: int, attempt: int) -> dict:
     base = {"resolution": p["resolution"], "fps": p["fps"], "duration": dur, "seed": _shot_seed(p["seed"], i, attempt)}
     if shot["type"] == "performance" and shot.get("quiet"):
         # 5.51: a performance shot over a part with no voice: no lip-sync (the mouth would move to nothing)
-        return dict(base, mode="i2v", prompt=f"{QUIET_MOTION}.{style} No on-screen text.", enhance=False)
+        # 5.51.4: on LTX-2.3, like the lip-sync shots beside it. A/B on the same keyframe: LTX-2.3 kept her face and
+        # stayed calm; LTX-2.5 moved three times as much and her face drifted. (LTX-2.5 stays on b-roll scenes, where
+        # it followed the camera move the prompt asked for and LTX-2.3 barely moved.)
+        return dict(base, mode="i2v", prompt=f"{QUIET_MOTION}.{style} No on-screen text.", enhance=False,
+                    engine="ltx2.3")
     if shot["type"] == "performance":
         motion = shot.get("motion") or ("The singer performs this part of the song with expressive emotion, "
                                         "lips perfectly synced to the vocals, natural head and body movement")
@@ -3842,7 +3846,7 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
 
     # 2) video clips: performance shots lip-sync to the song section (LTX-2.3), b-roll animates the keyframe (LTX-2.5
     # when installed). Performance shots render first so the big model family switches only once.
-    for i in sorted(range(n), key=lambda k: shots[k]["type"] != "performance" or bool(shots[k].get("quiet"))):
+    for i in sorted(range(n), key=lambda k: shots[k]["type"] != "performance"):    # LTX-2.3 shots, then LTX-2.5
         shot = shots[i]
         clip = folder / f"shot{i + 1:02d}.mp4"
         if steps[i].get("clip") and clip.is_file():

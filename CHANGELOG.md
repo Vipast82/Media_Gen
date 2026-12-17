@@ -1,6 +1,10 @@
 # Changelog
 
 ## 5.51.4 (unreleased)
+- **Music-video shots of the singer listening now render on LTX-2.3**, the model the lip-sync shots use. In an A/B on
+  the same keyframe (5 s, 480p, same seed), LTX-2.3 kept her face and stayed calm; LTX-2.5 moved about three times
+  as much and her face drifted from the keyframe. Scene b-roll stays on LTX-2.5: there it followed the camera move
+  the prompt asked for (LTX-2.3 barely moved) and finished faster (about 4 minutes a clip against 5).
 - A music video given the song's own vocal track says so in its notes (it said "split from the song").
 
 ## 5.51.3 (2026-12-17)
