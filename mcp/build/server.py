@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.0"
+SERVER_VERSION = "5.51.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3661,13 +3661,13 @@ def _fit_shots_to_vocals(jid: str, p: dict, shots: list, steps: list, vocals: Pa
         new = _vocal_shots(total, p.get("concept") or "", active, p.get("broll_concept"))
         if new and all(1.0 <= s_["end"] - s_["start"] <= LTX_MAX_SECONDS for s_ in new):
             shots = new
-            sung = sum(s_["end"] - s_["start"] for s_ in shots if s_["type"] == "performance")
-            notes.append(f"shots follow the singing: {sum(1 for s_ in shots if s_['type'] == 'performance')} "
-                         f"lip-synced ({sung:.1f} s), {sum(1 for s_ in shots if s_['type'] != 'performance')} "
-                         "b-roll over the parts with no voice")
+            sync = [s_ for s_ in shots if s_["type"] == "performance" and not s_.get("quiet")]
+            notes.append(f"shots follow the singing: {len(sync)} lip-synced "
+                         f"({sum(s_['end'] - s_['start'] for s_ in sync):.1f} s), "
+                         f"{len(shots) - len(sync)} over the parts with no voice (b-roll, or the singer listening)")
     quiet = 0
     for s_ in shots:
-        if s_["type"] == "performance" and _sung_share(active, s_["start"], s_["end"]) < 0.25:
+        if s_["type"] == "performance" and not s_.get("quiet") and _sung_share(active, s_["start"], s_["end"]) < 0.25:
             s_["quiet"] = True
             quiet += 1
     if quiet:
@@ -3782,15 +3782,31 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
         # 5.45.3: the lip-sync is driven by the vocals alone when the singer service can split them, so drums and bass
         # don't move the mouth on the beat (as InfiniteTalk does since 5.44); the full mix stays the soundtrack
         drive = p["inputs"]["song"]
-        if engines26 is not None and getattr(engines26, "MV_VOCAL_STEM", True) and SINGER_URL:
+        voc = None
+        given = p["inputs"].get("vocals")
+        if given and Path(given).is_file():
+            voc = Path(given)                       # 5.51: the song's own vocal track (a parody's new vocal)
+        elif engines26 is not None and getattr(engines26, "MV_VOCAL_STEM", True) and SINGER_URL:
             progress("splitting off the vocals to drive the lip-sync")
             voc = engines26.vocal_drive(client, jid, Path(drive))
-            if voc:
-                drive = str(voc)
-                _update(jid, mv_drive="vocals", mv_vocals=str(voc))
-                shots = _fit_shots_to_vocals(jid, p, shots, steps, Path(voc))
-                n = len(shots)
-                steps = (_get(jid) or {}).get("steps") or steps
+        if voc:
+            try:
+                act = _vocal_activity(Path(voc))
+            except Exception:  # noqa: BLE001
+                act = None
+            if not act or sum(act) / len(act) < 0.03:
+                # 5.51: a vocal track with (almost) no voice would drive every mouth with silence; the parody
+                # sweep's split came back at -93 dB. The full mix drives it instead, and the notes say so
+                old_notes = list((_get(jid) or {}).get("notes") or [])
+                _update(jid, notes=old_notes + ["the vocal track had almost no voice in it, so the lip-sync is "
+                                                "driven by the full mix and the shots were not fitted to the singing"])
+                voc = None
+        if voc:
+            drive = str(voc)
+            _update(jid, mv_drive="vocals", mv_vocals=str(voc))
+            shots = _fit_shots_to_vocals(jid, p, shots, steps, Path(voc))
+            n = len(shots)
+            steps = (_get(jid) or {}).get("steps") or steps
         padded = _pad_audio(drive, UPLOAD_DIR / f"{jid}_song_padded.wav")
         song_name = _comfy_upload(client, padded, f"mcp_{jid}_song.wav")
         Path(padded).unlink(missing_ok=True)        # 5.51: uploaded; it piled up in the uploads folder
@@ -5494,6 +5510,8 @@ shots: the shot list YOU plan from the song's lyrics/structure. Each shot is an 
   Leave shots empty to let the server cut the song into ~8 s shots from `concept` (less tailored).
 concept: overall look/story used for automatic shots (and as a hint), e.g. "rainy cyberpunk city at night".
 broll_concept: what the automatic b-roll shots show, when it differs from the singer's shots (default: concept).
+vocals: the song's vocal track on its own, when you have it (e.g. generate_parody_song's vocal_only_flac); it drives
+  the lip-sync instead of splitting the mix.
   Automatic shots follow the singing: lip-sync where the voice sings, b-roll and the singer listening (lips closed)
   over intros, solos and outros.
 style: a style phrase added to every prompt, e.g. "35mm film look, shallow depth of field, moody color grade".
@@ -5677,8 +5695,10 @@ def create_music_video(
     seed: Optional[int] = None,
     name: Optional[str] = None,
     broll_concept: Optional[str] = None,
+    vocals: Optional[str] = None,
 ) -> str:
     song_path = _media(song, "audio", "song")
+    vocals_path = _media(vocals, "audio", "vocals") if vocals else None
     singer_path = _media(singer_image, "image", "singer_image")
     song_len = _probe(song_path).get("duration") or 0
     if not 5 <= song_len <= 600:
@@ -5694,7 +5714,8 @@ def create_music_video(
         if not concept_text:
             raise ValueError("give either a shot list (shots) or a concept for automatic shots")
         plan = _auto_shots(round(song_len, 2), concept_text)
-    params = {"inputs": {"song": song_path, "singer": singer_path}, "shots": plan, "enhance": _llm_ready(),
+    params = {"inputs": {"song": song_path, "singer": singer_path, **({"vocals": vocals_path} if vocals_path else {})},
+              "shots": plan, "enhance": _llm_ready(),
               "auto_plan": not shots,
               "broll_concept": _check_text("broll_concept", broll_concept or "", 500, required=False) or None,
               "style": _check_text("style", style or "", 500, required=False) or None,

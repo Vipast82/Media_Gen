@@ -687,17 +687,21 @@ def run_s2v(client, jid: str) -> None:
             length = float(S._probe(p["inputs"]["audio"]).get("duration") or 0)
             if onset is None:
                 pre_notes.append("no singing was found in the audio (the vocal split is silent): the body follows the "
-                                 "music from the start")
+                                 "full mix from the start")
+                prod["drive_silent"] = True          # don't drive the body with the silent split
             else:
                 start = max(0.0, onset - 0.3)
                 if length:
                     secs = round(min(secs, max(1.0, length - start)), 2)
                 pre_notes.append(f"started at {start:.1f} s, where the singing starts (audio_start_seconds sets it)")
             drv = work / "drive.wav"
-            if not drv.is_file():
+            if onset is None:
+                pass
+            elif not drv.is_file():
                 S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{secs + 0.5:.3f}", "-i", str(vfull), "-ar", "44100",
                              "-ac", "2", str(drv), what="cutting the vocals")
-            prod["drive"] = str(drv)
+            if onset is not None:
+                prod["drive"] = str(drv)
             S._update(jid, prod=prod)
             p = dict(p, audio_start=start, seconds=secs)
             S._update(jid, params=p)        # the job page and a redo show where it really started
@@ -706,7 +710,7 @@ def run_s2v(client, jid: str) -> None:
         S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{secs + 0.5:.3f}", "-i", p["inputs"]["audio"], "-ar", "44100",
                      "-ac", "2", str(seg), what="cutting the audio")
     drive = seg
-    if p.get("vocal_stem", "auto") != "off" and not p.get("clean_drive"):
+    if p.get("vocal_stem", "auto") != "off" and not p.get("clean_drive") and not prod.get("drive_silent"):
         if prod.get("drive") and Path(prod["drive"]).is_file():
             drive = Path(prod["drive"])
         else:

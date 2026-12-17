@@ -615,4 +615,17 @@ check(_RU._uncaptioned_copy(str(_cap)) == str(S._url_to_path(S._url(_clean))), "
 check(_RU._uncaptioned_copy(str(_clean)) is None, "a video with no captioned twin is used as given")
 S._jobs.pop("dubsrc000001", None)
 
+# 5.51 (live check after deploy): a vocal track with no voice must not drive the lip-sync, and the parody hands the
+# music video its own vocal
+_src = open(Path(S.__file__)).read()
+check('given = p["inputs"].get("vocals")' in _src and "sum(act) / len(act) < 0.03" in _src,
+      "the music video uses a given vocal and refuses a near-silent one")
+_silent = _voc.parent / "silent.wav"
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=a=0.00002:r=16000:d=10", str(_silent)], check=True)
+check(S._vocal_activity(_silent) is None, "a near-silent vocal split reads as no voice")
+import kit as _KIT
+check('v["vocals"] = f"{prod[\'song_job\']}#vocal_only_flac"' in open(_KIT.__file__).read(), "the parody passes its new vocal")
+_t = S.mcp._tool_manager.get_tool("create_music_video")
+check("vocals" in _t.parameters["properties"], "create_music_video takes vocals")
+
 print(f"check_550 (all): {ok} checks passed")

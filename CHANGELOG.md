@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.51.1 (2026-12-17)
+Fixes found by the live checks after deploying 5.51.0. Deploy media-mcp only: `bash deploy.sh`.
+
+- **Parody music videos lip-sync to the new vocal.** Splitting the finished parody mix again found no voice (the
+  vocal stem came back at -93 dB), so every shot was driven by silence and, with 5.51.0, every shot became b-roll or
+  the singer listening. The parody now hands the music video its own new vocal (`vocals`, new on
+  create_music_video). A vocal track with almost no voice is no longer used to drive anything: the full mix drives
+  the lip-sync and the notes say so. The same guard is on singing videos.
+- The music video's notes count lip-synced shots correctly (shots of the singer listening counted as lip-synced).
+
 ## 5.51.0 (2026-12-16)
 The closing release of the 12-16 deep dive. Deploy media-mcp and the add-ons: `bash deploy.sh mcp addons` (the add-on
 step restarts ComfyUI). New downloads, from the console or the deploy check: Direct3D-V3 1.1 (3 x 3.0 GB), Stable

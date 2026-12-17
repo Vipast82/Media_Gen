@@ -81,6 +81,11 @@ def run_parody_video(client, jid: str) -> None:
             last = v["shots"][-1]                      # the estimate at submit time can be a fraction of a second off
             if song_len < float(last["end"]) <= song_len + 1.5:
                 last["end"] = round(song_len, 2)
+        vocal = song["files"].get("vocal_only_flac")
+        if vocal and _path_of(vocal):
+            # 5.51: the parody's own new vocal drives the lip-sync. Splitting the finished mix again found no voice
+            # in the sweep (Mel-Band RoFormer gave -93 dB), so every shot was driven by silence
+            v["vocals"] = f"{prod['song_job']}#vocal_only_flac"
         spec = S.capture_job("create_music_video", song=prod["song_job"], **v)
         prod["video_job"] = S.create_child(jid, spec)
         _save_prod(jid, prod)
