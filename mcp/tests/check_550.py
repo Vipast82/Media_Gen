@@ -553,4 +553,52 @@ check("step_progress" not in S._jobs["par000000001"], "the pipeline's own next s
 for _k in ("par000000001", "kid000000001"):
     S._jobs.pop(_k, None)
 
+# 5.51: music videos follow the singing (the parody sweep's singer mouthed words over a 10 s ukulele intro)
+_voc = Path(tempfile.mkdtemp()) / "voc.wav"
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=8",
+                "-f", "lavfi", "-i", "sine=f=330:r=16000:d=6", "-filter_complex", "[0][1]concat=n=2:v=0:a=1",
+                str(_voc)], check=True)
+_act = S._vocal_activity(_voc)
+check(_act is not None and not any(_act[:75]) and all(_act[85:135]), "vocal activity: silent intro, then singing")
+_r = S._runs(_act, 14.0)
+check(len(_r) == 2 and not _r[0][2] and _r[1][2] and abs(_r[1][0] - 8.0) < 0.3, f"two stretches, sung from 8 s ({_r})")
+_vs = S._vocal_shots(14.0, "a test concept", _act, "a cat on a sofa")
+check(all(x["type"] == "broll" or x.get("quiet") for x in _vs if x["end"] <= 8.3),
+      f"no lip-sync shot over the intro ({[(x['start'], x['end'], x['type'], x.get('quiet')) for x in _vs]})")
+check(any(x["type"] == "performance" and not x.get("quiet") and x["start"] >= 7.7 for x in _vs), "the sung part is lip-synced")
+check(all(1.0 <= x["end"] - x["start"] <= S.LTX_MAX_SECONDS for x in _vs) and _vs[-1]["end"] == 14.0
+      and all(abs(a["end"] - b["start"]) < 1e-6 for a, b in zip(_vs, _vs[1:])), "shots back to back, valid lengths")
+check(any("cat on a sofa" in x["scene"] for x in _vs if x["type"] == "broll"), "b-roll uses broll_concept")
+check(not any("cat on a sofa" in x["scene"] for x in _vs if x["use_singer"]), "the singer's shots don't (no diptych)")
+_q = [x for x in _vs if x.get("quiet")]
+check(not _q or S._mv_clip_params({"resolution": "480p", "fps": 24, "seed": 1, "style": None}, _q[0], 0, 0)["mode"] == "i2v",
+      "a quiet singer shot is not lip-synced")
+check("no split screen" in S.MV_NO_TEXT, "keyframes ask for one scene")
+# a planned performance shot over the intro is marked quiet
+_jid = "mvfit0000001"
+_upd_was, S._update = S._update, _UPDATE0
+S._jobs[_jid] = {"id": _jid, "status": "running", "params": {}, "notes": []}
+_plan = [{"start": 0.0, "end": 7.0, "type": "performance", "scene": "x", "motion": None, "use_singer": True},
+         {"start": 7.0, "end": 14.0, "type": "performance", "scene": "y", "motion": None, "use_singer": True}]
+_fit = S._fit_shots_to_vocals(_jid, {"shots": _plan, "auto_plan": False}, _plan, [{}, {}], _voc)
+check(_fit[0].get("quiet") and not _fit[1].get("quiet"), "a planned shot over the intro is rendered without lip-sync")
+check(S._jobs[_jid]["params"].get("vocal_fit"), "the fit is saved (a resumed job keeps it)")
+S._jobs.pop(_jid, None)
+S._update = _upd_was
+# the lip check, with a stand-in vision model that says every mouth is open
+_orig_vs, _orig_lj = S.vision_status, S._llm_json
+S.vision_status = lambda *a, **k: "ok"
+S._llm_json = lambda system, content, *a, **k: {"open": [True] * sum(1 for c in content if c.get("type") == "image_url")}
+_vid = _voc.parent / "v.mp4"
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x240:r=24:d=14", "-i", str(_voc),
+                "-shortest", "-pix_fmt", "yuv420p", str(_vid)], check=True)
+_lc = S.lip_check(_vid, _voc, [(0.0, 14.0)], _voc.parent / "lip")
+check(_lc and _lc["warn"] and "no voice" in _lc["note"], f"lip check flags a mouth moving over silence ({_lc})")
+S._llm_json = lambda system, content, *a, **k: {"open": [False] * sum(1 for c in content if c.get("type") == "image_url")}
+_lc = S.lip_check(_vid, _voc, [(0.0, 14.0)], _voc.parent / "lip2")
+check(_lc and _lc["warn"] and "weak" in _lc["note"], f"lip check flags a closed mouth while singing ({_lc})")
+S.vision_status = lambda *a, **k: "off"
+check(S.lip_check(_vid, _voc, [(0.0, 14.0)], _voc.parent / "lip3") is None, "no vision model: no check, no failure")
+S.vision_status, S._llm_json = _orig_vs, _orig_lj
+
 print(f"check_550 (all): {ok} checks passed")

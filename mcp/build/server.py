@@ -3601,7 +3601,8 @@ def _shot_seed(base: int, i: int, attempt: int) -> int:
 
 # Music-video stills must not carry words: Klein draws quoted (and shouted, all-caps) phrases as lettering, so lyrics
 # that reach a scene came out painted into the shot, misspelled ("GO! I'M STTLL RUNNING!"), under the real captions.
-MV_NO_TEXT = " No text, no lettering, no captions, no subtitles, no signs or banners with words."
+MV_NO_TEXT = (" One single scene filling the frame, no split screen, no collage, no inset pictures."
+              " No text, no lettering, no captions, no subtitles, no signs or banners with words.")
 
 
 def _scene_text(text: str) -> str:
@@ -3613,6 +3614,8 @@ def _mv_keyframe_params(p: dict, shot: dict, i: int, attempt: int) -> tuple[str,
     style = f" {_scene_text(p['style'])}" if p.get("style") else ""
     aspect = VIDEO_ASPECT[p["resolution"]]
     scene = _scene_text(shot["scene"])
+    if shot.get("quiet"):
+        scene = re.sub(r"\bsinging passionately\b", "listening to the music with lips closed", scene)
     if shot["use_singer"]:
         prompt = (f"Cinematic music video still. The person from the reference image, with exactly the same face, "
                   f"hair and identity, {scene}.{style}{MV_NO_TEXT}")
@@ -3627,6 +3630,9 @@ def _mv_clip_params(p: dict, shot: dict, i: int, attempt: int) -> dict:
     style = f" {_scene_text(p['style'])}" if p.get("style") else ""
     dur = shot["end"] - shot["start"]
     base = {"resolution": p["resolution"], "fps": p["fps"], "duration": dur, "seed": _shot_seed(p["seed"], i, attempt)}
+    if shot["type"] == "performance" and shot.get("quiet"):
+        # 5.51: a performance shot over a part with no voice: no lip-sync (the mouth would move to nothing)
+        return dict(base, mode="i2v", prompt=f"{QUIET_MOTION}.{style} No on-screen text.", enhance=False)
     if shot["type"] == "performance":
         motion = shot.get("motion") or ("The singer performs this part of the song with expressive emotion, "
                                         "lips perfectly synced to the vocals, natural head and body movement")
@@ -3634,6 +3640,124 @@ def _mv_clip_params(p: dict, shot: dict, i: int, attempt: int) -> dict:
                     audio_start=shot["start"])
     motion = shot.get("motion") or "Slow cinematic camera movement through the scene"
     return dict(base, mode="i2v", prompt=f"{_scene_text(motion)}.{style} No on-screen text.", enhance=False)
+
+
+def _fit_shots_to_vocals(jid: str, p: dict, shots: list, steps: list, vocals: Path) -> list:
+    """5.51: fit the shots to where the singing is, before any keyframe is drawn. An automatic plan is cut again
+    along the sung and instrumental stretches; a planned performance shot that is mostly instrumental (under 25 %
+    sung) is rendered without lip-sync. Saved in the job, so a resumed job keeps the same plan."""
+    if any(st.get("keyframe") or st.get("clip") for st in steps) or p.get("vocal_fit"):
+        return shots                                # already fitted (or under way with the old plan)
+    try:
+        active = _vocal_activity(vocals)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: vocal activity not read: %s", jid, exc)
+        active = None
+    if not active:
+        return shots
+    total = shots[-1]["end"]
+    notes = []
+    if p.get("auto_plan"):
+        new = _vocal_shots(total, p.get("concept") or "", active, p.get("broll_concept"))
+        if new and all(1.0 <= s_["end"] - s_["start"] <= LTX_MAX_SECONDS for s_ in new):
+            shots = new
+            sung = sum(s_["end"] - s_["start"] for s_ in shots if s_["type"] == "performance")
+            notes.append(f"shots follow the singing: {sum(1 for s_ in shots if s_['type'] == 'performance')} "
+                         f"lip-synced ({sung:.1f} s), {sum(1 for s_ in shots if s_['type'] != 'performance')} "
+                         "b-roll over the parts with no voice")
+    quiet = 0
+    for s_ in shots:
+        if s_["type"] == "performance" and _sung_share(active, s_["start"], s_["end"]) < 0.25:
+            s_["quiet"] = True
+            quiet += 1
+    if quiet:
+        notes.append(f"{quiet} performance shot(s) fall on a part with no singing: the singer listens there "
+                     "instead of mouthing words")
+    p = dict(p, shots=shots, vocal_fit=True)
+    steps = [{} for _ in shots]
+    old_notes = list((_get(jid) or {}).get("notes") or [])
+    _update(jid, params=p, steps=steps, notes=old_notes + notes)
+    return shots
+
+
+LIP_PROMPT = ("These are frames from a music video. For each picture, in order, say whether the person's mouth is "
+              "open as if singing or speaking (true) or closed / at rest (false). A smile with closed lips is false. "
+              'Answer only with JSON: {"open": [true, false, ...]} with one value per picture.')
+
+
+def lip_check(video: Path, vocals: Path, windows: list, work: Path, per_group: int = 4) -> Optional[dict]:
+    """5.51: does the mouth move with the voice? Frames where the vocal track is silent and frames where it sings
+    (only inside `windows`, the (start, end) seconds where the singer is on screen) are shown to the vision model.
+    Returns {"quiet": [open, checked], "sung": [open, checked], "note": str | None, "warn": bool}, or None when the
+    vision model is off or there is nothing to compare."""
+    if not str(vision_status()).startswith("ok"):
+        return None
+    active = _vocal_activity(vocals)
+    if not active:
+        return None
+    step = 0.1
+
+    def pick(want: bool) -> list:
+        out = []
+        for a, b in windows:
+            i, j = int(a / step) + 3, int(b / step) - 3          # keep clear of the cuts
+            run = []
+            for k in range(i, min(j, len(active))):
+                near = active[max(0, k - 4):k + 5]
+                if (want and all(near)) or (not want and not any(near)):   # well inside a sung / silent stretch
+                    run.append(k)
+            if run:
+                out += [run[x * len(run) // 5] * step for x in range(1, 5)]
+        out = sorted(set(round(t, 2) for t in out))
+        if len(out) > per_group:                                   # spread over the whole video
+            out = [out[round(x * (len(out) - 1) / (per_group - 1))] for x in range(per_group)]
+        return out
+
+    work.mkdir(parents=True, exist_ok=True)
+    result: dict = {}
+    for label, want in (("quiet", False), ("sung", True)):
+        times = pick(want)
+        if not times:
+            result[label] = [0, 0]
+            continue
+        frames = []
+        for t in times:
+            f = work / f"lip_{label}_{t:.2f}.jpg"
+            r = _ffmpeg("-y", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", str(video), "-frames:v", "1",
+                        "-vf", "scale='min(768,iw)':-2", "-q:v", "3", str(f), timeout=60)
+            if r.returncode == 0 and f.is_file():
+                frames.append(f)
+        if not frames:
+            result[label] = [0, 0]
+            continue
+        content = [_image_part(f) for f in frames] + [{"type": "text", "text": LIP_PROMPT}]
+        try:
+            ans = _llm_json("You check lip-sync in videos. Look only at the mouth.", content, 300, 0.1)
+        except Exception as exc:  # noqa: BLE001        a check must never fail the video
+            log.warning("lip check failed: %s", exc)
+            return None
+        vals = [bool(v) for v in (ans or {}).get("open") or []][: len(frames)]
+        if len(vals) != len(frames):
+            return None
+        result[label] = [sum(vals), len(vals)]
+    q_open, q_n = result["quiet"]
+    s_open, s_n = result["sung"]
+    note, warn = None, False
+    if q_n >= 2 and q_open / q_n >= 0.5:
+        note, warn = (f"lip check: the mouth moves where there is no voice ({q_open} of {q_n} frames from the "
+                      "parts with no singing show it open)"), True
+    elif s_n >= 3 and s_open / s_n <= 0.25:
+        note, warn = (f"lip check: the lip-sync looks weak (the mouth is closed in {s_n - s_open} of {s_n} frames "
+                      "where the voice sings)"), True
+    elif q_n or s_n:
+        note = (f"lip check: mouth open in {s_open} of {s_n} sung frames and {q_open} of {q_n} frames with no voice")
+    return {**result, "note": note, "warn": warn}
+
+
+def _image_part(path: Path) -> dict:
+    import base64
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,"
+                                               + base64.b64encode(Path(path).read_bytes()).decode()}}
 
 
 def run_music_video(client: httpx.Client, jid: str) -> None:
@@ -3663,7 +3787,10 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
             voc = engines26.vocal_drive(client, jid, Path(drive))
             if voc:
                 drive = str(voc)
-                _update(jid, mv_drive="vocals")
+                _update(jid, mv_drive="vocals", mv_vocals=str(voc))
+                shots = _fit_shots_to_vocals(jid, p, shots, steps, Path(voc))
+                n = len(shots)
+                steps = (_get(jid) or {}).get("steps") or steps
         padded = _pad_audio(drive, UPLOAD_DIR / f"{jid}_song_padded.wav")
         song_name = _comfy_upload(client, padded, f"mcp_{jid}_song.wav")
         Path(padded).unlink(missing_ok=True)        # 5.51: uploaded; it piled up in the uploads folder
@@ -3759,8 +3886,21 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
     _sidecar(out, job, video=info, shots_folder=str(folder))
     mv_notes = (["the performance shots lip-sync to the vocals alone (split from the song); the soundtrack is the full "
                  "mix"] if (_get(jid) or {}).get("mv_drive") == "vocals" else [])
+    mv_notes = list((_get(jid) or {}).get("notes") or []) + mv_notes
+    extra: dict = {}
+    voc = (_get(jid) or {}).get("mv_vocals")
+    windows = [(s_["start"], s_["end"]) for s_ in shots if s_.get("use_singer")]
+    if voc and Path(voc).is_file() and windows:
+        progress("checking the lip-sync")
+        lc = lip_check(out, Path(voc), windows, STATE_DIR / "work" / f"{jid}_lip")
+        shutil.rmtree(STATE_DIR / "work" / f"{jid}_lip", ignore_errors=True)
+        if lc and lc.get("note"):
+            mv_notes.append(lc["note"])
+            extra["lip_check"] = {k: lc[k] for k in ("quiet", "sung")}
+            if lc.get("warn"):
+                extra["warning"] = lc["note"]
     _update(jid, status="done", finished=now(), files=files, video=info, progress=None, steps=steps,
-            **({"notes": mv_notes} if mv_notes else {}))
+            **({"notes": mv_notes} if mv_notes else {}), **extra)
     log.info("job %s music video done: %s", jid, out.name)
 
 
@@ -4077,8 +4217,16 @@ def run_singer(client: httpx.Client, jid: str) -> None:
         tmp.unlink(missing_ok=True)
     _sidecar(master, job, levels=levels, processing=steps + [f"new vocal {gain:+.1f} dB"], warning=warning,
              lines=result.get("lines"))
+    an_job = _get(p.get("analysis") or "") or {}
+    heard = (an_job.get("analysis") or {}).get("words_heard")
+    an_note = []
+    if heard is not None and heard < 0.6:
+        # 5.51: the sweep's parody sat on an analysis that heard 8 % of the words, and nothing on the parody said so
+        an_note = [f"the analysis heard only {heard:.0%} of the original words, so its line times and the words "
+                   "kept from the original are unreliable; analyse a song with clearer singing for a better fit"]
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None,
-            line_report=result.get("lines"), voice_clip=result.get("voice_clip"))
+            line_report=result.get("lines"), voice_clip=result.get("voice_clip"),
+            **({"notes": list((_get(jid) or {}).get("notes") or []) + an_note} if an_note else {}))
     try:
         httpx.delete(f"{SINGER_URL}/job/{jid}", timeout=30)
     except Exception:  # noqa: BLE001
@@ -5345,6 +5493,9 @@ shots: the shot list YOU plan from the song's lyrics/structure. Each shot is an 
   - use_singer: put the singer in this shot (default true for performance, false for broll).
   Leave shots empty to let the server cut the song into ~8 s shots from `concept` (less tailored).
 concept: overall look/story used for automatic shots (and as a hint), e.g. "rainy cyberpunk city at night".
+broll_concept: what the automatic b-roll shots show, when it differs from the singer's shots (default: concept).
+  Automatic shots follow the singing: lip-sync where the voice sings, b-roll and the singer listening (lips closed)
+  over intros, solos and outros.
 style: a style phrase added to every prompt, e.g. "35mm film look, shallow depth of field, moody color grade".
 resolution: "720p" (default), "720p_vertical", "square", "480p", "480p_vertical" (480p renders about twice as fast).
 fps: 24 (default) or 25.
@@ -5368,6 +5519,111 @@ def _auto_shots(duration: float, concept: str) -> list[dict]:
                       "motion": None, "use_singer": perf})
         t = end
     return shots
+
+
+def _vocal_activity(vocals: Path, step: float = 0.1, threshold_db: float = -32.0) -> Optional[list]:
+    """5.51: True per `step` s where a split vocal track has a voice (louder than threshold_db below its loudest
+    window, and above -55 dBFS); short gaps (breaths, under 0.6 s) count as singing. None when it can't be read or
+    has no voice at all."""
+    import numpy as _np
+    res = subprocess.run(["ffmpeg", "-v", "error", "-i", str(vocals), "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                         capture_output=True, timeout=300)
+    a = _np.frombuffer(res.stdout or b"", _np.float32)
+    w = int(16000 * step)
+    n = len(a) // w
+    if n < 5:
+        return None
+    db = 20 * _np.log10(_np.sqrt((a[: n * w].reshape(n, w).astype(_np.float64) ** 2).mean(axis=1)) + 1e-9)
+    if db.max() < -50:
+        return None
+    on = (db > db.max() + threshold_db) & (db > -55)
+    gap = int(round(0.6 / step))
+    out = on.tolist()
+    i = 0
+    while i < n:                                   # fill breaths between sung phrases
+        if not out[i]:
+            j = i
+            while j < n and not out[j]:
+                j += 1
+            if 0 < i and j < n and j - i <= gap:
+                for k in range(i, j):
+                    out[k] = True
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _sung_share(active: list, start: float, end: float, step: float = 0.1) -> float:
+    a, b = int(start / step), max(int(start / step) + 1, int(end / step))
+    part = active[a:b]
+    return sum(part) / len(part) if part else 0.0
+
+
+def _runs(active: list, total: float, step: float = 0.1, min_len: float = 2.0) -> list[tuple]:
+    """[(start, end, sung)] stretches of singing and instrumental; a stretch under min_len joins the one before."""
+    runs: list[list] = []
+    for i, v in enumerate(active):
+        t = round(i * step, 2)
+        if runs and runs[-1][2] == v:
+            runs[-1][1] = round(t + step, 2)
+        else:
+            runs.append([t, round(t + step, 2), v])
+    if runs:
+        runs[-1][1] = round(total, 2)
+    merged: list[list] = []
+    for r in runs:
+        if merged and (r[1] - r[0] < min_len or merged[-1][1] - merged[-1][0] < min_len):
+            merged[-1][1] = r[1]
+            # the joined stretch is "sung" when most of it is
+            merged[-1][2] = _sung_share(active, merged[-1][0], merged[-1][1], step) >= 0.5
+        elif merged and merged[-1][2] == r[2]:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(list(r))
+    return [tuple(r) for r in merged]
+
+
+def _vocal_shots(total: float, concept: str, active: list, broll: Optional[str] = None) -> list[dict]:
+    """5.51: automatic shots that follow the singing. Sung stretches get performance shots (lip-synced; a long one
+    gets an occasional b-roll cut), instrumental stretches (intros, solos, outros) get b-roll that acts out the
+    concept and shots of the singer listening, lips closed, so the singer never mouths words over a part with no
+    voice. The parody sweep's song sang only its last
+    5 s; both 7.75 s shots were lip-sync, and the singer mouthed along to the ukulele intro."""
+    sizes = ["medium shot", "close-up", "medium close-up", "wide shot", "low-angle shot"]
+    shots: list[dict] = []
+    k = 0
+    for start, end, sung in _runs(active, total):
+        n = max(1, math.ceil((end - start) / 8.0))
+        length = (end - start) / n
+        t = start
+        for i in range(n):
+            e = round(end if i == n - 1 else t + length, 2)
+            perf = sung and not (n >= 3 and i % 3 == 2)
+            listen = not sung and i % 2 == 1          # instrumental: b-roll, then the singer listening, in turn
+            shot = {"start": round(t, 2), "end": e, "motion": None}
+            if perf:
+                shot.update(type="performance", use_singer=True,
+                            scene=f"singing passionately, {sizes[k % len(sizes)]}, {concept}")
+            elif listen:
+                shot.update(type="performance", use_singer=True, quiet=True,
+                            scene=f"listening to the music with lips closed, smiling, {sizes[k % len(sizes)]}, "
+                                  f"{concept}")
+            elif sung:
+                shot.update(type="broll", use_singer=False,
+                            scene=f"{broll or concept}, cinematic establishing shot, atmospheric details, no people")
+            else:
+                shot.update(type="broll", use_singer=False,
+                            scene=f"{broll or concept}, cinematic scene that acts out the song, atmospheric details, "
+                                  "no people")
+            shots.append(shot)
+            k += 1
+            t = e
+    return shots
+
+
+QUIET_MOTION = ("The person listens to the music with lips gently closed, not singing, swaying softly to the beat, "
+                "natural blinks")
 
 
 def _check_shots(shots: list, song_len: float) -> list[dict]:
@@ -5420,6 +5676,7 @@ def create_music_video(
     library: str = "personal",
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    broll_concept: Optional[str] = None,
 ) -> str:
     song_path = _media(song, "audio", "song")
     singer_path = _media(singer_image, "image", "singer_image")
@@ -5438,6 +5695,8 @@ def create_music_video(
             raise ValueError("give either a shot list (shots) or a concept for automatic shots")
         plan = _auto_shots(round(song_len, 2), concept_text)
     params = {"inputs": {"song": song_path, "singer": singer_path}, "shots": plan, "enhance": _llm_ready(),
+              "auto_plan": not shots,
+              "broll_concept": _check_text("broll_concept", broll_concept or "", 500, required=False) or None,
               "style": _check_text("style", style or "", 500, required=False) or None,
               "concept": concept, "resolution": resolution, "fps": int(fps), "seed": _seed(seed)}
     perf = sum(1 for s in plan if s["type"] == "performance")
@@ -6028,6 +6287,10 @@ def generate_parody_song(
                    model_label=f"SoulX-Singer {'SVS' if mode == 'parody' else 'SVC'}")
     changed = sum(1 for v in parsed.values() if v not in ("=", "-"))
     what = f"{changed} of {len(lines_info)} lines with new words" if mode == "parody" else "original words, new voice"
+    heard = (an.get("analysis") or {}).get("words_heard")
+    if heard is not None and heard < 0.6:
+        what += (f". Note: that analysis heard only {heard:.0%} of the song's real words, so its lines may not match "
+                 "the singing")
     return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n{mode}: {what}"
             f"{f', section {rng[0]:g}-{rng[1]:g} s' if rng else ''}. Roughly {max(2, round(length / 60 * 2.5))} minutes "
             f"(estimate; first run downloads the models). {SINGER_NOTE} Tell the user the job_id and STOP; "

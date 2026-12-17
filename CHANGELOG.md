@@ -107,6 +107,23 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
 - The health check reads ComfyUI 0.49's attention choices. It said "not offered", although jobs did use Comfy
   Kitchen attention.
 
+### Music videos follow the singing
+- **No more mouthing words to an instrumental.** In the sweep's parody video the singer sang along, mouth wide open,
+  through a 10 s ukulele intro with no voice: the automatic plan made every shot a lip-sync shot and told the model
+  "singing passionately" whatever the audio held. Now, once the vocals are split off, an automatic plan is cut again
+  along the sung and instrumental stretches: lip-sync where the voice sings; b-roll and shots of the singer
+  listening, lips closed, over intros, solos and outros. A planned performance shot that falls on a part with no
+  singing (under 25 % sung) is rendered without lip-sync. The notes say what was changed.
+- **Lip check.** Finished music videos and singing videos are checked by the vision model: frames from where the
+  vocals are silent and from where they sing. A mouth that moves with no voice, or stays shut while the voice sings,
+  becomes the job's warning. (The game-playthrough review reads a tester's spoken commentary, so it can't judge
+  lip-sync; this check is built for it.)
+- The parody video's own shots no longer carry the lyric's subject: Klein drew a diptych (the singer on one half, the
+  song's cat on the other). The subject goes to the b-roll (`broll_concept`, new on create_music_video), and every
+  keyframe asks for one scene with no split screen.
+- A parody made from an analysis that heard few of the real words (8 % in the sweep) now says so on the song and on
+  the parody video. Its kept lines and captions come from that analysis.
+
 ### Web console: viewing results
 - **A new viewer for pictures, videos and 3D models.** It opens at the media's own shape (a portrait clip no longer
   plays in a wide box with half the picture off-screen) and can be resized by dragging its corner; the size you

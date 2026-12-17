@@ -417,7 +417,7 @@ def _interpolate(client, jid: str, video: Path, multiplier: int = 2) -> Optional
 
 
 def _finish(jid: str, job: dict, src: Path, notes: list, sound: Optional[str] = None, sound_start: float = 0.0,
-            seconds: Optional[float] = None) -> None:
+            seconds: Optional[float] = None, lip_vocals: Optional[Path] = None) -> None:
     out = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}.mp4"
     args = ["-i", str(src)]
     if sound:
@@ -429,8 +429,24 @@ def _finish(jid: str, job: dict, src: Path, notes: list, sound: Optional[str] = 
     info = S._probe(out)
     S._sidecar(out, S._get(jid), video=info)
     notes = list((job.get("params") or {}).get("notes") or []) + list(notes)
+    extra: dict = {}
+    if lip_vocals and Path(lip_vocals).is_file() and hasattr(S, "lip_check"):
+        # 5.51: the vision model looks at the mouth where the vocals sing and where they are silent
+        S._update(jid, progress="checking the lip-sync")
+        work = S.STATE_DIR / "work" / f"{jid}_lip"
+        try:
+            lc = S.lip_check(out, Path(lip_vocals), [(0.0, float(info.get("duration") or seconds or 0))], work)
+        except Exception as exc:  # noqa: BLE001        a check must never fail the video
+            log.warning("job %s: lip check skipped: %s", jid, exc)
+            lc = None
+        shutil.rmtree(work, ignore_errors=True)
+        if lc and lc.get("note"):
+            notes.append(lc["note"])
+            extra["lip_check"] = {k: lc[k] for k in ("quiet", "sung")}
+            if lc.get("warn"):
+                extra["warning"] = lc["note"]
     S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(out)}, video=info,
-              duration=info.get("duration"), notes=notes, progress=None)
+              duration=info.get("duration"), notes=notes, progress=None, **extra)
 
 
 # ------------------------------------------------------------------ dance like a clip (Wan Animate 2)
@@ -731,7 +747,8 @@ def run_s2v(client, jid: str) -> None:
             notes.append("this part of the song has almost no singing, so the mouth barely moves; pick a sung part "
                          "with audio_start_seconds")
     notes = pre_notes + notes
-    _finish(jid, job, smooth or Path(got), notes, str(seg), 0.0, secs)
+    _finish(jid, job, smooth or Path(got), notes, str(seg), 0.0, secs,
+            lip_vocals=drive if drive != seg else None)
     shutil.rmtree(work, ignore_errors=True)
 
 

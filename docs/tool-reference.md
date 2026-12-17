@@ -601,6 +601,8 @@ The pipeline: 1) a keyframe per shot (FLUX 3 Klein; the singer's face comes from
 - `singer_image`: a clear, front-facing photo of the person (upload at the upload page), or a generated image.
 - `shots`: the shot list YOU plan from the song's lyrics/structure. Shots must be in order, back to back (each start = previous end), first start 0, 1-10 s each, and must not run past the end of the song. Cut on the beat (one bar at 120 BPM = 2 s), change shot every 4-8 s, \~60-70% performance shots. Leave shots empty to let the server cut the song into \~8 s shots from `concept` (less tailored).
 - `concept`: overall look/story used for automatic shots (and as a hint), e.g. "rainy cyberpunk city at night".
+- `broll_concept` (5.51): what the automatic b-roll shots show, when it differs from the singer's shots (default: `concept`). Keep the song's subject here, not in `concept`: in the singer's own shots it can turn the keyframe into a split picture.
+- Automatic shots follow the singing (5.51): once the vocals are split off, the plan is cut along the sung and instrumental stretches. Sung parts are lip-synced; intros, solos and outros get b-roll and shots of the singer listening with lips closed. A planned performance shot that lands on a part with no singing is rendered without lip-sync. After assembly the vision model checks the mouth where the voice is silent and where it sings, and a mismatch becomes the job's warning.
 - `style`: a style phrase added to every prompt, e.g. "35mm film look, shallow depth of field, moody color grade".
 - `resolution`: "720p" (default), "720p\_vertical", "square", "480p", "480p\_vertical" (480p renders about twice as fast).
 - `fps`: 24 (default) or 25.
@@ -623,6 +625,7 @@ Each shot object:
 | `singer_image` | string | **required** | image reference |
 | `shots` | list of object (optional) | none | give `shots` or `concept` |
 | `concept` | string (optional) | none |  |
+| `broll_concept` | string (optional) | `concept` | what automatic b-roll shots show |
 | `style` | string (optional) | none |  |
 | `resolution` | enum | `"720p"` | `720p`, `720p_vertical`, `square`, `480p`, `480p_vertical` |
 | `fps` | integer | `24` | `24`, `25` |

@@ -126,6 +126,16 @@ def finish_parody_video(client, jid: str) -> None:
             low = [ln for ln in clear if float(ln["clarity"]) < 0.7]
             notes.append(f"word check: {len(clear) - len(low)} of {len(clear)} lines clear"
                          + (f"; unclear lines: {', '.join(str(ln.get('n')) for ln in low[:12])}" if low else ""))
+    # 5.51: the song's and the video step's own findings (an unreliable analysis, shots fitted to the singing, the
+    # lip check) belong on the result too
+    for n_ in (song.get("notes") or []):
+        if n_.startswith("the analysis heard only"):
+            notes.append(n_)
+    for n_ in (video.get("notes") or []):
+        if n_.startswith(("shots follow the singing", "lip check", "performance shot(s) fall")) or "listens there" in n_:
+            notes.append(n_)
+    if video.get("warning") and not job.get("warning"):
+        S._update(jid, warning=video["warning"])
     notes.append(f"steps: song {prod['song_job']}, video {prod['video_job']}"
                  + (f", captions {prod['captions_job']}" if prod.get("captions_job") else ""))
     notes.append("Each step is its own job: retry the song or the video on its own and run add_captions again if one "
@@ -2711,14 +2721,18 @@ def register(server) -> None:
             float(S._probe((an.get("params") or {}).get("inputs", {}).get("song") or "").get("duration") or 0)
         rng = song["params"].get("range")
         est = (min(full, rng[1] + 0.5) - max(0.0, rng[0] - 0.5)) if rng else full
+        broll = None
         if shots:
             S._check_shots(shots, est + 1.5)
         elif not concept:
             words = re.sub(r"^\s*\d+\s*:\s*", "", lyrics or "", flags=re.M)
             words = re.sub(r"[^\w\s',-]", " ", words).lower()     # no quotes or shouting: Klein would letter them
-            concept = ("Funny parody music video: the singer performs the song to camera; b-roll scenes act out what "
-                       "the song is about (" + " ".join(words.split())[:300] + ")")
+            # 5.51: the topic goes to the b-roll only; in the singer's own shots it made Klein draw a diptych (the
+            # singer on one half, the lyric's cat on the other)
+            concept = "fun, colourful parody music video, the singer performs to camera"
+            broll = "a playful scene that acts out the lyrics: " + " ".join(words.split())[:300]
         video = {"singer_image": singer_image, "shots": shots, "concept": concept, "style": style,
+                 **({"broll_concept": broll} if broll else {}),
                  "resolution": resolution, "library": "personal", "seed": seed, "name": nm}
         params = {"parody": song, "video": video, "captions": captions, "caption_position": caption_position,
                   "seed": seed}
