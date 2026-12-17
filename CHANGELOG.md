@@ -1,6 +1,8 @@
 # Changelog
 
-## 5.51.4 (unreleased)
+## 5.51.4 (2026-12-17)
+Deploy media-mcp: `bash deploy.sh`.
+
 - **Music-video shots of the singer listening now render on LTX-2.3**, the model the lip-sync shots use. In an A/B on
   the same keyframe (5 s, 480p, same seed), LTX-2.3 kept her face and stayed calm; LTX-2.5 moved about three times
   as much and her face drifted from the keyframe. Scene b-roll stays on LTX-2.5: there it followed the camera move
@@ -13,6 +15,8 @@
   1 s blip and passed). Splitting that parody's vocal on its own worked; in the mix the vocal sat 12 dB under the
   music (its level was matched to the bad analysis), so the lead-vocal model treated it as backing. Parodies from a
   good analysis sit about 6 dB under, like the original songs.
+- Checked live on 5.51.3: dubbing a captioned presenter video used its clean copy; the dub has only the Spanish
+  captions burned in (no English left in the picture).
 - A music video given the song's own vocal track says so in its notes (it said "split from the song").
 
 ## 5.51.3 (2026-12-17)
