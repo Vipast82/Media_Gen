@@ -4164,7 +4164,17 @@ def run_singer(client: httpx.Client, jid: str) -> None:
     _update(jid, progress="saving the results")
     if kind == "separate":
         files = _singer_stems(job, work, jid)
-        _update(jid, status="done", finished=now(), files=files, progress=None)
+        extra: dict = {}
+        try:
+            if (work / "vocal_with_reverb.wav").is_file() and _vocal_activity(work / "vocal_with_reverb.wav") is None \
+                    and (_levels(Path(p["inputs"]["song"])).get("mean_volume") or -99) > -40:
+                # 5.51.1: the lead-vocal model found no voice in a loud song (it happened on parody mixes); say so
+                # rather than hand back a silent vocals file as if it were the singing
+                extra["warning"] = ("no lead vocal was found: the vocals file is (almost) silent. The separator keeps "
+                                    "only a lead vocal; for a parody, use the parody job's own vocal_only_flac")
+        except Exception:  # noqa: BLE001
+            pass
+        _update(jid, status="done", finished=now(), files=files, progress=None, **extra)
         try:
             httpx.delete(f"{SINGER_URL}/job/{jid}", timeout=30)
         except Exception:  # noqa: BLE001

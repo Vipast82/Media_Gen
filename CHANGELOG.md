@@ -8,6 +8,11 @@ Fixes found by the live checks after deploying 5.51.0. Deploy media-mcp only: `b
   the singer listening. The parody now hands the music video its own new vocal (`vocals`, new on
   create_music_video). A vocal track with almost no voice is no longer used to drive anything: the full mix drives
   the lip-sync and the notes say so. The same guard is on singing videos.
+- separate_stems warns when it finds no lead vocal in a loud song, instead of handing back a silent vocals file as
+  the singing (it happened on both parody mixes in the sweep).
+- Checked live on 5.51.0: the duet works (singer A about 330 Hz, singer B about 190 Hz); the lip check runs with the
+  real vision model (singing video: mouth open in 3 of 4 sung frames, 0 of 4 silent ones; the parody video's
+  listening shot: 0 of 4 open).
 - The music video's notes count lip-synced shots correctly (shots of the singer listening counted as lip-synced).
 
 ## 5.51.0 (2026-12-16)
