@@ -864,10 +864,60 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             tmp.unlink(missing_ok=True)
         return None
 
+    # 5.51: GLB cards show a rendered still. Rendering takes seconds (a headless browser), so it runs in one background
+    # thread, one model at a time; until it is ready the request answers 404 and the card keeps its cube icon.
+    model_thumbs: dict = {"busy": set(), "lock": threading.Lock(), "failed": set()}
+
+    def _model_thumb(src: Path) -> Optional[Path]:
+        st = src.stat()
+        key = hashlib.sha1(f"{src}:{st.st_mtime_ns}:{st.st_size}:3d".encode()).hexdigest()[:24]
+        home = _thumb_home(src)
+        out = home / (key + ".png")
+        if out.is_file():
+            return out
+        mt = getattr(S, "mesh_tools", None)
+        if not mt or key in model_thumbs["failed"]:
+            return None
+        with model_thumbs["lock"]:
+            if key in model_thumbs["busy"] or len(model_thumbs["busy"]) >= 40:
+                return None
+            model_thumbs["busy"].add(key)
+
+        def run():
+            try:
+                home.mkdir(parents=True, exist_ok=True)
+                work = S.STATE_DIR / "work" / f"thumb3d_{key}"
+                tmp = home / (key + ".tmp.png")
+                with _render_one:
+                    res = mt.thumbnail(src, work, tmp, size=420, bg="#121417")
+                if res and tmp.is_file():
+                    tmp.replace(out)
+                else:
+                    model_thumbs["failed"].add(key)
+                shutil.rmtree(work, ignore_errors=True)
+            except Exception as exc:  # noqa: BLE001     a preview must never break the console
+                model_thumbs["failed"].add(key)
+                S.log.warning("3D card preview of %s failed: %s", src.name, exc)
+            finally:
+                with model_thumbs["lock"]:
+                    model_thumbs["busy"].discard(key)
+
+        threading.Thread(target=run, daemon=True, name="thumb3d").start()
+        return None
+
+    _render_one = threading.Lock()
+
     @api("/api/thumb")
     async def thumb(request: Request):
-        """Small preview of an image or the first frame of a video, made once with ffmpeg and cached in /state/thumbs."""
+        """Small preview of an image or the first frame of a video, made once with ffmpeg and cached in /state/thumbs.
+        A GLB gets a rendered still (made in the background the first time it is asked for)."""
         src = _thumb_source(request.query_params.get("u", ""))
+        if src and src.is_file() and src.suffix.lower() == ".glb":
+            out = await _thread(_model_thumb, src)
+            if not out:
+                raise ApiError("preview not ready", 404)
+            priv = S.is_private(S._path_library(src)) if src.is_relative_to(S.OUTPUT_ROOT) else False
+            return FileResponse(out, headers={"Cache-Control": "private, no-store" if priv else "private, max-age=604800"})
         if not src or not src.is_file() or _kind_of(src) not in ("image", "video"):
             raise ApiError("not found", 404)
         out = await _thread(_make_thumb, src)

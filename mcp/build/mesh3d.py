@@ -605,6 +605,26 @@ ROLE_ORDER = ("game", "detail", "coarse")
 FLAT_RATIO = 0.12      # thinnest side under 12% of the largest: a relief, not a figure
 
 
+_FLAT_THINGS = re.compile(
+    r"\b(wrench|spanner|key|coin|token|medal|badge|sword|blade|knife|dagger|axe|spatula|ruler|shield|card|ticket|"
+    r"letter|envelope|paper|scroll|map|book ?mark|leaf|feather|plank|board|sign|signpost|plate|disc|disk|coaster|"
+    r"tile|panel|door|gate|mirror|frame|flag|banner|ring|bracelet|comb|saw|scissors|tag|label|wing)s?\b", re.I)
+
+
+_FIGURE_WORDS = re.compile(
+    r"\b(person|people|man|woman|boy|girl|child|kid|character|hero|knight|warrior|soldier|wizard|king|queen|robot|"
+    r"creature|monster|animal|dog|cat|bear|horse|dragon|bird|figure|figurine|statue|mascot|holding|wearing|riding|"
+    r"standing|sitting|house|car|truck|vehicle|building|chair|table)s?\b", re.I)
+
+
+def _flat_by_nature(p: dict, job: dict) -> bool:
+    """True when what was asked for is a naturally flat thing (a wrench at 12% depth is right, not a relief)."""
+    text = " ".join(str(x or "") for x in (p.get("description"), p.get("prompt"), p.get("name"), job.get("name")))
+    text = text.replace("_", " ")
+    # "a knight holding a sword" is a figure: a flat knight still needs the warning
+    return bool(_FLAT_THINGS.search(text)) and not _FIGURE_WORDS.search(text)
+
+
 def _flatness(path) -> Optional[float]:
     """Thinnest / largest side of a GLB's bounding box, from the POSITION accessors' min and max (no extra libraries).
     None when the file can't be read."""
@@ -886,6 +906,8 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         S._sidecar(S._url_to_path(url), job, part=key, faces_target=p.get("game_faces"), detail=p.get("detail"), sizes=sizes)
     warning = job.get("warning")
     flat = _flatness(S._url_to_path(next(iter(files.values()))))   # the main file comes first
+    if flat is not None and flat < FLAT_RATIO and _flat_by_nature(p, job):
+        flat = None        # 5.51: a wrench, key, coin or sword is meant to be flat (the sweep's wrench was warned)
     if flat is not None and flat < FLAT_RATIO:
         note = (f"the model came out flat: its depth is about {flat * 100:.0f}% of its size, so it is a relief, not a "
                 "figure. The 3D model reads a flat, unshaded drawing as a flat object. Run it again with "

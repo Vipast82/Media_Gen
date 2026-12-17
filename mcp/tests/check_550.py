@@ -517,4 +517,12 @@ for f in _gl.glob(str(_bdir / "*.py")):
 _bad = {b for b in _bad if b.split(": ")[1] not in ("a", "adding", "its", "model", "one", "the", "these")}
 check(not _bad, f"imports outside the media-mcp image: {sorted(_bad)}")
 
+# 5.51: naturally flat things (the sweep's wrench) don't get the "came out flat" warning; flat figures still do
+import mesh3d as _M3
+check(_M3._flat_by_nature({"description": "a chrome wrench, game prop"}, {}), "a wrench is flat by nature")
+check(_M3._flat_by_nature({}, {"name": "sw550_wrench"}), "the job name counts (underscores read as spaces)")
+check(not _M3._flat_by_nature({"description": "a knight holding a sword"}, {}), "a knight with a sword is a figure")
+check(not _M3._flat_by_nature({"description": "a friendly bear mascot"}, {}), "a bear is not flat by nature")
+check(not _M3._flat_by_nature({"description": "keyboard"}, {}), "whole words only (keyboard is not key)")
+
 print(f"check_550 (all): {ok} checks passed")
