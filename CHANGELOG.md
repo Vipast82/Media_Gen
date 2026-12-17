@@ -124,6 +124,10 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
 - A parody made from an analysis that heard few of the real words (8 % in the sweep) now says so on the song and on
   the parody video. Its kept lines and captions come from that analysis.
 
+- **Dubbing a captioned video.** The sweep's Spanish dub of a presenter video kept the English captions burned into
+  the picture. A video this server captioned (presenter, explainer) is now dubbed from its clean copy, and the new
+  language's captions are burned in the same way.
+
 ### Web console: viewing results
 - **A new viewer for pictures, videos and 3D models.** It opens at the media's own shape (a portrait clip no longer
   plays in a wide box with half the picture off-screen) and can be resized by dragging its corner; the size you

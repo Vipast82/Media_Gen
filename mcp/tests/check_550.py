@@ -601,4 +601,18 @@ S.vision_status = lambda *a, **k: "off"
 check(S.lip_check(_vid, _voc, [(0.0, 14.0)], _voc.parent / "lip3") is None, "no vision model: no check, no failure")
 S.vision_status, S._llm_json = _orig_vs, _orig_lj
 
+# 5.51: dubbing a captioned presenter video uses its clean copy (the Spanish dub kept the English captions)
+import reuse as _RU
+_d = Path(tempfile.mkdtemp())
+_cap, _clean = S.OUTPUT_ROOT / "personal" / "video" / "pcap.mp4", S.OUTPUT_ROOT / "personal" / "video" / "pclean.mp4"
+_cap.parent.mkdir(parents=True, exist_ok=True)
+for _f in (_cap, _clean):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x120:r=24:d=3", "-f", "lavfi",
+                    "-i", "sine=d=3", "-shortest", "-pix_fmt", "yuv420p", str(_f)], check=True)
+S._jobs["dubsrc000001"] = {"id": "dubsrc000001", "status": "done", "tool": "create_presenter_video",
+                           "files": {"mp4": S._url(_cap), "uncaptioned_mp4": S._url(_clean)}}
+check(_RU._uncaptioned_copy(str(_cap)) == str(S._url_to_path(S._url(_clean))), "dub_video finds the clean copy")
+check(_RU._uncaptioned_copy(str(_clean)) is None, "a video with no captioned twin is used as given")
+S._jobs.pop("dubsrc000001", None)
+
 print(f"check_550 (all): {ok} checks passed")

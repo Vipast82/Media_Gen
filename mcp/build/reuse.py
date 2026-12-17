@@ -344,6 +344,9 @@ def run_dub(client, jid: str) -> None:
              if (sped or late) else "timing: every line fits its original slot",
              lip_note or lip_fail or "The lips are not re-synced (lip_sync=true does that); the translation is in srt (the "
                          "original transcript in original_srt)."]
+    if p.get("from_uncaptioned"):
+        notes.append("dubbed from the video's clean copy (the original had its captions burned in); captioned_mp4 has "
+                     f"the {p['language']} captions burned in the same way")
     if p["captions"] == "burn":
         _progress(jid, "burning in the captions")
         try:
@@ -361,6 +364,30 @@ def run_dub(client, jid: str) -> None:
     _records(job, files)
     st._done(jid, job, files, dest, notes=notes, dub=[{"start": l["start"], "text": l["text"], "dub": l["dub"]} for l in lines])
     shutil.rmtree(work, ignore_errors=True)
+
+def _uncaptioned_copy(local: str) -> Optional[str]:
+    """The clean copy of a video this server burned captions into (its job's uncaptioned_mp4), or None."""
+    try:
+        target = Path(local).resolve()
+        with S._lock:
+            jobs = [dict(j) for j in S._jobs.values() if j.get("status") == "done"]
+        for j in jobs:
+            files = j.get("files") or {}
+            if not files.get("uncaptioned_mp4") or not files.get("mp4"):
+                continue
+            main = S._url_to_path(files["mp4"])
+            if not main or Path(main).resolve() != target:
+                continue
+            clean = S._url_to_path(files["uncaptioned_mp4"])
+            if clean and Path(clean).is_file():
+                a = S._probe(str(target)).get("duration") or 0
+                b = S._probe(str(clean)).get("duration") or 0
+                if a and abs(a - b) <= 0.5:
+                    return str(clean)
+    except Exception:  # noqa: BLE001        best effort: the captioned copy still dubs
+        pass
+    return None
+
 
 def _lip_resync(client, jid: str, job: dict, src: Path, voice_track: Path, mixed: Path, total: float, dest: Path,
                 work: Path) -> str:
@@ -832,7 +859,8 @@ voice: "original" (the speaker's own voice, cloned from the video: speaker_conse
   the owner's videos, personal use), a registered voice name, or a description of a new voice ("calm deep male narrator").
 style: optional delivery, e.g. "energetic", "calm". source_language: "auto" or a code like "en".
 background: "auto" (default), "music" (insist on removing the old voice), "duck" (turn the original down) or "none".
-captions: "srt" (default, a caption file), "burn" (also a copy with captions in the picture) or "none".
+captions: "srt" (default, a caption file), "burn" (also a copy with captions in the picture) or "none". A video this
+  server burned captions into (presenter, explainer) is dubbed from its clean copy, with the new captions burned in.
 lip_sync: also re-sync the lips to the new voice (InfiniteTalk renders the video again, keyed to the original frames;
   best for one speaker facing the camera; works for animated and cartoon characters too). It changes how the person
   looks while speaking (speaker_consent defaults to true; false refuses).
@@ -901,6 +929,14 @@ def register(server) -> None:
                              "an invented / animated character. Nothing was queued.")
         need_llm("dub_video")
         local = S._media(video, "video", "video")
+        clean, burned = _uncaptioned_copy(local), False
+        if clean:
+            # 5.51: a video with captions burned in (a presenter, an explainer) is dubbed from its clean copy, so
+            # the old language's words don't stay in the picture under the new voice; the new captions are burned
+            # in instead (the sweep's Spanish dub kept "Today we look at three ways to keep bread fresh")
+            local, burned = clean, True
+            if captions == "srt":
+                captions = "burn"
         info = S._probe(local)
         if not info.get("has_audio"):
             raise ValueError("video: it has no sound to dub")
@@ -926,7 +962,7 @@ def register(server) -> None:
         if background == "music" and not S.SINGER_URL:
             raise ValueError("background \"music\" needs the singer service (SINGER_URL) for the voice/music split; use "
                              "\"auto\" or \"duck\". Nothing was queued.")
-        params = {"inputs": {"video": local}, "language": lang, "voice": spec,
+        params = {"inputs": {"video": local}, "language": lang, "voice": spec, "from_uncaptioned": burned,
                   "style": S._check_text("style", style or "", 200, required=False) or None,
                   "source_language": (source_language or "auto").strip().lower(), "background": background,
                   "captions": captions, "seed": S._seed(seed), "lip_sync": bool(lip_sync)}
