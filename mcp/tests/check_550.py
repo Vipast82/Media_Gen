@@ -475,4 +475,19 @@ if _oi2:
         r_ = W.validate(graph, _oi2)
         check(not r_.get("problems") and not r_.get("missing_nodes"), f"{label} graph fits the live ComfyUI ({r_})")
 
+# 5.51: silence is trimmed at the ends only (silenceremove also cut at a pause inside a line)
+_wd = Path(tempfile.mkdtemp())
+_ln = _wd / "line.flac"
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                "anullsrc=r=24000:cl=mono:d=0.4[a];sine=f=300:r=24000:d=1.0[b];anullsrc=r=24000:cl=mono:d=0.3[c];"
+                "sine=f=500:r=24000:d=0.8[d];anullsrc=r=24000:cl=mono:d=0.5[e];[a][b][c][d][e]concat=n=5:v=0:a=1",
+                str(_ln)], check=True)
+_sp = S._sound_span(_ln, -55.0, 0.05, 0.15)
+check(_sp and abs(_sp[0] - 0.35) < 0.03 and abs(_sp[1] - (2.5 + 0.15)) < 0.03, f"the sound's span is its ends ({_sp})")
+_src, _steps = S._game_ready(_ln, "speech", False, True)
+check("trimmed silence" in _steps and abs(S._decoded_seconds(_src) - 2.3) < 0.05,
+      f"the pause inside the line is kept ({S._decoded_seconds(_src)})")
+check("silenceremove=" not in Path(S.__file__).read_text().split("def _game_ready")[1].split("def _url")[0],
+      "no silenceremove in the game copies")
+
 print(f"check_550 (all): {ok} checks passed")

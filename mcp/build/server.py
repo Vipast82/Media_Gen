@@ -1533,6 +1533,27 @@ def _loudness_target(kind: str, library: Optional[str]) -> float:
     return MUSIC_GAME_LUFS if library == "game" else MUSIC_LUFS
 
 
+def _sound_span(path: Path, threshold_db: float, keep_start: float, keep_end: float) -> Optional[tuple]:
+    """(start, end) seconds of the audio between its first and last 10 ms window louder than threshold_db, padded by
+    keep_start / keep_end; None when it can't be read or is silent throughout. Pauses inside are never touched."""
+    res = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                         capture_output=True, timeout=120)
+    if res.returncode != 0 or not res.stdout:
+        return None
+    import numpy as _np
+    a = _np.frombuffer(res.stdout, _np.float32)
+    w = 160
+    n = len(a) // w
+    if n == 0:
+        return None
+    rms = _np.sqrt((a[: n * w].reshape(n, w).astype(_np.float64) ** 2).mean(axis=1))
+    loud = _np.nonzero(20 * _np.log10(rms + 1e-12) > threshold_db)[0]
+    if not len(loud):
+        return None
+    total = len(a) / 16000.0
+    return max(0.0, loud[0] * 0.01 - keep_start), min(total, (loud[-1] + 1) * 0.01 + keep_end)
+
+
 def _game_ready(master: Path, kind: str, normalize: bool, trim: bool,
                 library: Optional[str] = None, one_gain: bool = False) -> tuple[Path, list[str]]:
     """Make a processed WAV for the OGG/MP3 game copies. The FLAC master is never changed.
@@ -1553,11 +1574,14 @@ def _game_ready(master: Path, kind: str, normalize: bool, trim: bool,
         return False
 
     if kind in ("sfx", "speech") and trim:
-        keep_end = "0.08" if kind == "sfx" else "0.15"    # speech keeps a little more breath at the end
-        trim_af = ("silenceremove=start_periods=1:start_threshold=-55dB:start_silence=0.05,"
-                   f"areverse,silenceremove=start_periods=1:start_threshold=-55dB:start_silence={keep_end},areverse")
-        if _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af", trim_af, str(work)).returncode == 0 \
-                and kept(work, "silence trim", 0.25):
+        keep_end = 0.08 if kind == "sfx" else 0.15        # speech keeps a little more breath at the end
+        cut = _sound_span(src, -55.0, 0.05, keep_end)
+        # 5.51: the ends are found here and cut with atrim. ffmpeg's silenceremove (Debian's 5.1) also cut at a pause
+        # INSIDE a line: "The market opens at dawn, so get some rest." came out as "get some rest" in the MP3/OGG
+        if cut and (cut[0] > 0.01 or cut[1] < full - 0.01) \
+                and _ffmpeg("-y", "-loglevel", "error", "-i", str(src), "-af",
+                            f"atrim=start={cut[0]:.3f}:end={cut[1]:.3f},asetpts=PTS-STARTPTS", str(work)).returncode == 0 \
+                and kept(work, "silence trim", 0.5):
             src = work
             steps.append("trimmed silence")
     if normalize:

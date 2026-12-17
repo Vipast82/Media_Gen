@@ -456,10 +456,12 @@ def take_line(out: dict, wav: Path) -> None:
     mono, brought to one mean level with its peak kept under -1.5 dB."""
     raw = S._take(out, wav.with_name(wav.stem + "_raw.flac"))
     trimmed = wav.with_name(wav.stem + "_trim.flac")
+    # 5.51: the ends are found in Python and cut with atrim; ffmpeg 5.1's silenceremove also cut at pauses inside a
+    # line (so a line could start mid-sentence)
+    span = S._sound_span(raw, -50.0, 0.15, 0.15)
+    cut = f"atrim=start={span[0]:.3f}:end={span[1]:.3f},asetpts=PTS-STARTPTS," if span else ""
     S._ffmpeg_ok("-i", str(raw), "-af",
-                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.15,areverse,"
-                 "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.15,areverse,"
-                 "adelay=100:all=1,afade=t=in:d=0.01,"
+                 cut + "adelay=100:all=1,afade=t=in:d=0.01,"
                  "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono", "-c:a", "flac", str(trimmed),
                  what="trimming a voice line")
     raw.unlink(missing_ok=True)

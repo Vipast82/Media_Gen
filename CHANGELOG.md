@@ -56,6 +56,11 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
     repainted at about 30%.
   - **Speech words check:** accented letters stay in their word, curly apostrophes count, and when either side has
     digits, numbers are left out on both sides. "Café", "don't" and "2026" read as errors, so good takes were flagged for a redo.
+  - **MP3 / OGG copies of speech and sound effects lost everything before a pause:** ffmpeg 5.1's silenceremove
+    (the media-mcp image's Debian ffmpeg) cut at a silence inside the sound, not only at its ends. "The market
+    opens at dawn, so get some rest." played as "get some rest" in the MP3 while the FLAC was whole; the story
+    tools' voice lines had the same cut ("Jackpot!" began at "pot"). The ends are now found in Python and cut with
+    atrim, so pauses inside are kept.
   - **Breeze TTS 2:** lines may run to 240 s (max_new_tokens 3000); 1500 cut off lines near the 2000-character
     limit.
   - **Job machinery:**
