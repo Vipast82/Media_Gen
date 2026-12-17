@@ -417,7 +417,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if not text and isinstance(p.get("lines"), list) and p["lines"]:
             text = str(p["lines"][0].get("text", ""))
         out = {k: j.get(k) for k in ("id", "tool", "model", "library", "name", "status", "created", "started",
-                                     "finished", "progress", "kind")}
+                                     "finished", "progress", "step_progress", "kind")}
         out.update(_timing(j))
         out["error"] = (j.get("error") or "")[:300] or None
         out["warning"] = j.get("warning")

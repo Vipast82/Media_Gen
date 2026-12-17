@@ -896,6 +896,17 @@ def _update(jid: str, **fields) -> dict:
                           progress="finishing: brand kit and quality checks")
             hand_off = True
         job.update(fields)
+        if "progress" in fields and "step_progress" not in fields:
+            job.pop("step_progress", None)         # the job's own new step replaces a step's detail
+        par = _jobs.get(job.get("parent") or "")
+        if par is not None and par.get("status") == "running" and ("progress" in fields or "status" in fields):
+            # 5.51: a pipeline shows what its running step is doing ("rendering window 2 of 5"), not only its
+            # own label; kept in memory only (it changes every few seconds)
+            detail = job.get("progress") if job.get("status") == "running" else None
+            if detail:
+                par["step_progress"] = str(detail)[:200]
+            else:
+                par.pop("step_progress", None)
         _save(job)
         out = json.loads(json.dumps(job))
         ended = (job.get("status") in ("done", "failed", "cancelled") and before != job.get("status")
@@ -6046,7 +6057,8 @@ def _describe(job: dict) -> str:
         started = datetime.fromisoformat(job["started"])
         lines.append(f"running for {int((datetime.now(timezone.utc) - started).total_seconds())} s")
         if job.get("progress"):
-            lines.append(f"progress: {job['progress']}")
+            lines.append(f"progress: {job['progress']}"
+                         + (f" ({job['step_progress']})" if job.get("step_progress") else ""))
     if job["status"] == "done":
         files = job.get("files", {})
         main = [k for k in ("ogg", "mp3", "flac", "png", "mp4", "glb") if k in files]
@@ -6602,6 +6614,8 @@ def _job_struct(job: dict) -> dict:
         out["queue_position"] = _position(job["id"])
     if job.get("progress") and job["status"] == "running":
         out["progress"] = job["progress"]
+        if job.get("step_progress"):
+            out["step_progress"] = job["step_progress"]
     if job.get("eta") and job["status"] in ("queued", "running"):
         out["eta"] = job["eta"]                       # seconds (the estimate's upper bound)
         if job.get("eta_text"):

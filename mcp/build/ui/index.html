@@ -1145,7 +1145,7 @@ async function pgDashboard(main) {
           <div class="meta">${libTag(run.library)} <a href="#/job/${run.id}" class="mono">${run.id}</a> ${run.prompt ? "· " + esc(run.prompt.slice(0, 120)) : ""}</div>
           <div class="clock"><b data-since="${esc(run.started || run.created)}">${fmtClock(run.run_s)}</b><span>elapsed</span></div>
           <div class="meter"><i></i></div>
-          <div class="progress-line">${esc(run.progress || "Working on it")}</div>`
+          <div class="progress-line">${esc(progText(run) || "Working on it")}</div>`
         : `<div class="what">Idle</div><div class="title" style="font-size:26px">Nothing is running</div>
           <div class="meta">${queued.length ? `${queued.length} job(s) waiting${d.paused ? " while the queue is paused" : ""}.` : "Start something from Create, or from chat."}</div>`}
         ${beside.length ? `<div class="ingots" aria-label="Also running">${beside.map(j => `<a class="ingot" href="#/job/${j.id}"><b>${esc(j.name)}</b><span>also running · ${esc(toolName(j.tool))} · ${fmtDur(j.run_s)}</span></a>`).join("")}</div>` : ""}
@@ -1751,7 +1751,7 @@ async function pgParody(main, [jid]) {
   if (d.status !== "done") {
     main.innerHTML = `<div class="head"><div><p class="sub" style="margin:0 0 6px"><a href="#/parody" class="muted">Parody studio</a></p><h1>${esc(d.job.name)}</h1></div></div>
       <section class="pour ${d.status === "running" ? "" : "idle"}"><div class="what">${esc(d.status)}</div><div class="title" style="font-size:26px">Taking the song apart</div>
-      <div class="progress-line">${esc(d.job.progress || (d.status === "queued" ? "Waiting in the queue" : d.job.error || ""))}</div>${d.status === "running" ? '<div class="meter"><i></i></div>' : ""}</section>
+      <div class="progress-line">${esc(progText(d.job) || (d.status === "queued" ? "Waiting in the queue" : d.job.error || ""))}</div>${d.status === "running" ? '<div class="meter"><i></i></div>' : ""}</section>
       <p class="muted">Separating the vocal, transcribing the words and finding every note. The first time also downloads the models (about 12.5 GB).</p>`;
     if (["queued", "running"].includes(d.status)) every(4000, async () => { const x = await api("/api/parody/" + jid); if (x.status !== d.status || x.job.progress !== d.job.progress) pgParody(main, [jid]); });
     return;
@@ -1934,7 +1934,7 @@ async function pgPlaythrough(main, [jid]) {
   if (d.status !== "done" || !d.data) {
     main.innerHTML = `<div class="head"><div>${head}</div></div>
       <section class="pour ${d.status === "running" ? "" : "idle"}"><div class="what">${esc(d.status)}</div><div class="title" style="font-size:26px">Reviewing the recording</div>
-      <div class="progress-line">${esc(d.job.progress || (d.status === "queued" ? "Waiting in the queue" : d.job.error || ""))}</div>${d.status === "running" ? '<div class="meter"><i></i></div>' : ""}</section>
+      <div class="progress-line">${esc(progText(d.job) || (d.status === "queued" ? "Waiting in the queue" : d.job.error || ""))}</div>${d.status === "running" ? '<div class="meter"><i></i></div>' : ""}</section>
       <p class="muted">Transcribing the commentary, finding the issues, then cutting frames and clips for each one. The transcript is kept, so a re-analyse later only redoes the later steps.</p>`;
     if (["queued", "running"].includes(d.status)) every(4000, async () => { const x = await api("/api/playthrough/" + jid); if (x.status !== d.status || x.job.progress !== d.job.progress) pgPlaythrough(main, [jid]); });
     return;
@@ -2160,7 +2160,7 @@ async function pgJob(main, [jid]) {
       ${j.warning ? `<div class="warn" style="margin-bottom:18px">${esc(j.warning)}</div>` : ""}
       ${d.parent ? `<div class="panel" style="margin-bottom:18px">This is a step of <a href="#/job/${esc(d.parent.id)}"><b>${esc(d.parent.name)}</b></a> (${esc(toolName(d.parent.tool))}, ${esc(d.parent.status)}).</div>` : ""}
       ${j.tool === "review_playthrough" && j.status === "done" ? `<div class="panel" style="margin-bottom:18px"><a class="btn primary" href="#/playthrough/${esc(j.id)}">Open the review page</a> <span class="muted">check and fix the issues before handing the report to a coding agent</span></div>` : ""}
-      ${j.status === "running" ? `<section class="pour" style="margin-bottom:18px"><div class="what">Running</div><div class="clock"><b data-since="${esc(j.started)}">${fmtClock(s.run_s)}</b><span>elapsed</span></div><div class="progress-line" style="margin-top:4px;max-width:70%">${esc(j.progress || "Working on it")}</div><div class="meter"><i></i></div></section>` : ""}
+      ${j.status === "running" ? `<section class="pour" style="margin-bottom:18px"><div class="what">Running</div><div class="clock"><b data-since="${esc(j.started)}">${fmtClock(s.run_s)}</b><span>elapsed</span></div><div class="progress-line" style="margin-top:4px;max-width:70%">${esc(progText(j) || "Working on it")}</div><div class="meter"><i></i></div></section>` : ""}
       ${j.status === "queued" ? `<div class="panel" style="margin-bottom:18px">Waiting in the queue at position <b>${s.position}</b> for ${fmtDur(s.wait_s)}.</div>` : ""}
       ${heroResult(j, groups)}
       <section style="margin-bottom:18px"><h2>Files</h2>${d.files.length ? `<div class="cards">${groups.map(f => fileCard(f, false)).join("")}</div>` : `<div class="empty">${active ? "Files appear when the job finishes." : "This job has no files."}</div>`}</section>
@@ -2208,6 +2208,8 @@ async function pgJob(main, [jid]) {
     }
   });
 }
+// a pipeline's own step plus what that step is doing right now ("re-syncing the lips · rendering window 2 of 5")
+const progText = o => o ? [o.progress, o.step_progress].filter(Boolean).join(" · ") : "";
 // the job's main result, shown large at the top of a finished job: the first video, else picture, else 3D model;
 // it keeps its own shape (a portrait clip is tall, not cropped) and opens in the resizable viewer
 function heroResult(j, groups) {

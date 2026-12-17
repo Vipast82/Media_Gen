@@ -11,6 +11,7 @@ import tempfile as _tf
 os.environ.setdefault("STATE_DIR", _tf.mkdtemp(prefix="mg550state_"))
 os.environ.setdefault("WORKFLOW_DIR", str(Path(__file__).resolve().parent.parent / "workflows"))
 import server as S
+_UPDATE0 = S._update
 import assembly3d as A
 A.init(S)
 ok = 0
@@ -535,5 +536,21 @@ _ts = [_th.Thread(target=S.set_prefs, args=({"bgm_quality": "high"},)), _th.Thre
 _pp = S.prefs()
 check(_pp.get("bgm_quality") == "high" and _pp.get("segment_engine") == "sam3", f"two saves at once both stick ({_pp})")
 S.set_prefs({"bgm_quality": "standard", "segment_engine": "wevisone"})
+
+# 5.51 review: a pipeline shows what its running step is doing (the dub sat on "re-syncing the lips" for 20 minutes
+# while its step counted windows)
+S._jobs["par000000001"] = {"id": "par000000001", "status": "running", "progress": "re-syncing the lips", "params": {}, "tool": "dub_video", "workflow": "dub", "kind": "video", "library": "personal", "name": "dubtest", "model": "x", "created": "2026-12-17T05:00:00+00:00"}
+S._jobs["kid000000001"] = {"id": "kid000000001", "status": "running", "parent": "par000000001", "params": {}}
+_UPDATE0("kid000000001", progress="rendering window 2 of 5")
+check(S._jobs["par000000001"].get("step_progress") == "rendering window 2 of 5", "the step's progress reaches the pipeline")
+S._jobs["par000000001"]["started"] = "2026-12-17T05:00:00+00:00"
+check("rendering window 2 of 5" in S._describe(S._jobs["par000000001"]), "media_check_job shows it")
+_UPDATE0("kid000000001", status="done")
+check("step_progress" not in S._jobs["par000000001"], "cleared when the step ends")
+_UPDATE0("kid000000001", progress="x")
+_UPDATE0("par000000001", progress="upscaling")
+check("step_progress" not in S._jobs["par000000001"], "the pipeline's own next step replaces the detail")
+for _k in ("par000000001", "kid000000001"):
+    S._jobs.pop(_k, None)
 
 print(f"check_550 (all): {ok} checks passed")

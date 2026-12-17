@@ -120,6 +120,9 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
   grew to the picture's height and hid the rest.
 - **3D cards show the model.** A still is rendered once in the background the first time the card is shown and kept
   with the other previews; until then the card shows the cube.
+- **Pipelines show what their running step is doing.** A dub sat on "re-syncing the lips" for 20 minutes while its
+  step counted InfiniteTalk windows; the job page, dashboard and media_check_job now add the step's own progress
+  ("re-syncing the lips · rendering window 2 of 5").
 - Contact sheets, playthrough clips and brand-kit logos, intros and outros open in the viewer too. Cards open with
   Enter or Space.
 
