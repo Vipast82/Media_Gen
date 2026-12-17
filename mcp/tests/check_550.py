@@ -649,4 +649,21 @@ S.SINGER_URL = _su_was
 _src = open(Path(S.__file__)).read()
 check('"none of the new lines were sung: the song keeps the original words"' in _src, "a parody that sang no new line warns")
 
+# 5.51.4: the health line says when the prompt LLM refuses the key (a placeholder key failed every rewrite silently)
+import http.server as _hs, threading as _thr
+class _H401(_hs.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(401); self.end_headers(); self.wfile.write(b'{"error":"missing or wrong API key"}')
+    def log_message(self, *a): pass
+_srv = _hs.HTTPServer(("127.0.0.1", 0), _H401)
+_thr.Thread(target=_srv.serve_forever, daemon=True).start()
+_was = (S.PROMPT_LLM_URL, S.PROMPT_LLM_MODEL)
+S.PROMPT_LLM_URL, S.PROMPT_LLM_MODEL = f"http://127.0.0.1:{_srv.server_port}/v1", "test-model"
+S._LLM_PROBE.update(at=0.0, state=None)
+_st = _aio.run(S._llm_probe())
+check(_st and "wrong or missing API key" in _st, f"a refused key shows on the health line ({_st})")
+_srv.shutdown()
+S.PROMPT_LLM_URL, S.PROMPT_LLM_MODEL = _was
+S._LLM_PROBE.update(at=0.0, state=None)
+
 print(f"check_550 (all): {ok} checks passed")

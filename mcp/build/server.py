@@ -4175,7 +4175,9 @@ def run_singer(client: httpx.Client, jid: str) -> None:
         files = _singer_stems(job, work, jid)
         extra: dict = {}
         try:
-            if (work / "vocal_with_reverb.wav").is_file() and _vocal_activity(work / "vocal_with_reverb.wav") is None \
+            act = _vocal_activity(work / "vocal_with_reverb.wav") if (work / "vocal_with_reverb.wav").is_file() else []
+            # 5.51.4: "almost no voice" counts too: the parody mix's split had a 1 s blip and passed as singing
+            if (act is None or (act and sum(act) / len(act) < 0.03)) \
                     and (_levels(Path(p["inputs"]["song"])).get("mean_volume") or -99) > -40:
                 # 5.51.1: the lead-vocal model found no voice in a loud song (it happened on parody mixes); say so
                 # rather than hand back a silent vocals file as if it were the singing
@@ -6830,9 +6832,37 @@ async def health(request: Request):
     return JSONResponse(info, status_code=200 if healthy else 503)
 
 
+_LLM_PROBE: dict = {"at": 0.0, "state": None}
+
+
+async def _llm_probe() -> Optional[str]:
+    """5.51.4: is the prompt LLM answering with this key? None when fine. Asked at most once a minute. A changed or
+    placeholder PROMPT_LLM_KEY made every prompt rewrite and dub translation fail with HTTP 401 while the health line
+    still showed the model as set up."""
+    if not _llm_ready():
+        return None
+    if time.time() - _LLM_PROBE["at"] < 60:
+        return _LLM_PROBE["state"]
+    state = None
+    try:
+        headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
+        async with httpx.AsyncClient(timeout=5) as lc:
+            r = await lc.get(PROMPT_LLM_URL.rstrip("/") + "/models", headers=headers)
+        if r.status_code in (401, 403):
+            state = f"wrong or missing API key (HTTP {r.status_code}): check PROMPT_LLM_KEY in the app's settings"
+        elif r.status_code >= 500:
+            state = f"not answering (HTTP {r.status_code})"
+    except Exception as exc:  # noqa: BLE001
+        state = f"not reachable ({type(exc).__name__})"
+    _LLM_PROBE.update(at=time.time(), state=state)
+    return state
+
+
 async def health_info() -> tuple[dict, bool]:
+    llm_problem = await _llm_probe()
     info: dict = {"comfyui": "unknown", "workflows": {}, "active_jobs": _active_count(),
-                  "prompt_llm": f"{PROMPT_LLM_MODEL} at {PROMPT_LLM_URL}" if _llm_ready() else "not configured",
+                  "prompt_llm": (f"{PROMPT_LLM_MODEL} at {PROMPT_LLM_URL}" + (f" - {llm_problem}" if llm_problem else "")
+                                 if _llm_ready() else "not configured"),
                   "picture_check": vision_status()}
     try:
         async with httpx.AsyncClient(base_url=COMFY_URL, timeout=5) as c:
