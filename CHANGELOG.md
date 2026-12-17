@@ -114,6 +114,8 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
   screen, and for 3D models turn and reset view. The arrows (or ← →) step through every result on the page. Keys:
   F full screen, 0 fit, 1 actual size, B backdrop, R turn, Esc close. On a phone it fills the screen. Going back
   or to another page closes it, and focus returns to the card you opened.
+- **A finished job opens on its result.** The job page shows the main video, picture or 3D model large at the top,
+  in its own shape, with Open larger and Download; the files follow, then notes and timing (they came first).
 - **Card previews show the whole picture.** Portrait pictures and videos were cropped top and bottom: the 4:3 box
   grew to the picture's height and hid the rest.
 - **3D cards show the model.** A still is rendered once in the background the first time the card is shown and kept
