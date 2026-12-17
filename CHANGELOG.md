@@ -102,9 +102,35 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
 - The model clean-up no longer counts an old job's fallback file as in use. BiRefNet v1, picked by a 5.48 job, stayed
   "used" for ever next to v2.
 - Assembly notes say how many views the name finder used (they said five).
-- The model clean-up counts only the 3D file actually loaded as used, so BiRefNet v1 shows as unused next to v2.
+- The model clean-up counts only the 3D model file a job actually loaded as used, not every candidate it could have
+  picked.
 - The health check reads ComfyUI 0.49's attention choices. It said "not offered", although jobs did use Comfy
   Kitchen attention.
+
+### Web console: viewing results
+- **A new viewer for pictures, videos and 3D models.** It opens at the media's own shape (a portrait clip no longer
+  plays in a wide box with half the picture off-screen) and can be resized by dragging its corner; the size you
+  pick is kept for next time. Fit, actual size (1:1), backdrop (dark, light or checker for transparent PNGs), full
+  screen, and for 3D models turn and reset view. The arrows (or ← →) step through every result on the page. Keys:
+  F full screen, 0 fit, 1 actual size, B backdrop, R turn, Esc close. On a phone it fills the screen. Going back
+  or to another page closes it, and focus returns to the card you opened.
+- **Card previews show the whole picture.** Portrait pictures and videos were cropped top and bottom: the 4:3 box
+  grew to the picture's height and hid the rest.
+- **3D cards show the model.** A still is rendered once in the background the first time the card is shown and kept
+  with the other previews; until then the card shows the cube.
+- Contact sheets, playthrough clips and brand-kit logos, intros and outros open in the viewer too. Cards open with
+  Enter or Space.
+
+### Review fixes
+- A wrench, key, coin, sword and other naturally flat things no longer get "the model came out flat". A figure
+  holding one still does.
+- The singing video's job page shows the start it picked (it showed 0 s).
+- The first part-model release after media-mcp starts sends both trigger values, so ComfyUI can't answer it from a
+  cache kept across the restart.
+- Saving server defaults from two places at once keeps both changes.
+- Duet mixing has time limits on its ffmpeg steps.
+- MCP tool titles read properly ("Generate BGM", "Check 3D model"). The image needs mcp 1.30 (the newest 1.x). The
+  2.x SDK is a separate migration (renamed server class, new transport settings) and isn't part of this release.
 
 ## 5.50.1 (2026-12-16)
 From the first 5.50 run (Corvette v10, reusing v9's model; 2 min 20 s instead of 76 min). On the same model, the body

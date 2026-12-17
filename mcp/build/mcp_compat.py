@@ -142,6 +142,16 @@ def _base(prop: dict) -> dict:
     return prop
 
 
+_ACRONYMS = {"bgm": "BGM", "sfx": "SFX", "3d": "3D", "svg": "SVG", "mcp": "MCP"}
+
+
+def _title(name: str) -> str:
+    """'generate_bgm' -> 'Generate BGM', 'check_3d_model' -> 'Check 3D model' (the name clients show)"""
+    words = [_ACRONYMS.get(w, w) for w in name.split("_")]
+    words[0] = words[0][:1].upper() + words[0][1:]
+    return " ".join(words)
+
+
 def tidy(S) -> None:
     from mcp.types import ToolAnnotations
     mcp = S.mcp
@@ -177,7 +187,7 @@ def tidy(S) -> None:
             if props.get(k, {}).get("description"):
                 p["description"] = props[k]["description"]
         tool.annotations = ToolAnnotations(
-            title=tool.name.replace("_", " ").capitalize(),
+            title=_title(tool.name),
             readOnlyHint=tool.name in READ_ONLY,
             destructiveHint=tool.name in DESTRUCTIVE,
             idempotentHint=tool.name in READ_ONLY or tool.name in DESTRUCTIVE,

@@ -883,22 +883,24 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 return None
             model_thumbs["busy"].add(key)
 
+        work = S.STATE_DIR / "work" / f"thumb3d_{key}"
+        tmp = home / (key + ".tmp.png")
+
         def run():
             try:
                 home.mkdir(parents=True, exist_ok=True)
-                work = S.STATE_DIR / "work" / f"thumb3d_{key}"
-                tmp = home / (key + ".tmp.png")
                 with _render_one:
                     res = mt.thumbnail(src, work, tmp, size=420, bg="#121417")
                 if res and tmp.is_file():
                     tmp.replace(out)
                 else:
                     model_thumbs["failed"].add(key)
-                shutil.rmtree(work, ignore_errors=True)
             except Exception as exc:  # noqa: BLE001     a preview must never break the console
                 model_thumbs["failed"].add(key)
                 S.log.warning("3D card preview of %s failed: %s", src.name, exc)
             finally:
+                shutil.rmtree(work, ignore_errors=True)
+                tmp.unlink(missing_ok=True)
                 with model_thumbs["lock"]:
                     model_thumbs["busy"].discard(key)
 

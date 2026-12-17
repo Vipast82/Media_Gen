@@ -684,6 +684,7 @@ def run_s2v(client, jid: str) -> None:
             prod["drive"] = str(drv)
             S._update(jid, prod=prod)
             p = dict(p, audio_start=start, seconds=secs)
+            S._update(jid, params=p)        # the job page and a redo show where it really started
     seg = work / "segment.wav"
     if not seg.is_file():
         S._ffmpeg_ok("-ss", f"{start:.3f}", "-t", f"{secs + 0.5:.3f}", "-i", p["inputs"]["audio"], "-ar", "44100",

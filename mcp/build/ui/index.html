@@ -726,6 +726,7 @@ document.addEventListener("click", e => {
 });
 function lightbox(item, items, index = 0) {
   const list = items && items.length ? items : [item];
+  const opener = document.activeElement;                 // focus goes back here when the viewer closes
   let at = Math.max(0, Math.min(index, list.length - 1));
   const scrim = document.createElement("div");
   scrim.className = "scrim vscrim";
@@ -832,7 +833,9 @@ function lightbox(item, items, index = 0) {
   window.addEventListener("pointerup", endDrag);
   const close = () => { stage.querySelectorAll("video,audio").forEach(m => m.pause());
     if (document.fullscreenElement === box) document.exitFullscreen().catch(() => {});
-    scrim.remove(); document.removeEventListener("keydown", onKey); window.removeEventListener("pointerup", endDrag); };
+    scrim.remove(); document.removeEventListener("keydown", onKey); window.removeEventListener("pointerup", endDrag);
+    window.removeEventListener("hashchange", close);
+    if (opener && opener.isConnected) opener.focus({preventScroll: true}); };
   const onKey = e => {
     if ([...document.querySelectorAll(".scrim")].pop() !== scrim || e.target.closest("input,textarea,select")) return;
     const k = e.key;
@@ -855,6 +858,7 @@ function lightbox(item, items, index = 0) {
   scrim.querySelector("[data-reset]").onclick = () => { const mv = stage.querySelector("model-viewer");
     if (mv) { mv.cameraOrbit = "0deg 75deg 105%"; mv.fieldOfView = "auto"; mv.cameraTarget = "auto auto auto"; mv.jumpCameraToGoal && mv.jumpCameraToGoal(); } };
   document.addEventListener("keydown", onKey);
+  window.addEventListener("hashchange", close);          // Back or a link to another page closes the viewer
   document.body.append(scrim);
   show();
   box.focus();
@@ -2307,10 +2311,10 @@ function groupFiles(files) {
 }
 function fileCard(f, selectable = true) {
   const formats = f.formats && f.formats.length > 1 ? f.formats : null;
-  const pv = f.kind === "image" ? `<div class="pv" data-lb><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
-    : f.kind === "video" ? `<div class="pv is-video" data-lb><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
+  const pv = f.kind === "image" ? `<div class="pv" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
+    : f.kind === "video" ? `<div class="pv is-video" data-lb tabindex="0" role="button" aria-label="Play ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "audio" ? `<div class="pv audio"><audio controls preload="none" src="${esc(f.url)}"></audio></div>`
-    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
+    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)} in 3D" title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
     : f.kind === "model" ? `<div class="pv model" title="Open it in Blender, Roblox Studio or a slicer">${ICON.cube}<span>${esc((f.url.match(/\.(\w+)$/) || ["", "3D"])[1].toUpperCase())} file</span></div>`
     : `<div class="pv audio">${ICON.file}</div>`;
   const ck = selectable ? `<input type="checkbox" class="ck" aria-label="Select ${esc(f.name)}">` : "";
@@ -2322,6 +2326,8 @@ function fileCard(f, selectable = true) {
       <div class="row" style="margin-top:7px;gap:6px">${formats ? formats.map(x => `<a class="btn sm" href="${esc(x.url)}" download title="Download ${esc(x.name)}">${esc(x.name.slice(x.name.lastIndexOf(".") + 1))}</a>`).join("") : `<a class="btn sm" href="${esc(f.url)}" download>Download</a>`}${f.job_id ? `<a class="btn ghost sm" href="#/job/${esc(f.job_id)}">Job</a>` : ""}</div></div></div>`;
 }
 function bindCards(root, onSel) {
+  $$(".card [data-lb]", root).forEach(pv => pv.onkeydown = e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pv.click(); } });
   $$(".card [data-lb]", root).forEach(pv => pv.onclick = () => {
     // the viewer steps through every viewable result on the page, starting at the one clicked
     const cards = $$(".card", root).filter(c => c.querySelector("[data-lb]"));

@@ -438,12 +438,14 @@ PREFS_ALLOWED = {
     "refiner_auto": ("direct3d", "direct3d_native"),      # generate_3d_model refiner="auto" with several views
 }
 _prefs_cache: dict = {"mtime": None, "data": {}}
+_prefs_lock = threading.Lock()
 
 
 def prefs() -> dict:
     f = STATE_DIR / "prefs.json"
     try:
-        mt = f.stat().st_mtime
+        st = f.stat()
+        mt = (st.st_mtime_ns, st.st_size)       # two saves inside one coarse mtime tick still read fresh
     except OSError:
         return {}
     if mt != _prefs_cache["mtime"]:
@@ -465,12 +467,14 @@ def set_prefs(changes: dict) -> dict:
     if bad:
         raise ValueError("unknown setting or value: " + ", ".join(bad) + "; allowed: "
                          + "; ".join(f"{k}: {'/'.join(v)}" for k, v in PREFS_ALLOWED.items()))
-    data = {**prefs(), **changes}
-    f = STATE_DIR / "prefs.json"
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    os.replace(tmp, f)
-    return prefs()
+    with _prefs_lock:                           # two saves at once must not lose one's change or race on the tmp file
+        data = {**prefs(), **changes}
+        f = STATE_DIR / "prefs.json"
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        os.replace(tmp, f)
+        _prefs_cache.update(mtime=None)
+        return prefs()
 
 
 _sa3_systems: dict = {}

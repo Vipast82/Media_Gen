@@ -325,7 +325,10 @@ _sent = []
 _orig_has, _orig_exec = S.comfy_has_node, S._comfy_exec
 S.comfy_has_node = lambda c, cls: cls == "ClearAllModelCaches"
 S._comfy_exec = lambda c, j, key, mk: _sent.append((key, mk())) or {}
-check(A.release_part_models(None, "x") and A.release_part_models(None, "x"), "the release runs")
+A._release["n"] = 0
+check(A.release_part_models(None, "x") and len(_sent) == 2, "the first release after a start sends both trigger values")
+_sent.clear()
+check(A.release_part_models(None, "x") and len(_sent) == 1 and A.release_part_models(None, "x"), "the release runs")
 check(_sent[0][1]["1"]["class_type"] == "ClearAllModelCaches"
       and _sent[0][1]["1"]["inputs"]["trigger"] != _sent[1][1]["1"]["inputs"]["trigger"],
       "Clear All Model Caches with a flipped trigger each time (never answered from the cache)")
@@ -524,5 +527,13 @@ check(_M3._flat_by_nature({}, {"name": "sw550_wrench"}), "the job name counts (u
 check(not _M3._flat_by_nature({"description": "a knight holding a sword"}, {}), "a knight with a sword is a figure")
 check(not _M3._flat_by_nature({"description": "a friendly bear mascot"}, {}), "a bear is not flat by nature")
 check(not _M3._flat_by_nature({"description": "keyboard"}, {}), "whole words only (keyboard is not key)")
+
+# 5.51 review: saving prefs from two threads keeps both changes
+import threading as _th
+_ts = [_th.Thread(target=S.set_prefs, args=({"bgm_quality": "high"},)), _th.Thread(target=S.set_prefs, args=({"segment_engine": "sam3"},))]
+[t.start() for t in _ts]; [t.join() for t in _ts]
+_pp = S.prefs()
+check(_pp.get("bgm_quality") == "high" and _pp.get("segment_engine") == "sam3", f"two saves at once both stick ({_pp})")
+S.set_prefs({"bgm_quality": "standard", "segment_engine": "wevisone"})
 
 print(f"check_550 (all): {ok} checks passed")

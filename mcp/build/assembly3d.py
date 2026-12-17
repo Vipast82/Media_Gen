@@ -643,11 +643,15 @@ def release_part_models(client, jid: str) -> bool:
     each time so ComfyUI never answers it from its cache."""
     if not S.comfy_has_node(client, "ClearAllModelCaches"):
         return False
-    _release["n"] += 1
-    flip = bool(_release["n"] % 2)
+    # the first release after media-mcp starts runs both values: ComfyUI may still hold either one from before the
+    # restart, and a cached answer would release nothing
+    rounds = 2 if _release["n"] == 0 else 1
     try:
-        S._comfy_exec(client, jid, f"assembly_release_{_release['n']}",
-                      lambda: {"1": {"class_type": "ClearAllModelCaches", "inputs": {"trigger": flip}}})
+        for _ in range(rounds):
+            _release["n"] += 1
+            flip = bool(_release["n"] % 2)
+            S._comfy_exec(client, jid, f"assembly_release_{_release['n']}",
+                          lambda: {"1": {"class_type": "ClearAllModelCaches", "inputs": {"trigger": flip}}})
         return True
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: the part models were not released: %s", jid, exc)

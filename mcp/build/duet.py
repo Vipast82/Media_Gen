@@ -187,10 +187,10 @@ def _load(path, sr: int):
     """Stereo float32 [2, n] at sr, decoded by ffmpeg (5.51: librosa is not in the media-mcp image)."""
     import subprocess
     pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
-                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+                         "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
     ch = 2 if (pr.stdout.strip() or "1").split(",")[0].strip() not in ("1",) else 1
     res = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"],
-                         capture_output=True)
+                         capture_output=True, timeout=600)
     if res.returncode != 0 or not res.stdout:
         raise RuntimeError(f"could not read {Path(path).name}: " + res.stderr.decode(errors="ignore")[-200:])
     y = np.frombuffer(res.stdout, np.float32).reshape(-1, ch).T.astype(np.float64)
@@ -229,7 +229,7 @@ def mix_duet(instrumental, vocal_a, vocal_b, spans: list, out: Path, sr: int = 4
     import subprocess
     res = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-",
                           "-c:a", "pcm_s24le", str(out)], input=np.ascontiguousarray(mix.T, dtype=np.float32).tobytes(),
-                         capture_output=True)
+                         capture_output=True, timeout=600)
     if res.returncode != 0:
         raise RuntimeError("could not write the duet mix: " + res.stderr.decode(errors="ignore")[-300:])
     return {"b_level_db": round(20 * float(np.log10(max(match, 1e-9))), 1), "peak_before": round(peak, 3)}
