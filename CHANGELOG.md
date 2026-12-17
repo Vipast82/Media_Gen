@@ -129,6 +129,10 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
   cache kept across the restart.
 - Saving server defaults from two places at once keeps both changes.
 - Duet mixing has time limits on its ffmpeg steps.
+- Options review: every tool parameter now reaches chat clients with help text (media_check_job's wait_seconds,
+  generate_3d_model's qa_votes and anchor_image, check_3d_model's creature checks had none), and the tool reference
+  covers the sheet-build options, convert_3d_model's remesh and bake sizes, build_vehicle and the private-library
+  tools.
 - MCP tool titles read properly ("Generate BGM", "Check 3D model"). The image needs mcp 1.30 (the newest 1.x). The
   2.x SDK is a separate migration (renamed server class, new transport settings) and isn't part of this release.
 

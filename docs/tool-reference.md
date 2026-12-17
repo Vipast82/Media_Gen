@@ -952,7 +952,7 @@ Each panel picture is checked: drawn words, balloons and signs are painted out, 
 | household (v5.26) | every model, like personal | a separate shelf for the family: its own files, voices and characters |
 | private | every model plus your own presets | console only (chat sees it only when switched on), optional PIN |
 
-LeVo songs and the parody tools always save into `personal`. After adding or deleting a library, press **test** on Media_Gen in Foundry Router so chat clients see the new list. Deleting a library keeps its files on disk unless "also delete its files" is ticked.
+A private library with chat access switched on adds four tools: `private_image` and `private_video` (a picture or a clip from one of its presets) and `create_private_image` / `create_private_video` (the same with the library's planning step); their own help in the tool listing describes the options. LeVo songs and the parody tools always save into `personal`. After adding or deleting a library, press **test** on Media_Gen in Foundry Router so chat clients see the new list. Deleting a library keeps its files on disk unless "also delete its files" is ticked.
 
 **Saved characters.** Made in the console's Characters page: a name, a picture (face visible, plain background works best), a description of the look, and a voice (a registered voice in the same library, or a voice description). Use the name in `create_comic` and `create_short_film` (`characters: ["Fox"]`) or `create_presenter_video` (`character: "Fox"`); the same face, outfit and voice come back every time. `list_voices` lists them.
 
@@ -1033,6 +1033,19 @@ Result: `mp4`, `srt`, `vtt`, `script_txt`; character portraits it made and every
 | `shape_resolution` | 1024 | 5.38.4: 1024 or 1536 voxels for the shape (1536: more detail, more video memory, longer). |
 | `clean_mesh` | true | The refined mesh is rebuilt as one watertight solid before the game mesh is cut: no loose shards, double shells or buried faces. "always": also for an unrefined shape (refiner "none"). |
 | `texture_model` | "auto" | UltraTex now paints colour only (no metal map, matte material) from the front drawing plus every side and back drawing that matches the model; where no drawing given to it sees the surface, Hi3D's colours are used. |
+| `anchor_image` | none | A three-quarter picture to build the shape from, used as given (not redrawn). |
+| `image_view` | "auto" | One picture with turnaround: which side it shows (front, left, right, back); "auto" asks the vision model. |
+| `side_view` | "auto" | Which way the side drawing faces ("faces_left" / "faces_right"); "auto" checks where the head points. |
+| `skip_views` / `fix_views` / `keep_views` | none | Leave drawings out (`["back"]`), redraw one to agree with the others (`{"back": "the tail points straight back"}`, usually better than skipping), or protect drawings from `check_views`. |
+| `check_views` | true | Before building, a back much wider than the front or a side drawn tipped is left out or redrawn. |
+| `fix_pose` | true | A side drawn mid-stride is redrawn standing, so a four-legged animal doesn't get a leg at every crossing. |
+| `part_check` | true | Named parts are placed in each drawing and checked; a part on the wrong side leaves that drawing out or redraws it. |
+| `expected_legs` / `other_ground_contacts` / `expected_parts` | from the description | What the finished model must have; tails or wing tips touching the ground are never counted as legs. |
+| `leg_retry` | true | Builds once more only for clearly too many or far too few legs, or a crumpled surface. |
+| `qa` / `qa_votes` | true / false | 16 close renders checked by the vision model; `qa_votes` asks twice and keeps only problems seen both times. |
+| `mv_fov` | 20 | The multi-view camera's field of view (the rig Pixal3D was trained with). |
+| `paint_views` | true | The game model's colours are painted straight from the drawings, each drawing colouring only what it sees. |
+| `drop_strays` | true | Small loose pieces under 3 % of the surface are deleted from the game model (the detailed .glb keeps them). |
 
 Order of a build: read the sheet, redraw the anchor if needed (wings, a mid-stride side), shape, turn to face forward, leg and surface checks, at most one rebuild (too many legs, far too few, a crumpled surface, or, since 5.38.2, a part such as a tail that came out as a separate piece clear of the body: that one is rebuilt from the other drawing, which shows where the part joins), paint the kept build, strict review (eyes on head close-ups, single items on both flanks, invented decoration).
 
@@ -1226,10 +1239,13 @@ Four tools for any 3D model: a `generate_3d_model` job_id (its game `.glb`), an 
 **check_3d_model**(model, library, print_size_mm, name): CPU, seconds. Triangles per mesh, vertices, separate parts, holes (open edges, counted after merging the vertices that UV seams split) and non-manifold edges, size, texture sizes, skeleton, bone influences and animations, plus a thumbnail and a `report_json`. Two verdicts:
 - *Game / Roblox*: 20,000 triangles per mesh, maps used at up to 1024 px, at most 4 bone influences per vertex, and the height in studs (1 stud = 0.28 m; if the units look like centimetres it says so).
 - *3D printing*: closed (watertight), consistent face directions, no non-manifold edges; with `print_size_mm`, the printed size and volume.
+- *Creature checks* (optional): `expected_legs` (legs that reach the ground), `expected_parts` (e.g. `{"tails": 1, "horns": 2}`), `other_ground_contacts` (a tail tip or wing tips that touch the ground and aren't legs) and `qa_votes` (ask the vision check twice and keep only problems seen both times).
 
 **preview_3d_model**(model, library, seconds=6, size=720, elevation=72, background="#2b3038", name): CPU. One full turn as an MP4 (24 fps) and a three-quarter `preview_png`, drawn by headless Chromium with model-viewer on software WebGL, so the GPU stays free. About 1 s per frame at 720 px. STL files are stood up (Z-up to Y-up) first.
 
-**convert_3d_model**(model, library, formats, stl_scale=1, name): `"stl"` (3D printing, colours dropped, stood Z-up for slicers), `"obj"` (zipped with its .mtl and textures), `"glb"`, and `"fbx"` (Roblox Studio's 3D Importer, Unity, Blender; textures embedded). FBX in or out uses Blender in the rig service. `stl_scale=1000` turns metres into millimetres.
+**convert_3d_model**(model, library, formats, stl_scale=1, name): `"stl"` (3D printing, colours dropped, stood Z-up for slicers), `"obj"` (zipped with its .mtl and textures), `"glb"`, and `"fbx"` (Roblox Studio's 3D Importer, Unity, Blender; textures embedded). FBX in or out uses Blender in the rig service. `stl_scale=1000` turns metres into millimetres. For a remeshed, baked game copy, `remesh_triangles` (default 10000, Roblox allows 20000 per MeshPart) and `bake_size` (512-4096, default 1024) set its size.
+
+**build_vehicle**(model, library, length, front_axle, rear_axle, wheel_radius, wheel_width, cut_arches, symmetrize, flip, rim_color, tyre_color, spokes, formats, name): Blender in the rig service, about a minute, no GPU. Turns a car, kart, truck or buggy model into a Roblox vehicle: scaled to `length` studs and stood on the ground, axles found from the side profile (wheel contacts, or empty wheel arches on a body built without wheels), a clean arch cut for each wheel, and four procedural wheels (tyre, rim with spokes, hub) as their own parts with pivots at the hubs (Body, Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR). Gives .glb and .fbx, CarSetup.lua (a Script that builds springs, steering and drive from a VehicleSeat; tunable with Model attributes), a thumbnail and a JSON report. Best input: generate_3d_model with `fix_views={"all": "remove the four wheels; leave empty, dark wheel arches"}`. The axle and wheel settings override what it finds.
 
 **rig_3d_model**(model, library, method="auto", body_type="auto", clips, seed, formats=["fbx","glb"], skeleton="auto", name).
 
@@ -1456,6 +1472,7 @@ Get the status and result of a media job: queued, running (with progress), done 
 | Parameter | Type | Default | Allowed / notes |
 | --- | --- | --- | --- |
 | `job_id` | string | `"last"` | 12-character job id; `"last"` (or empty) checks the newest job. Text around the id (`job_id: 0f7284a082ec`) is fine |
+| `wait_seconds` | integer | `0` | 0-45: wait up to this long for the job to finish before answering (one call instead of several when a job is nearly done) |
 
 #### media\_list\_jobs
 

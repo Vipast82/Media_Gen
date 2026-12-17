@@ -57,6 +57,18 @@ TOOL_HELP = {
     ("stitch_videos", "audio_start_seconds"): "skip this far into the soundtrack (default 0).",
     ("generate_parody_song", "steps"): "8-64 (default 32): more steps are slower and a little cleaner.",
     ("generate_parody_song", "cfg"): "1-6 (default 3): how closely the voice clip is followed.",
+    # 5.51 options review: parameters that reached clients with no help at all
+    ("media_check_job", "wait_seconds"): "0-45 (default 0): wait up to this long for the job to finish before "
+                                         "answering (one call instead of several when a job is nearly done).",
+    ("generate_3d_model", "qa_votes"): "(default false) the finished-model check asks twice with other groupings of "
+                                       "views and keeps only problems seen both times (slower, fewer false alarms).",
+    ("generate_3d_model", "anchor_image"): "a three-quarter picture to build the shape from, used as given (not "
+                                           "redrawn); the other views still guide the build.",
+    ("check_3d_model", "expected_legs"): "the real leg count, checked against the legs that reach the ground.",
+    ("check_3d_model", "expected_parts"): 'what the model must have, e.g. {"tails": 1, "horns": 2, "wings": 0}.',
+    ("check_3d_model", "other_ground_contacts"): "parts that touch the ground but aren't legs (a tail tip, wing tips, a "
+                                                 "cape hem); never counted as legs.",
+    ("check_3d_model", "qa_votes"): "(default false) ask the vision check twice and keep only problems seen both times.",
 }
 _BLANK = {"", "null", "none", "nil", "undefined", "auto", "automatic", "default", "n/a", "na"}
 _TRUE = {"true", "yes", "on", "1", "y"}
