@@ -666,8 +666,8 @@ def run_s2v(client, jid: str) -> None:
 
 # ------------------------------------------------------------------ tools
 DOC_DANCE = """Make a real person dance, from one FULL-BODY photo of them (head to feet works best).
-photo: the person (a job_id, upload: or link). likeness_consent: must be true - the photo shows you, or an adult who
-  agreed to be animated like this (public figures and anyone under 18 are refused).
+photo: the person (a job_id, upload: or link). likeness_consent: default true (the owner's photos, personal use); false refuses. Public figures and anyone under
+  18 are refused either way.
 Two ways:
   dance_video given -> they copy that clip's moves exactly (Wan Animate 2): body, hands and face follow the clip,
     the look comes from the photo. Any dance or performance clip works (a music video, a TikTok dance, yourself).
@@ -686,8 +686,8 @@ About 10 minutes per 5 s copied (Wan Animate 2) or 25-40 minutes per 5 s danced 
 
 DOC_SING = """Make a real person sing with their WHOLE BODY from one photo (Wan 2.2 S2V): head, shoulders, arms and
 posture move with the voice, not just the lips. For close-ups and long takes use generate_video engine="infinitetalk".
-photo: the person (full body or waist up). likeness_consent: must be true (you, or an adult who agreed; public
-  figures and anyone under 18 are refused).
+photo: the person (full body or waist up). likeness_consent: default true (the owner's photos, personal use); false
+  refuses. Public figures and anyone under 18 are refused either way.
 audio: the song or vocal (job_id, job_id#vocals_flac, upload: or link). audio_start_seconds / seconds pick the part
   (up to 40 s). vocal_stem: "auto" (split the vocals off a full mix so the music doesn't move the body; default),
   "on" or "off".
@@ -714,7 +714,7 @@ def register(server) -> None:
         log.warning("bodymotion: requirements not extended: %s", exc)
 
     @S.mcp.tool(description=DOC_DANCE + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
-    def generate_dance_video(photo: str, library: str, likeness_consent: bool = False,
+    def generate_dance_video(photo: str, library: str, likeness_consent: bool = True,
                              dance_video: Optional[str] = None, music: Optional[str] = None,
                              dance_start_seconds: float = 0.0, music_start_seconds: float = 0.0,
                              seconds: Optional[float] = None,
@@ -785,7 +785,7 @@ def register(server) -> None:
                         eta=f"about {max(25, secs // 5 * 30)} minutes")
 
     @S.mcp.tool(description=DOC_SING + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
-    def generate_singing_video(photo: str, audio: str, library: str, likeness_consent: bool = False,
+    def generate_singing_video(photo: str, audio: str, library: str, likeness_consent: bool = True,
                                audio_start_seconds: float = 0.0, seconds: Optional[float] = None,
                                vocal_stem: Literal["auto", "on", "off"] = "auto",
                                size: Literal["vertical", "landscape", "square"] = "vertical",

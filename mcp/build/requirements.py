@@ -42,6 +42,7 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "ace_1.5_vae.safetensors": ("vae", "Comfy-Org/ace_step_1.5_ComfyUI_files", "split_files/vae/ace_1.5_vae.safetensors"),
     # Stable Audio 3 (generate_bgm, generate_sfx)
     "stable_audio_3_medium.safetensors": ("checkpoints", "Comfy-Org/stable-audio-3", "checkpoints/stable_audio_3_medium.safetensors"),
+    "stable_audio_3_medium_base.safetensors": ("checkpoints", "Comfy-Org/stable-audio-3", "checkpoints/stable_audio_3_medium_base.safetensors"),
     "stable_audio_3_small_sfx.safetensors": ("checkpoints", "Comfy-Org/stable-audio-3", "checkpoints/stable_audio_3_small_sfx.safetensors"),
     "t5gemma_b_b_ul2.safetensors": ("text_encoders", "Comfy-Org/stable-audio-3", "text_encoders/t5gemma_b_b_ul2.safetensors"),
     "qwen3.5_2b_bf16.safetensors": ("text_encoders", "Comfy-Org/Qwen3.5", "text_encoders/qwen3.5_2b_bf16.safetensors"),
@@ -132,6 +133,7 @@ SETS = {
     "ace_high": ["acestep_v1.5_xl_sft_bf16.safetensors", "qwen_0.6b_ace15.safetensors", "qwen_4b_ace15.safetensors",
                  "ace_1.5_vae.safetensors"],
     "sa3_medium": ["stable_audio_3_medium.safetensors", "t5gemma_b_b_ul2.safetensors", "qwen3.5_2b_bf16.safetensors"],
+    "sa3_base": ["stable_audio_3_medium_base.safetensors", "t5gemma_b_b_ul2.safetensors", "qwen3.5_2b_bf16.safetensors"],
     "sa3_small": ["stable_audio_3_small_sfx.safetensors", "t5gemma_b_b_ul2.safetensors", "qwen3.5_2b_bf16.safetensors"],
     "ltx25": ["ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
               "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors", "ltx-2.5-video-vae-bf16.safetensors",
@@ -148,7 +150,7 @@ SETS = {
 }
 SET_LABELS = {"skintokens": "SkinTokens (rigging, 0.7 GB)", "klein": "FLUX 3 Klein", "krea": "Krea 2 Turbo", "krea_style": "Krea 2 style reference", "birefnet": "BiRefNet",
               "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "relayvsr_x2": "RelayVSR 2x", "relayvsr_x4": "RelayVSR 4x", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
-              "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium",
+              "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium", "sa3_base": "Stable Audio 3 Medium Base (quality)",
               "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)",
               "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA", "ultratex": "UltraTex (FLUX.2 Klein base 9B, non-commercial)"}
 VOICE_NOTE = "Voice models (VoxCPM2, Breeze, Whisper) download by themselves the first time they are used."
@@ -184,7 +186,10 @@ def needs(tool: str, args: dict) -> Optional[dict]:
     elif tool == "remove_background":
         req.append("rmbg3" if a.get("engine") == "rmbg3" else "birefnet")
     elif tool == "segment_image":
-        req.append("wevisone")
+        eng = a.get("engine") or "auto"
+        if eng == "auto":
+            eng = S.pref("segment_engine", "wevisone") if S is not None and hasattr(S, "pref") else "wevisone"
+        req.append("sam3" if eng == "sam3" else "wevisone")
         notes.append("WeVisOne-VL needs ComfyUI 0.49 or newer.")
     elif tool == "remove_object_from_video":
         req.append("obscura")
@@ -205,7 +210,8 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         else:
             req.append("ace_high" if a.get("quality") == "high" else "ace_fast")
     elif tool == "generate_bgm":
-        req.append("sa3_small" if a.get("model") == "small" else "sa3_medium")
+        req.append({"small": "sa3_small", "medium_base": "sa3_base"}.get(
+            a.get("model") or ("medium_base" if a.get("quality") == "high" else None), "sa3_medium"))
     elif tool == "generate_sfx":
         req.append("sa3_small" if (a.get("model") or getattr(S, "SFX_DEFAULT_MODEL", "medium")) == "small" else "sa3_medium")
     elif tool == "generate_video":
@@ -595,6 +601,13 @@ def _status_3d(args: dict) -> dict:
             req.append(e)
         nodes += dn["missing_nodes"]
         notes += [n[0].upper() + n[1:] + "." for n in dn["notes"]]
+        e27 = __import__("sys").modules.get("engines27")
+        if e27 is not None and dn.get("version") == "1.0" and S.pref("d3d_version", "1.1") == "1.1":
+            # 5.51: 1.1 is the chosen version but not here yet: offered as optional (1.0 runs meanwhile)
+            want11 = [e27.D3D_STAGES_11[r] for r in (512, 1024, 1536) if r <= max(512, int(detail or 1024))]
+            inst = _installed({"diffusion_models"})
+            opt += [dict(_entry(f, inst, dls), role="direct3d_native") for f in want11]
+            opt_labels.append("Direct3D-V3 1.1 (finer relief; used instead of 1.0 once installed)")
     if refiner == "direct3d" or multi:
         d3d = m3.d3d_status(detail)
         rows = _d3d_entries(m3, detail, dls)
@@ -928,6 +941,10 @@ def _loop():
                     start_update(todo)
         except Exception:  # noqa: BLE001
             log.exception("model update check failed")
+        try:
+            purge_old_trash()
+        except Exception:  # noqa: BLE001
+            log.exception("model trash purge failed")
         time.sleep(1800)
 
 
@@ -1052,7 +1069,7 @@ def usage_report() -> dict:
     total = lambda c: sum(x["size"] for x in out if x["category"] == c)   # noqa: E731
     return {"files": out, "disk": inst["disk"],
             "unused_bytes": total("unused"), "partial_bytes": total("partial"),
-            "own_bytes": total("own"), "trash": trash_list(),
+            "own_bytes": total("own"), "trash": trash_list(), "trash_keep_days": TRASH_KEEP_DAYS,
             "counts": {c: sum(1 for x in out if x["category"] == c) for c in ("used", "unused", "own", "partial", "node_pack", "downloading")}}
 
 
@@ -1146,6 +1163,32 @@ def trash_empty(ids: Optional[list[str]] = None) -> dict:
     return {"deleted": n, "freed": freed}
 
 
+TRASH_KEEP_DAYS = float(os.environ.get("TRASH_KEEP_DAYS", "7"))
+
+
+def purge_old_trash(keep_days: float = None) -> dict:
+    """5.51: the model trash empties itself. A clean-up batch older than TRASH_KEEP_DAYS (7 by default; 0 keeps
+    everything until emptied by hand) is deleted for good, so the space comes back without a visit to the console."""
+    keep = TRASH_KEEP_DAYS if keep_days is None else keep_days
+    root = _trash_root() if M and M.available() else None
+    if keep <= 0 or not root or not root.is_dir():
+        return {"deleted": 0, "freed": 0}
+    cutoff = time.time() - keep * 86400
+    ids = []
+    for stamp in root.iterdir():
+        try:
+            when = time.mktime(time.strptime(stamp.name, "%Y%m%d-%H%M%S"))
+        except ValueError:
+            continue
+        if stamp.is_dir() and when < cutoff:
+            ids += [f"{stamp.name}/{f.relative_to(stamp).as_posix()}" for f in stamp.rglob("*") if f.is_file()]
+    if not ids:
+        return {"deleted": 0, "freed": 0}
+    res = trash_empty(ids)
+    log.info("model trash: %d files older than %g days deleted (%.1f GB freed)", res["deleted"], keep, res["freed"] / 1e9)
+    return res
+
+
 def _tidy_trash() -> None:
     root = _trash_root()
     if not root.is_dir():
@@ -1181,6 +1224,8 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
         return {"lip_sync": p.get("lip_sync")}
     if tool in ("upscale_image", "generate_bgm", "generate_sfx"):
         return {"model": p.get("model")}
+    if tool == "segment_image":
+        return {"engine": p.get("engine") or "wevisone"}
     if tool == "remove_background":
         return {"engine": "rmbg3" if workflow == "rmbg3" else "birefnet"}
     if tool == "generate_music":

@@ -2156,6 +2156,19 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         rq = _req()
         return await _thread(lambda: rq.cleanup([str(x) for x in paths]))
 
+    @api("/api/prefs")
+    async def prefs_get(request: Request):
+        """5.51: the server-side defaults a live A/B can change (bgm quality, segment engine, Direct3D version...)."""
+        return {"prefs": S.prefs(), "allowed": {k: list(v) for k, v in S.PREFS_ALLOWED.items()}}
+
+    @api("/api/prefs", methods=("POST",))
+    async def prefs_set(request: Request):
+        body = await _json(request)
+        try:
+            return {"prefs": await _thread(lambda: S.set_prefs({str(k): str(v) for k, v in body.items()}))}
+        except ValueError as exc:
+            raise ApiError(str(exc))
+
     @api("/api/models/trash/restore", methods=("POST",))
     async def models_trash_restore(request: Request):
         body = await _json(request)

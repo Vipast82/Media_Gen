@@ -120,9 +120,11 @@ def d3d_native_status(detail: str = "1024") -> dict:
         return {"ready": False, "missing_files": [], "missing_nodes": ["engines27"], "notes": ["engines27.py not loaded"],
                 "files": [], "download_gb": 0.0}
     root = _models_dir()
-    want = [(e27.D3D_STAGES[r], "diffusion_models") for r in (512, 1024, 1536) if r <= max(512, int(detail or 1024))]
+    version = e27.d3d_version(lambda f: bool(root and (root / "diffusion_models" / f).is_file()))
+    stages = e27.d3d_stages(version)
+    want = [(stages[r], "diffusion_models") for r in (512, 1024, 1536) if r <= max(512, int(detail or 1024))]
     want.append((e27.D3D_DINO, "clip_vision"))
-    sizes = {e27.D3D_DINO: 1.68}
+    sizes = {e27.D3D_DINO: 1.68, **e27.D3D_SIZES_GB}
     files = [{"role": "direct3d_native", "file": f, "folder": folder, "size_gb": sizes.get(f, 2.49),
               "url": f"{HF}/Comfy-Org/Direct3D-v3/resolve/main/{folder}/{f}", "path": f"{folder}/{f}", "gated": False,
               "installed": bool(root and (root / folder / f).is_file())} for f, folder in want]
@@ -132,7 +134,7 @@ def d3d_native_status(detail: str = "1024") -> dict:
     nodes = missing_nodes_only(e27.D3D_NATIVE_NODES)
     notes = ["update ComfyUI to 0.48 or newer (it has the Direct3D-V3 nodes built in)"] if nodes else []
     return {"ready": not missing and not nodes, "missing_files": missing, "missing_nodes": nodes, "notes": notes,
-            "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2)}
+            "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2), "version": version}
 
 
 def roles(model: str, texture: bool, refiner: str = "hi3d") -> list[str]:
@@ -2557,6 +2559,8 @@ def pick_refiner(refiner: str, multi: bool, detail: str) -> tuple[str, list[str]
         return refiner, []
     if not multi:
         return "hi3d", []
+    if S is not None and S.pref("refiner_auto", "direct3d") == "direct3d_native" and d3d_native_status(detail)["ready"]:
+        return "direct3d_native", []              # 5.51: chosen after the 1.0 / 1.1 A/B (prefs refiner_auto)
     d = d3d_status(detail)
     if d["ready"]:
         return "direct3d", []
@@ -3370,6 +3374,7 @@ def register(server) -> None:
                   "keep_detail": bool(keep_detail) or not game_faces, "keep_coarse": False,
                   "shape_resolution": int(shape_resolution), "steps": 25, "seed": S._seed(seed), "files": files,
                   "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner in ("direct3d", "direct3d_native"),
+                  "d3d_version": d3d_native_status(detail).get("version") if used == "direct3d_native" else None,
                   "refiner_notes": refiner_notes, "drop_strays": bool(drop_strays), "description": description,
                   "qa": bool(qa), "mv_fov": mv_fov, "leg_retry": bool(leg_retry), "expected_legs": expected_legs,
                   **CHK}

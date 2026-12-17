@@ -20,7 +20,8 @@ S._media = lambda ref, kind, what: str(ref)
 B.likeness_check = lambda p: None
 S.library_names = lambda: ["personal"]
 try:
-    story.save_character("personal", "Sherry", "blonde, red dress", image=str(tmp / "me.png"), real_person=True)
+    story.save_character("personal", "Sherry", "blonde, red dress", image=str(tmp / "me.png"), real_person=True,
+                         likeness_consent=False)
     check(False, "consent")
 except ValueError as e:
     check("likeness_consent" in str(e), "a real person's photo needs consent")
@@ -30,7 +31,8 @@ check(Path(rec["body_image"]).is_file() and Path(rec["image"]).is_file(), "both 
 rec2 = story.save_character("personal", "Sherry", "blonde, red dress, boots")
 check(rec2.get("body_image") == rec["body_image"] and rec2["likeness_consent"], "kept on update")
 try:
-    S.capture_job("create_clone_music_video", song=str(tmp / "song.wav"), characters=["Sherry"], library="personal")
+    S.capture_job("create_clone_music_video", song=str(tmp / "song.wav"), characters=["Sherry"], library="personal",
+                  likeness_consent=False)
     check(False, "consent")
 except ValueError as e:
     check("likeness_consent" in str(e), "the tool needs consent")

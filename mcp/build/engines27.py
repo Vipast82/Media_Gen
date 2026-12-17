@@ -50,6 +50,24 @@ FOLEY_LUFS = -18.0
 
 D3D_STAGES = {512: "direct3d_v3_512_fp16.safetensors", 1024: "direct3d_v3_1024_fp16.safetensors",
               1536: "direct3d_v3_1536_fp16.safetensors"}
+# 5.51: Direct3D-V3 1.1 (2026-12-12; ComfyUI 0.49.0 runs it): all three stages retrained, 22 blocks instead of 17,
+# finer relief and surface patterns (the authors' notes). bf16 only (its decoder overflows fp16). Official sampling
+# is unchanged: 15 steps at cfg 4 per stage.
+D3D_STAGES_11 = {r: f"direct3d_v3_1.1_{r}_bf16.safetensors" for r in (512, 1024, 1536)}
+D3D_SIZES_GB = {**{f: 2.49 for f in D3D_STAGES.values()}, **{f: 3.04 for f in D3D_STAGES_11.values()}}
+
+
+def d3d_stages(version: str) -> dict:
+    return D3D_STAGES_11 if str(version) == "1.1" else D3D_STAGES
+
+
+def d3d_version(have_file=None) -> str:
+    """The stage files to use: the server's choice (prefs d3d_version, 1.1 by default), falling back to 1.0 while
+    1.1's 512 and 1024 stages are not installed."""
+    want = S.pref("d3d_version", "1.1") if S is not None and hasattr(S, "pref") else "1.1"
+    if want == "1.1" and have_file is not None and not all(have_file(D3D_STAGES_11[r]) for r in (512, 1024)):
+        return "1.0"
+    return want
 D3D_DINO = "dino_v3_vit_h_bf16.safetensors"
 D3D_NATIVE_NODES = ["Direct3DV3Conditioning", "Direct3DV3UpsampleStage", "Direct3DV3Decode"]
 D3D_STEPS = 16          # 5.47.0 (was 15): PixelArtistry's max-detail setting; 25 gave eye artefacts there
@@ -69,6 +87,7 @@ SOURCES = {
     HVF_SYNC: ("foley", "phazei/HunyuanVideo-Foley", HVF_SYNC),
     HVF_VAE: ("foley", "phazei/HunyuanVideo-Foley", HVF_VAE),
     **{f: ("diffusion_models", "Comfy-Org/Direct3D-v3", f"diffusion_models/{f}") for f in D3D_STAGES.values()},
+    **{f: ("diffusion_models", "Comfy-Org/Direct3D-v3", f"diffusion_models/{f}") for f in D3D_STAGES_11.values()},
     D3D_DINO: ("clip_vision", "Comfy-Org/Direct3D-v3", f"clip_vision/{D3D_DINO}"),
 }
 SETS = {
@@ -79,10 +98,13 @@ SETS = {
     "hvfoley": [HVF, HVF_SYNC, HVF_VAE],
     "d3d_native": [D3D_STAGES[512], D3D_STAGES[1024], D3D_DINO],
     "d3d_native_1536": [D3D_STAGES[1536]],
+    "d3d_native_11": [D3D_STAGES_11[512], D3D_STAGES_11[1024], D3D_DINO],
+    "d3d_native_11_1536": [D3D_STAGES_11[1536]],
 }
 LABELS = {"ming3": "Ming-3.0 TTS 0.5B", "ming3_hq": "Ming-3.0 TTS tiny (7.9B MoE)", "drama3": "Fish Audio Drama 3",
           "qwen3_asr": "Qwen3-ASR 1.7B + forced aligner", "hvfoley": "HunyuanVideo-Foley XXL",
-          "d3d_native": "Direct3D-V3 (ComfyUI built-in)", "d3d_native_1536": "Direct3D-V3 1536 stage"}
+          "d3d_native": "Direct3D-V3 (ComfyUI built-in)", "d3d_native_1536": "Direct3D-V3 1536 stage",
+          "d3d_native_11": "Direct3D-V3 1.1 (ComfyUI built-in)", "d3d_native_11_1536": "Direct3D-V3 1.1 1536 stage"}
 LICENSES = {
     "Ming-3.0": "MIT",
     "Drama 3": "Fish Audio Research License (open weights; private use here)",
@@ -408,7 +430,8 @@ About 1-2 minutes per 15 s of video."""
 # ------------------------------------------------------------------ Direct3D-V3 on ComfyUI's own nodes
 def d3d_native_installed(have_file, have_node) -> list[str]:
     """What the built-in Direct3D-V3 refiner still needs (empty = ready)."""
-    miss = [f for f in (D3D_STAGES[512], D3D_STAGES[1024], D3D_DINO) if not have_file(f)]
+    st = d3d_stages(d3d_version(have_file))
+    miss = [f for f in (st[512], st[1024], D3D_DINO) if not have_file(f)]
     miss += [n for n in D3D_NATIVE_NODES if not have_node(n)]
     return miss
 
@@ -436,7 +459,7 @@ def d3d_native_graph(n, p: dict, names: dict, seed: int, coarse: list, image: li
     pos, neg, lat = ["94", 0], ["94", 1], ["94", 2]
     for k, res in enumerate(stages):
         u, ks = str(960 + 3 * k), str(961 + 3 * k)
-        n(u, "UNETLoader", unet_name=D3D_STAGES[res], weight_dtype="default")
+        n(u, "UNETLoader", unet_name=d3d_stages(p.get("d3d_version") or "1.0")[res], weight_dtype="default")
         if k:
             up = str(962 + 3 * (k - 1))
             n(up, "Direct3DV3UpsampleStage", positive=pos, samples=lat, resolution=str(res))

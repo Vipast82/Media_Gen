@@ -162,7 +162,8 @@ assert not any(Path((jobs[c].get("audio_file") or "x")).exists() for c in done["
 # ---------------------------------------------------------------- dub_video lip_sync
 import reuse  # noqa: E402
 try:
-    cap("dub_video", video=VID, language="Spanish", library="personal", voice="calm narrator", lip_sync=True)
+    cap("dub_video", video=VID, language="Spanish", library="personal", voice="calm narrator", lip_sync=True,
+        speaker_consent=False)
     raise SystemExit("lip_sync without consent was accepted")
 except Exception as exc:
     assert "consent" in str(exc)

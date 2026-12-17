@@ -57,7 +57,7 @@ try:
 except ValueError as exc:
     check("singer B" in str(exc), "no B part refused")
 try:
-    _fn(caption="country", lyrics=ly, voice_b="x")
+    _fn(caption="country", lyrics=ly, voice_b="x", voice_consent=False)
     check(False, "consent needed")
 except ValueError as exc:
     check("voice_consent" in str(exc), "consent needed")

@@ -46,7 +46,7 @@ lyrics: with section headers that say who sings each part, in square brackets: "
   "[Verse 2 - Male]", "[Chorus - Duet]" (or the singers' names: "[Verse 1 - Sherry]"). Headers with "duet", "both"
   or "together" are shared. A part with no singer in its header keeps the singer before it.
 voice_b: singer B's voice, a registered voice name or an audio reference (5-30 s of one person; singing is best).
-  ONLY a voice that is your own, of someone who agreed, or a generated/invented voice: say so with voice_consent=true.
+  a voice that is your own, of someone who agreed, or a generated/invented voice (voice_consent defaults to true).
 singer_a / singer_b: "female" or "male" (who A and B are; A is the voice MiniMax sings in), and optional names
   name_a / name_b used in the headers.
 pitch_shift_b: semitones for singer B (empty = -12 for female A to male B, +12 for male A to female B, else 0).
@@ -332,7 +332,7 @@ def register(server) -> None:
     S.RUN_TIMEOUTS["duet"] = max(S.JOB_TIMEOUT, 3 * 3600)
 
     @S.mcp.tool(description=DOC_DUET + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
-    def make_duet_song(caption: str, lyrics: str, voice_b: str, voice_consent: bool = False,
+    def make_duet_song(caption: str, lyrics: str, voice_b: str, voice_consent: bool = True,
                        singer_a: Literal["female", "male"] = "female", singer_b: Literal["female", "male"] = "male",
                        name_a: Optional[str] = None, name_b: Optional[str] = None,
                        pitch_shift_b: Optional[int] = None, duration_seconds: float = 150,

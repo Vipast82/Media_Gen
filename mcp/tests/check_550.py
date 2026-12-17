@@ -410,4 +410,69 @@ import producer as PR
 check(max(len(x.split()) for x in PR.split_script(" ".join(["word"] * 150) + ".")) <= 68,
       "a run-on script sentence is split into scenes")
 
+# 5.51: the model trash empties itself after TRASH_KEEP_DAYS; consent defaults to given
+import types as _ty, time as _tm
+_mroot = Path(tempfile.mkdtemp())
+_old = _mroot / ".trash" / _tm.strftime("%Y%m%d-%H%M%S", _tm.localtime(_tm.time() - 9 * 86400)) / "loras"
+_new = _mroot / ".trash" / _tm.strftime("%Y%m%d-%H%M%S") / "loras"
+for d_ in (_old, _new):
+    d_.mkdir(parents=True); (d_ / "x.safetensors").write_bytes(b"0" * 100)
+_saveM = RQ.M
+RQ.M = _ty.SimpleNamespace(MODELS_DIR=_mroot, available=lambda: True)
+res_ = RQ.purge_old_trash(7)
+check(res_["deleted"] == 1 and not _old.exists() and (_new / "x.safetensors").is_file(),
+      f"trash older than the keep time is deleted, newer kept ({res_})")
+check(RQ.purge_old_trash(0)["deleted"] == 0, "TRASH_KEEP_DAYS=0 keeps the trash")
+RQ.M = _saveM
+import inspect as _ins, bodymotion as _bm, duet as _du, reuse as _re, clonevideo as _cv
+_src = "".join(Path(m.__file__).read_text() for m in (_bm, _du, _re, _cv))
+check("likeness_consent: bool = False" not in _src and "voice_consent: bool = False" not in _src
+      and "speaker_consent: bool = False" not in _src, "every consent flag defaults to given")
+
+# 5.51 upgrades: Stable Audio 3 Medium Base, SAM 3.1, Direct3D-V3 1.1, server-side defaults
+g = S.build_sa3({"prompt": "calm forest theme", "duration": 30.0, "category": "Music", "model": "medium_base",
+                 "expand_prompt": False, "seed": 3}, "audio/x", {})
+check(g["52:25"]["inputs"]["ckpt_name"] == "stable_audio_3_medium_base.safetensors"
+      and g["52:3"]["inputs"]["steps"] == 50 and g["52:3"]["inputs"]["cfg"] == 7.0, "Medium Base at the template's 50 steps, cfg 7")
+g = S.build_sa3({"prompt": "calm forest theme", "duration": 30.0, "category": "Music", "model": "medium",
+                 "expand_prompt": False, "seed": 3}, "audio/x", {})
+check(g["52:3"]["inputs"]["steps"] == 8 and g["52:3"]["inputs"]["cfg"] == 1.0, "the distilled Medium keeps 8 steps, cfg 1")
+check(S.prefs() == {} and S.pref("bgm_quality", "standard") == "standard", "no prefs file: defaults")
+S.set_prefs({"bgm_quality": "high", "segment_engine": "sam3"})
+check(S.pref("bgm_quality", "standard") == "high" and S.pref("segment_engine", "wevisone") == "sam3", "prefs stored and read")
+try:
+    S.set_prefs({"bgm_quality": "ultra"}); bad_ok = False
+except ValueError:
+    bad_ok = True
+check(bad_ok, "an unknown pref value is refused")
+job = S.capture_job("generate_bgm", prompt="calm forest theme with flute", library="game", duration_seconds=30)
+check(job["params"]["model"] == "medium_base", "quality auto follows the stored default")
+import engines28 as _e28m; _e28m.ready = lambda: True; _orig_media = S._media; S._media = lambda ref, kind, what: str(ref)
+job = S.capture_job("segment_image", image=str(srcp), query="the red square", library="game")
+S._media = _orig_media
+check(job["params"]["engine"] == "sam3", "segment engine auto follows the stored default")
+import engines28 as E28
+gs = E28.build_wevis_segment({"query": "guitar", "engine": "sam3"}, "x", {"image": "a.png"})
+check(any(v["class_type"] == "SAM3_Detect" for v in gs.values())
+      and not any(v["class_type"] == "WeVisOneDetect" for v in gs.values()), "SAM 3.1 graph")
+(S.STATE_DIR / "prefs.json").unlink()
+import engines27 as E27
+check(E27.d3d_version(lambda f: True) == "1.1" and E27.d3d_version(lambda f: "1.1" not in f) == "1.0",
+      "Direct3D-V3 1.1 when its stages are installed, else 1.0")
+_nodes = {}
+def _n(nid, cls, **inputs):
+    _nodes[nid] = {"class_type": cls, "inputs": inputs}
+    return [nid, 0]
+E27.d3d_native_graph(_n, {"detail": 1024, "d3d_version": "1.1", "d3d_guidance": "cfg"}, {}, 1, ["36", 0], ["1", 0], ["2", 0])
+unets = [v["inputs"]["unet_name"] for v in _nodes.values() if v["class_type"] == "UNETLoader"]
+check(unets == ["direct3d_v3_1.1_512_bf16.safetensors", "direct3d_v3_1.1_1024_bf16.safetensors"], f"1.1 stage files ({unets})")
+_oi2 = json.loads(Path("/mnt/user-data/uploads/docs/_r18_tmp/oi_live_1216.json").read_text()) \
+    if Path("/mnt/user-data/uploads/docs/_r18_tmp/oi_live_1216.json").is_file() else None
+if _oi2:
+    import wfcheck as W
+    for label, graph in (("SAM 3.1", gs), ("SA3 base", S.build_sa3({"prompt": "a", "duration": 30.0, "category": "Music",
+                         "model": "medium_base", "expand_prompt": True, "seed": 1}, "audio/x", {}))):
+        r_ = W.validate(graph, _oi2)
+        check(not r_.get("problems") and not r_.get("missing_nodes"), f"{label} graph fits the live ComfyUI ({r_})")
+
 print(f"check_550 (all): {ok} checks passed")

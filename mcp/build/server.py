@@ -255,10 +255,13 @@ EXPECTED_NODES = {
 SA3_MODELS = {
     "medium": "stable_audio_3_medium.safetensors",
     "small": "stable_audio_3_small_sfx.safetensors",
+    "medium_base": "stable_audio_3_medium_base.safetensors",   # 5.51: the undistilled model, generate_bgm quality="high"
 }
+# (steps, cfg): the distilled files use the graph's 8 steps at cfg 1; Medium Base the official template's 50 at cfg 7
+SA3_SAMPLING = {"medium_base": (50, 7.0)}
 SA3_CATEGORIES = ["Music", "Instrument", "SFX", "One-shot"]  # CustomCombo index is 0-based in this order
 SA3_TRACK_PREFIX = {"Music": "TrackType: Music, VocalType: Instrumental, ", "Instrument": "TrackType: Instrument, ", "SFX": "TrackType: SFX, "}
-SA3_MAX = {"medium": 380.0, "small": 120.0}
+SA3_MAX = {"medium": 380.0, "small": 120.0, "medium_base": 380.0}
 SA3_TAIL_PAD = float(os.environ.get("SA3_TAIL_PADDING_SECONDS", "6"))
 ACE_INSTRUMENTAL_LYRICS = "[Instrumental]"   # official ACE-Step 1.5 convention
 # Values accepted by ComfyUI 0.42 TextEncodeAceStepAudio1.5 (comfy_extras/nodes_ace.py)
@@ -427,6 +430,49 @@ def sa3_prompt_text(prompt: str, category: str, duration: float, bpm: Optional[i
     return f"{text}. Length: {max(1, round(duration))} seconds."
 
 
+# 5.51: defaults that a live A/B can change without a new release (POST /api/prefs from the console or a script)
+PREFS_ALLOWED = {
+    "bgm_quality": ("standard", "high"),                  # generate_bgm: Stable Audio 3 Medium or Medium Base
+    "segment_engine": ("wevisone", "sam3"),               # segment_image engine="auto"
+    "d3d_version": ("1.0", "1.1"),                        # Direct3D-V3 built-in refiner: stage files
+    "refiner_auto": ("direct3d", "direct3d_native"),      # generate_3d_model refiner="auto" with several views
+}
+_prefs_cache: dict = {"mtime": None, "data": {}}
+
+
+def prefs() -> dict:
+    f = STATE_DIR / "prefs.json"
+    try:
+        mt = f.stat().st_mtime
+    except OSError:
+        return {}
+    if mt != _prefs_cache["mtime"]:
+        try:
+            data = json.loads(f.read_text())
+            _prefs_cache.update(mtime=mt, data={k: v for k, v in (data or {}).items()
+                                                 if k in PREFS_ALLOWED and v in PREFS_ALLOWED[k]})
+        except (OSError, json.JSONDecodeError):
+            _prefs_cache.update(mtime=mt, data={})
+    return dict(_prefs_cache["data"])
+
+
+def pref(key: str, default: str) -> str:
+    return prefs().get(key, default)
+
+
+def set_prefs(changes: dict) -> dict:
+    bad = [f"{k}={v}" for k, v in changes.items() if k not in PREFS_ALLOWED or v not in PREFS_ALLOWED[k]]
+    if bad:
+        raise ValueError("unknown setting or value: " + ", ".join(bad) + "; allowed: "
+                         + "; ".join(f"{k}: {'/'.join(v)}" for k, v in PREFS_ALLOWED.items()))
+    data = {**prefs(), **changes}
+    f = STATE_DIR / "prefs.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    os.replace(tmp, f)
+    return prefs()
+
+
 _sa3_systems: dict = {}
 
 
@@ -463,6 +509,8 @@ def build_sa3(p: dict, prefix: str, names: dict) -> dict:
     combo["choice"] = p["category"]
     combo["index"] = SA3_CATEGORIES.index(p["category"])
     g["52:25"]["inputs"]["ckpt_name"] = SA3_MODELS[p["model"]]
+    if p["model"] in SA3_SAMPLING:
+        g["52:3"]["inputs"]["steps"], g["52:3"]["inputs"]["cfg"] = SA3_SAMPLING[p["model"]]
     g["52:3"]["inputs"]["seed"] = int(p["seed"])
     g["52:28"]["inputs"]["sampling_mode.seed"] = int(p["seed"])
     # Official TrackType prefix (stable_audio_3/interface/reprompt.py), applied to the literal or expanded prompt
@@ -4743,6 +4791,8 @@ loop: also make a seamless game loop (files loop_ogg / loop_flac): cut on a bar 
   crossfaded at the seam (equal power), so it repeats with no click or gap. Uses bpm (100 when not given).
 expand_prompt: let a small language model enrich the prompt first. Default: automatic (on for prompts under 12 words,
   off for detailed prompts).
+quality: "standard" (Stable Audio 3 Medium, distilled: 8 steps, quick), "high" (Medium Base, the undistilled model:
+  50 steps at cfg 7, several times slower, richer arrangements) or "auto" (default: the server's chosen default).
 variations: 1-4 versions with different seeds (default 1; more only when the user asks for options).
 library: "game" (default) or "personal" (e.g. a soundtrack for a personal video).
 seed, name: optional.
@@ -4784,15 +4834,21 @@ def generate_bgm(
     seed: Optional[int] = None,
     name: Optional[str] = None,
     loop: bool = False,
+    quality: Literal["auto", "standard", "high"] = "auto",
 ) -> str:
     if loop and bpm is None:
         bpm = 100                                # the loop is cut on bar lines, so the tempo has to be known
-    params = _sa3_params(prompt, category, duration_seconds, "medium", expand_prompt, bpm, seed, "bgm")
+    if quality not in ("auto", "standard", "high"):
+        raise ValueError('quality must be "auto", "standard" or "high"')
+    q = pref("bgm_quality", "standard") if quality == "auto" else quality
+    model = "medium_base" if q == "high" else "medium"
+    params = _sa3_params(prompt, category, duration_seconds, model, expand_prompt, bpm, seed, "bgm")
     params["post"] = {"normalize": True}
     if loop:
         params["post"]["loop"] = {"bpm": int(bpm), "beats_per_bar": 4, "seconds": params["duration"]}
     return submit(tool="generate_bgm", workflow="sa3", kind="bgm", library=_check_library(library), name=slug(name or prompt),
-                  params=params, model_label="Stable Audio 3.0 Medium", variations=variations)
+                  params=params, model_label="Stable Audio 3.0 Medium" + (" Base" if model == "medium_base" else ""),
+                  variations=variations, eta="about 1-3 minutes" if model == "medium_base" else "15-90 seconds per job")
 
 
 DOC_GENERATE_SFX = """Sound effects, ambiences and one-shots with Stable Audio 3.0. Licensed for use in the game.

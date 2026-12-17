@@ -84,7 +84,9 @@ def save_character(library: str, name: str, description: str = "", image: Option
     rec = {"name": name, "key": key, "description": S._check_text("description", description or "", 600, required=False)
            or old.get("description", ""), "created": old.get("created") or S.now(), "updated": S.now()}
     rec["real_person"] = bool(real_person) if real_person is not None else bool(old.get("real_person"))
-    rec["likeness_consent"] = bool(likeness_consent) if likeness_consent is not None else bool(old.get("likeness_consent"))
+    # 5.51: consent defaults to given (the owner's own uploads, for personal use); false still refuses
+    rec["likeness_consent"] = (bool(likeness_consent) if likeness_consent is not None
+                               else bool(old.get("likeness_consent", True)))
     if rec["real_person"] and not rec["likeness_consent"] and (image or body_image):
         raise ValueError("a real person's photo needs the statement that it shows you, or an adult who agreed "
                          "(likeness_consent)")

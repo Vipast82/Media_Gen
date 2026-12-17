@@ -710,8 +710,8 @@ Example (test the first verse of an analysed song in a registered voice):
 
 #### Real people dancing and singing (v5.46.0)
 
-These three tools animate a real person from photos for parody and music videos. Every photo of a real person needs
-`likeness_consent: true`, which states that the photo shows you or an adult who agreed. A photo the vision model reads
+These three tools animate a real person from photos for parody and music videos. `likeness_consent` defaults to
+true since v5.51 (the owner's own photos, for personal use); false refuses. A photo the vision model reads
 as someone under 18, or as a well-known public figure, is refused. Photos of a different shape are outpainted to the
 video's shape, not cropped.
 
@@ -761,7 +761,7 @@ step is a child job, so a restart resumes. About 20-30 minutes.
 | `caption` | string | required | style; "<singer_a> lead vocal" is added when the caption doesn't say it |
 | `lyrics` | string | required | section headers say who sings: `[Verse 1 - Female]`, `[Verse 2 - Male]`, `[Chorus - Duet]`, or the names; a header with no singer keeps the one before |
 | `voice_b` | string | required | registered voice or an audio reference of singer B |
-| `voice_consent` | boolean | `false` | must be true: your own voice, someone who agreed, or a generated/invented voice |
+| `voice_consent` | boolean | `true` | default true since v5.51 (personal use, consent given); false refuses |
 | `singer_a` / `singer_b` | "female" / "male" | female / male | who A and B are |
 | `name_a` / `name_b` | string (optional) | none | names used in the headers |
 | `pitch_shift_b` | integer (optional) | auto | -12 for female A to male B, +12 for the reverse, else 0 |
@@ -1157,6 +1157,17 @@ Changed in v5.51 (name finder):
 - Votes are counted per part, from views whose mask covers at most 60% of the object and touches the part's box. Mirror pairs reach the middle, and a found piece may run past a misplaced box when it starts inside it.
 - After the P3-SAM / X-Part cut the pack's worker releases its models (it kept 7.1 GB on the card).
 
+### New in v5.51
+
+- `generate_bgm(quality="high")`: Stable Audio 3 Medium Base, the undistilled model, at 50 steps and cfg 7. Several
+  times slower, with richer arrangements. `"standard"` is the distilled Medium; `"auto"` follows the server default.
+- `segment_image(engine="sam3")`: SAM 3.1 cuts out what a short noun phrase names, with crisp object edges.
+  `"wevisone"` understands longer descriptions; `"auto"` follows the server default.
+- Direct3D-V3 1.1 on the built-in refiner (`refiner="direct3d_native"`): its stage files are used once installed.
+- Server defaults (`GET/POST /api/prefs`): `bgm_quality` (standard/high), `segment_engine` (wevisone/sam3),
+  `d3d_version` (1.0/1.1) and `refiner_auto` (direct3d/direct3d_native, the refiner "auto" picks for several views).
+- Consent flags default to true. The model trash is emptied after `TRASH_KEEP_DAYS` (7).
+
 ### New in v5.49 (ComfyUI 0.49)
 
 - `generate_music(engine="ace_flash")`: ACE-Music V1 Flash. It writes an ABC score and a plan (bpm, key, metre,
@@ -1278,11 +1289,11 @@ Licences: FLUX 3 Klein (commercial under $5M revenue), BiRefNet MIT, SeedVR2 Apa
 
 ### Dubbing, podcasts, vector art and inpainting (server v5.26)
 
-**dub_video**(video, language, library, voice="original", speaker_consent=false, style, source_language="auto", background="auto", captions="srt", seed, name). GPU lane; a few minutes per minute of video, up to 15 minutes. Needs the prompt LLM. `lip_sync=true` (v5.45) also re-syncs the lips to the new voice: InfiniteTalk renders the video again in 81-frame windows, each keyed to the source frame where it starts and driven by the clean new voice track, with the dub mix as the soundtrack. It changes how the speaker looks, so it needs `speaker_consent=true` (the user, someone who agreed, or an invented or animated character); it works for cartoon characters too. 480p output, upscaled 2x for 720p+ sources up to 120 s; up to 10 minutes; adds about 1-2 minutes per second of video. Best for one speaker facing the camera.
+**dub_video**(video, language, library, voice="original", speaker_consent=true, style, source_language="auto", background="auto", captions="srt", seed, name). GPU lane; a few minutes per minute of video, up to 15 minutes. Needs the prompt LLM. `lip_sync=true` (v5.45) also re-syncs the lips to the new voice: InfiniteTalk renders the video again in 81-frame windows, each keyed to the source frame where it starts and driven by the clean new voice track, with the dub mix as the soundtrack. It changes how the speaker looks (`speaker_consent` defaults to true since v5.51; false refuses); it works for cartoon characters too. 480p output, upscaled 2x for 720p+ sources up to 120 s; up to 10 minutes; adds about 1-2 minutes per second of video. Best for one speaker facing the camera.
 1. faster-whisper transcribes the sound with word timings; words become spoken lines (sentence ends and pauses, merged up to 12 s).
 2. The prompt LLM translates 30 lines at a time, each fitted to its original length ("seconds"), names and numbers kept.
 3. Background: with the singer service, Mel-Band RoFormer splits off the old voice and keeps the instrumental (music, effects); otherwise the original sound is turned down to 12% wherever anyone speaks ("duck"); "none" gives the voice alone.
-4. Voice: `original` clones the speaker from up to 15 s of their clearest lines (taken from the separated vocal when there is one), and is refused unless `speaker_consent=true` (the user's own voice, or the speaker agreed). Or a registered voice name, or a description. All lines get one voice.
+4. Voice: `original` clones the speaker from up to 15 s of their clearest lines (taken from the separated vocal when there is one), (`speaker_consent` defaults to true since v5.51). Or a registered voice name, or a description. All lines get one voice.
 5. VoxCPM2 speaks the lines (generate_dialogue, 60 lines per part); each line starts at its original time, sped up by at most 1.3x when it is longer than the gap before the next line; a line that still runs over pushes the next back.
 6. The mix goes onto the untouched picture. Files: `mp4`, `srt` (translation, at the new times), `original_srt`, `voice_flac`, and `captioned_mp4` with `captions="burn"` (add_captions with the translated text, clean style). Lips are not re-synced.
 

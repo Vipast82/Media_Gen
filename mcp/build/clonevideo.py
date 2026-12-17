@@ -40,8 +40,8 @@ song: the finished song (job_id, upload: or link): a make_duet_song or generate_
   any song. A make_duet_song job brings its two vocals and who-sings-where by itself.
 characters: 1 or 2 people, in the order of the duet's singers A and B: each a saved character name, or
   {"name": "Sherry", "photo": <face or waist-up photo>, "body_photo": <full-body photo, optional>}.
-likeness_consent: must be true - the photos show you, or adults who agreed (public figures and anyone under 18 are
-  refused).
+likeness_consent: default true (the owner's photos, personal use); false refuses. Public figures and anyone under 18
+  are refused either way.
 parts: optional, who sings when: [{"start": 17, "end": 36.8, "who": "Sherry"}, {"start": 36.8, "end": 55.6,
   "who": "Rodney"}, {"start": 55.6, "end": 75.7, "who": "both"}, {"start": 0, "end": 17, "who": "dance"}].
   Without it: the duet's parts, else the sung stretches alternate between the characters.
@@ -392,7 +392,7 @@ def register(server) -> None:
     import bodymotion as B
 
     @S.mcp.tool(description=DOC + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
-    def create_clone_music_video(song: str, characters: list, library: str, likeness_consent: bool = False,
+    def create_clone_music_video(song: str, characters: list, library: str, likeness_consent: bool = True,
                                  parts: Optional[list] = None, dance_video: Optional[str] = None,
                                  dance_start_seconds: float = 0.0,
                                  dance_style: Literal["street", "kpop", "latin", "tap", "classical", "country",

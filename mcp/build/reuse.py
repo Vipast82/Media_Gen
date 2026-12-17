@@ -828,14 +828,14 @@ original music and sound (the old voice is removed with the singer service's ste
 the original is turned down under the new voice). Gives the dubbed video, captions (.srt) and the voice track.
 video: a job_id, upload: or link (up to 15 minutes, one main speaker works best; all lines get one voice).
 language: the target language in words, e.g. "Spanish", "Japanese", "German" (VoxCPM2 speaks about 30 languages).
-voice: "original" (the speaker's own voice, cloned from the video: ONLY with that person's consent, so it also needs
-  speaker_consent=true), a registered voice name, or a description of a new voice ("calm deep male narrator").
+voice: "original" (the speaker's own voice, cloned from the video: speaker_consent defaults to true:
+  the owner's videos, personal use), a registered voice name, or a description of a new voice ("calm deep male narrator").
 style: optional delivery, e.g. "energetic", "calm". source_language: "auto" or a code like "en".
 background: "auto" (default), "music" (insist on removing the old voice), "duck" (turn the original down) or "none".
 captions: "srt" (default, a caption file), "burn" (also a copy with captions in the picture) or "none".
 lip_sync: also re-sync the lips to the new voice (InfiniteTalk renders the video again, keyed to the original frames;
   best for one speaker facing the camera; works for animated and cartoon characters too). It changes how the person
-  looks while speaking, so it needs speaker_consent=true (the user, someone who agreed, or an invented character).
+  looks while speaking (speaker_consent defaults to true; false refuses).
   Renders at 480p and upscales 720p+ sources back up (up to 600 s); adds about 1-2 minutes per second of video.
 Takes a few minutes per minute of video without lip_sync."""
 
@@ -889,7 +889,7 @@ def register(server) -> None:
                              "or not answering. Nothing was queued.")
 
     @mcp.tool(description=DOC_DUB + lib_note)
-    def dub_video(video: str, language: str, library: str, voice: str = "original", speaker_consent: bool = False,
+    def dub_video(video: str, language: str, library: str, voice: str = "original", speaker_consent: bool = True,
                   style: Optional[str] = None, source_language: str = "auto",
                   background: Literal["auto", "music", "duck", "none"] = "auto",
                   captions: Literal["srt", "burn", "none"] = "srt", seed: Optional[int] = None,

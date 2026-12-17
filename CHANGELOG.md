@@ -2,7 +2,8 @@
 
 ## 5.51.0 (2026-12-16)
 The closing release of the 12-16 deep dive. Deploy media-mcp and the add-ons: `bash deploy.sh mcp addons` (the add-on
-step restarts ComfyUI).
+step restarts ComfyUI). New downloads, from the console or the deploy check: Direct3D-V3 1.1 (3 x 3.0 GB), Stable
+Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
 - **The VRAM leak behind the slow pictures.** The Hunyuan3D-Part pack (P3-SAM and X-Part for create_3d_assembly) runs
   in its own worker process and kept its models on the card after every assembly: 7.1 GB, which ComfyUI's own free
   can't reach. Every later job ran on half the card. Klein and Ideogram pictures with prompt enhancement took 14–20
@@ -71,6 +72,21 @@ step restarts ComfyUI).
     - PROMPT_LLM_EXTRA must be a JSON object, and it can no longer replace the messages.
   - Docs: upscale_video's limit is 600 s (it said 120 s). The compose example pins ComfyUI v0.49.0 with
     --reserve-vram 2, as running.
+- **Upgrades (installed after the deploy, then compared live before they become defaults):**
+  - **Direct3D-V3 1.1** (2026-12-12; ComfyUI 0.49.0 runs it): every stage retrained with 22 blocks instead of 17,
+    for finer relief and surface patterns. The built-in refiner uses the 1.1 bf16 stage files once its 512 and 1024
+    stages are installed (they're offered as optional downloads), and 1.0 until then. Official sampling is
+    unchanged (15 steps at cfg 4).
+  - **Stable Audio 3 Medium Base**: `generate_bgm(quality="high")` runs the undistilled model at the official
+    template's 50 steps and cfg 7.
+  - **SAM 3.1**: `segment_image(engine="sam3")` for crisp object edges from a short noun phrase, as in the official
+    template. WeVisOne-VL stays for longer descriptions.
+  - **Server-side defaults** (`/api/prefs`): bgm_quality, segment_engine, d3d_version and refiner_auto can be
+    switched after a live comparison without a new release. `"auto"` arguments follow them.
+- **Consent flags default to given** (likeness_consent, voice_consent, speaker_consent): the owner's own uploads,
+  for personal use. An explicit false still refuses. The public-figure and under-18 photo checks are unchanged.
+- **The model trash empties itself** after `TRASH_KEEP_DAYS` (7 by default; 0 keeps it until emptied by hand), so
+  the space comes back on its own. The usage report says how long the trash is kept.
 - The model clean-up counts only the 3D file actually loaded as used, so BiRefNet v1 shows as unused next to v2.
 - The health check reads ComfyUI 0.49's attention choices. It said "not offered", although jobs did use Comfy
   Kitchen attention.

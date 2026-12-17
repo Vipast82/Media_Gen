@@ -35,6 +35,7 @@ RMBG3 = "rmbg3_int8_convrot.safetensors"
 RMBG3_TE = "qwen3vl_4b_int8_convrot.safetensors"          # the same Qwen3-VL 4B int8 file FLUX 3 Klein uses
 FLUX2_VAE = "flux2-vae.safetensors"
 WEVIS = "wevisone_vl_2b_int8_convrot.safetensors"
+SAM31 = "sam3.1_multiplex_fp16.safetensors"                 # 5.51: SAM 3.1 (Comfy-Org/sam3.1), segment_image engine
 OBSCURA = "ltx23-obscura_remova.safetensors"
 OBSCURA_URL = "https://civitai.com/api/download/models/2909707"
 LTX23_CKPT = "ltx-2.3-22b-dev-fp8.safetensors"
@@ -45,20 +46,23 @@ SOURCES = {
     ACE_FLASH: ("checkpoints", "Comfy-Org/ACE-Music-V1-Flash", f"checkpoints/{ACE_FLASH}"),
     RMBG3: ("diffusion_models", "briaai/RMBG-3.0-Comfy", f"diffusion_models/{RMBG3}"),
     WEVIS: ("text_encoders", "Comfy-Org/WeVisOne-VL", f"text_encoders/{WEVIS}"),
+    SAM31: ("checkpoints", "Comfy-Org/sam3.1", f"checkpoints/{SAM31}"),
     OBSCURA: ("loras", OBSCURA_URL, OBSCURA),
 }
 SETS = {
     "ace_flash": [ACE_FLASH],
     "rmbg3": [RMBG3, RMBG3_TE, FLUX2_VAE],
     "wevisone": [WEVIS],
+    "sam3": [SAM31],
     "obscura": [LTX23_CKPT, LTX23_TE, LTX23_DISTILL, OBSCURA],
 }
-LABELS = {"ace_flash": "ACE-Music V1 Flash", "rmbg3": "RMBG 3.0 (soft cut-outs)", "wevisone": "WeVisOne-VL (masks)",
+LABELS = {"ace_flash": "ACE-Music V1 Flash", "rmbg3": "RMBG 3.0 (soft cut-outs)", "wevisone": "WeVisOne-VL (masks)", "sam3": "SAM 3.1 (masks)",
           "obscura": "LTX-2.3 Obscura Remova (object removal)"}
 LICENSES = {
     "ACE-Music V1 Flash": "ACE-Music Community License (open weights; private use here)",
     "RMBG 3.0": "Bria RMBG 3.0 licence (open weights; private use here)",
     "WeVisOne-VL": "WeVisOne-VL licence (open weights; private use here)",
+    "SAM 3.1": "SAM License (Meta; open weights; private use here)",
     "Obscura Remova": "Civitai LoRA (its page's terms; private use here)",
 }
 
@@ -170,10 +174,24 @@ def wevis_nodes(g: "_G", image: list, queries: list, base: int = 20) -> list:
     return out
 
 
+def sam3_nodes(g: "_G", image: list, query: str, base: int = 40) -> list:
+    """SAM 3.1 as the official template wires it: the checkpoint's own text encoder, SAM3_Detect (threshold 0.5, two
+    refinement passes, one union mask). -> the MASK link."""
+    g.setdefault(f"s{base}", {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": SAM31}})
+    g[f"s{base + 1}"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": [f"s{base}", 1], "text": query}}
+    g[f"s{base + 2}"] = {"class_type": "SAM3_Detect", "inputs": {"model": [f"s{base}", 0], "image": image,
+                                                               "conditioning": [f"s{base + 1}", 0], "threshold": 0.5,
+                                                               "refine_iterations": 2, "individual_masks": False}}
+    return [f"s{base + 2}", 0]
+
+
 def build_wevis_segment(p: dict, prefix: str, names: dict) -> dict:
     g = _G()
     img = g.n("1", "LoadImage", image=names["image"])
-    (q, mask), = wevis_nodes(g, img, [p["query"]])
+    if p.get("engine") == "sam3":
+        q, mask = p["query"], sam3_nodes(g, img, p["query"])
+    else:
+        (q, mask), = wevis_nodes(g, img, [p["query"]])
     g.n("2", "InvertMask", mask=mask)
     g.n("3", "JoinImageWithAlpha", image=img, alpha=["2", 0])           # the found thing, the rest transparent
     g.n("4", "SaveImage", images=["3", 0], filename_prefix=f"{prefix}_cutout")
@@ -247,10 +265,13 @@ def prepare_clip(src: Path, dest: Path, start: float, size: str) -> tuple[int, b
     return frames, has_audio
 
 
-DOC_SEGMENT = """Cut out what a short text names (WeVisOne-VL): "the red car", "the dog's collar", "all the trees".
+DOC_SEGMENT = """Cut out what a short text names: "the red car", "the dog's collar", "all the trees".
 Gives a cut-out PNG (the named thing, the rest transparent) and a black-and-white mask PNG. Works on photos, art and
 renders. Needs ComfyUI 0.49 on the media server.
-image: one image reference. query: what to find, in a few words."""
+image: one image reference. query: what to find, in a few words.
+engine: "wevisone" (WeVisOne-VL, a vision-language model: understands longer descriptions and relations), "sam3"
+(SAM 3.1: crisp object edges from a short noun phrase, e.g. "guitar", "red car") or "auto" (default: the server's
+chosen default)."""
 
 DOC_REMOVE_OBJECT = """Remove an object or a person from a short video clip (LTX-2.3 with the Obscura Remova IC-LoRA):
 the clip is repainted without it, keeping the camera and the rest of the scene. About 4.8 s per clip (121 frames at
@@ -280,14 +301,18 @@ def register(server) -> None:
         log.warning("engines28: requirements not extended: %s", exc)
 
     @S.mcp.tool(description=DOC_SEGMENT + "\n" + S.LIBRARY_NOTE + "\nname: optional.\n\n" + S.MEDIA_NOTE)
-    def segment_image(image: str, query: str, library: str, name: Optional[str] = None) -> str:
+    def segment_image(image: str, query: str, library: str, name: Optional[str] = None,
+                      engine: Literal["auto", "wevisone", "sam3"] = "auto") -> str:
         _need_comfy("segment_image")
+        if engine not in ("auto", "wevisone", "sam3"):
+            raise ValueError('engine must be "auto", "wevisone" or "sam3"')
+        eng = S.pref("segment_engine", "wevisone") if engine == "auto" else engine
         local = S._media(image, "image", "image")
         q = S._check_text("query", query, 200)
         return S.submit(tool="segment_image", workflow="wevis_segment", kind="image",
                         library=S._check_library(library), name=S.slug(name or f"{Path(local).stem}_{q}", "segment"),
-                        params={"inputs": {"image": local}, "query": q, "seed": 0}, model_label="WeVisOne-VL",
-                        eta="10-40 seconds")
+                        params={"inputs": {"image": local}, "query": q, "seed": 0, "engine": eng},
+                        model_label="SAM 3.1" if eng == "sam3" else "WeVisOne-VL", eta="10-40 seconds")
 
     @S.mcp.tool(description=DOC_REMOVE_OBJECT + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
     def remove_object_from_video(video: str, object: str, library: str, start_seconds: float = 0.0,

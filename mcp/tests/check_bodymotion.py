@@ -66,7 +66,8 @@ subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=3
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=40", str(tmp / "song.wav")], check=True)
 S._media = lambda ref, kind, what: str(ref)
 try:
-    tool("generate_dance_video")(photo=str(tmp / "me.png"), library="personal", music=str(tmp / "song.wav"))
+    tool("generate_dance_video")(photo=str(tmp / "me.png"), library="personal", music=str(tmp / "song.wav"),
+                                 likeness_consent=False)
     check(False, "consent")
 except ValueError as e:
     check("likeness_consent" in str(e), "consent required")
