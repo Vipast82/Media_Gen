@@ -3823,7 +3823,7 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
 
     # 2) video clips: performance shots lip-sync to the song section (LTX-2.3), b-roll animates the keyframe (LTX-2.5
     # when installed). Performance shots render first so the big model family switches only once.
-    for i in sorted(range(n), key=lambda k: shots[k]["type"] != "performance"):
+    for i in sorted(range(n), key=lambda k: shots[k]["type"] != "performance" or bool(shots[k].get("quiet"))):
         shot = shots[i]
         clip = folder / f"shot{i + 1:02d}.mp4"
         if steps[i].get("clip") and clip.is_file():
