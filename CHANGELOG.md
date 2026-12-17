@@ -96,6 +96,9 @@ Audio 3 Medium Base (9.2 GB) and SAM 3.1 (1.75 GB).
   the whole song first and the clip begins at the first sung phrase. The body is driven by that same split, so the
   song is separated once. In the sweep, the song's ukulele intro ran 12.5 s, so a 6 s clip from 0 had nothing to
   sing. A part with almost no singing gets a note.
+- **make_duet_song failed at the mixing step** ("No module named 'soundfile'"): the mix read and wrote audio with
+  librosa and soundfile, which the media-mcp image doesn't have (the test machine did). It now uses ffmpeg, mono
+  parts at full level. A new test checks that every import is in the image.
 - The model clean-up no longer counts an old job's fallback file as in use. BiRefNet v1, picked by a 5.48 job, stayed
   "used" for ever next to v2.
 - Assembly notes say how many views the name finder used (they said five).

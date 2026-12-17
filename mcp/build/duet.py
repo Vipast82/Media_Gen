@@ -184,11 +184,17 @@ def align_parts(parts: list[dict], words: list[dict], duration: float) -> list[t
 
 # ------------------------------------------------------------------ the mix
 def _load(path, sr: int):
-    import librosa
-    y, _ = librosa.load(str(path), sr=sr, mono=False)
-    if y.ndim == 1:
-        y = np.vstack([y, y])
-    return y[:2]
+    """Stereo float32 [2, n] at sr, decoded by ffmpeg (5.51: librosa is not in the media-mcp image)."""
+    import subprocess
+    pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+                         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    ch = 2 if (pr.stdout.strip() or "1").split(",")[0].strip() not in ("1",) else 1
+    res = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"],
+                         capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        raise RuntimeError(f"could not read {Path(path).name}: " + res.stderr.decode(errors="ignore")[-200:])
+    y = np.frombuffer(res.stdout, np.float32).reshape(-1, ch).T.astype(np.float64)
+    return np.vstack([y, y]) if ch == 1 else y      # mono to both sides at full level (ffmpeg's upmix is -3 dB)
 
 
 def _sung_rms(x) -> float:
@@ -200,7 +206,6 @@ def _sung_rms(x) -> float:
 def mix_duet(instrumental, vocal_a, vocal_b, spans: list, out: Path, sr: int = 44100) -> dict:
     """The two vocals over the instrumental: singer B matched to A's sung level, each voice on its own parts, both
     at BOTH_GAIN on shared parts, HANDOVER s crossfades. Writes 24-bit WAV; returns the gains used."""
-    import soundfile as sf
     inst, va, vb = _load(instrumental, sr), _load(vocal_a, sr), _load(vocal_b, sr)
     n = min(inst.shape[1], va.shape[1], vb.shape[1])
     inst, va, vb = inst[:, :n], va[:, :n], vb[:, :n]
@@ -219,7 +224,14 @@ def mix_duet(instrumental, vocal_a, vocal_b, spans: list, out: Path, sr: int = 4
     mix = inst + va * ga + vb * gb
     peak = float(np.abs(mix).max()) or 1.0
     mix = mix / peak * 0.89
-    sf.write(str(out), mix.T, sr, subtype="PCM_24")
+    # 5.51: written through ffmpeg (24-bit WAV); soundfile is not in the media-mcp image ("No module named
+    # 'soundfile'" failed every duet at the mixing step)
+    import subprocess
+    res = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-",
+                          "-c:a", "pcm_s24le", str(out)], input=np.ascontiguousarray(mix.T, dtype=np.float32).tobytes(),
+                         capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError("could not write the duet mix: " + res.stderr.decode(errors="ignore")[-300:])
     return {"b_level_db": round(20 * float(np.log10(max(match, 1e-9))), 1), "peak_before": round(peak, 3)}
 
 

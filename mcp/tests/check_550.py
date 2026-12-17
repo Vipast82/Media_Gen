@@ -501,4 +501,20 @@ _sil = _wd / "silent.flac"
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=3.0", str(_sil)], check=True)
 check(BM._first_singing(_sil) is None, "a silent vocal split has no singing")
 
+# 5.51: every package the server imports is in the media-mcp image (duets failed on soundfile/librosa, which the test
+# machine had and the image did not)
+import re as _re, glob as _gl
+_bdir = Path(S.__file__).parent
+_image_ok = {"PIL", "cv2", "docx", "faster_whisper", "httpx", "mapbox_earcut", "mcp", "numpy", "playwright", "pypdf",
+             "rapidocr_onnxruntime", "scipy", "shapely", "trimesh", "vtracer", "anyio", "pydantic", "starlette",
+             "uvicorn", "multipart"}
+_local = {Path(f).stem for f in _gl.glob(str(_bdir / "*.py"))}
+_bad = set()
+for f in _gl.glob(str(_bdir / "*.py")):
+    for m in _re.findall(r"^\s*(?:import|from)\s+([a-zA-Z_]\w*)(?=[\s.,]|$)", Path(f).read_text(), _re.M):
+        if m not in _local and m not in sys.stdlib_module_names and m not in _image_ok:
+            _bad.add(f"{Path(f).name}: {m}")
+_bad = {b for b in _bad if b.split(": ")[1] not in ("a", "adding", "its", "model", "one", "the", "these")}
+check(not _bad, f"imports outside the media-mcp image: {sorted(_bad)}")
+
 print(f"check_550 (all): {ok} checks passed")
