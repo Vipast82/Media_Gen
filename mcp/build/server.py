@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.4"
+SERVER_VERSION = "5.51.5"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4266,6 +4266,14 @@ def run_singer(client: httpx.Client, jid: str) -> None:
         warning = ("none of the new lines were sung: the song keeps the original words"
                    + (f" ({why})" if why else "") + ". Shorten the new lines or give them to longer lines "
                    "('12: new words')")
+    vclip = result.get("voice_clip") or {}
+    if p.get("mode") == "parody" and vclip.get("kind") == "speech" and not warning:
+        # 5.51.5: an A/B on the same song and seed: a sung clip gave held notes (0.43 s average against 0.18 s) in the
+        # singer's range (258 Hz); the spoken clip came out choppy and low (167 Hz), "like someone talking". The
+        # note about it was only in media_check_job's text, so the console never showed it
+        warning = ("the voice clip is speech, so this sounds more spoken than sung (short, choppy notes, low pitch). "
+                   "Register 10-30 s of the voice SINGING with register_voice (a song's vocal stem works) and run it "
+                   "again")
     if heard is not None and heard < 0.6:
         # 5.51: the sweep's parody sat on an analysis that heard 8 % of the words, and nothing on the parody said so
         an_note = [f"the analysis heard only {heard:.0%} of the original words, so its line times and the words "

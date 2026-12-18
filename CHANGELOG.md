@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.51.5 (unreleased)
+- **A parody sung from a spoken voice clip warns on the job.** The singing model copies the voice from its clip, and a
+  spoken clip makes the result sound spoken. On the same song and seed, a sung clip gave held notes (0.43 s on
+  average against 0.18 s) in a singing range (258 Hz against 167 Hz, which read as an older voice). The advice was
+  only in media_check_job's text; now it is the job's warning (and the parody video's): register 10-30 s of the
+  voice singing (a song's vocal stem works).
+
 ## 5.51.4 (2026-12-17)
 Deploy media-mcp: `bash deploy.sh`.
 

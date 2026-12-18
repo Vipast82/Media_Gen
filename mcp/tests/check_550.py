@@ -666,4 +666,9 @@ _srv.shutdown()
 S.PROMPT_LLM_URL, S.PROMPT_LLM_MODEL = _was
 S._LLM_PROBE.update(at=0.0, state=None)
 
+# 5.51.5: a parody sung from a spoken voice clip says so on the job (it sounded "like someone talking")
+_src = open(Path(S.__file__)).read()
+check('vclip.get("kind") == "speech" and not warning' in _src and "sounds more spoken than sung" in _src,
+      "a spoken voice clip becomes the parody's warning")
+
 print(f"check_550 (all): {ok} checks passed")
