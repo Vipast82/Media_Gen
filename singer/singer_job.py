@@ -285,12 +285,42 @@ def voice_kind(f0_path: str) -> dict:
     return {"kind": "singing" if share >= 0.45 else "speech", "steady_share": round(share, 2)}
 
 
+def original_singer_clip(an: Path, meta: list[dict], dest: Path, want_s: float = 18.0) -> Path | None:
+    """5.51.7: up to ~18 s of the song's own lead vocal (its sung, de-reverbed lines), joined: the voice prompt for
+    the first stage of a two-stage parody. Singing it in the original singer's voice keeps the model in its own
+    domain (sung prompt, the song's own style); the second stage only swaps the timbre."""
+    import numpy as np
+    import soundfile as sf
+    parts, total, rate = [], 0.0, None
+    for seg in sorted(meta, key=lambda m: -(m["time"][1] - m["time"][0])):       # the longest lines first
+        f = an / "long_cut_wavs" / f"{seg['index']}.wav"
+        if not f.is_file():
+            continue
+        a, sr = sf.read(str(f), dtype="float32", always_2d=True)
+        if rate is None:
+            rate = sr
+        if sr != rate:
+            continue
+        a = a.mean(axis=1)
+        parts.append(a[: int(12 * sr)])
+        total += min(len(a) / sr, 12.0)
+        if total >= want_s:
+            break
+    if not parts or total < 4.0:
+        return None
+    gap = np.zeros(int(0.25 * rate), dtype=np.float32)
+    joined = np.concatenate([x for p_ in parts for x in (p_, gap)])[: int(28 * rate)]
+    sf.write(str(dest), joined, rate)
+    return dest
+
+
 def do_sing(spec: dict) -> dict:
     import numpy as np
     import soundfile as sf
     import torch
     mode = spec.get("mode", "parody")
-    ensure_models(preprocess=True, svs=mode == "parody", svc=mode == "cover")
+    method = spec.get("method", "auto") if mode == "parody" else "direct"
+    ensure_models(preprocess=True, svs=mode == "parody", svc=mode == "cover" or method != "direct")
     an = Path(spec["analysis_dir"])
     meta = json.loads((an / "metadata.json").read_text())
     rng = spec.get("range")
@@ -315,6 +345,22 @@ def do_sing(spec: dict) -> dict:
     fp16 = spec.get("fp16", True)
     reports = []
     tune_strength = max(0.0, min(1.0, float(spec.get("tune", 0) or 0)))
+    # 5.51.7: two-stage parody. "auto" uses it when the target voice clip is speech: a spoken prompt makes the
+    # singing model sing like someone talking; singing in the original singer's voice and then converting the
+    # timbre beat direct speech-prompted singing on naturalness and word errors at equal voice match (R2Sing, 2026)
+    two_stage = mode == "parody" and (method == "two_stage" or
+                                      (method == "auto" and (prompt.get("voice") or {}).get("kind") == "speech"))
+    sing_prompt = prompt
+    if two_stage:
+        clip = original_singer_clip(an, meta, WORK / "stage1_voice.wav")
+        if clip is None:
+            print(time.strftime("%H:%M:%S"), "two-stage: no usable original vocal; singing directly", flush=True)
+            two_stage = False
+        else:
+            status(progress="learning the original singer's voice (two-stage parody)")
+            sing_prompt = prepare_prompt(dict(spec, voice_path=str(clip), voice_has_music=False))
+            free_gpu()
+    stage1: list = []                                # (segment, raw take) for the timbre conversion
 
     def shape(audio, seg, i, total_parts):
         """Pitch correction toward the notes (if asked), then short fades so part joins never click."""
@@ -344,7 +390,7 @@ def do_sing(spec: dict) -> dict:
         model = build_model(str(MODELS / "SoulX-Singer" / "model.pt"), config, device=DEVICE, use_fp16=fp16)
         dp = DataProcessor(hop_size=config.audio.hop_size, sample_rate=sr,
                            phoneset_path="soulxsinger/utils/phoneme/phone_set.json", device=DEVICE)
-        prompt_data = dp.process(dict(prompt["meta"]), prompt["wav"])
+        prompt_data = dp.process(dict(sing_prompt["meta"]), sing_prompt["wav"])
         lang = meta[0].get("language", "English")
         listener = None
         if spec.get("word_check", True) and lang == "English":
@@ -372,7 +418,9 @@ def do_sing(spec: dict) -> dict:
                 status(progress=f"singing part {i + 1} of {len(new_meta)}" + (f", take {attempt + 1}" if attempt else ""))
                 torch.manual_seed(seed + 1000 * attempt)
                 with torch.no_grad():
-                    take = model.infer({"prompt": prompt_data, "target": target}, auto_shift=auto, pitch_shift=shift_n,
+                    # stage 1 of a two-stage parody sings in the original singer's own range (no shift)
+                    take = model.infer({"prompt": prompt_data, "target": target},
+                                       auto_shift=auto and not two_stage, pitch_shift=0 if two_stage else shift_n,
                                        n_steps=int(spec.get("steps", config.infer.n_steps)),
                                        cfg=float(spec.get("cfg", config.infer.cfg)), control=sing_control, use_fp16=fp16)
                 takes.append(take.squeeze().float().cpu().numpy())
@@ -390,12 +438,44 @@ def do_sing(spec: dict) -> dict:
                     r.update(clarity=best["clarity"], heard=best["heard"][:200], takes=len(takes))
             else:
                 audio = takes[0]
+            if two_stage:
+                stage1.append((i, seg, audio))
+                continue
             audio = shape(audio, seg, i, len(new_meta))
             s0 = int(seg["time"][0] / 1000 * sr)
             n = min(len(audio), len(out) - s0)
             out[s0:s0 + n] = audio[:n]
         if listener:
             del listener
+        if two_stage:
+            del model
+            free_gpu()
+            from cli.inference_svc import build_model as build_svc
+            from soulxsinger.utils.audio_utils import load_wav
+            from preprocess.tools import F0Extractor
+            status(progress="loading the voice conversion model (two-stage parody)")
+            model = build_svc(str(MODELS / "SoulX-Singer" / "model-svc.pt"), config, device=DEVICE, use_fp16=fp16)
+            f0x = F0Extractor(model_path="pretrained_models/SoulX-Singer-Preprocess/rmvpe/rmvpe.pt", device=DEVICE,
+                              max_duration=660)
+            pt_wav = load_wav(prompt["wav"], sr).to(DEVICE)
+            pt_f0 = torch.from_numpy(np.load(prompt["f0"])).unsqueeze(0).to(DEVICE)
+            (WORK / "stage1").mkdir(exist_ok=True)
+            for k, (i, seg, raw) in enumerate(stage1):
+                status(progress=f"turning part {k + 1} of {len(stage1)} into the target voice")
+                wav = WORK / "stage1" / f"{i}.wav"
+                sf.write(str(wav), raw, sr)
+                f0x.process(str(wav), f0_path=str(wav).replace(".wav", "_f0.npy"))
+                gt_wav = load_wav(str(wav), sr).to(DEVICE)
+                gt_f0 = torch.from_numpy(np.load(str(wav).replace(".wav", "_f0.npy"))).unsqueeze(0).to(DEVICE)
+                with torch.no_grad():
+                    conv, _ = model.infer(pt_wav=pt_wav, gt_wav=gt_wav, pt_f0=pt_f0, gt_f0=gt_f0, auto_shift=auto,
+                                          pitch_shift=shift_n, n_steps=int(spec.get("steps", 32)),
+                                          cfg=float(spec.get("cfg", 3.0)), use_fp16=fp16)
+                audio = shape(conv.squeeze().float().cpu().numpy(), seg, i, len(new_meta))
+                s0 = int(seg["time"][0] / 1000 * sr)
+                n = min(len(audio), len(out) - s0)
+                out[s0:s0 + n] = audio[:n]
+            del f0x
     else:
         from cli.inference_svc import build_model as build_svc
         from soulxsinger.utils.audio_utils import load_wav
@@ -430,7 +510,7 @@ def do_sing(spec: dict) -> dict:
             "prompt_seconds": prompt.get("seconds"), "control": spec.get("control") or "score" if mode == "parody" else None,
             "tune": tune_strength,
             "legato": bool(spec.get("legato", True)) and (spec.get("control") or "score") != "melody" if mode == "parody" else None,
-            "voice_clip": prompt.get("voice")}
+            "voice_clip": prompt.get("voice"), "method": "two_stage" if mode == "parody" and two_stage else "direct"}
 
 
 def main() -> None:

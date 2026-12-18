@@ -677,7 +677,8 @@ Step 2: re-sing an analysed song in another voice on the original melody and bea
 - `vocal_volume_db`: -12..12 relative to the original singer's level. `reverb`: light room on the new vocal. `steps` / `cfg`: 8-64 / 1-6 (defaults 32 / 3).
 - `voice_language`: language of the voice clip. `voice_has_music`: true if the clip has music under the voice (it is separated first).
 - `control` (parody, v5.3; `smooth` v5.4): `"score"` (default) sings the new words on the original notes and rhythm and keeps them clear; `"smooth"` sings the same notes along a natural pitch curve (glides, light vibrato) for a more flowing line; `"melody"` follows the original singer's exact pitch curve, with about twice the word errors on new lyrics (SoulX's own tests), so use it only for tiny word changes.
-- `tune` (v5.4): 0-1 pitch correction toward the song's notes. 0 off (default), 0.3-0.6 natural, 1 hard "auto-tune". `legato` (default true): tiny gaps inside a phrase are closed so words flow. `polish` (default true): de-essing, gentle compression, presence and a warmer reverb on the new vocal.
+- `tune` (v5.4): 0-1 pitch correction toward the song's notes. 0 off (default), 0.3-0.6 natural, 1 hard "auto-tune". `legato` (default true): tiny gaps inside a phrase are closed so words flow. `polish` (default true): the finished-vocal chain. Since 5.51.7: an exciter restores the top octave the 24 kHz singing model lacks, then de-essing, gentle compression, a level match to the original vocal (K-weighted, while singing, +1.5 dB for new words, `vocal_volume_db` on top), up to 6 dB of presence when the original had more, a convolution plate reverb, and the music's 0.8-5 kHz band ducking about 3 dB only while the voice sings.
+- `method` (v5.51.7): "auto" (default) sings in two stages when the voice clip is speech: first in the original singer's voice, then voice conversion turns it into the clip's voice (a spoken clip sung directly sounds spoken). "direct" always sings straight in the clip's voice (best with a clip of the voice singing); "two_stage" always uses both stages. Slower: the second stage adds about a minute per 30 s.
 - `word_check` (v5.3, English): speech recognition listens to every new line; lines it can't make out are sung again (up to `retries` extra takes, default 2) and the clearest take of each line is kept. media\_check\_job lists unclear lines with what was heard; the console's job page shows a Word check table. The job also warns when the voice clip is speech: SoulX copies a voice far more clearly from 10-30 s of the person singing.
 - Gives the full mix (flac/mp3/ogg) and the new vocal on its own. The result can be the song for create\_music\_video. media\_check\_job lists lines that sound rushed, lines whose new words did not fit (sung with the original words instead) and words that landed on notes too short to sing.
 
@@ -700,6 +701,7 @@ Step 2: re-sing an analysed song in another voice on the original melody and bea
 | `tune` | number | `0` | 0-1 |
 | `legato` | boolean | `true` |  |
 | `polish` | boolean | `true` |  |
+| `method` | "auto" \| "direct" \| "two_stage" | `"auto"` | two stages for a spoken voice clip |
 | `word_check` | boolean | `true` | English only |
 | `retries` | integer | `2` | 0-4 extra takes for unclear lines |
 | `seed` | integer (optional) | none |  |

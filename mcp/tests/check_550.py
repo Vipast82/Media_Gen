@@ -683,4 +683,40 @@ check(_m and _m["gain_db"] > 6.0 and _m["presence_db"] >= 3.0,
 _m2 = S._vocal_match(_vm / "o.wav", _vm / "o.wav")
 check(_m2 and abs(_m2["gain_db"]) < 0.2 and _m2["presence_db"] == 0.0, f"a matching vocal is left alone ({_m2})")
 
+# 5.51.7: parody mix v2 (research): K-weighted level match, ducking the music's vocal band, convolution plate, exciter
+_pm = Path(tempfile.mkdtemp())
+(_pm / "an").mkdir()
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=a=0.2:c=pink:r=44100:d=10", "-ac", "2",
+                str(_pm / "acc.wav")], check=True)
+# the "original vocal": 3 s silence, then 7 s of a sung-like tone; the "new vocal" the same at 24 kHz, 8 dB quieter
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=3", "-f", "lavfi",
+                "-i", "sine=f=330:r=44100:d=7", "-filter_complex", "[0][1]concat=n=2:v=0:a=1,volume=-6dB",
+                str(_pm / "an" / "vocal_with_reverb.wav")], check=True)
+import shutil
+shutil.copy(_pm / "an" / "vocal_with_reverb.wav", _pm / "orig.wav")
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(_pm / "orig.wav"), "-af", "volume=-8dB", "-ar", "24000",
+                str(_pm / "new.wav")], check=True)
+_upd_was2, S._update = S._update, _UPDATE0
+S._jobs["mixv2test001"] = {"id": "mixv2test001", "status": "running", "params": {}}
+S._parody_mix_v2("mixv2test001", {"reverb": True, "vocal_db": 0.0}, _pm, _pm / "acc.wav", _pm / "new.wav",
+                 _pm / "orig.wav", _pm / "an", [], _pm / "vproc.wav", _pm / "mix.wav")
+_mx = S._jobs["mixv2test001"].get("mix") or {}
+check(_pm.joinpath("mix.wav").is_file() and _mx.get("version") == 2, f"the v2 parody mix renders ({_mx})")
+check(7.0 < _mx.get("gain_db", 0) < 12.0, f"the quieter new vocal is brought up by the level match + 1.5 dB ({_mx})")
+check(2.0 <= _mx.get("ducking_max_db", 0) <= 5.0, f"the music's vocal band ducks 2-5 dB under the voice ({_mx})")
+_ins = S._pcm_read(_pm / "inst_ducked.wav", 2)
+_acc = S._pcm_read(_pm / "acc.wav", 2)
+check(abs(float((_ins[: 44100 * 2] - _acc[: 44100 * 2]).std())) < 1e-4, "no ducking before the voice comes in")
+check((STATE_DIR / "parody_plate_ir.wav").is_file() if "STATE_DIR" in dir() else S.STATE_DIR.joinpath("parody_plate_ir.wav").is_file(),
+      "the plate impulse response is made once")
+S._jobs.pop("mixv2test001", None)
+S._update = _upd_was2
+# the singer side: two-stage parody pieces are in place
+_sj = open(Path(__file__).resolve().parents[2] / "singer" / "singer_job.py").read()
+check("def original_singer_clip" in _sj and 'method == "auto" and (prompt.get("voice") or {}).get("kind") == "speech"' in _sj,
+      "two-stage parody: auto picks it for a spoken voice clip")
+check("auto_shift=auto and not two_stage" in _sj and "turning part" in _sj, "stage 1 sings unshifted, stage 2 converts the timbre")
+_t2 = S.mcp._tool_manager.get_tool("generate_parody_song")
+check(_t2.parameters["properties"]["method"].get("default") == "auto", "generate_parody_song takes method (default auto)")
+
 print(f"check_550 (all): {ok} checks passed")

@@ -134,7 +134,7 @@ def finish_parody_video(client, jid: str) -> None:
     # 5.51: the song's and the video step's own findings (an unreliable analysis, shots fitted to the singing, the
     # lip check) belong on the result too
     for n_ in (song.get("notes") or []):
-        if n_.startswith("the analysis heard only"):
+        if n_.startswith(("the analysis heard only", "the voice clip is speech")):
             notes.append(n_)
     for n_ in (video.get("notes") or []):
         if n_.startswith(("shots follow the singing", "lip check", "performance shot(s) fall")) or "listens there" in n_:
@@ -2644,6 +2644,7 @@ lip-synced music video of singer_image on it (create_music_video), burns in kara
 Each step is also its own job (redo one alone). Personal library; needs an analyze_song job.
 analysis, voice, lyrics, control, tune, pitch_shift, vocal_volume_db, word_check, section_start_seconds /
   section_end_seconds (a ~30 s test): as in generate_parody_song.
+  method: as in generate_parody_song ("auto" sings in two stages when the voice clip is speech).
 shots or concept: as in create_music_video (shot times from the start of the rendered song); neither = performance
   plus b-roll from the lyrics. style, resolution (720p_vertical for Shorts/Reels; 480p is faster).
 captions: karaoke (default) | pop | clean | boxed | none. caption_position.
@@ -2701,6 +2702,7 @@ def register(server) -> None:
         pitch_shift: Optional[int] = None,
         vocal_volume_db: float = 0.0,
         word_check: bool = True,
+        method: Literal["auto", "direct", "two_stage"] = "auto",
         captions: Literal["karaoke", "pop", "clean", "boxed", "none"] = "karaoke",
         caption_position: Literal["auto", "bottom", "middle", "top"] = "auto",
         seed: Optional[int] = None,
@@ -2712,7 +2714,7 @@ def register(server) -> None:
             song = S.capture_job("generate_parody_song", analysis=analysis, voice=voice, lyrics=lyrics, mode="parody",
                                  section_start_seconds=section_start_seconds, section_end_seconds=section_end_seconds,
                                  pitch_shift=pitch_shift, vocal_volume_db=vocal_volume_db, control=control, tune=tune,
-                                 word_check=word_check, seed=seed, name=nm)
+                                 word_check=word_check, method=method, seed=seed, name=nm)
         except ValueError as e:
             # generate_parody_song's advice names its own mode setting, which this tool doesn't have
             if 'mode "cover"' not in str(e):

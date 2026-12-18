@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.6"
+SERVER_VERSION = "5.51.7"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4148,8 +4148,11 @@ def _vocal_match(orig: Path, new: Path) -> Optional[dict]:
     boost). None when either track has too little singing to measure."""
     import numpy as _np
 
-    def load(f: Path):
-        r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), "-ac", "1", "-ar", "44100", "-f", "f32le", "-"],
+    def load(f: Path, weighted: bool = False):
+        # 5.51.7: the level is compared K-weighted (the BS.1770 / LUFS curve: a 38 Hz high-pass and a +4 dB shelf
+        # above 1.5 kHz), which follows how loud a voice sounds better than plain RMS
+        af = ["-af", "highpass=f=38,highshelf=f=1500:g=4"] if weighted else []
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), *af, "-ac", "1", "-ar", "44100", "-f", "f32le", "-"],
                            capture_output=True, timeout=300)
         return _np.frombuffer(r.stdout or b"", _np.float32)
 
@@ -4172,11 +4175,165 @@ def _vocal_match(orig: Path, new: Path) -> Optional[dict]:
         return float(spec[(f >= lo) & (f < hi)].sum()) + 1e-12
 
     a, b = active(load(orig)), active(load(new))
-    if not a or not b:
+    ka, kb = active(load(orig, True)), active(load(new, True))
+    if not a or not b or not ka or not kb:
         return None
-    (xa, la), (xb, lb) = a, b
+    (xa, _la), (xb, _lb) = a, b
     tilt = lambda x: 10 * _np.log10(band(x, 2000, 5000) / band(x, 100, 1000))
-    return {"gain_db": round(float(la - lb), 2), "presence_db": round(float(min(6.0, max(0.0, tilt(xa) - tilt(xb)))), 1)}
+    return {"gain_db": round(float(ka[1] - kb[1]), 2),
+            "presence_db": round(float(min(6.0, max(0.0, tilt(xa) - tilt(xb)))), 1)}
+
+
+PARODY_CLARITY_DB = 1.5     # 5.51.7: new words need a little more help than familiar ones (on top of the level match)
+PARODY_DUCK = {"threshold": 0.05, "ratio": 3, "attack": 5, "release": 120}   # about 2-4 dB on the music's 0.8-5 kHz
+PARODY_REVERB_DB = -15.0    # the convolution send, under the dry vocal
+
+
+def _pcm_read(path: Path, channels: int = 1, rate: int = 44100):
+    """float64 samples through ffmpeg (soundfile is not in the media-mcp image)."""
+    import numpy as _np
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", str(channels), "-ar", str(rate),
+                        "-f", "f32le", "-"], capture_output=True, timeout=600)
+    a = _np.frombuffer(r.stdout or b"", _np.float32).astype(_np.float64)
+    return a.reshape(-1, channels) if channels > 1 else a
+
+
+def _pcm_write(path: Path, data, rate: int = 44100) -> None:
+    import numpy as _np
+    arr = _np.ascontiguousarray(data, dtype=_np.float32)
+    ch = 1 if arr.ndim == 1 else arr.shape[1]
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(rate), "-ac", str(ch), "-i", "-",
+                        "-c:a", "pcm_f32le", str(path)], input=arr.tobytes(), capture_output=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(f"writing {path.name} failed: {r.stderr.decode(errors='replace')[-300:]}")
+
+
+def _plate_ir(path: Path, rt60: float = 1.2, predelay: float = 0.03, rate: int = 44100) -> Path:
+    """A small synthetic plate: decorrelated stereo noise with an exponential decay, high frequencies dying faster,
+    a short pre-delay and a soft onset. Made once; the convolution reverb replaces aecho's comb-like repeats."""
+    if path.is_file():
+        return path
+    import numpy as _np
+    rng = _np.random.default_rng(7)
+    n = int((rt60 * 1.2 + predelay) * rate)
+    t = _np.arange(n) / rate
+    out = _np.zeros((n, 2), dtype=_np.float64)
+    for ch in range(2):
+        noise = rng.standard_normal(n)
+        spec = _np.fft.rfft(noise)
+        f = _np.fft.rfftfreq(n, 1 / rate)
+        spec *= 1.0 / _np.sqrt(1.0 + (f / 6000.0) ** 2)            # darker than white, like a plate
+        noise = _np.fft.irfft(spec, n)
+        lo = noise * _np.exp(-6.91 * t / rt60)                     # -60 dB at rt60
+        hi_cut = _np.fft.irfft(_np.fft.rfft(noise) * (f < 4000), n) * _np.exp(-6.91 * t / (rt60 * 0.6))
+        out[:, ch] = 0.6 * lo + 0.4 * hi_cut
+    out[t < predelay] = 0.0
+    ramp = (t >= predelay) & (t < predelay + 0.01)
+    out[ramp] *= ((t[ramp] - predelay) / 0.01)[:, None]
+    out /= _np.sqrt((out ** 2).sum(axis=0, keepdims=True)) + 1e-12   # unit energy per channel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _pcm_write(path, out, rate)
+    return path
+
+
+def _reverb_send(dry: "object", rate: int = 44100) -> "object":
+    """Convolve a mono vocal with the plate IR, band-limited to 300 Hz - 8 kHz: the wet stereo send at unit gain."""
+    import numpy as _np
+    ir = _pcm_read(_plate_ir(STATE_DIR / "parody_plate_ir.wav"), 2, rate)
+    n = len(dry) + len(ir) - 1
+    size = 1 << (n - 1).bit_length()
+    D = _np.fft.rfft(dry, size)
+    f = _np.fft.rfftfreq(size, 1 / rate)
+    band = 1.0 / _np.sqrt(1.0 + (300.0 / _np.maximum(f, 1.0)) ** 4) / _np.sqrt(1.0 + (f / 8000.0) ** 4)
+    wet = _np.stack([_np.fft.irfft(D * _np.fft.rfft(ir[:, c], size) * band, size)[: len(dry)] for c in range(2)], axis=1)
+    return wet
+
+
+def _duck_mid(inst, voice, rate: int = 44100, lo: float = 800.0, hi: float = 5000.0):
+    """Turn the instrumental's lo-hi Hz band down while the voice sings: about 2-4 dB, at most 5 (research: 2-4 dB of
+    gain reduction, attack 1-5 ms, release 50-200 ms, ratio 2-4, trigger high-passed at 300 Hz). The band is split
+    with a linear-phase FFT mask, so the untouched part plus the band adds back to the original exactly."""
+    import numpy as _np
+    d = PARODY_DUCK
+    n = len(inst)
+    f = _np.fft.rfftfreq(n, 1 / rate)
+    edge = lambda x, f0, w: _np.clip((x - (f0 - w)) / (2 * w), 0, 1)
+    mask = _np.sin(0.5 * _np.pi * edge(f, lo, lo * 0.25)) ** 2 * (1 - _np.sin(0.5 * _np.pi * edge(f, hi, hi * 0.25)) ** 2)
+    mid = _np.stack([_np.fft.irfft(_np.fft.rfft(inst[:, c]) * mask, n) for c in range(inst.shape[1])], axis=1)
+    rest = inst - mid
+    v = _np.zeros(n)
+    v[: min(n, len(voice))] = voice[:n]
+    fv = _np.fft.rfftfreq(n, 1 / rate)
+    key = _np.fft.irfft(_np.fft.rfft(v) * (fv > 300), n)
+    hop = int(rate * 0.01)
+    frames = len(key) // hop
+    if frames < 10:
+        return inst, 0.0
+    db = 20 * _np.log10(_np.sqrt((key[: frames * hop].reshape(frames, hop) ** 2).mean(axis=1)) + 1e-9)
+    active = db > max(db.max() - 30.0, -55.0)
+    if active.sum() < 10:
+        return inst, 0.0
+    thr = float(_np.median(db[active])) - 6.0          # the voice's usual level, 6 dB down
+    target = _np.minimum(5.0, _np.maximum(0.0, db - thr) * (1 - 1 / d["ratio"]))
+    a_att = _np.exp(-10.0 / max(1.0, d["attack"]))       # per 10 ms frame
+    a_rel = _np.exp(-10.0 / max(1.0, d["release"]))
+    gr = _np.zeros(frames)
+    g = 0.0
+    for i, t in enumerate(target):
+        g = (a_att * g + (1 - a_att) * t) if t > g else (a_rel * g + (1 - a_rel) * t)
+        gr[i] = g
+    gain = 10 ** (-_np.interp(_np.arange(n), _np.arange(frames) * hop + hop / 2, gr) / 20)
+    return rest + mid * gain[:, None], round(float(gr.max()), 1)
+
+
+def _parody_mix_v2(jid: str, p: dict, work: Path, acc: Path, new_vocal: Path, orig_vocal: Path, an_work: Path,
+                   trim: list, vproc: Path, mix: Path) -> None:
+    """5.51.7 parody mix, from the parody-singing research: the vocal gets back its top octave (exciter on the
+    24 kHz render), is de-essed after that, compressed, matched to the original vocal by K-weighted level while
+    singing (+1.5 dB for new words) with up to 6 dB of presence returned, gets a convolution plate instead of
+    aecho, and the music's 0.8-5 kHz band ducks 2-4 dB under the voice so the new words are heard."""
+    import numpy as _np
+    chain = ("highpass=f=80,aexciter=amount=1:drive=8:blend=0:freq=5500:ceil=16000,"
+             "deesser=i=0.35:m=0.5:f=0.5,acompressor=threshold=-20dB:ratio=2.5:attack=8:release=140:makeup=1.5,"
+             "equalizer=f=250:t=q:w=1.2:g=-1.5")
+    probe = work / "vocal_probe.wav"
+    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"aresample=44100,{chain}", "-ac", "1",
+               str(probe), what="vocal probe")
+    ref = orig_vocal
+    if (an_work / "vocal_with_reverb.wav").is_file():
+        ref = work / "orig_vocal_inmix.wav"
+        _ffmpeg_ok("-y", "-loglevel", "error", *trim, "-i", str(an_work / "vocal_with_reverb.wav"), "-ar", "44100",
+                   str(ref), what="cut in-mix vocal")
+    matched = None
+    try:
+        matched = _vocal_match(ref, probe)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: vocal match skipped: %s", jid, exc)
+    gain = (max(-20.0, min(20.0, matched["gain_db"])) if matched else 0.0) + PARODY_CLARITY_DB + p.get("vocal_db", 0.0)
+    presence = matched["presence_db"] if matched else 0.0
+    eq = (f",equalizer=f=3000:t=q:w=1.1:g={presence:.1f},highshelf=f=7500:g={presence / 2:.1f}"
+          if presence >= 0.5 else "")
+    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(probe), "-af", f"anull{eq},volume={gain:.2f}dB", "-ac", "1",
+               "-c:a", "pcm_f32le", str(vproc), what="vocal level")
+    rate = 44100
+    dry = _pcm_read(vproc, 1, rate)
+    bus = _np.stack([dry, dry], axis=1)
+    if p.get("reverb", True):
+        bus = bus + _reverb_send(dry, rate) * (10 ** (PARODY_REVERB_DB / 20))
+    vbus = work / "vocal_bus.wav"
+    _pcm_write(vbus, bus, rate)
+    # the music's 0.8-5 kHz band ducks under the voice (numpy: ffmpeg 5.1's acrossover + sidechaincompress graph
+    # stalled at the end of the file)
+    inst = _pcm_read(acc, 2, rate)
+    ducked, gr_max = _duck_mid(inst, dry, rate)
+    instw = work / "inst_ducked.wav"
+    _pcm_write(instw, ducked, rate)
+    fc = "[0:a][1:a]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[out]"
+    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(instw), "-i", str(vbus), "-filter_complex", fc,
+               "-map", "[out]", "-c:a", "pcm_s24le", str(mix), what="mix")
+    _update(jid, mix={"version": 2, "gain_db": round(gain, 2), "presence_db": presence,
+                      "clarity_db": PARODY_CLARITY_DB, "ducking_max_db": gr_max,
+                      "reverb": "plate send" if p.get("reverb", True) else "off"})
 
 
 def run_singer(client: httpx.Client, jid: str) -> None:
@@ -4205,7 +4362,7 @@ def run_singer(client: httpx.Client, jid: str) -> None:
                     control=p.get("control", "score"), word_check=bool(p.get("word_check", True)),
                     retries=int(p.get("retries", 2)), tune=float(p.get("tune", 0) or 0), legato=bool(p.get("legato", True)),
                     voice_language=p.get("voice_language", "English"),
-                    voice_has_music=bool(p.get("voice_has_music")))
+                    voice_has_music=bool(p.get("voice_has_music")), method=p.get("method", "direct"))
     result = _singer_run(client, jid, spec)
     _update(jid, progress="saving the results")
     if kind == "separate":
@@ -4257,47 +4414,24 @@ def run_singer(client: httpx.Client, jid: str) -> None:
     new_mean = _levels(new_vocal).get("mean_volume", -25.0)
     gain = max(-20.0, min(20.0, (old_mean - new_mean) if old_mean > -90 and new_mean > -90 else 0.0)) + p.get("vocal_db", 0.0)
     polish = p.get("polish", False)          # jobs from before v5.4 keep their old sound on retry
-    if polish:
-        # de-ess, gentle 2.5:1 compression (evens out word-to-word level jumps), a little presence, less boxiness,
-        # then a denser early-reflection reverb that blends the joins between words
-        chain = ("highpass=f=80,deesser=i=0.35:m=0.5:f=0.5,"
-                 "acompressor=threshold=-20dB:ratio=2.5:attack=8:release=140:makeup=1.5,"
-                 "equalizer=f=250:t=q:w=1.2:g=-1.5,equalizer=f=3200:t=q:w=1:g=1.5")
-        verb = ",aecho=0.8:0.72:31|53|89|137:0.16|0.12|0.09|0.06" if p.get("reverb", True) else ""
-    else:
-        chain = "highpass=f=70"
-        verb = ",aecho=0.8:0.6:55|110:0.16|0.09" if p.get("reverb", True) else ""
-    # 5.51.5: match the finished new vocal to the original by how loud it is while singing, and give back the
-    # presence (2-5 kHz) the 24 kHz singing model loses. The old match compared whole-clip averages before the
-    # compressor and reverb, and the parody sat about 3 dB lower against the music than the original singer, with
-    # 2-5 kHz about 6 dB down: "a little quieter than the sound and a little less clear"
-    presence = 0.0
-    try:
-        probe = work / "vocal_probe.wav"
-        _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(new_vocal), "-af",
-                   f"aresample=44100,{chain}{verb}", "-ac", "1", str(probe), what="vocal probe")
-        # the reference is the vocal as it sat in the song (vocal_with_reverb = the split vocal, same scale as the
-        # mix); vocal.wav is the de-reverbed copy the models read, and it can be much louder (5.51.5 first try
-        # matched to it and put the parody vocal about 6 dB over the original singer)
-        ref_src = an_work / "vocal_with_reverb.wav"
-        ref = orig_vocal
-        if ref_src.is_file():
-            ref = work / "orig_vocal_inmix.wav"
-            _ffmpeg_ok("-y", "-loglevel", "error", *trim, "-i", str(ref_src), "-ar", "44100", str(ref),
-                       what="cut in-mix vocal")
-        matched = _vocal_match(ref, probe)
-        if matched:
-            gain = max(-20.0, min(20.0, matched["gain_db"])) + p.get("vocal_db", 0.0)
-            presence = matched["presence_db"]
-    except Exception as exc:  # noqa: BLE001        the old match still makes a usable mix
-        log.warning("job %s: vocal match skipped: %s", jid, exc)
-    eq = (f",equalizer=f=3000:t=q:w=1.1:g={presence:.1f},highshelf=f=7500:g={presence / 2:.1f}"
-          if presence >= 0.5 else "")
     mix = work / "mix.wav"
-    fc = (f"[1:a]aresample=44100,{chain}{eq},volume={gain:.2f}dB{verb},pan=stereo|c0=c0|c1=c0[v];"
-          "[0:a][v]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[out]")
-    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(acc), "-i", str(new_vocal), "-filter_complex", fc,
-               "-map", "[out]", "-c:a", "pcm_s24le", str(mix), what="mix")
+    vproc = work / "vocal_processed.wav"
+    if polish and p.get("mix_version", 2) >= 2:
+        _parody_mix_v2(jid, p, work, acc, new_vocal, orig_vocal, an_work, trim, vproc, mix)
+        gain = float(_get(jid).get("mix", {}).get("gain_db", gain)) if _get(jid) else gain
+    else:
+        if polish:
+            chain = ("highpass=f=80,deesser=i=0.35:m=0.5:f=0.5,"
+                     "acompressor=threshold=-20dB:ratio=2.5:attack=8:release=140:makeup=1.5,"
+                     "equalizer=f=250:t=q:w=1.2:g=-1.5,equalizer=f=3200:t=q:w=1:g=1.5")
+            verb = ",aecho=0.8:0.72:31|53|89|137:0.16|0.12|0.09|0.06" if p.get("reverb", True) else ""
+        else:
+            chain = "highpass=f=70"
+            verb = ",aecho=0.8:0.6:55|110:0.16|0.09" if p.get("reverb", True) else ""
+        fc = (f"[1:a]aresample=44100,{chain},volume={gain:.2f}dB{verb},pan=stereo|c0=c0|c1=c0[v];"
+              "[0:a][v]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[out]")
+        _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(acc), "-i", str(new_vocal), "-filter_complex", fc,
+                   "-map", "[out]", "-c:a", "pcm_s24le", str(mix), what="mix")
     dest_dir = _dest(job["library"], "music")
     base = f"{job['name']}_{jid[:8]}"
     master = dest_dir / f"{base}.flac"
@@ -4311,7 +4445,10 @@ def run_singer(client: httpx.Client, jid: str) -> None:
         if _game_copy(game_src, out, ext, master):
             files[ext] = _url(out)
     vflac = dest_dir / f"{base}_vocal_only.flac"
-    if _ffmpeg("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"volume={gain:.2f}dB", "-c:a", "flac", str(vflac)).returncode == 0:
+    if (vproc.is_file() and _ffmpeg("-y", "-loglevel", "error", "-i", str(vproc), "-c:a", "flac",
+                                    str(vflac)).returncode == 0) or \
+            _ffmpeg("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"volume={gain:.2f}dB", "-c:a", "flac",
+                    str(vflac)).returncode == 0:
         files["vocal_only_flac"] = _url(vflac)
     for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
         tmp.unlink(missing_ok=True)
@@ -4330,17 +4467,21 @@ def run_singer(client: httpx.Client, jid: str) -> None:
                    + (f" ({why})" if why else "") + ". Shorten the new lines or give them to longer lines "
                    "('12: new words')")
     vclip = result.get("voice_clip") or {}
-    if p.get("mode") == "parody" and vclip.get("kind") == "speech" and not warning:
+    if p.get("mode") == "parody" and vclip.get("kind") == "speech" and result.get("method") == "two_stage":
+        an_note.append("the voice clip is speech, so this was sung in the original singer's voice first and then "
+                       "turned into the voice clip's voice (two-stage); a clip of the voice SINGING still copies it "
+                       "most closely")
+    elif p.get("mode") == "parody" and vclip.get("kind") == "speech" and not warning:
         # 5.51.5: an A/B on the same song and seed: a sung clip gave held notes (0.43 s average against 0.18 s) in the
         # singer's range (258 Hz); the spoken clip came out choppy and low (167 Hz), "like someone talking". The
         # note about it was only in media_check_job's text, so the console never showed it
         warning = ("the voice clip is speech, so this sounds more spoken than sung (short, choppy notes, low pitch). "
-                   "Register 10-30 s of the voice SINGING with register_voice (a song's vocal stem works) and run it "
-                   "again")
+                   "Use method \"two_stage\" (or \"auto\"), or register 10-30 s of the voice SINGING with register_voice "
+                   "(a song's vocal stem works)")
     if heard is not None and heard < 0.6:
         # 5.51: the sweep's parody sat on an analysis that heard 8 % of the words, and nothing on the parody said so
-        an_note = [f"the analysis heard only {heard:.0%} of the original words, so its line times and the words "
-                   "kept from the original are unreliable; analyse a song with clearer singing for a better fit"]
+        an_note.append(f"the analysis heard only {heard:.0%} of the original words, so its line times and the words "
+                       "kept from the original are unreliable; analyse a song with clearer singing for a better fit")
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None,
             line_report=result.get("lines"), voice_clip=result.get("voice_clip"),
             **({"notes": list((_get(jid) or {}).get("notes") or []) + an_note} if an_note else {}))
@@ -6337,6 +6478,7 @@ def generate_parody_song(
     polish: bool = True,
     word_check: bool = True,
     retries: int = 2,
+    method: Literal["auto", "direct", "two_stage"] = "auto",
     seed: Optional[int] = None,
     name: Optional[str] = None,
 ) -> str:
@@ -6362,6 +6504,10 @@ def generate_parody_song(
     tune: 0-1 pitch correction after singing (0.3-0.6 natural, 1 = hard auto-tune).
     legato: close tiny gaps inside phrases. polish: de-ess, compress, warmer reverb.
     word_check: speech recognition checks each new line and re-sings unclear ones (up to retries extra takes, 0-4).
+    method (parody): "auto" (default) sings in two stages when the voice clip is speech: first in the ORIGINAL
+      singer's voice (sung, the song's own style), then the voice conversion model turns it into the clip's voice.
+      A spoken clip sung directly sounds spoken. "direct" always sings straight in the clip's voice (best with a
+      clip of the voice singing); "two_stage" always uses the two stages.
     Gives the full mix (flac/mp3/ogg) and the new vocal on its own. Results go to the personal library. The result can be the
     song for create_music_video.
     """
@@ -6411,7 +6557,8 @@ def generate_parody_song(
               "seed": _seed(seed), "language": (an.get("analysis") or {}).get("language", "English"),
               "voice_language": voice_language, "voice_has_music": bool(voice_has_music),
               "control": control, "word_check": bool(word_check), "retries": int(_check_range("retries", retries, 0, 4)),
-              "tune": round(_check_range("tune", tune, 0, 1), 2), "legato": bool(legato), "polish": bool(polish)}
+              "tune": round(_check_range("tune", tune, 0, 1), 2), "legato": bool(legato), "polish": bool(polish),
+              "method": method if mode == "parody" else "direct", "mix_version": 2}
     length = (rng[1] - rng[0]) if rng else ((an.get("analysis") or {}).get("duration") or 180)
     jid = _enqueue(tool="generate_parody_song", workflow="singer", kind="music", library="personal",
                    name=slug(name or f"{an['name']}_{mode}", "song"), params=params,

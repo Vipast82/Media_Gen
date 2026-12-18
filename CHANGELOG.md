@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.51.7 (2026-12-17)
+Deploy media-mcp and the singer service: `bash deploy.sh mcp singer`. Includes 5.51.6.
+
+From the parody-singing research (claude/media-gen-parody-singing-research-2026-12-17.md in the project):
+
+- **Two-stage parody for spoken voice clips** (`method`, new on generate_parody_song and create_parody_music_video;
+  default "auto"). A singing model prompted with speech sings like someone talking. With a spoken clip, the parody
+  is now sung first in the ORIGINAL singer's voice (the song's own sung lines as the prompt, in its own key), then
+  SoulX-Singer's voice conversion turns each line into the clip's voice. In the newest study this beat direct
+  speech-prompted singing on naturalness and word errors at the same voice match. "direct" sings straight in the
+  clip's voice (best with a clip of the voice singing); "two_stage" always uses the two stages.
+- **Parody mix v2:**
+  - the new vocal gets back a top octave: an exciter fills 12-16 kHz above the 24 kHz singing model's ceiling
+    (+10 dB there on the sweep's parody), de-essed after it;
+  - level is matched K-weighted (the LUFS curve) while singing, plus 1.5 dB for new words (`vocal_volume_db` adds
+    to it);
+  - the music's 0.8-5 kHz band turns down about 3 dB (at most 5) only while the voice sings, so the new words are
+    heard without the vocal being pushed louder (nothing changes in the intro or gaps);
+  - a convolution plate reverb (a send 15 dB under the dry vocal, 300 Hz-8 kHz) replaces aecho's comb-like repeats;
+  - the vocal-only file is now the finished dry vocal (what the music video lip-syncs to).
+  The job's `mix` field records the gain, presence, ducking and reverb used.
+
 ## 5.51.6 (2026-12-17)
 Deploy media-mcp: `bash deploy.sh`.
 
