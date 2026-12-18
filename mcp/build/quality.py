@@ -145,12 +145,14 @@ For every letter give:
   look: 0-10, composition, lighting, detail and finish
 Use the whole scale: 10 is flawless professional work, a typical good AI picture is 6-8, and pictures of the same
 brief must not all get the same numbers. Look closely at hands, faces, eyes, small objects and any lettering.
+Left and right always mean the subject's own: a figure facing the camera has its right hand on the viewer's left.
 Then rank every letter from best to worst.
 Answer only with JSON: {{"pictures": {{"A": {{"match": 0, "flaws": [], "severity": 0, "look": 0}}, ...}},
 "ranking": ["A", ...], "best": "A", "why": "<one short sentence>"}}"""
 
 PAIR_SYSTEM = """You are a strict art director. Two AI-made pictures for the same brief are side by side, marked LEFT
 and RIGHT.{refs} Look closely at faces, hands, text and small details, then say which one is better for the brief.
+LEFT and RIGHT only name the two pictures; for hands and sides, left and right always mean the subject's own: a figure facing the camera has its right hand on the viewer's left.
 Answer only with JSON: {{"better": "left" | "right" | "same", "why": "<one short sentence>"}}"""
 
 
@@ -164,14 +166,15 @@ For every letter give:
   severity: 0-10, how much the flaws spoil it (0 none, 3 small, 6 obvious, 10 ruined)
   look: 0-10, composition, lighting, detail and how natural the motion reads across the frames
 Use the whole scale: 10 is flawless, a typical good AI clip is 6-8. Compare the same subject across frames: a face or
-outfit that changes between frames is a serious flaw. Then rank every letter from best to worst.
+outfit that changes between frames is a serious flaw. Left and right always mean the subject's own: a figure facing the camera has its right hand on the viewer's left. Then rank every letter from best to worst.
 Answer only with JSON: {{"pictures": {{"A": {{"match": 0, "flaws": [], "severity": 0, "look": 0}}, ...}},
 "ranking": ["A", ...], "best": "A", "why": "<one short sentence>"}}"""
 
 VIDEO_PAIR_SYSTEM = """You are a strict film editor. Two AI-made clips for the same brief are shown as two rows of
 frames in time order, the top row marked LEFT and the bottom row RIGHT.{refs} Look for faces or bodies that change
 between frames, broken hands, objects that appear or vanish, and motion that does not match the brief, then say which
-clip is better. Answer only with JSON: {{"better": "left" | "right" | "same", "why": "<one short sentence>"}}"""
+clip is better. LEFT and RIGHT here only name the two rows; for hands and sides, left and right always mean the subject's own: a figure facing the camera has its right hand on the viewer's left.
+Answer only with JSON: {{"better": "left" | "right" | "same", "why": "<one short sentence>"}}"""
 
 
 def frame_strip(frames: Sequence, height: int = 288):

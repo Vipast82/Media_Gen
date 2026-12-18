@@ -1,5 +1,32 @@
 # Changelog
 
+## 5.55.0 (2026-12-18)
+Deploy media-mcp (`bash deploy.sh`), then run the ComfyUI add-ons installer once (comfyui/addons/README.md, "Run it")
+and let it restart ComfyUI.
+
+- **5.54.0 checked live.** The fox picture to a 5 s wave, best of 2 in 8 min 14 s (about 5 min for one take, with the
+  picture extended to 16:9). The judge kept the take that waves, smiles and stays in frame (noting an unasked zoom);
+  the other walked out of frame. Its reason was half wrong: it said the other take waved with the wrong hand, when that
+  take used the fox's right hand and the kept one his left.
+- **The judges are told whose left and right** (picture, video and both side-by-side looks): left and right are the
+  subject's own, so a figure facing the camera has its right hand on the viewer's left.
+- **ComfyUI add-ons: LongCat and Joy-LTX packs** (Victor approved both), each pinned to a reviewed commit and needing
+  no extra Python packages:
+  - ComfyUI-LongCat-Avatar (PedroMarinhoDev, GPL-3.0) at 31fbd22: LongCat-Video-Avatar 1.6, a talking video from one
+    photo and a voice track that holds the face past 10 minutes; for the presenter and long talking-video tools.
+  - ComfyUI-JoyLTX25 (MIT) at 7aba929, for its JoyLTX_Retake node: regenerate one time window of a finished LTX-2.5
+    clip with everything outside it frozen, on the stock LTX-2.5 model (ComfyUI's own Retake nodes call Lightricks'
+    paid service, which this stack does not use). Its import-time patch only moves an upsampler's blur kernel to the
+    input's device.
+  Both install before the CUDA-extension check, so a torch mismatch no longer holds them back. Skip either with
+  LONGCAT=0 or JOYLTX=0.
+- **Model files downloaded** (Models page): the LTX-2.5 latent temporal upscaler x2 (262 MB), the LTX-2.5 pixel
+  spatial upscaler IC-LoRA and the Gemma 4 E2B encoder for the official LTX-2.5 DFR image-to-video chain, and
+  LongCat 1.6 (int8 DiT 14.9 GiB, DMD and OPSD LoRAs, Whisper large-v3 encoder; it shares Wan 2.1's UMT5 and VAE).
+  The engines that use them (LongCat presenter videos, Retake repair of a bad stretch, the DFR chain for best-level
+  image-to-video) follow once the packs are installed, because their graphs are built from the live ComfyUI.
+- Tests: check_554 22 checks.
+
 ## 5.54.0 (2026-12-18)
 Quality system, batch 3 (video, first part). Deploy media-mcp: `bash deploy.sh`.
 

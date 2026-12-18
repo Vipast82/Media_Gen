@@ -20,6 +20,8 @@ What it installs, inside the container (`/data` is ComfyUI's dataset):
 | ComfyUI-SkinTokens (Aero-Ex) at `c02e935` | `custom_nodes/ComfyUI-SkinTokens` | 5.47.0: rig_3d_model method "skintokens"; no extra packages; its checkpoint comes from the Models page. `SKINTOKENS=0` skips it |
 | ComfyUI-LATO2 (sakalond, GPL-3.0; LATO.2 MIT) at `b9056ca` | `custom_nodes/ComfyUI-LATO2` | 5.47.0: generate_3d_model game_mesh "lato2". Its installer builds its own Python environment (`envs/lato2`, PyTorch 2.8) and downloads 4.5 GB of weights into `models/lato2`; nothing changes in ComfyUI's own venv. Off since 5.49 (it lost the 5.47 A/B to decimation); `LATO2=1` installs it |
 | ComfyUI-HunyuanVideo-Foley (phazei) at `afd2960` | `custom_nodes/ComfyUI-HunyuanVideo-Foley` | 5.45.0: generate_foley. Its two training-only imports (descript-audiotools, argbind) are made optional; diffusers, accelerate, loguru, omegaconf and sentencepiece are installed only if missing |
+| ComfyUI-LongCat-Avatar (PedroMarinhoDev, GPL-3.0) at `31fbd22` | `custom_nodes/ComfyUI-LongCat-Avatar` | 5.55.0: LongCat-Video-Avatar 1.6 (long talking and presenter videos); no extra packages; its files come from the console's Models page. Skip with `LONGCAT=0` |
+| ComfyUI-JoyLTX25 (jlucasmcrell, MIT) at `7aba929` | `custom_nodes/ComfyUI-JoyLTX25` | 5.55.0: the JoyLTX_Retake node (redo one stretch of an LTX-2.5 clip on the stock model); no extra packages; its import-time patch only moves an upsampler's blur kernel to the input's device. Skip with `JOYLTX=0` |
 
 The model files are not installed here: the media-gen console downloads them into
 `models/direct3d_v3/Direct3D-V3-INT8/` (the 3D model form with refiner `direct3d`, "Download the missing files").

@@ -112,4 +112,11 @@ check(S._best_of_video(None, "jvid00000003", S._get("jvid00000003"), e)[0] is e,
 S._jobs["jvid00000004"] = dict(job, id="jvid00000004", parent="jparent00001")
 check(S._best_of_video(None, "jvid00000004", S._get("jvid00000004"), e)[2]["candidates"] == 1,
       "a pipeline's clip stays at one take")
+# 5.55: the judges are told whose left and right; the ComfyUI add-ons carry the LongCat and Joy-LTX packs, pinned
+for name in ("JUDGE_SYSTEM", "VIDEO_SYSTEM", "PAIR_SYSTEM", "VIDEO_PAIR_SYSTEM"):
+    check("right hand on the viewer's left" in getattr(Q, name), f"{name} says whose left and right")
+_inst = open(Path(S.__file__).resolve().parents[2] / "comfyui" / "addons" / "install.sh").read()
+check('LONGCAT_REF="31fbd2209aeaa4c81534a23266f635832336d211"' in _inst
+      and 'JOYLTX_REF="7aba9294c2b3e2b1d04a36fbf0a774eb97f660e8"' in _inst, "both packs are pinned to reviewed commits")
+check(_inst.index("pack ComfyUI-LongCat-Avatar") < _inst.index('TAG="$('), "the packs install before the torch check")
 print(f"check_554: {ok} checks passed")

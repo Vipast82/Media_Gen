@@ -4,6 +4,7 @@
 #   - its two CUDA extensions, built by media-gen for this ComfyUI (Python 3.12, torch 2.14, CUDA 13.0)
 #   - a flash-attn stand-in on PyTorch's own attention (flash-attn has no build for torch 2.14 / CUDA 13)
 #   - ComfyUI-MediaGen (media-gen's helper nodes)
+#   - 5.55.0: ComfyUI-LongCat-Avatar (long talking videos) and ComfyUI-JoyLTX25 (Retake), each at a tested commit
 #   - 5.45.0: ComfyUI-Ming (Nynxz, Ming-3.0 TTS), ComfyUI-Drama3 (PedroMarinhoDev, Fish Audio Drama 3 + Qwen3-ASR) and
 #     ComfyUI-HunyuanVideo-Foley (phazei), each at a tested commit; ComfyUI's built-in Direct3D-V3 needs nothing here
 # Safe to run again: it resets the node pack to the tested commit and reinstalls the pieces.
@@ -36,6 +37,15 @@ GPACK_REPO="https://github.com/PozzettiAndrea/ComfyUI-GeometryPack"
 GPACK_REF="1cbd14431bc88df27e5368f3e375b6bafd09006e"
 H3DP_REPO="https://github.com/PozzettiAndrea/ComfyUI-Hunyuan3D-Part"
 H3DP_REF="b9b151be6e30a0c4186d97b35475dd14c73c8153"
+# 5.55.0 (on unless LONGCAT=0 / JOYLTX=0; Victor approved both 2026-12-18): LongCat-Video-Avatar 1.6 native nodes
+# (PedroMarinhoDev, GPLv3, no extra packages) for long presenter / talking videos, and the Joy-LTX 2.5 pack (MIT, no
+# extra packages) for its JoyLTX_Retake node: regenerate one time window of a finished LTX-2.5 clip, the rest frozen
+# as latents, on the stock LTX-2.5 model. Its import-time patch only moves the x1.5 upsampler's blur kernel to the
+# input's device (a partial-load crash fix); the model files come from the console's Models page.
+LONGCAT_REPO="https://github.com/PedroMarinhoDev/ComfyUI-LongCat-Avatar"
+LONGCAT_REF="31fbd2209aeaa4c81534a23266f635832336d211"
+JOYLTX_REPO="https://github.com/jlucasmcrell/ComfyUI-JoyLTX25"
+JOYLTX_REF="7aba9294c2b3e2b1d04a36fbf0a774eb97f660e8"
 
 say() { printf '[media-gen add-ons] %s\n' "$*"; }
 
@@ -66,12 +76,21 @@ if [ "${ULTRATEX:-0}" = "1" ]; then
     fi
 fi
 
+# pure-Python node packs first: they need no compiled extensions, so a torch mismatch below does not hold them back
+if [ "${LONGCAT:-1}" = "1" ]; then
+    say "LongCat-Video-Avatar 1.6 nodes at ${LONGCAT_REF:0:7} (long talking and presenter videos)"
+    pack ComfyUI-LongCat-Avatar "$LONGCAT_REPO" "$LONGCAT_REF"
+fi
+if [ "${JOYLTX:-1}" = "1" ]; then
+    say "Joy-LTX 2.5 nodes at ${JOYLTX_REF:0:7} (JoyLTX_Retake: redo one stretch of an LTX-2.5 clip)"
+    pack ComfyUI-JoyLTX25 "$JOYLTX_REPO" "$JOYLTX_REF"
+fi
 TAG="$("$PY" -c 'import sys, torch; v=".".join(torch.__version__.split("+")[0].split(".")[:2]); c=(torch.version.cuda or "").replace(".",""); print(f"torch{v}.cu{c}-cp{sys.version_info[0]}{sys.version_info[1]}")')"
 say "ComfyUI Python/torch: $TAG"
 WHEELS=$(ls "$HERE"/wheels/*+"${TAG%-*}"-"${TAG##*-}"-"${TAG##*-}"-linux_x86_64.whl 2>/dev/null || true)
 if [ "$(printf '%s\n' "$WHEELS" | grep -c whl || true)" != "2" ]; then
     say "the bundled CUDA extensions are built for torch 2.14 / CUDA 13.0 / Python 3.12, not $TAG."
-    say "Nothing was changed. Tell Claude the line above so it can build matching ones."
+    say "The LongCat and Joy-LTX node packs above are installed; nothing else was changed. Tell Claude the line above so it can build matching extensions."
     exit 1
 fi
 
