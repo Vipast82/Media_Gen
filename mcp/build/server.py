@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.53.0"
+SERVER_VERSION = "5.54.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2904,7 +2904,7 @@ def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quali
     log.info("job %s done: %s", jid, base)
 
 
-def finish_video(jid: str, entry: dict) -> None:
+def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quality_report: Optional[dict] = None) -> None:
     job = _get(jid)
     videos = _outputs(entry, "images")  # SaveVideo reports its file under "images" (with animated: true)
     if not videos:
@@ -2912,6 +2912,14 @@ def finish_video(jid: str, entry: dict) -> None:
     dest_dir = _dest(job["library"], "video")
     base = f"{job['name']}_{jid[:8]}"
     out = _take(videos[0], dest_dir / f"{base}.mp4")
+    alt_files = {}
+    for k, item in enumerate(alternates or [], 1):   # 5.54: the best level's runner-up clip(s)
+        try:
+            alt_files[f"alt{k}_mp4"] = _url(_take(item, dest_dir / f"{base}_alt{k}.mp4"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+    if quality_report:
+        _update(jid, quality=quality_report)
     p = job["params"]
     if p.get("restore_audio"):  # replace LTX's re-encoded copy of the input audio with the original
         info = _probe(out)
@@ -2927,7 +2935,7 @@ def finish_video(jid: str, entry: dict) -> None:
     info = _probe(out)
     enhanced = _enhanced_prompts(entry)
     _sidecar(out, job, video=info, enhanced_prompt=enhanced[-1:] or None)
-    _update(jid, status="done", finished=now(), files={"mp4": _url(out)}, video=info,
+    _update(jid, status="done", finished=now(), files={"mp4": _url(out), **alt_files}, video=info,
             enhanced_prompt=(enhanced[-1][:600] if enhanced else None), warning=job.get("warning"))
     log.info("job %s done: %s", jid, out.name)
 
@@ -3078,6 +3086,9 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
         finish_image(jid, entry, alternates=alternates, quality_report=report)
     elif job["kind"] in FINISHERS:
         FINISHERS[job["kind"]](jid, entry)
+    elif job["tool"] == "generate_video":
+        entry, alternates, report = _best_of_video(client, jid, job, entry)
+        finish_video(jid, entry, alternates=alternates, quality_report=report)
     else:
         finish_video(jid, entry)
 
@@ -3372,6 +3383,75 @@ def _render_takes(client: httpx.Client, jid: str, job: dict, n: int, what: str) 
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: take %d failed: %s", jid, k + 1, exc)
     return out
+
+
+def _clip_frames(video: Path, work: Path, n: int) -> list:
+    """n frames spread over a clip (5 % to 95 % of its length), as JPEGs in work."""
+    work.mkdir(parents=True, exist_ok=True)
+    dur = float(_probe(video).get("duration") or 0)
+    out = []
+    for k in range(n):
+        t = dur * (0.05 + 0.9 * k / max(1, n - 1)) if dur > 0 else 0
+        f = work / f"f{k}.jpg"
+        r = _ffmpeg("-y", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1", "-q:v", "3", str(f))
+        if r.returncode == 0 and f.is_file():
+            out.append(f)
+    return out
+
+
+def _best_of_video(client: httpx.Client, jid: str, job: dict, entry: dict) -> tuple:
+    """5.54: a short generate_video clip at the best level gets a second take (new seed); the vision judge compares
+    both as strips of frames in time order (identity across frames, hands, motion against the brief), a frozen take
+    loses outright, and the runner-up is kept as alt1_mp4. Returns (entry, alternates, report or None)."""
+    import quality as _q
+    p = job["params"]
+    level = _job_level(job)
+    n = _q.candidate_count(job["tool"], level)
+    if float(p.get("duration") or 0) > _q.VIDEO_BEST_MAX_S:
+        n = 1
+    first = _image_src(entry)
+    if n <= 1 or first is None or not first.is_file():
+        return entry, [], ({"level": level, "candidates": 1} if job["tool"] in _q.CANDIDATES else None)
+    takes = [(int(p.get("seed") or 0), entry)] + [(s, e) for s, e in _render_takes(client, jid, job, n, "clip")
+                                                  if _image_src(e) is not None and _image_src(e).is_file()]
+    if len(takes) == 1:
+        return entry, [], {"level": level, "candidates": 1, "note": "the second take failed"}
+    _update(jid, progress=f"best of {len(takes)}: judging the clips frame by frame")
+    work = STATE_DIR / "tmp" / f"judge_{jid}"
+    try:
+        strips, motion = [], []
+        for k, (_, e) in enumerate(takes):
+            frames = _clip_frames(_image_src(e), work / f"t{k}", _q.STRIP_FRAMES)
+            motion.append(_q.motion_level(frames) if frames else 0.0)
+            sp = work / f"strip{k}.jpg"
+            if frames:
+                _q.frame_strip(frames).save(sp, quality=90)
+            else:
+                from PIL import Image as _Image
+                _Image.new("RGB", (64, 36)).save(sp)
+            strips.append(sp)
+        refs = [v for k, v in (p.get("inputs") or {}).items() if k in ("image", "start", "first") and Path(v).is_file()][:1]
+        rep = _q.judge_pictures(strips, str(p.get("prompt") or ""), ask=_vision_ask(), refs=refs,
+                                ref_note="the start picture the clip begins from" if refs else "", video=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    order = list(rep["order"])
+    frozen = [i for i in range(len(takes)) if motion[i] < _q.FROZEN_MOTION]
+    if frozen and len(frozen) < len(takes):        # a frozen take only wins when every take is frozen
+        order = [i for i in order if i not in frozen] + [i for i in order if i in frozen]
+    rows = [{"take": i + 1, "seed": takes[i][0], "score": rep["scores"][i], "motion": motion[i],
+             **({"frozen": True} if i in frozen else {}), **rep["details"][i]} for i in order]
+    report = {"level": level, "candidates": len(takes), "judge": rep["judge"] + " on frame strips",
+              "why": rep.get("why", ""), "kept_seed": takes[order[0]][0], "close_look": rep.get("close_look", False),
+              "takes": rows}
+    note = _q.summary(dict(rep, order=order), len(takes), [f"take {i + 1}" for i in range(len(takes))])
+    if frozen and len(frozen) < len(takes):
+        note += f" Take {', '.join(str(i + 1) for i in frozen)} barely moved and was left out."
+    _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [note])
+    alternates = [_outputs(takes[i][1], "images")[0] for i in order[1:2]]
+    for i in order[2:]:
+        _drop_output(_image_src(takes[i][1]))
+    return takes[order[0]][1], alternates, report
 
 
 def _best_of_speech(client: httpx.Client, jid: str, job: dict, entry: dict) -> dict:

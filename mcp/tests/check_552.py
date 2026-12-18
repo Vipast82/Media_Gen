@@ -29,7 +29,7 @@ check(Q.resolve_level(None, "fast") == "fast" and Q.resolve_level("standard", "f
       "the console setting is used, and a call's own choice wins")
 check(Q.resolve_level("nonsense", "nope") == "best", "unknown values fall back to best")
 check(Q.candidate_count("generate_image", "best") == 4 and Q.candidate_count("edit_image", "best") == 3
-      and Q.candidate_count("generate_image", "standard") == 1 and Q.candidate_count("generate_video", "best") == 1,
+      and Q.candidate_count("generate_image", "standard") == 1 and Q.candidate_count("dub_video", "best") == 1,
       "candidates: 4 images, 3 edits at best; one otherwise and for tools not in the system yet")
 check(S.quality_for() == "best", "the server's default level is best")
 S.set_prefs({"quality": "fast"})

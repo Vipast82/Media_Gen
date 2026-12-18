@@ -22,6 +22,8 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   voice clip and production quality, line by line), `generate_sfx` (4), `generate_bgm` and `generate_music` (2;
   MiniMax and YuE2 songs stay at one take). Audio is judged by the singer service on the CPU: WavLM voice match,
   Meta Audiobox Aesthetics (production quality, enjoyment) and LAION CLAP (text match for sounds).
+  5.54: `generate_video` clips up to 10 s (2 takes, judged as strips of six frames in time order; a frozen take
+  loses; the runner-up is `alt1_mp4`).
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered

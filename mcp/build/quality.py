@@ -25,7 +25,11 @@ DEFAULT_LEVEL = "best"
 # candidates per tool at the best level (standard and fast: one)
 CANDIDATES = {"generate_image": 4, "edit_image": 3, "create_character_sheet": 2,
               # 5.53: audio, judged by the singer service's CPU judges (speaker match, Audiobox Aesthetics, CLAP)
-              "generate_speech": 3, "generate_dialogue": 3, "generate_sfx": 4, "generate_bgm": 2, "generate_music": 2}
+              "generate_speech": 3, "generate_dialogue": 3, "generate_sfx": 4, "generate_bgm": 2, "generate_music": 2,
+              # 5.54: short video clips, judged as frame strips
+              "generate_video": 2}
+VIDEO_BEST_MAX_S = 10.0       # longer clips stay at one take (4-5 min a clip on the 4060 Ti)
+STRIP_FRAMES = 6
 SLOW_MUSIC_ENGINES = ("minimax", "yue2")     # 15-20 min a song on the 4060 Ti: one take until measured
 SHEET_TILE = 640              # px, the longer side of each candidate on the contact sheet
 PAIR_SIDE = 1024              # px, the longer side of each picture in the close look
@@ -80,8 +84,10 @@ def _jpeg_url(im) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def contact_sheet(paths: Sequence, tile: int = SHEET_TILE, labels: Optional[Sequence[str]] = None):
-    """The candidates side by side (2 per row from 3 up), each with a big letter in its corner."""
+def contact_sheet(paths: Sequence, tile: int = SHEET_TILE, labels: Optional[Sequence[str]] = None,
+                  cols: Optional[int] = None):
+    """The candidates side by side (2 per row from 3 up; cols=1 stacks them, for video strips), each with a big
+    letter in its corner."""
     from PIL import Image, ImageDraw, ImageFont
     labels = list(labels or _letters(len(paths)))
     ims = []
@@ -89,7 +95,7 @@ def contact_sheet(paths: Sequence, tile: int = SHEET_TILE, labels: Optional[Sequ
         im = Image.open(p).convert("RGB")
         im.thumbnail((tile, tile))
         ims.append(im)
-    cols = len(ims) if len(ims) <= 2 else 2
+    cols = cols or (len(ims) if len(ims) <= 2 else 2)
     rows = math.ceil(len(ims) / cols)
     cw, ch = max(i.width for i in ims), max(i.height for i in ims)
     pad = 12
@@ -148,6 +154,60 @@ and RIGHT.{refs} Look closely at faces, hands, text and small details, then say 
 Answer only with JSON: {{"better": "left" | "right" | "same", "why": "<one short sentence>"}}"""
 
 
+VIDEO_SYSTEM = """You are a strict film editor choosing the best of several AI-made video clips for one brief.
+Each clip is shown as one row of {frames} frames in time order, left to right, marked with a yellow letter.{refs}
+For every letter give:
+  match: 0-10, how completely it shows what the brief asks (subjects, action and motion, camera, setting, style{refmatch})
+  flaws: short list of visible defects (faces or bodies melting or changing between frames, extra or missing limbs,
+         objects appearing or vanishing, broken hands, warped background, no motion where motion was asked, garbled
+         text); [] if none
+  severity: 0-10, how much the flaws spoil it (0 none, 3 small, 6 obvious, 10 ruined)
+  look: 0-10, composition, lighting, detail and how natural the motion reads across the frames
+Use the whole scale: 10 is flawless, a typical good AI clip is 6-8. Compare the same subject across frames: a face or
+outfit that changes between frames is a serious flaw. Then rank every letter from best to worst.
+Answer only with JSON: {{"pictures": {{"A": {{"match": 0, "flaws": [], "severity": 0, "look": 0}}, ...}},
+"ranking": ["A", ...], "best": "A", "why": "<one short sentence>"}}"""
+
+VIDEO_PAIR_SYSTEM = """You are a strict film editor. Two AI-made clips for the same brief are shown as two rows of
+frames in time order, the top row marked LEFT and the bottom row RIGHT.{refs} Look for faces or bodies that change
+between frames, broken hands, objects that appear or vanish, and motion that does not match the brief, then say which
+clip is better. Answer only with JSON: {{"better": "left" | "right" | "same", "why": "<one short sentence>"}}"""
+
+
+def frame_strip(frames: Sequence, height: int = 288):
+    """A clip's frames in one row, in time order."""
+    from PIL import Image
+    ims = []
+    for f in frames:
+        im = Image.open(f).convert("RGB")
+        im = im.resize((max(1, round(im.width * height / im.height)), height))
+        ims.append(im)
+    strip = Image.new("RGB", (sum(i.width for i in ims) + 6 * (len(ims) - 1), height), (40, 40, 40))
+    x = 0
+    for im in ims:
+        strip.paste(im, (x, 0))
+        x += im.width + 6
+    return strip
+
+
+def motion_level(frames: Sequence) -> float:
+    """Mean absolute change between consecutive frames (0-255 grey, at 160 px): near 0 is a frozen clip."""
+    import numpy as np
+    from PIL import Image
+    prev, diffs = None, []
+    for f in frames:
+        im = Image.open(f).convert("L")
+        im.thumbnail((160, 160))
+        a = np.asarray(im, dtype=np.float32)
+        if prev is not None and prev.shape == a.shape:
+            diffs.append(float(np.abs(a - prev).mean()))
+        prev = a
+    return round(sum(diffs) / len(diffs), 2) if diffs else 0.0
+
+
+FROZEN_MOTION = 0.6           # below this the clip is treated as frozen (a hard flaw)
+
+
 def _refs_text(n_refs: int, ref_note: str) -> tuple:
     if not n_refs:
         return "", ""
@@ -157,7 +217,7 @@ def _refs_text(n_refs: int, ref_note: str) -> tuple:
 
 
 def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, refs: Sequence = (),
-                   ref_note: str = "") -> dict:
+                   ref_note: str = "", video: bool = False) -> dict:
     """Rank candidate pictures for a brief. ask(system, content, max_tokens) -> dict is the vision LLM call (None:
     judge with sharpness only). Returns {"order": [indexes best first], "scores": [...], "details": [...],
     "judge": "...", "why": "...", "close_look": bool}."""
@@ -180,9 +240,12 @@ def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, 
                 im = Image.open(r)
                 im.thumbnail((SHEET_TILE, SHEET_TILE))
                 content.append({"type": "image_url", "image_url": {"url": _jpeg_url(im)}})
-            content.append({"type": "image_url", "image_url": {"url": _jpeg_url(contact_sheet(paths))}})
+            sheet = contact_sheet(paths, tile=1600, cols=1) if video else contact_sheet(paths)
+            content.append({"type": "image_url", "image_url": {"url": _jpeg_url(sheet)}})
             content.append({"type": "text", "text": f"The brief: {brief.strip()[:1500]}"})
-            ans = ask(JUDGE_SYSTEM.format(refs=refs_line, refmatch=refmatch), content, 1500) or {}
+            system = (VIDEO_SYSTEM.format(frames=STRIP_FRAMES, refs=refs_line, refmatch=refmatch) if video
+                      else JUDGE_SYSTEM.format(refs=refs_line, refmatch=refmatch))
+            ans = ask(system, content, 1500) or {}
             pics = ans.get("pictures") or {}
             got = 0
             for i, L in enumerate(letters):
@@ -225,9 +288,11 @@ def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, 
                 im = Image.open(r)
                 im.thumbnail((SHEET_TILE, SHEET_TILE))
                 content.append({"type": "image_url", "image_url": {"url": _jpeg_url(im)}})
-            content.append({"type": "image_url", "image_url": {"url": _jpeg_url(pair_view(paths[a], paths[b]))}})
+            pv = contact_sheet([paths[a], paths[b]], tile=2000, cols=1, labels=["L", "R"]) if video \
+                else pair_view(paths[a], paths[b])
+            content.append({"type": "image_url", "image_url": {"url": _jpeg_url(pv)}})
             content.append({"type": "text", "text": f"The brief: {brief.strip()[:1500]}"})
-            ans = ask(PAIR_SYSTEM.format(refs=refs_line), content, 400) or {}
+            ans = ask((VIDEO_PAIR_SYSTEM if video else PAIR_SYSTEM).format(refs=refs_line), content, 400) or {}
             better = str(ans.get("better") or "").strip().lower()
             out["close_look"] = True
             if better == "right":

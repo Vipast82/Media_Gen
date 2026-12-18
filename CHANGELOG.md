@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.54.0 (2026-12-18)
+Quality system, batch 3 (video, first part). Deploy media-mcp: `bash deploy.sh`.
+
+- **5.53.0 checked live.** Door slam SFX, best of 4 in 1 min 25 s: the take that matched "door slamming" worst (CLAP
+  0.10 against 0.24) ranked last. A 40 s ACE folk song, best of 2 in 1 min 38 s (production quality 8.4/10). A sw_her
+  line, best of 3 in 1 min 17 s: the take with a misheard word (11 % word errors) ranked last; voice match 0.978 kept.
+- **Short video clips, best of 2.** A `generate_video` clip of up to 10 s at the best level gets a second take (new
+  seed). The vision judge sees each take as one strip of six frames in time order, with a video rubric (match to the
+  brief including motion and camera, faces or outfits changing between frames, hands, objects appearing or vanishing,
+  natural motion), plus the start picture for image-to-video clips; a close call compares the two rows in more
+  detail. A take that barely moves (frozen) only wins if both do. The runner-up is kept as `alt1_mp4`. Longer clips
+  and a pipeline's own clips (films, music videos) stay at one take.
+- **Seed-VC tested, not shipped.** The 44.1 kHz Seed-VC singing converter (zero-shot) was run against SoulX-SVC as
+  the parody's second stage: the melody stayed exact (333 -> 335 Hz; +12 -> 666 Hz), but its voice match to the sw_her
+  clip was 0.77 against SoulX-SVC's 0.86 at the same production quality, and its top octave was still dull (12-16 kHz
+  -40 dB, the singer -21). SoulX-SVC stays.
+- Tests: check_554 (16 checks: frames, strips, motion, best of 2 with a frozen take the judge liked, a close call
+  settled on the rows, alternates, long clips and pipeline clips at one take).
+
 ## 5.53.0 (2026-12-18)
 Quality system, batch 2 (audio). Deploy media-mcp and the singer service: `bash deploy.sh mcp singer` (the singer
 image gains the audio judges; their models, about 1.6 GB, download the first time they are used).
