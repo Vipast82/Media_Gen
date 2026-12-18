@@ -80,6 +80,19 @@ fi
 if [ "${LONGCAT:-1}" = "1" ]; then
     say "LongCat-Video-Avatar 1.6 nodes at ${LONGCAT_REF:0:7} (long talking and presenter videos)"
     pack ComfyUI-LongCat-Avatar "$LONGCAT_REPO" "$LONGCAT_REF"
+    # 5.57.1: this ComfyUI runs --disable-dynamic-vram, so the whole DiT sits on the card, and the clean-frame cache
+    # of a continued segment (about 5 GB at 832x480) is more than ComfyUI plans room for: the second segment ran out
+    # of memory on the 16 GB card. Off unless LONGCAT_KV_CACHE=1; each continued step then runs the 13 clean frames
+    # again (the pack's README: about 10% slower). Re-applied on every run, since pack() resets the checkout.
+    if [ "${LONGCAT_KV_CACHE:-0}" != "1" ]; then
+        f="$NODES/ComfyUI-LongCat-Avatar/longcat_avatar/distill.py"
+        if grep -q '\["longcat_clean_kv"\] = CleanKV()$' "$f"; then
+            sed -i 's/^\([[:space:]]*\)extra_args\["model_options"\]\["transformer_options"\]\["longcat_clean_kv"\] = CleanKV()$/\1pass  # media-gen 5.57.1: clean-frame cache off (LONGCAT_KV_CACHE=1 keeps it)/' "$f"
+            say "LongCat: clean-frame cache off, so long videos fit a 16 GB card (LONGCAT_KV_CACHE=1 keeps it)"
+        else
+            say "LongCat: could not switch the clean-frame cache off (the file changed); videos over 3.7 s may run out of memory"
+        fi
+    fi
 fi
 if [ "${JOYLTX:-1}" = "1" ]; then
     say "Joy-LTX 2.5 nodes at ${JOYLTX_REF:0:7} (JoyLTX_Retake: redo one stretch of an LTX-2.5 clip)"

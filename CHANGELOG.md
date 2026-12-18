@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.57.1 (2026-12-18)
+Fixes from the live LongCat tests. Deploy media-mcp: `bash deploy.sh`, then re-run the ComfyUI add-ons install (the
+"Run it" line in comfyui/addons/README.md) so the LongCat change below is applied.
+
+- **LongCat uses the W6A8 build.** The int8 file (14.9 GiB) loads whole on this ComfyUI (it runs without dynamic VRAM)
+  and ran out of memory on the 16 GB card. `generate_video(engine="longcat")` and presenter videos now pick the first
+  installed of W6A8 (12.3 GiB, 2.1 % layer error), W4A8 (8.8 GiB, 6.4 %), int8; `LONGCAT_VARIANT=w6a8|w4a8|int8`
+  forces one. The Models page's LongCat set downloads W6A8. The job records which file it used.
+- **Talking videos longer than 3.7 s no longer run out of memory.** Live: the first 93-frame segment rendered on both
+  W6A8 and W4A8 (about 36 s a step, 8 steps), and the second ran out of memory on its first step either way. The pack
+  keeps the previous segment's clean frames as a per-block attention cache (about 5 GB at 832x480) that ComfyUI does
+  not plan room for when the whole model is on the card. The add-ons installer now switches that cache off
+  (`LONGCAT_KV_CACHE=1` keeps it); each continued step recomputes the 13 clean frames, about 10 % slower by the pack's
+  own numbers. Expect roughly 5-6 minutes per 3.7 s of speech at 480p.
+- **Old test data cleaned up into the trash** (Victor's request): the whole personal library (565 jobs and 536 loose
+  files from pipeline steps) and 198 game-library test jobs (the 119 old TRELLIS.2 3D runs, the quality-pass, sweep,
+  A/B and smoke-test jobs). Registered voices and characters were not touched; they live in the state folder.
+- Tests: check_556 (28 checks: variant choice and the forced variant).
+
 ## 5.57.0 (2026-12-18)
 Deploy media-mcp: `bash deploy.sh`.
 

@@ -48,6 +48,18 @@ check((v["width"], v["height"]) == (480, 832) and v["max_segments"] == 0 and v["
       and v["start_image"] == ["6", 0], f"480p vertical, the whole speech, the pack's distilled settings ({v})")
 check(g["3"]["inputs"]["type"] == "wan" and g["11"]["inputs"]["filename_prefix"] == "mcp/j/video", "Wan text encoder, saved")
 
+# 5.57.1: the build that fits without dynamic VRAM is preferred: W6A8, then W4A8, then int8
+check(E.longcat_unet() == E.LONGCAT_UNET, "only int8 installed: int8")
+_am = S._available_models
+S._available_models = lambda folder: (["longcat-video-avatar/longcat_video_avatar_1.6_int8_convrot.safetensors",
+                                       "longcat-video-avatar/longcat_video_avatar_1.6_w4a8.safetensors",
+                                       "longcat-video-avatar/longcat_video_avatar_1.6_w6a8.safetensors"]
+                                      if folder == "diffusion_models" else _am(folder))
+check(E.longcat_unet() == E.LONGCAT_VARIANTS["w6a8"], "W6A8 is preferred when installed")
+g2 = E.build_longcat({"prompt": "x", "seed": 1}, "p", {"image": "i", "audio": "a"})
+check(g2["2"]["inputs"]["unet_name"] == "longcat-video-avatar/longcat_video_avatar_1.6_w6a8.safetensors", "the graph loads it")
+S._available_models = _am
+
 # ---- generate_video engine="longcat"
 E.nodes_ready = lambda *n: []
 j = S.capture_job("generate_video", prompt="A host welcomes the viewers", library="game", image=uri(face, "image/png"),

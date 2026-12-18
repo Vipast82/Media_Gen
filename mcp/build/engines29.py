@@ -4,7 +4,8 @@
     track become a lip-synced talking video that holds the face and body past 10 minutes. 8-step distilled path
     (DMD LoRA for the first steps, OPSD for the rest), 93-frame segments each continuing from the last 13 frames of the
     one before, Whisper large-v3 audio features, Wan 2.1's UMT5 text encoder and VAE. int8 DiT (14.9 GiB), the
-    lowest-error quantised build. Graph from the pack's example_workflows/longcat_avatar_video.json.
+    lowest-error quantised build, but 5.57.1 uses W6A8 (it fits without dynamic VRAM). Graph from the pack's
+    example_workflows/longcat_avatar_video.json.
   JoyLTX Retake (ComfyUI-JoyLTX25, MIT): regenerate one time window of a finished LTX-2.5 clip, everything outside it
     frozen as latents, on the stock LTX-2.5 distilled model (ComfyUI's own Retake nodes call Lightricks' paid
     service, which this stack does not use). Modes: picture and sound, picture only (keeps the performance and voice),
@@ -21,6 +22,14 @@ log = logging.getLogger("media-mcp.engines29")
 S = None                                       # the server module, set by register()
 
 LONGCAT_UNET = "longcat_video_avatar_1.6_int8_convrot.safetensors"
+# 5.57.1: which DiT build. The pack fits big builds through ComfyUI's dynamic VRAM, which this server runs without
+# (--disable-dynamic-vram, after the Xid faults), so the 14.9 GiB int8 file loads whole and runs out of memory on the
+# 16 GB card (live, 5.56.0). W6A8 (12.3 GiB, 2.1 % error) is the best build that fits, W4A8 (8.8 GiB, 6.4 %) the
+# fallback. LONGCAT_VARIANT=int8|w6a8|w4a8 forces one; auto picks the first installed of w6a8, w4a8, int8.
+LONGCAT_VARIANTS = {"w6a8": "longcat_video_avatar_1.6_w6a8.safetensors",
+                    "w4a8": "longcat_video_avatar_1.6_w4a8.safetensors",
+                    "int8": LONGCAT_UNET}
+LONGCAT_VARIANT = __import__("os").environ.get("LONGCAT_VARIANT", "auto").strip().lower()
 LONGCAT_DMD = "longcat_video_avatar_1.6_dmd_lora_bf16.safetensors"
 LONGCAT_OPSD = "longcat_video_avatar_1.6_opsd_lora_bf16.safetensors"
 WHISPER_ENC = "whisper_large_v3_encoder_fp16.safetensors"
@@ -43,11 +52,15 @@ RETAKE_MODES = {"video_and_audio": "video + audio (redo the moment)",
 
 SOURCES = {
     LONGCAT_UNET: ("diffusion_models", LONGCAT_REPO, f"diffusion_models/longcat-video-avatar/{LONGCAT_UNET}"),
+    LONGCAT_VARIANTS["w6a8"]: ("diffusion_models", LONGCAT_REPO,
+                               f"diffusion_models/longcat-video-avatar/{LONGCAT_VARIANTS['w6a8']}"),
+    LONGCAT_VARIANTS["w4a8"]: ("diffusion_models", LONGCAT_REPO,
+                               f"diffusion_models/longcat-video-avatar/{LONGCAT_VARIANTS['w4a8']}"),
     LONGCAT_DMD: ("loras", LONGCAT_REPO, f"loras/longcat-video-avatar/{LONGCAT_DMD}"),
     LONGCAT_OPSD: ("loras", LONGCAT_REPO, f"loras/longcat-video-avatar/{LONGCAT_OPSD}"),
     WHISPER_ENC: ("audio_encoders", LONGCAT_REPO, f"audio_encoders/{WHISPER_ENC}"),
 }
-SETS = {"longcat": [LONGCAT_UNET, LONGCAT_DMD, LONGCAT_OPSD, WHISPER_ENC, UMT5, WAN_VAE],
+SETS = {"longcat": [LONGCAT_VARIANTS["w6a8"], LONGCAT_DMD, LONGCAT_OPSD, WHISPER_ENC, UMT5, WAN_VAE],
         "retake": [LTX25_UNET, LTX25_TE, LTX25_VVAE, LTX25_AVAE]}
 LABELS = {"longcat": "LongCat-Video-Avatar 1.6 (talking video)", "retake": "LTX-2.5 + JoyLTX Retake"}
 LICENSES = {"LongCat-Video-Avatar 1.6": "MIT (Meituan); ComfyUI node pack GPL-3.0 (private use here)",
@@ -91,11 +104,21 @@ def _need_nodes(what: str, *names: str) -> None:
                          "add-ons installer (comfyui/addons/README.md) and restart ComfyUI. Nothing was queued.")
 
 
+def longcat_unet() -> Optional[str]:
+    """The DiT file to use (see LONGCAT_VARIANTS), or None when none is installed."""
+    have = {Path(n).name for n in (S._available_models("diffusion_models") if S is not None else [])}
+    if LONGCAT_VARIANT in LONGCAT_VARIANTS:
+        return LONGCAT_VARIANTS[LONGCAT_VARIANT]
+    for key in ("w6a8", "w4a8", "int8"):
+        if LONGCAT_VARIANTS[key] in have:
+            return LONGCAT_VARIANTS[key]
+    return None
+
+
 def longcat_ready() -> bool:
-    """LongCat's nodes and its model file are on the server (auto choices only pick it then)."""
+    """LongCat's nodes and a model file are on the server (auto choices only pick it then)."""
     try:
-        have = {Path(n).name for n in S._available_models("diffusion_models")}
-        return LONGCAT_UNET in have and not nodes_ready("LongCatAvatarVideo")
+        return longcat_unet() is not None and not nodes_ready("LongCatAvatarVideo")
     except Exception:  # noqa: BLE001
         return False
 
@@ -104,7 +127,8 @@ def longcat_ready() -> bool:
 def build_longcat(p: dict, prefix: str, names: dict) -> dict:
     w, h = LONGCAT_SIZES[p.get("resolution") or "480p"]
     g = _G()
-    model = g.n("2", "LongCatAvatarModelLoader", unet_name=model_path("diffusion_models", LONGCAT_UNET))
+    model = g.n("2", "LongCatAvatarModelLoader",
+                unet_name=model_path("diffusion_models", p.get("longcat_unet") or longcat_unet() or LONGCAT_UNET))
     clip = g.n("3", "CLIPLoader", clip_name=UMT5, type="wan", device="default")
     pos = g.n("4", "CLIPTextEncode", clip=clip, text=p.get("prompt") or "A person talking to the camera.")
     vae = g.n("5", "VAELoader", vae_name=WAN_VAE)
@@ -141,8 +165,13 @@ def longcat_submit(prompt: str, library: str, image: Optional[str], audio: Optio
     if not cut.is_file():
         S._ffmpeg_ok("-y", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", src, "-ac", "1", "-ar", "16000",
                      str(cut), what="speech cut")
+    unet = longcat_unet()
+    if unet is None and not S.install_check_off():
+        raise ValueError("LongCat's model is not installed: download the W6A8 build (longcat_video_avatar_1.6_w6a8) "
+                         "from the Models page. Nothing was queued.")
     params = {"prompt": prompt, "duration": dur, "audio_start": start, "resolution": resolution,
-              "seed": S._seed(seed), "engine": "longcat", "inputs": {"image": img, "audio": str(cut)}}
+              "seed": S._seed(seed), "engine": "longcat", "longcat_unet": unet,
+              "inputs": {"image": img, "audio": str(cut)}}
     mins = max(2, round(dur * 2.5 / 60))
     return S.submit(tool="generate_video", workflow="longcat", kind="video", library=S._check_library(library),
                     name=S.slug(name or prompt, "talking"), params=params,

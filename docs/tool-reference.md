@@ -1227,7 +1227,8 @@ Changed in v5.51 (name finder):
   re-encoded with sides in multiples of 32 and 8k+1 frames; a silent track is added when there is none.
 - `generate_video(engine="longcat")` (5.56): LongCat-Video-Avatar 1.6, one photo and speech into a talking video that
   holds the face and lip-sync past 10 minutes (480p, 480p_vertical, square; 720p requests render at 480p). Left at its
-  default, duration_seconds takes the whole speech.
+  default, duration_seconds takes the whole speech. 5.57.1: W6A8 build (W4A8 if that is the only one installed;
+  LONGCAT_VARIANT forces one); on the 4060 Ti about 5-6 minutes per 3.7 s of speech.
 - `create_presenter_video(video_engine?)` (5.56): auto (default) uses one continuous LongCat take at the best quality
   level when LongCat is installed, upscaled 2x for 720p; "shots" keeps the cut-at-pauses LTX-2.3 shots with
   alternating framing; "longcat" forces LongCat.
