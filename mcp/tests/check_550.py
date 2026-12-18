@@ -671,4 +671,16 @@ _src = open(Path(S.__file__)).read()
 check('vclip.get("kind") == "speech" and not warning' in _src and "sounds more spoken than sung" in _src,
       "a spoken voice clip becomes the parody's warning")
 
+# 5.51.5: a re-sung vocal is matched to the original by its level while singing, and gets back lost presence
+_vm = Path(tempfile.mkdtemp())
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=a=0.1:c=pink:r=44100:d=4", "-f", "lavfi",
+                "-i", "anullsrc=r=44100:cl=mono:d=3", "-filter_complex", "[1][0]concat=n=2:v=0:a=1", str(_vm / "o.wav")], check=True)
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(_vm / "o.wav"), "-af", "volume=-6dB,lowpass=f=1800",
+                str(_vm / "n.wav")], check=True)
+_m = S._vocal_match(_vm / "o.wav", _vm / "n.wav")
+check(_m and _m["gain_db"] > 6.0 and _m["presence_db"] >= 3.0,
+      f"a quieter, duller re-sung vocal is brought up and brightened ({_m})")
+_m2 = S._vocal_match(_vm / "o.wav", _vm / "o.wav")
+check(_m2 and abs(_m2["gain_db"]) < 0.2 and _m2["presence_db"] == 0.0, f"a matching vocal is left alone ({_m2})")
+
 print(f"check_550 (all): {ok} checks passed")

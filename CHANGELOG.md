@@ -1,6 +1,13 @@
 # Changelog
 
-## 5.51.5 (unreleased)
+## 5.51.5 (2026-12-17)
+Deploy media-mcp: `bash deploy.sh`.
+
+- **Parody vocals sit at the original singer's level and sound clearer.** The new vocal was matched to the original
+  by whole-clip averages taken before its compressor and reverb, so it came out about 3 dB quieter against the music
+  than the original singer, and the 24 kHz singing model lost presence (2-5 kHz). The finished vocal is now matched
+  by its level while singing, and up to 6 dB of presence comes back when the original had more (measured on the
+  sweep's parody: +3.3 dB, +2 dB presence).
 - **A parody sung from a spoken voice clip warns on the job.** The singing model copies the voice from its clip, and a
   spoken clip makes the result sound spoken. On the same song and seed, a sung clip gave held notes (0.43 s on
   average against 0.18 s) in a singing range (258 Hz against 167 Hz, which read as an older voice). The advice was

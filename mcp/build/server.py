@@ -4142,6 +4142,43 @@ def _singer_stems(job: dict, work: Path, jid: str, **extra) -> dict:
     return files
 
 
+def _vocal_match(orig: Path, new: Path) -> Optional[dict]:
+    """5.51.5: {"gain_db", "presence_db"} that bring a re-sung vocal to the original's level while singing (RMS over
+    the windows where each one sings) and back toward its 2-5 kHz presence (relative to 100 Hz-1 kHz, 0-6 dB of
+    boost). None when either track has too little singing to measure."""
+    import numpy as _np
+
+    def load(f: Path):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), "-ac", "1", "-ar", "44100", "-f", "f32le", "-"],
+                           capture_output=True, timeout=300)
+        return _np.frombuffer(r.stdout or b"", _np.float32)
+
+    def active(a):
+        w = 2205                                    # 50 ms
+        n = len(a) // w
+        if n < 10:
+            return None
+        frames = a[: n * w].reshape(n, w).astype(_np.float64)
+        rms = _np.sqrt((frames ** 2).mean(axis=1)) + 1e-9
+        db = 20 * _np.log10(rms)
+        on = db > max(db.max() - 30.0, -55.0)
+        if on.sum() < 10:
+            return None
+        return frames[on].ravel(), 20 * _np.log10(_np.sqrt((frames[on] ** 2).mean()) + 1e-9)
+
+    def band(x, lo, hi):
+        spec = _np.abs(_np.fft.rfft(x[: 44100 * 20] * _np.hanning(min(len(x), 44100 * 20)))) ** 2
+        f = _np.fft.rfftfreq(min(len(x), 44100 * 20), 1 / 44100)
+        return float(spec[(f >= lo) & (f < hi)].sum()) + 1e-12
+
+    a, b = active(load(orig)), active(load(new))
+    if not a or not b:
+        return None
+    (xa, la), (xb, lb) = a, b
+    tilt = lambda x: 10 * _np.log10(band(x, 2000, 5000) / band(x, 100, 1000))
+    return {"gain_db": round(float(la - lb), 2), "presence_db": round(float(min(6.0, max(0.0, tilt(xa) - tilt(xb)))), 1)}
+
+
 def run_singer(client: httpx.Client, jid: str) -> None:
     job = _get(jid)
     p = job["params"]
@@ -4230,8 +4267,25 @@ def run_singer(client: httpx.Client, jid: str) -> None:
     else:
         chain = "highpass=f=70"
         verb = ",aecho=0.8:0.6:55|110:0.16|0.09" if p.get("reverb", True) else ""
+    # 5.51.5: match the finished new vocal to the original by how loud it is while singing, and give back the
+    # presence (2-5 kHz) the 24 kHz singing model loses. The old match compared whole-clip averages before the
+    # compressor and reverb, and the parody sat about 3 dB lower against the music than the original singer, with
+    # 2-5 kHz about 6 dB down: "a little quieter than the sound and a little less clear"
+    presence = 0.0
+    try:
+        probe = work / "vocal_probe.wav"
+        _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(new_vocal), "-af",
+                   f"aresample=44100,{chain}{verb}", "-ac", "1", str(probe), what="vocal probe")
+        matched = _vocal_match(orig_vocal, probe)
+        if matched:
+            gain = max(-20.0, min(20.0, matched["gain_db"])) + p.get("vocal_db", 0.0)
+            presence = matched["presence_db"]
+    except Exception as exc:  # noqa: BLE001        the old match still makes a usable mix
+        log.warning("job %s: vocal match skipped: %s", jid, exc)
+    eq = (f",equalizer=f=3000:t=q:w=1.1:g={presence:.1f},highshelf=f=7500:g={presence / 2:.1f}"
+          if presence >= 0.5 else "")
     mix = work / "mix.wav"
-    fc = (f"[1:a]aresample=44100,{chain},volume={gain:.2f}dB{verb},pan=stereo|c0=c0|c1=c0[v];"
+    fc = (f"[1:a]aresample=44100,{chain}{eq},volume={gain:.2f}dB{verb},pan=stereo|c0=c0|c1=c0[v];"
           "[0:a][v]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95[out]")
     _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(acc), "-i", str(new_vocal), "-filter_complex", fc,
                "-map", "[out]", "-c:a", "pcm_s24le", str(mix), what="mix")
