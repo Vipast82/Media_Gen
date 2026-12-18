@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.55.0"
+SERVER_VERSION = "5.56.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -6053,6 +6053,9 @@ engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 f
   "infinitetalk" (InfiniteTalk on Wan 2.1 14B: image + audio -> a singing or speaking performance of ANY length, up to
   10 minutes in one go, e.g. a whole song; 480p; roughly 1-2 minutes of rendering per second of video. The audio is
   not regenerated: the original track is the soundtrack).
+  "longcat" (LongCat-Video-Avatar 1.6: image + speech -> a talking video that holds the face and lip-sync past 10
+  minutes; 480p, 480p_vertical or square; duration_seconds left at its default takes the whole speech; for talking
+  heads it is the better choice over infinitetalk).
 variations: 1-4 (default 1; more only when asked). About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
@@ -6072,9 +6075,14 @@ def generate_video(
     variations: int = 1,
     seed: Optional[int] = None,
     name: Optional[str] = None,
-    engine: Literal["auto", "ltx2.5", "ltx2.3", "infinitetalk"] = "auto",
+    engine: Literal["auto", "ltx2.5", "ltx2.3", "infinitetalk", "longcat"] = "auto",
 ) -> str:
     prompt = _check_text("prompt", prompt, 4000)
+    if engine == "longcat":
+        if engines29 is None:
+            raise ValueError("LongCat is not available in this build")
+        return engines29.longcat_submit(prompt, library, image, audio, audio_start_seconds,
+                                        duration_seconds if duration_seconds != 5.0 else None, resolution, seed, name)
     if engine == "infinitetalk":
         return _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, duration_seconds, resolution,
                                     seed, name)
@@ -7978,6 +7986,14 @@ except ImportError as exc:
     engines28 = None
     log.warning("engines28.py not loaded (%s); ACE-Music Flash, RMBG 3.0, segment_image and remove_object_from_video "
                 "are off", exc)
+
+# ---------------------------------------------------------------- LongCat and Retake (engines29.py, 5.56.0)
+try:
+    import engines29  # noqa: E402
+    engines29.register(sys.modules[__name__])
+except ImportError as exc:
+    engines29 = None
+    log.warning("engines29.py not loaded (%s); LongCat talking videos and retake_video are off", exc)
 
 # ---------------------------------------------------------------- whole-body dance and singing (bodymotion.py, 5.46.0)
 try:

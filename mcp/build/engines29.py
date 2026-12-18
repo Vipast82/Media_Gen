@@ -1,0 +1,256 @@
+"""5.56.0 engines (quality design, batch 3): LongCat-Video-Avatar 1.6 talking videos and JoyLTX Retake.
+
+  LongCat-Video-Avatar 1.6 (Meituan; ComfyUI-LongCat-Avatar by PedroMarinhoDev, GPL-3.0): one photo and a voice
+    track become a lip-synced talking video that holds the face and body past 10 minutes. 8-step distilled path
+    (DMD LoRA for the first steps, OPSD for the rest), 93-frame segments each continuing from the last 13 frames of the
+    one before, Whisper large-v3 audio features, Wan 2.1's UMT5 text encoder and VAE. int8 DiT (14.9 GiB), the
+    lowest-error quantised build. Graph from the pack's example_workflows/longcat_avatar_video.json.
+  JoyLTX Retake (ComfyUI-JoyLTX25, MIT): regenerate one time window of a finished LTX-2.5 clip, everything outside it
+    frozen as latents, on the stock LTX-2.5 distilled model (ComfyUI's own Retake nodes call Lightricks' paid
+    service, which this stack does not use). Modes: picture and sound, picture only (keeps the performance and voice),
+    sound only (keeps the picture).
+"""
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+from typing import Literal, Optional
+
+log = logging.getLogger("media-mcp.engines29")
+S = None                                       # the server module, set by register()
+
+LONGCAT_UNET = "longcat_video_avatar_1.6_int8_convrot.safetensors"
+LONGCAT_DMD = "longcat_video_avatar_1.6_dmd_lora_bf16.safetensors"
+LONGCAT_OPSD = "longcat_video_avatar_1.6_opsd_lora_bf16.safetensors"
+WHISPER_ENC = "whisper_large_v3_encoder_fp16.safetensors"
+UMT5 = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
+WAN_VAE = "wan_2.1_vae.safetensors"
+LONGCAT_REPO = "PedroMarinhoDev/LongCat-Video-Avatar-1.6-ComfyUI"
+LONGCAT_SIZES = {"480p": (832, 480), "480p_vertical": (480, 832), "square": (640, 640)}
+LONGCAT_MAX_SECONDS = 600.0
+LONGCAT_FPS = 25
+
+LTX25_UNET = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
+LTX25_TE = "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
+LTX25_VVAE = "ltx-2.5-video-vae-bf16.safetensors"
+LTX25_AVAE = "ltx-2.5-audio-vae-bf16.safetensors"
+RETAKE_MAX_SECONDS = 20.0                    # the whole clip is encoded; longer clips are cut to this
+RETAKE_MAX_SIDE = 1280
+RETAKE_MODES = {"video_and_audio": "video + audio (redo the moment)",
+                "video_only": "video only (keep the performance)",
+                "audio_only": "audio only (keep the picture)"}
+
+SOURCES = {
+    LONGCAT_UNET: ("diffusion_models", LONGCAT_REPO, f"diffusion_models/longcat-video-avatar/{LONGCAT_UNET}"),
+    LONGCAT_DMD: ("loras", LONGCAT_REPO, f"loras/longcat-video-avatar/{LONGCAT_DMD}"),
+    LONGCAT_OPSD: ("loras", LONGCAT_REPO, f"loras/longcat-video-avatar/{LONGCAT_OPSD}"),
+    WHISPER_ENC: ("audio_encoders", LONGCAT_REPO, f"audio_encoders/{WHISPER_ENC}"),
+}
+SETS = {"longcat": [LONGCAT_UNET, LONGCAT_DMD, LONGCAT_OPSD, WHISPER_ENC, UMT5, WAN_VAE],
+        "retake": [LTX25_UNET, LTX25_TE, LTX25_VVAE, LTX25_AVAE]}
+LABELS = {"longcat": "LongCat-Video-Avatar 1.6 (talking video)", "retake": "LTX-2.5 + JoyLTX Retake"}
+LICENSES = {"LongCat-Video-Avatar 1.6": "MIT (Meituan); ComfyUI node pack GPL-3.0 (private use here)",
+            "JoyLTX Retake": "MIT node pack on the LTX-2 Community License model (private use here)"}
+
+
+class _G(dict):
+    def n(self, nid: str, cls: str, **inputs) -> list:
+        self[nid] = {"class_type": cls, "inputs": inputs}
+        return [nid, 0]
+
+
+def model_path(folder: str, name: str) -> str:
+    """The name ComfyUI lists for a model file (it may sit in a subfolder, e.g. longcat-video-avatar/...)."""
+    for n in (S._available_models(folder) if S is not None else []):
+        if Path(n).name == name:
+            return n
+    return name
+
+
+def nodes_ready(*names: str) -> list:
+    """The node classes ComfyUI does not have (empty when all are there, or when ComfyUI cannot be asked)."""
+    try:
+        import httpx
+        missing = []
+        for n in names:
+            r = httpx.get(f"{S.COMFY_URL}/object_info/{n}", timeout=10)
+            if r.status_code == 200 and not r.json():
+                missing.append(n)
+        return missing
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _need_nodes(what: str, *names: str) -> None:
+    if S is not None and S.install_check_off():
+        return
+    missing = nodes_ready(*names)
+    if missing:
+        raise ValueError(f"{what} needs ComfyUI nodes that are not installed ({', '.join(missing)}): run the ComfyUI "
+                         "add-ons installer (comfyui/addons/README.md) and restart ComfyUI. Nothing was queued.")
+
+
+def longcat_ready() -> bool:
+    """LongCat's nodes and its model file are on the server (auto choices only pick it then)."""
+    try:
+        have = {Path(n).name for n in S._available_models("diffusion_models")}
+        return LONGCAT_UNET in have and not nodes_ready("LongCatAvatarVideo")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ------------------------------------------------------------------ LongCat talking video
+def build_longcat(p: dict, prefix: str, names: dict) -> dict:
+    w, h = LONGCAT_SIZES[p.get("resolution") or "480p"]
+    g = _G()
+    model = g.n("2", "LongCatAvatarModelLoader", unet_name=model_path("diffusion_models", LONGCAT_UNET))
+    clip = g.n("3", "CLIPLoader", clip_name=UMT5, type="wan", device="default")
+    pos = g.n("4", "CLIPTextEncode", clip=clip, text=p.get("prompt") or "A person talking to the camera.")
+    vae = g.n("5", "VAELoader", vae_name=WAN_VAE)
+    img = g.n("6", "LoadImage", image=names["image"])
+    aud = g.n("7", "LoadAudio", audio=names["audio"])
+    enc = g.n("8", "AudioEncoderLoader", audio_encoder_name=WHISPER_ENC)
+    feats = g.n("9", "LongCatAvatarAudioEncode", audio_encoder=enc, audio=aud)
+    video = g.n("10", "LongCatAvatarVideo", model=model, positive=pos, vae=vae, audio_features=feats, audio=aud,
+                dmd_lora=model_path("loras", LONGCAT_DMD), opsd_lora=model_path("loras", LONGCAT_OPSD),
+                seed=int(p.get("seed") or 0) % (2 ** 63), width=w, height=h, max_segments=0, sampler_name="euler",
+                mix_steps=4, mix_alpha=1.0, ref_img_index=10, encoder="auto", start_image=img)
+    g.n("11", "SaveVideo", video=video, filename_prefix=prefix, format="auto", codec="auto",
+        **{"format.codec": "auto"})
+    return dict(g)
+
+
+def longcat_submit(prompt: str, library: str, image: Optional[str], audio: Optional[str], audio_start_seconds: float,
+                   duration_seconds: Optional[float], resolution: str, seed: Optional[int], name: Optional[str]) -> str:
+    """generate_video engine="longcat": a talking video as long as the speech (up to 10 minutes)."""
+    if not (image and audio):
+        raise ValueError('engine="longcat" needs an image (the speaker) and audio (the speech)')
+    _need_nodes('engine "longcat"', "LongCatAvatarVideo", "LongCatAvatarAudioEncode")
+    resolution = {"720p": "480p", "720p_vertical": "480p_vertical"}.get(resolution, resolution)
+    if resolution not in LONGCAT_SIZES:
+        raise ValueError("LongCat renders at 480p: resolution must be 480p, 480p_vertical or square")
+    img = S._media(image, "image", "image")
+    src = S._media(audio, "audio", "audio")
+    alen = float(S._probe(src).get("duration") or 0)
+    start = round(S._check_range("audio_start_seconds", audio_start_seconds, 0, max(0.0, alen - 1.0)), 3)
+    most = min(LONGCAT_MAX_SECONDS, max(2.0, alen - start))
+    dur = most if not duration_seconds else min(most, float(duration_seconds))
+    dur = round(S._check_range("duration_seconds", dur, 2.0, most + 0.05), 2)
+    cut = S.UPLOAD_DIR / f"longcat_{S.slug(Path(src).stem, 'speech')}_{int(start * 1000)}_{int(dur * 1000)}.wav"
+    if not cut.is_file():
+        S._ffmpeg_ok("-y", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", src, "-ac", "1", "-ar", "16000",
+                     str(cut), what="speech cut")
+    params = {"prompt": prompt, "duration": dur, "audio_start": start, "resolution": resolution,
+              "seed": S._seed(seed), "engine": "longcat", "inputs": {"image": img, "audio": str(cut)}}
+    mins = max(2, round(dur * 2.5 / 60))
+    return S.submit(tool="generate_video", workflow="longcat", kind="video", library=S._check_library(library),
+                    name=S.slug(name or prompt, "talking"), params=params,
+                    model_label="LongCat-Video-Avatar 1.6 (int8, 480p)",
+                    eta=f"about {mins}-{mins * 2} minutes (an estimate until measured on this card)")
+
+
+# ------------------------------------------------------------------ Retake
+def prepare_retake(src: Path, dest: Path, max_s: float = RETAKE_MAX_SECONDS) -> dict:
+    """A copy LTX can encode whole: sides cut to multiples of 32 (longest side at most 1280), 8k+1 frames, a sound
+    track (silence when the clip has none). Returns {fps, frames, seconds, width, height, had_audio}."""
+    info = S._probe(src)
+    fps = float(info.get("fps") or 24) or 24.0
+    fps = min(60.0, max(12.0, fps))
+    w, h = int(info.get("width") or 1280), int(info.get("height") or 720)
+    scale = min(1.0, RETAKE_MAX_SIDE / max(w, h))
+    tw, th = max(64, int(w * scale) // 32 * 32), max(64, int(h * scale) // 32 * 32)
+    dur = min(float(info.get("duration") or 0), max_s)
+    frames = max(9, 8 * int((int(dur * fps) - 1) // 8) + 1)
+    had_audio = bool(info.get("has_audio"))
+    secs = frames / fps
+    args = ["-y", "-i", str(src)]
+    if not had_audio:
+        args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+    args += ["-map", "0:v:0", "-map", "0:a:0" if had_audio else "1:a:0", "-t", f"{secs:.4f}", "-frames:v", str(frames),
+             "-vf", f"fps={fps:g},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "256k", "-ar", "48000", str(dest)]
+    S._ffmpeg_ok(*args, what="retake source")
+    return {"fps": fps, "frames": frames, "seconds": round(frames / fps, 3), "width": tw, "height": th,
+            "had_audio": had_audio}
+
+
+def build_retake(p: dict, prefix: str, names: dict) -> dict:
+    g = _G()
+    model = g.n("1", "UNETLoader", unet_name=LTX25_UNET, weight_dtype="default")
+    clip = g.n("2", "CLIPLoader", clip_name=LTX25_TE, type="ltxv", device="default")
+    vvae = g.n("3", "VAELoader", vae_name=LTX25_VVAE)
+    avae = g.n("4", "VAELoader", vae_name=LTX25_AVAE)
+    vid = g.n("5", "LoadVideo", file=names["video"])
+    g.n("6", "GetVideoComponents", video=vid)
+    g.n("7", "JoyLTX_Retake", model=model, clip=clip, video_vae=vvae, audio_vae=avae, images=["6", 0], audio=["6", 1],
+        prompt=p["prompt"], negative=p.get("negative") or S.LTX_NEGATIVE,
+        start_seconds=float(p["start"]), end_seconds=float(p["end"]), mode=RETAKE_MODES[p.get("mode") or "video_and_audio"],
+        seed=int(p.get("seed") or 0) % (2 ** 63), sampler_name="euler_ancestral",
+        sigmas="1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0", video_cfg=1.0, audio_cfg=1.0,
+        frame_rate=float(p["fps"]))
+    out = g.n("8", "CreateVideo", images=["7", 0], audio=["7", 1], fps=float(p["fps"]))
+    g.n("9", "SaveVideo", video=out, filename_prefix=prefix, format="auto", codec="auto", **{"format.codec": "auto"})
+    return dict(g)
+
+
+def retake_submit(video: str, start_seconds: float, end_seconds: float, prompt: str, library: str,
+                  mode: str = "video_and_audio", seed: Optional[int] = None, name: Optional[str] = None,
+                  parent_note: Optional[str] = None) -> str:
+    _need_nodes("retake_video", "JoyLTX_Retake")
+    if mode not in RETAKE_MODES:
+        raise ValueError('mode must be "video_and_audio", "video_only" or "audio_only"')
+    src = Path(S._media(video, "video", "video"))
+    text = S._check_text("prompt", prompt, 2000)
+    start = float(S._check_range("start_seconds", start_seconds, 0, RETAKE_MAX_SECONDS - 0.5))
+    end = float(S._check_range("end_seconds", end_seconds, 0.3, RETAKE_MAX_SECONDS))
+    if end <= start + 0.25:
+        raise ValueError("end_seconds must be at least 0.25 s after start_seconds")
+    dest = S.UPLOAD_DIR / f"retake_{S.slug(src.stem, 'clip')}_{src.stat().st_mtime_ns % 10 ** 9}.mp4"
+    info = prepare_retake(src, dest)
+    if start >= info["seconds"] - 0.2:
+        raise ValueError(f"start_seconds is past the clip's end ({info['seconds']:g} s, after cutting to "
+                         f"{RETAKE_MAX_SECONDS:g} s at most)")
+    end = min(end, info["seconds"])
+    params = {"prompt": text, "start": round(start, 3), "end": round(end, 3), "mode": mode, "fps": info["fps"],
+              "seed": S._seed(seed), "clip": info, "inputs": {"video": str(dest)}}
+    return S.submit(tool="retake_video", workflow="retake", kind="video", library=S._check_library(library),
+                    name=S.slug(name or f"{src.stem}_retake", "retake"), params=params,
+                    model_label="LTX-2.5 + JoyLTX Retake", eta="about 2-6 minutes")
+
+
+DOC_RETAKE = """Redo one stretch of a finished video clip and keep the rest exactly as it is (LTX-2.5 + JoyLTX Retake,
+all local). Use it when most of a clip is good but a moment is wrong: a hand melts, a face changes, someone walks off,
+a line is fluffed.
+video: the clip (a job_id, link or upload). Clips longer than 20 s are cut to their first 20 s.
+start_seconds, end_seconds: the stretch to redo (at least 0.25 s; LTX works in steps of 8 frames, so the edges round
+  to the nearest step). prompt: what should happen in that stretch, written as a shot description; the model also
+  sees the frozen frames on either side.
+mode: "video_and_audio" (default: redo the moment), "video_only" (keep the sound and the performance's timing,
+  change the picture), "audio_only" (keep the picture, change the sound; lips stay as rendered, so keep a new line
+  close in length; the voice may come back different).
+Works best on LTX clips (generate_video); other videos are re-encoded at up to 1280 px on the long side, sides in
+multiples of 32."""
+
+
+def register(server) -> None:
+    global S
+    S = server
+    S.BUILDERS.update({"longcat": build_longcat, "retake": build_retake})
+    S.RUN_TIMEOUTS["longcat"] = max(S.JOB_TIMEOUT, 4 * 3600)
+    S.RUN_TIMEOUTS["retake"] = max(S.JOB_TIMEOUT, 3600)
+    S.MODEL_LICENSES.update(LICENSES)
+    try:
+        import requirements as rq
+        rq.SOURCES.update(SOURCES)
+        rq.SETS.update(SETS)
+        getattr(rq, "SET_LABELS", {}).update(LABELS)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("engines29: requirements not extended: %s", exc)
+
+    @S.mcp.tool(description=DOC_RETAKE + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
+    def retake_video(video: str, start_seconds: float, end_seconds: float, prompt: str, library: str,
+                     mode: Literal["video_and_audio", "video_only", "audio_only"] = "video_and_audio",
+                     seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        return retake_submit(video, start_seconds, end_seconds, prompt, library, mode, seed, name)

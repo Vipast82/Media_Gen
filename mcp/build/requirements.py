@@ -198,6 +198,9 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         req.append("seedvr2_3b" if a.get("model") == "3b" else "seedvr2_7b")
     elif tool == "interpolate_video":
         req.append("film")
+    elif tool == "retake_video":
+        req.append("retake")
+        packs += _pack_missing(["JoyLTX_Retake"])
     elif tool == "generate_music":
         eng = a.get("engine") or "ace"
         if eng == "ace_flash":
@@ -216,7 +219,10 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         req.append("sa3_small" if (a.get("model") or getattr(S, "SFX_DEFAULT_MODEL", "medium")) == "small" else "sa3_medium")
     elif tool == "generate_video":
         eng = a.get("engine") or "auto"
-        if eng == "infinitetalk":
+        if eng == "longcat":
+            req.append("longcat")
+            packs += _pack_missing(["LongCatAvatarVideo", "LongCatAvatarAudioEncode"])
+        elif eng == "infinitetalk":
             req.append("infinitetalk")
         elif a.get("audio") or eng == "ltx2.3":
             req.append("ltx23")

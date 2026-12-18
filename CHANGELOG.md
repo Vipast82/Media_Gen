@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.56.0 (2026-12-18)
+Quality system, batch 3 (video, second part). Deploy media-mcp: `bash deploy.sh` (the ComfyUI add-ons from 5.55.0
+must be installed: LongCat and Joy-LTX).
+
+- **5.55.0 add-ons installed live.** ComfyUI loaded 4 LongCat nodes (LongCatAvatarModelLoader, LongCatAvatarAudioEncode,
+  LongCatAvatarVideo, LongCatAvatarVideoBase) and 14 Joy-LTX nodes including JoyLTX_Retake; the CUDA-extension check
+  passed (torch 2.14.1+cu130). All LongCat and LTX downloads finished.
+- **Talking videos on LongCat-Video-Avatar 1.6** (new engines29.py): `generate_video(engine="longcat")` turns one photo
+  and a speech track into a talking video as long as the speech (up to 10 minutes), holding the face and lip-sync
+  across 93-frame segments. int8 DiT (the lowest-error quantised build), the pack's distilled 8-step settings (DMD
+  then OPSD LoRA), Whisper large-v3 audio features, Wan 2.1's UMT5 and VAE; 480p, 480p_vertical or square. Graph from
+  the pack's own example workflow; model paths are looked up as ComfyUI lists them.
+- **Presenter videos use LongCat at the best level.** `create_presenter_video(video_engine="auto")` makes one
+  continuous LongCat take (and upscales it 2x for 720p) when the quality level is best and LongCat is installed;
+  otherwise, or with video_engine="shots", it cuts the narration at pauses into LTX-2.3 lip-sync shots as before.
+- **`retake_video`**: redo one stretch of a finished clip and keep the rest exactly (LTX-2.5 distilled + JoyLTX Retake,
+  all local): picture and sound, picture only (keeps the performance and voice) or sound only. The clip is prepared
+  so LTX can encode it whole (sides in multiples of 32, 8k+1 frames, at most 20 s, a silent track if it has none).
+- The requirements catalog knows both (Models page / tool forms list LongCat's and Retake's files and node packs).
+- Not yet: Retake as an automatic repair inside best-of video (it needs the judge to name the bad stretch), and the
+  LTX-2.5 DFR chain (temporal x2 + pixel upscaler) for best-level image-to-video; both after these are tested live.
+- Tests: check_556 (25 checks).
+
 ## 5.55.0 (2026-12-18)
 Deploy media-mcp (`bash deploy.sh`), then run the ComfyUI add-ons installer once (comfyui/addons/README.md, "Run it")
 and let it restart ComfyUI.

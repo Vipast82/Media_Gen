@@ -16,6 +16,7 @@ import copy
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 import difflib
 from typing import Literal, Optional
@@ -202,6 +203,23 @@ def presenter_segments(path: str, total: float) -> list[tuple[float, float]]:
     return out
 
 
+def presenter_engine(asked: str) -> str:
+    """5.56: "longcat" (one continuous LongCat-Video-Avatar 1.6 take that holds the face, upscaled to 720p when asked)
+    or "shots" (narration cut at pauses into LTX-2.3 lip-sync shots with alternating framing). auto = LongCat at the
+    best quality level when its nodes and model are on the server, otherwise shots."""
+    if asked in ("longcat", "shots"):
+        if asked == "longcat":
+            e29 = sys.modules.get("engines29")
+            if e29 is None:
+                raise ValueError('video_engine "longcat" is not available in this build')
+            e29._need_nodes('video_engine "longcat"', "LongCatAvatarVideo")
+        return asked
+    e29 = sys.modules.get("engines29")
+    if e29 is None or S.quality_for() != "best":
+        return "shots"
+    return "longcat" if e29.longcat_ready() else "shots"
+
+
 def run_presenter(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -236,8 +254,34 @@ def run_presenter(client, jid: str) -> None:
         _save(jid, prod)
     nar = prod["narration"]
     total = float(S._probe(nar).get("duration") or 0)
-    # 2. the lip-synced video: a create_music_video step on the narration
-    if not prod.get("video_job"):
+    # 2. the lip-synced video: one LongCat take (5.56), or a create_music_video step on the narration
+    if p.get("video_engine") == "longcat":
+        if not prod.get("video_job"):
+            look = f", {p['style']}" if p.get("style") else ""
+            spec = S.capture_job("generate_video", engine="longcat", image=p["photo_ref"], audio=S._url(Path(nar)),
+                                 prompt=f"The person talks directly to the camera with natural expressions and small "
+                                        f"hand gestures, {p['setting']}{look}, steady camera.",
+                                 resolution=p["resolution"], library=job["library"], seed=p["seed"],
+                                 name=job["name"])
+            prod["video_job"] = S.create_child(jid, spec)
+            _save(jid, prod)
+            kit._add_child(jid, prod["video_job"])
+        prog(f"talking video, one continuous take (LongCat, job {prod['video_job']})")
+        S.run_child(client, prod["video_job"], "the presenter video")
+        if p["resolution"] in ("720p", "720p_vertical") and not prod.get("upscale_job"):
+            vid = S._get(prod["video_job"])
+            src = S._url_to_path(vid["files"]["mp4"])
+            if float(S._probe(src).get("duration") or 0) <= getattr(sys.modules.get("gameassets"),
+                                                                     "UPSCALE_VIDEO_MAX_SECONDS", 600):
+                spec = S.capture_job("upscale_video", video=vid["files"]["mp4"], scale=2, library=job["library"],
+                                     name=job["name"] + "_hd")
+                prod["upscale_job"] = S.create_child(jid, spec)
+                _save(jid, prod)
+                kit._add_child(jid, prod["upscale_job"])
+        if prod.get("upscale_job"):
+            prog(f"upscaling the 480p take (job {prod['upscale_job']})")
+            S.run_child(client, prod["upscale_job"], "the upscale")
+    elif not prod.get("video_job"):
         segs = presenter_segments(nar, total)
         shots = []
         for i, (a, b) in enumerate(segs):
@@ -252,8 +296,9 @@ def run_presenter(client, jid: str) -> None:
         prod["video_job"] = S.create_child(jid, spec)
         _save(jid, prod)
         kit._add_child(jid, prod["video_job"])
-    prog(f"lip-synced video (job {prod['video_job']})")
-    S.run_child(client, prod["video_job"], "the presenter video")
+    if p.get("video_engine") != "longcat":
+        prog(f"lip-synced video (job {prod['video_job']})")
+        S.run_child(client, prod["video_job"], "the presenter video")
     if p.get("music") not in (None, "", "none") and not prod.get("music") and not (p.get("inputs") or {}).get("music"):
         prog("music bed")
         prod["music"] = producer.gen_music(client, jid, producer._music_prompt(p["music"], "calm"), total + 2,
@@ -268,7 +313,7 @@ def finish_presenter(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
     prod = _prod(jid)
-    video = S._get(prod["video_job"])
+    video = S._get(prod.get("upscale_job") or prod["video_job"])
     work = studio._work(jid)
     prog = producer._progress(jid)
     notes, files = [], {}
@@ -1255,6 +1300,9 @@ voice: as in create_explainer_video; a saved character brings its own voice.
 setting: where they are (default "a bright modern studio"). angles: alternate framing (true).
 resolution: 720p | 720p_vertical (Shorts/Reels) | 480p (faster) | 480p_vertical | square.
 captions: auto | pop | clean | boxed | none. music: none (default) | auto | a prompt | an audio ref.
+video_engine: auto (default: LongCat at the best quality level when installed, else shots) | longcat (one continuous
+  take that holds the face and lip-sync past 10 minutes; renders 480p and is upscaled 2x for 720p; no angle cuts) |
+  shots (cut at pauses into LTX-2.3 shots with alternating framing).
 Time: about 1 minute of rendering per 2-3 s of video at 720p."""
 
 FILM_DOC = """A short film in one call: story idea (the local LLM writes it), script ("NAME: line" for dialogue,
@@ -1405,10 +1453,13 @@ def register(server) -> None:
         resolution: Literal["720p", "720p_vertical", "480p", "480p_vertical", "square"] = "720p",
         captions: Literal["auto", "pop", "clean", "boxed", "none"] = "auto",
         music: str = "none",
+        video_engine: Literal["auto", "longcat", "shots"] = "auto",
         seed: Optional[int] = None,
         name: Optional[str] = None,
     ) -> str:
         library = S._check_library(library)
+        if video_engine not in ("auto", "longcat", "shots"):
+            raise ValueError('video_engine must be "auto", "longcat" or "shots"')
         ch = None
         if character:
             ch = load_character(library, character)
@@ -1429,7 +1480,8 @@ def register(server) -> None:
         S._media(photo_ref, "image", "photo")
         params = {"photo_ref": photo_ref, "setting": S._check_text("setting", setting, 300), "angles": bool(angles),
                   "resolution": resolution, "captions": captions, "seed": S._seed(seed),
-                  "style": S._check_text("style", style or "", 300, required=False) or None}
+                  "style": S._check_text("style", style or "", 300, required=False) or None,
+                  "video_engine": presenter_engine(video_engine)}
         if script:
             text = S._check_text("script", script, 8000)
             params["script"] = text
@@ -1444,10 +1496,13 @@ def register(server) -> None:
                 raise ValueError(f"audio must be 2-300 s long (got {dur:.1f} s)")
             params["inputs"] = {"audio": src}
         producer._music_param(music, params)
+        lc = params["video_engine"] == "longcat"
         return S.submit(tool="create_presenter_video", workflow="presenter", kind="video", library=library,
                         name=S.slug(name or (ch["name"] if ch else "presenter"), "presenter"), params=params,
-                        model_label="VoxCPM2 + FLUX 3 Klein + LTX-2.3 + studio",
-                        eta="about 1 minute per 2-3 s of video at 720p (half at 480p)")
+                        model_label=("VoxCPM2 + LongCat-Video-Avatar 1.6 + studio" if lc
+                                     else "VoxCPM2 + FLUX 3 Klein + LTX-2.3 + studio"),
+                        eta=("about 3-5 minutes per 10 s of speech, plus the upscale for 720p (an estimate until "
+                             "measured)" if lc else "about 1 minute per 2-3 s of video at 720p (half at 480p)"))
 
     @S.mcp.tool(description=FILM_DOC)
     def create_short_film(

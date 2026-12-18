@@ -1221,6 +1221,16 @@ Changed in v5.51 (name finder):
 - `remove_object_from_video(video, object, library, start_seconds?, size?, strength?, keep_audio?)`: LTX-2.3 with the
   Obscura Remova IC-LoRA repaints about 4.8 s of the clip without the object. The prompt follows the LoRA card:
   "Remove the {object} from the foreground."
+- `retake_video(video, start_seconds, end_seconds, prompt, library, mode?)` (5.56): redo one stretch of a clip and
+  keep the rest exactly (LTX-2.5 distilled + the JoyLTX Retake node, all local). mode: video_and_audio (default),
+  video_only (keeps the sound and timing), audio_only (keeps the picture). Clips are cut to 20 s at most and
+  re-encoded with sides in multiples of 32 and 8k+1 frames; a silent track is added when there is none.
+- `generate_video(engine="longcat")` (5.56): LongCat-Video-Avatar 1.6, one photo and speech into a talking video that
+  holds the face and lip-sync past 10 minutes (480p, 480p_vertical, square; 720p requests render at 480p). Left at its
+  default, duration_seconds takes the whole speech.
+- `create_presenter_video(video_engine?)` (5.56): auto (default) uses one continuous LongCat take at the best quality
+  level when LongCat is installed, upscaled 2x for 720p; "shots" keeps the cut-at-pauses LTX-2.3 shots with
+  alternating framing; "longcat" forces LongCat.
 - Transcripts:
   - `register_voice` transcripts come from Qwen3-ASR 1.7B when it is installed.
   - `transcribe_media` adds `accurate_txt` (the Qwen3-ASR words) beside the faster-whisper timings.
