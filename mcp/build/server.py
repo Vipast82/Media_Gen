@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.5"
+SERVER_VERSION = "5.51.6"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4276,7 +4276,16 @@ def run_singer(client: httpx.Client, jid: str) -> None:
         probe = work / "vocal_probe.wav"
         _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(new_vocal), "-af",
                    f"aresample=44100,{chain}{verb}", "-ac", "1", str(probe), what="vocal probe")
-        matched = _vocal_match(orig_vocal, probe)
+        # the reference is the vocal as it sat in the song (vocal_with_reverb = the split vocal, same scale as the
+        # mix); vocal.wav is the de-reverbed copy the models read, and it can be much louder (5.51.5 first try
+        # matched to it and put the parody vocal about 6 dB over the original singer)
+        ref_src = an_work / "vocal_with_reverb.wav"
+        ref = orig_vocal
+        if ref_src.is_file():
+            ref = work / "orig_vocal_inmix.wav"
+            _ffmpeg_ok("-y", "-loglevel", "error", *trim, "-i", str(ref_src), "-ar", "44100", str(ref),
+                       what="cut in-mix vocal")
+        matched = _vocal_match(ref, probe)
         if matched:
             gain = max(-20.0, min(20.0, matched["gain_db"])) + p.get("vocal_db", 0.0)
             presence = matched["presence_db"]

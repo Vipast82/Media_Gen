@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.51.6 (2026-12-17)
+Deploy media-mcp: `bash deploy.sh`.
+
+- **Fix for 5.51.5's parody level.** It matched the new vocal to the de-reverbed copy of the original vocal (the one
+  the singing model reads), which is much louder than the vocal as it sat in the song, so parody vocals came out
+  about 6 dB over the original singer (+3 to +4.5 dB over the music, where the original sat 2.5-3 dB under). The
+  match now uses the split vocal at its in-song level (vocal_with_reverb); the presence comparison uses it too.
+
 ## 5.51.5 (2026-12-17)
 Deploy media-mcp: `bash deploy.sh`.
 
