@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.52.1 (2026-12-18)
+Fixes from the live test of 5.52.0. Deploy media-mcp: `bash deploy.sh`.
+
+- **Live results (5.52.0).** Best of 4 on a character prompt took 2 min 11 s with judging, against about 40 s for one
+  take; the side-by-side look settled a close call. Best of 3 on an edit kept the green-jacket take the judge found
+  most convincing, and all three stayed true to the original.
+- **Quoted text: fewer renders, fairer filter.** The sign "The Rusty Kettle" was first retried for its text (3 takes)
+  and then given 3 more candidates: 6 renders where 4 do. At best, the separate text retries are skipped and the
+  candidates are read back instead. OCR misreads carved and stylised lettering (all four signs were spelled right; OCR
+  gave three of them 71-79 %), and the old filter threw those out, leaving the judge one picture. Now OCR only leaves
+  out clearly garbled takes (below 50 % when another reads 80 % or more), and the judge is told the exact words to
+  check. The text note no longer says the text failed when a later take reads it right.
+- **A stricter judge.** It scored every candidate 10/10 for match with no flaws, so the side-by-side look was doing
+  all the work. The judge is now told to use the whole scale (a typical good AI picture is 6-8) and to rank every
+  candidate; its ranking is worth up to 1.5 points.
+- **Character sheets keep each view's other take** (`front_alt_png`, ...), so a view can be swapped by hand and the
+  judge's choice checked. Live: four views on Qwen, two takes each, 12 min 51 s (about 7 min for one take per view);
+  outfit, goggles, satchel and tail stayed consistent across all four.
+- Tests: check_552 50 checks.
+
 ## 5.52.0 (2026-12-18)
 Quality system, batch 1 of 4 (design: claude/media-gen-quality-design-2026-12-18.md in the project). Deploy media-mcp:
 `bash deploy.sh`.

@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.52.0"
+SERVER_VERSION = "5.52.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -3073,6 +3073,7 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
 
 
 IMAGE_TEXT_RETRIES = int(os.environ.get("IMAGE_TEXT_RETRIES", "2"))
+TEXT_REJECT = 0.5      # 5.52.1: at the best level, a take whose quoted text reads back below this is left out
 
 
 def _retry_for_text(client: httpx.Client, jid: str, job: dict, entry: dict, make_graph) -> dict:
@@ -3081,6 +3082,8 @@ def _retry_for_text(client: httpx.Client, jid: str, job: dict, entry: dict, make
     that reads best. Jobs with no quoted text, and every other tool, pass straight through."""
     if finisher is None or IMAGE_TEXT_RETRIES <= 0 or job["tool"] not in ("generate_image", "edit_image"):
         return entry
+    if _best_of_count(job) > 1:
+        return entry            # 5.52.1: the best level's candidates are read back and judged instead (fewer renders)
     want = finisher._expected_text(job)
     if not want:
         return entry
@@ -3145,6 +3148,18 @@ def _vision_ask():
     return lambda system, content, max_tokens: _producer._llm_json(system, content, max_tokens, 0.1)
 
 
+def _job_level(job: dict) -> str:
+    p = job.get("params") or {}
+    if job.get("parent") and not p.get("quality_asked"):
+        return "standard"        # a pipeline's own pictures: it has its own checks; it asks for best when it wants it
+    return p.get("quality_level") or quality_for()
+
+
+def _best_of_count(job: dict) -> int:
+    import quality as _q
+    return _q.candidate_count(job.get("tool", ""), _job_level(job))
+
+
 def _image_src(e: dict) -> Optional[Path]:
     items = _outputs(e, "images")
     if not items:
@@ -3158,9 +3173,7 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
     (winner entry, [alternate output items], report or None). Other levels and tools pass straight through."""
     import quality as _q
     p = job["params"]
-    level = p.get("quality_level") or quality_for()
-    if job.get("parent") and not p.get("quality_asked"):
-        level = "standard"       # a pipeline's own pictures: it has its own checks; it asks for best when it wants it
+    level = _job_level(job)
     n = _q.candidate_count(job["tool"], level)
     first = _image_src(entry)
     if n <= 1 or first is None or len(_outputs(entry, "images")) != 1:
@@ -3205,14 +3218,19 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
             text_scores = None
     pool = list(range(len(cands)))
     if text_scores:
+        # 5.52.1: OCR misreads carved or stylised lettering (all four Rusty Kettle signs were spelled right, OCR gave
+        # three of them 71-79 %), so it only rejects clearly broken text; the vision judge checks the spelling
         top = max(text_scores)
-        pool = [i for i in pool if text_scores[i] >= top - 0.15]
+        if top >= 0.8:
+            pool = [i for i in pool if text_scores[i] >= TEXT_REJECT]
     _update(jid, progress=f"best of {len(cands)}: judging")
     refs = []
     if job["tool"] == "edit_image":
         refs = [v for k, v in sorted((p.get("inputs") or {}).items()) if Path(v).is_file()][:3]
     brief = (f"Edit instruction for the reference picture(s): {p.get('prompt', '')}" if job["tool"] == "edit_image"
              else p.get("prompt", ""))
+    if want:
+        brief += " | The picture must show this text spelled exactly: " + "; ".join(f'"{w}"' for w in want[:4])
     rep = _q.judge_pictures([cands[i][1] for i in pool], brief, ask=_vision_ask(), refs=refs,
                             ref_note="the picture(s) being edited" if refs else "")
     order = [pool[i] for i in rep["order"]] + [i for i in range(len(cands)) if i not in pool]
@@ -3220,11 +3238,22 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
     report = {"level": level, "candidates": len(cands), "judge": rep["judge"], "why": rep.get("why", ""),
               "kept_seed": seeds[order[0]], "close_look": rep.get("close_look", False),
               "scores": [{"seed": seeds[i], "score": (rep["scores"][pool.index(i)] if i in pool else None),
-                          **(rep["details"][pool.index(i)] if i in pool else {"dropped": "text read back worse"}),
+                          **(rep["details"][pool.index(i)] if i in pool else {"dropped": "text garbled"}),
                           **({"text": round(text_scores[i], 2)} if text_scores else {})} for i in order]}
     note = _q.summary(rep, len(pool), [f"seed {seeds[i]}" for i in pool])
+    notes = list((_get(jid) or {}).get("notes") or [])
     if note:
-        _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [note])
+        notes.append(note)
+    if text_scores is not None:
+        kept_text = text_scores[order[0]]
+        words = ", ".join(f'"{w}"' for w in want[:3])
+        if kept_text < TEXT_REJECT:
+            notes.append(f"text check: {words} reads back only {kept_text:.0%} on every take. For exact lettering, put "
+                         "the words on with make_graphic (image = this job).")
+        elif len(pool) < len(cands):
+            notes.append(f"text check: {len(cands) - len(pool)} take(s) with garbled {words} were left out.")
+    if notes != list((_get(jid) or {}).get("notes") or []):
+        _update(jid, notes=notes)
     winner = cands[order[0]][0]
     alternates = [_outputs(cands[i][0], "images")[0] for i in order[1:4]]
     for i in order[4:]:

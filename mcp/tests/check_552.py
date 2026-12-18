@@ -202,6 +202,65 @@ w, a, rp = S._best_of_images(None, "jedit0000001", S._get("jedit0000001"), fake_
 check(rp["candidates"] == 3 and seen["imgs"] >= 2 and "Edit instruction" in seen["brief"],
       f"an edit makes 3 candidates and the judge sees the original ({rp['candidates']}, {seen})")
 
+# 5.52.1: the judge's own ranking counts (its scores bunch up), OCR only rejects clearly garbled text, and the best
+# level skips the separate text retries
+r = Q.judge_pictures(paths[:2], "x", ask=lambda *a: {"pictures": {"A": {"match": 9, "severity": 1, "look": 8},
+                                                                 "B": {"match": 9, "severity": 1, "look": 8}},
+                                                    "ranking": ["B", "A"], "best": "B"})
+check(r["order"][0] == 1 and r["scores"][1] - r["scores"][0] >= 1.0, f"equal scores: the ranking decides ({r['scores']})")
+check("ranking" in Q.JUDGE_SYSTEM and "6-8" in Q.JUDGE_SYSTEM, "the judge is told to use the whole scale and rank")
+
+import studio as _studio_mod
+_ocr = {"c": [0.79, 1.0, 0.3, 0.71]}
+_reads = iter([])
+
+
+def fake_ocr(path):
+    return [{"text": Path(path).name}]
+
+
+_text_by_file = {}
+
+
+def fake_match(word, found):
+    return _text_by_file.get(found, 1.0)
+
+
+_studio_mod.ocr_lines, _studio_mod.text_match = fake_ocr, fake_match
+_fin_was = S.finisher._expected_text
+S.finisher._expected_text = lambda job: ["The Rusty Kettle"] if job["params"].get("prompt", "").startswith("sign") else []
+_k["n"] = 0
+seen_brief = {}
+
+
+def ask_sign(system, content, max_tokens):
+    seen_brief["t"] = content[-1]["text"]
+    n_ = len([c for c in content if c.get("type") == "image_url"])
+    return {"pictures": {L: {"match": 8, "severity": 1, "look": 7} for L in "ABCD"}, "ranking": list("ABCD"), "best": "A"}
+
+
+S._vision_ask = lambda: ask_sign
+_jsign = {"id": "jsign0000001", "tool": "generate_image", "workflow": "fake_wf", "kind": "image", "library": "personal",
+          "name": "sign", "model": "fake", "created": "2026-12-18T00:00:00+00:00", "status": "running",
+          "params": {"prompt": "sign that says \"The Rusty Kettle\"", "seed": 777, "quality_level": "best"}}
+S._jobs["jsign0000001"] = dict(_jsign)
+first_s = fake_exec(None, "jsign0000001", "main", None)          # c1.png
+for i, sc in enumerate([0.79, 1.0, 0.3, 0.71], 1):
+    _text_by_file[f"c{i}.png"] = sc
+check(S._retry_for_text(None, "jsign0000001", S._get("jsign0000001"), first_s, None) is first_s,
+      "at best, the separate text retries are skipped")
+w, a, rp = S._best_of_images(None, "jsign0000001", S._get("jsign0000001"), first_s)
+dropped = [x for x in rp["scores"] if x.get("dropped")]
+check(rp["candidates"] == 4 and len(dropped) == 1 and dropped[0]["text"] == 0.3,
+      f"only the clearly garbled take (30 %) is left out; 79 % and 71 % stay in ({[x.get('text') for x in rp['scores']]})")
+check('spelled exactly: "The Rusty Kettle"' in seen_brief["t"], "the judge is told the exact words")
+ns = S._get("jsign0000001").get("notes") or []
+check(any("1 take(s) with garbled" in n for n in ns) and not any("reads back only" in n for n in ns),
+      f"the note says one garbled take was left out, and nothing about the text failing ({ns})")
+S._jobs["jstd00000002"] = dict(_jsign, id="jstd00000002", params=dict(_jsign["params"], quality_level="standard"))
+check(S._best_of_count(S._get("jstd00000002")) == 1, "standard: the text retries still run (one candidate)")
+S.finisher._expected_text = _fin_was
+
 # the tools resolve and store the level (a real call: the parameter must not hide the server's resolver)
 S.set_prefs({"quality": "standard"})
 jg = S.capture_job("generate_image", prompt="a fox", library="game")
@@ -256,6 +315,8 @@ js = S._get("jsheet000001")
 check([k for k, _ in _takes] == ["view_front", "view_front_c1", "view_right", "view_right_c1"],
       f"two takes per view ({_takes})")
 check(sheet_refs == [1, 2], f"the front view is judged against the original, later views also against the front ({sheet_refs})")
+check([k for k in js["files"] if k.endswith("_alt_png")] == ["front_alt_png", "right_alt_png"],
+      f"each view's other take is kept ({list(js['files'])})")
 check(any("Best of 2 per view" in n and "take 2 of 2" in n for n in js.get("notes") or []),
       f"the sheet says which take each view kept ({js.get('notes')})")
 _ga = open(Path(S.__file__).with_name("gameassets.py")).read()

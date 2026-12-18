@@ -28,6 +28,7 @@ SHEET_TILE = 640              # px, the longer side of each candidate on the con
 PAIR_SIDE = 1024              # px, the longer side of each picture in the close look
 CLOSE_CALL = 1.0              # composite points: closer than this and the close look decides
 W_MATCH, W_CLEAN, W_LOOK = 0.45, 0.35, 0.20
+RANK_BONUS = 1.5              # points for first place in the judge's own ranking (5.52.1: its scores bunch up)
 
 
 def resolve_level(asked: Optional[str], setting: Optional[str]) -> str:
@@ -133,9 +134,11 @@ For every letter give:
          garbled text, duplicated or merged objects, smears, noise, cut-off subject, wrong colours); [] if none
   severity: 0-10, how much the flaws spoil it (0 none, 3 small, 6 obvious, 10 ruined)
   look: 0-10, composition, lighting, detail and finish
-Then name the best letter. Be critical: small anatomy and text errors matter.
+Use the whole scale: 10 is flawless professional work, a typical good AI picture is 6-8, and pictures of the same
+brief must not all get the same numbers. Look closely at hands, faces, eyes, small objects and any lettering.
+Then rank every letter from best to worst.
 Answer only with JSON: {{"pictures": {{"A": {{"match": 0, "flaws": [], "severity": 0, "look": 0}}, ...}},
-"best": "A", "why": "<one short sentence>"}}"""
+"ranking": ["A", ...], "best": "A", "why": "<one short sentence>"}}"""
 
 PAIR_SYSTEM = """You are a strict art director. Two AI-made pictures for the same brief are side by side, marked LEFT
 and RIGHT.{refs} Look closely at faces, hands, text and small details, then say which one is better for the brief.
@@ -187,6 +190,9 @@ def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, 
                 sev = _num(v.get("severity"))
                 look = _num(v.get("look"))
                 comp = W_MATCH * m + W_CLEAN * (10 - sev) + W_LOOK * look + 0.3 * sharp_r[i]
+                rank = [str(x).strip().upper()[:1] for x in (ans.get("ranking") or [])]
+                if sorted(rank) == letters and len(rank) == n:     # a full, valid ranking: worth up to 1.5 points
+                    comp += RANK_BONUS * (n - 1 - rank.index(L)) / (n - 1)
                 scores[i] = round(comp, 2)
                 flaws = [str(f)[:80] for f in (v.get("flaws") or []) if str(f).strip()][:6]
                 out["details"][i].update(match=m, severity=sev, look=look, flaws=flaws)

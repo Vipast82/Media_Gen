@@ -777,7 +777,7 @@ def run_char_sheet(client, jid: str) -> None:
     if job.get("parent") and not p.get("quality_asked"):
         level = "standard"           # inside a pipeline: one take per view unless the pipeline asked for best
     n_cand = _q.candidate_count("create_character_sheet", level)
-    picks = []
+    picks, runners_up = [], {}
     for i, v in enumerate(views):
         deg, term, label = VIEWS[v]
         cands = []
@@ -810,6 +810,7 @@ def run_char_sheet(client, jid: str) -> None:
                                     ref_note="the character's original picture"
                                     + (" and its finished front view" if len(refs) > 1 else ""))
             path = cands[rep["order"][0]]
+            runners_up[v] = cands[rep["order"][1]]
             d = rep["details"][rep["order"][0]]
             picks.append(f"{label.lower()}: take {rep['order'][0] + 1} of {len(cands)}"
                          + (f" (match {d['match']:g}/10)" if "match" in d else ""))
@@ -822,10 +823,15 @@ def run_char_sheet(client, jid: str) -> None:
         shutil.copyfile(path, out)
         singles.append(out)
         files[f"{v.replace('-', '_')}_png"] = S._url(out)
+    alts = {}
+    for v, path in runners_up.items():          # 5.52.1: each view's other take, to swap in by hand
+        out = folder / f"{base}_{v}_alt.png"
+        shutil.copyfile(path, out)
+        alts[f"{v.replace('-', '_')}_alt_png"] = S._url(out)
     sheet = compose_sheet([(label, Image.open(path)) for _, label, path in shots], title=p.get("title"))
     sp = folder / f"{base}_sheet.png"
     sheet.save(sp, optimize=True)
-    files = {"sheet_png": S._url(sp), **files, "views_zip": S._url(_zip(folder / f"{base}_views.zip", singles))}
+    files = {"sheet_png": S._url(sp), **files, "views_zip": S._url(_zip(folder / f"{base}_views.zip", singles)), **alts}
     notes = [f"{len(views)} views ({', '.join(VIEWS[v][2].lower() for v in views)}) with "
              + ("Qwen-Image-Edit 2511 and the Multiple-Angles LoRA" if eng == "qwen" else "FLUX 3 Klein edit")]
     if eng == "klein":
