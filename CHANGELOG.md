@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.51.9 (2026-12-17)
+Deploy media-mcp: `bash deploy.sh`.
+
+- **5.51.8 checked live.** The same two-stage parody (spoken clip, seed 1234) now sings at a median 225 Hz, on the
+  original singer's 222 Hz over the same section (it was 152 Hz on 5.51.7); stage 2 kept the key (shift 0). Both new
+  lines were heard (clarity 1.0 and 0.91).
+- **Parody vocal gets its top end back.** The two-stage vocal was about 20 dB short of the original singer above
+  11.5 kHz (the conversion model's output stops near 8-11 kHz), so it sounded dull. The mix now steps the exciter up
+  (up to four settings) until the top octave is within about 10 dB of the original singer's, then a broad tone match
+  (seven bands, at most 4 dB each below 8 kHz and 6 dB above) moves the vocal toward the original's tone; this also
+  tames the 2-8 kHz edge the exciter adds. On the live take the top octave went from about -41 dB to -25 dB
+  (original -22 dB). A sung clip that is already bright keeps the gentle setting. The job's mix record shows the
+  exciter setting and the tone curve (exciter, tone_eq_db).
+
 ## 5.51.8 (2026-12-17)
 Deploy media-mcp and the singer service: `bash deploy.sh mcp singer`.
 

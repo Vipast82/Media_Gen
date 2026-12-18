@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.8"
+SERVER_VERSION = "5.51.9"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4187,6 +4187,45 @@ def _vocal_match(orig: Path, new: Path) -> Optional[dict]:
 PARODY_CLARITY_DB = 1.5     # 5.51.7: new words need a little more help than familiar ones (on top of the level match)
 PARODY_DUCK = {"threshold": 0.05, "ratio": 3, "attack": 5, "release": 120}   # about 2-4 dB on the music's 0.8-5 kHz
 PARODY_REVERB_DB = -15.0    # the convolution send, under the dry vocal
+# 5.51.9: the exciter is stepped up until the vocal's top octave is within PARODY_TOP_GAP_DB of the original singer's
+# (a two-stage vocal came out about 20 dB short above 11.5 kHz), then a broad tone match against the original vocal
+PARODY_EXCITE_STEPS = ((1, 5500, 8), (3, 7500, 8), (6, 7500, 10), (10, 9000, 10))   # amount, freq, drive
+PARODY_TOP_GAP_DB = 10.0
+PARODY_TONE_EDGES = (200, 500, 1000, 2000, 4000, 8000, 11500, 16000)
+PARODY_TONE_MAX_DB = (4.0, 4.0, 4.0, 4.0, 4.0, 6.0, 6.0)     # per band; above 8 kHz it may lift more
+
+
+def _tone_bands(x, rate: int = 44100) -> list:
+    """Long-term level of each PARODY_TONE_EDGES band against the 200 Hz-8 kHz total, in dB, over the loud
+    (sung) frames only."""
+    import numpy as _np
+    n = 4096
+    x = _np.asarray(x, dtype=_np.float32)
+    if len(x) < n * 4:
+        raise ValueError("too short to measure")
+    frames = x[: len(x) // n * n].reshape(-1, n) * _np.hanning(n).astype(_np.float32)
+    spec = _np.abs(_np.fft.rfft(frames, axis=1)) ** 2
+    e = spec.sum(axis=1)
+    spec = spec[e > _np.percentile(e, 40)]
+    fr = _np.fft.rfftfreq(n, 1 / rate)
+    base = float(spec[:, (fr >= 200) & (fr < 8000)].sum()) + 1e-20
+    return [float(10 * _np.log10(float(spec[:, (fr >= lo) & (fr < hi)].sum()) / base + 1e-12))
+            for lo, hi in zip(PARODY_TONE_EDGES[:-1], PARODY_TONE_EDGES[1:])]
+
+
+def _tone_eq(ref_bands: list, new_bands: list) -> tuple:
+    """firequalizer curve that moves the new vocal's broad tone toward the original vocal's, each band capped
+    (PARODY_TONE_MAX_DB); returns (filter or "", gains)."""
+    gains = [max(-m, min(m, r - v)) for r, v, m in zip(ref_bands, new_bands, PARODY_TONE_MAX_DB)]
+    gains = [round(g * 2) / 2 for g in gains]
+    if max(abs(g) for g in gains) < 1.0:
+        return "", gains
+    edges = PARODY_TONE_EDGES
+    centres = [(lo * hi) ** 0.5 for lo, hi in zip(edges[:-1], edges[1:])]
+    pts = [(0, gains[0])] + list(zip(centres, gains)) + [(22050, gains[-1])]
+    entries = ";".join(f"entry({int(f)},{g:.1f})" for f, g in pts)
+    return f"firequalizer=gain_entry='{entries}'", gains
+
 
 
 def _pcm_read(path: Path, channels: int = 1, rate: int = 44100):
@@ -4291,19 +4330,46 @@ def _parody_mix_v2(jid: str, p: dict, work: Path, acc: Path, new_vocal: Path, or
     """5.51.7 parody mix, from the parody-singing research: the vocal gets back its top octave (exciter on the
     24 kHz render), is de-essed after that, compressed, matched to the original vocal by K-weighted level while
     singing (+1.5 dB for new words) with up to 6 dB of presence returned, gets a convolution plate instead of
-    aecho, and the music's 0.8-5 kHz band ducks 2-4 dB under the voice so the new words are heard."""
+    aecho, and the music's 0.8-5 kHz band ducks 2-4 dB under the voice so the new words are heard. 5.51.9: the exciter
+    steps up (PARODY_EXCITE_STEPS) until the top octave is near the original's, then a capped broad tone match."""
     import numpy as _np
-    chain = ("highpass=f=80,aexciter=amount=1:drive=8:blend=0:freq=5500:ceil=16000,"
-             "deesser=i=0.35:m=0.5:f=0.5,acompressor=threshold=-20dB:ratio=2.5:attack=8:release=140:makeup=1.5,"
-             "equalizer=f=250:t=q:w=1.2:g=-1.5")
-    probe = work / "vocal_probe.wav"
-    _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"aresample=44100,{chain}", "-ac", "1",
-               str(probe), what="vocal probe")
     ref = orig_vocal
     if (an_work / "vocal_with_reverb.wav").is_file():
         ref = work / "orig_vocal_inmix.wav"
         _ffmpeg_ok("-y", "-loglevel", "error", *trim, "-i", str(an_work / "vocal_with_reverb.wav"), "-ar", "44100",
                    str(ref), what="cut in-mix vocal")
+    try:
+        ref_bands = _tone_bands(_pcm_read(ref, 1, 44100))
+    except Exception as exc:  # noqa: BLE001
+        ref_bands = None
+        log.warning("job %s: tone match skipped: %s", jid, exc)
+    probe = work / "vocal_probe.wav"
+    excite, tone, new_bands = PARODY_EXCITE_STEPS[0], [], None
+    for step in PARODY_EXCITE_STEPS:
+        amt, fq, drive = step
+        chain = (f"highpass=f=80,aexciter=amount={amt}:drive={drive}:blend=0:freq={fq}:ceil=16000,"
+                 "deesser=i=0.35:m=0.5:f=0.5,acompressor=threshold=-20dB:ratio=2.5:attack=8:release=140:makeup=1.5,"
+                 "equalizer=f=250:t=q:w=1.2:g=-1.5")
+        _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(new_vocal), "-af", f"aresample=44100,{chain}", "-ac", "1",
+                   str(probe), what="vocal probe")
+        excite = step
+        if ref_bands is None:
+            break
+        try:
+            new_bands = _tone_bands(_pcm_read(probe, 1, 44100))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: tone match skipped: %s", jid, exc)
+            ref_bands = None
+            break
+        if new_bands[-1] >= ref_bands[-1] - PARODY_TOP_GAP_DB:
+            break
+    if ref_bands is not None and new_bands is not None:
+        teq, tone = _tone_eq(ref_bands, new_bands)
+        if teq:
+            toned = work / "vocal_probe_tone.wav"
+            _ffmpeg_ok("-y", "-loglevel", "error", "-i", str(probe), "-af", teq, "-ac", "1", str(toned),
+                       what="tone match")
+            probe = toned
     matched = None
     try:
         matched = _vocal_match(ref, probe)
@@ -4333,6 +4399,7 @@ def _parody_mix_v2(jid: str, p: dict, work: Path, acc: Path, new_vocal: Path, or
                "-map", "[out]", "-c:a", "pcm_s24le", str(mix), what="mix")
     _update(jid, mix={"version": 2, "gain_db": round(gain, 2), "presence_db": presence,
                       "clarity_db": PARODY_CLARITY_DB, "ducking_max_db": gr_max,
+                      "exciter": {"amount": excite[0], "freq": excite[1], "drive": excite[2]}, "tone_eq_db": tone,
                       "reverb": "plate send" if p.get("reverb", True) else "off"})
 
 

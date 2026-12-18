@@ -709,6 +709,32 @@ _acc = S._pcm_read(_pm / "acc.wav", 2)
 check(abs(float((_ins[: 44100 * 2] - _acc[: 44100 * 2]).std())) < 1e-4, "no ducking before the voice comes in")
 check((STATE_DIR / "parody_plate_ir.wav").is_file() if "STATE_DIR" in dir() else S.STATE_DIR.joinpath("parody_plate_ir.wav").is_file(),
       "the plate impulse response is made once")
+# 5.51.9: a dull re-sung vocal (nothing above 8 kHz) gets its top octave back: the exciter steps up and the tone
+# match moves its broad tone toward the original's, each band capped
+check("exciter" in _mx and "tone_eq_db" in _mx, f"the mix records the exciter and tone match ({_mx})")
+_g, _gains = S._tone_eq([-4, -5, -8, -12, -18, -17, -22], [-4, -5, -8, -12, -18, -17, -22])
+check(_g == "" and all(x == 0 for x in _gains), "a vocal that already matches gets no tone EQ")
+_g, _gains = S._tone_eq([-4, -5, -8, -12, -18, -17, -22], [-4, -5, -8, -3, -18, -30, -60])
+check(_g.startswith("firequalizer") and _gains[3] == -4.0 and _gains[5] == 6.0 and _gains[6] == 6.0,
+      f"the tone match is capped per band ({_gains})")
+_tb = Path(tempfile.mkdtemp())
+(_tb / "an").mkdir()
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=a=0.2:c=pink:r=44100:d=8",
+                "-af", "highpass=f=150", str(_tb / "an" / "vocal_with_reverb.wav")], check=True)
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(_tb / "an" / "vocal_with_reverb.wav"), "-af",
+                "lowpass=f=7000,lowpass=f=7000,lowpass=f=7000", "-ar", "24000", str(_tb / "new.wav")], check=True)
+shutil.copy(_pm / "acc.wav", _tb / "acc.wav")
+S._jobs["mixv2test002"] = {"id": "mixv2test002", "status": "running", "params": {}}
+S._parody_mix_v2("mixv2test002", {"reverb": False, "vocal_db": 0.0}, _tb, _tb / "acc.wav", _tb / "new.wav",
+                 _tb / "an" / "vocal_with_reverb.wav", _tb / "an", [], _tb / "vproc.wav", _tb / "mix.wav")
+_mx2 = S._jobs["mixv2test002"].get("mix") or {}
+_rb = S._tone_bands(S._pcm_read(_tb / "an" / "vocal_with_reverb.wav", 1, 44100))
+_nb0 = S._tone_bands(S._pcm_read(_tb / "new.wav", 1, 44100))
+_nb = S._tone_bands(S._pcm_read(_tb / "vproc.wav", 1, 44100))
+check(_mx2.get("exciter", {}).get("amount", 1) > 1, f"a dull vocal steps the exciter up ({_mx2.get('exciter')})")
+check(_nb[-1] - _nb0[-1] > 25 and _nb[-1] < _rb[-1] + 1,
+      f"its top octave comes back ({_nb0[-1]:.1f} -> {_nb[-1]:.1f} dB, original {_rb[-1]:.1f})")
+S._jobs.pop("mixv2test002", None)
 S._jobs.pop("mixv2test001", None)
 S._update = _upd_was2
 # the singer side: two-stage parody pieces are in place
