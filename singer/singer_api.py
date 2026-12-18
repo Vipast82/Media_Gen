@@ -5,7 +5,7 @@ One job at a time; each job runs as its own process (singer_job.py) so GPU memor
 Files are exchanged through the shared /singer folder (mounted in media-mcp too): media-mcp writes the inputs
 into /singer/work/<id>/ and reads the outputs from there.
 
-POST   /jobs           {"id", "kind": analyze|separate|sing, ...spec}  -> 202 (409 if busy)
+POST   /jobs           {"id", "kind": analyze|separate|sing|score, ...spec}  -> 202 (409 if busy)
 GET    /status/<id>    -> status.json written by the job ({"state", "progress", "error", "result"})
 POST   /cancel/<id>    -> SIGTERM to the running job
 DELETE /job/<id>       -> remove its work folder (not while running)
@@ -126,9 +126,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 spec = json.loads(raw)
                 j = spec["id"]
-                assert ID_RE.match(j) and spec.get("kind") in ("analyze", "separate", "sing")
+                assert ID_RE.match(j) and spec.get("kind") in ("analyze", "separate", "sing", "score")
             except Exception:  # noqa: BLE001
-                return self.send_json(400, {"error": "need id and kind (analyze, separate or sing)"})
+                return self.send_json(400, {"error": "need id and kind (analyze, separate, sing or score)"})
             existing = read_status(j)
             if existing and existing.get("state") not in ("failed", "cancelled"):
                 return self.send_json(200, existing)

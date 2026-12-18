@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.52.1"
+SERVER_VERSION = "5.53.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2710,7 +2710,7 @@ def make_loop(src: Path, out: Path, length: float, xfade: float, sr: int = 48000
 # ---------------------------------------------------------------- finishers
 
 
-def finish_audio(jid: str, entry: dict) -> None:
+def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quality_report: Optional[dict] = None) -> None:
     job = _get(jid)
     audio = _outputs(entry, "audio")
     if not audio:
@@ -2718,6 +2718,14 @@ def finish_audio(jid: str, entry: dict) -> None:
     dest_dir = _dest(job["library"], job["kind"])
     base = f"{job['name']}_{jid[:8]}"
     master = _take(audio[0], dest_dir / f"{base}.flac")
+    alt_files = {}
+    for k, item in enumerate(alternates or [], 1):   # 5.53: the best level's runners-up (as rendered), best first
+        try:
+            alt_files[f"alt{k}_flac"] = _url(_take(item, dest_dir / f"{base}_alt{k}.flac"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+    if quality_report:
+        _update(jid, quality=quality_report)
 
     pad, wanted = job["params"].get("tail_pad", 0), job["params"].get("duration")
     loop_cfg = (job["params"].get("post") or {}).get("loop")
@@ -2768,6 +2776,7 @@ def finish_audio(jid: str, entry: dict) -> None:
         for tmp in (loop_master.with_suffix(".work.wav"), loop_master.with_suffix(".norm.wav")):
             tmp.unlink(missing_ok=True)
         steps = steps + [f"seamless loop: {loop_len:g} s (whole bars at {loop_cfg['bpm']} BPM, equal-power crossfade at the seam), OGG"]
+    files.update(alt_files)
 
     _sidecar(master, job, levels=levels, game_copy_processing=steps, warning=warning)
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, processing=steps)
@@ -3055,13 +3064,14 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
     if job["kind"] in ("speech", "transcribe"):
         try:
             if job["kind"] == "speech":
-                finish_speech(jid, entry)
+                finish_speech(jid, _best_of_speech(client, jid, job, entry))
             else:
                 finish_transcribe(jid, entry)
         finally:
             _comfy_free(client)   # voice models (VoxCPM2, Breeze, Whisper) would otherwise stay in VRAM and squeeze LTX
     elif job["kind"] in AUDIO_KINDS:
-        finish_audio(jid, entry)
+        entry, alternates, report = _best_of_audio(client, jid, job, entry)
+        finish_audio(jid, entry, alternates=alternates, quality_report=report)
     elif job["kind"] == "image":
         entry = _retry_for_text(client, jid, job, entry, make_graph)
         entry, alternates, report = _best_of_images(client, jid, job, entry)
@@ -3257,8 +3267,213 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
     winner = cands[order[0]][0]
     alternates = [_outputs(cands[i][0], "images")[0] for i in order[1:4]]
     for i in order[4:]:
-        cands[i][1].unlink(missing_ok=True)
+        _drop_output(cands[i][1])
     return winner, alternates, report
+
+
+def _audio_src(item: dict) -> Path:
+    return OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / item.get("subfolder", "") / item["filename"]
+
+
+def _drop_output(src: Path) -> None:
+    """Delete a losing take's ComfyUI file and the per-job folders it leaves empty (only under mcp/)."""
+    src.unlink(missing_ok=True)
+    mcp_root = (OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / "mcp").resolve()
+    parent = src.parent.resolve()
+    while parent != mcp_root and parent.is_relative_to(mcp_root):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def _singer_score(jid: str, items: list, tag: str = "score") -> Optional[list]:
+    """5.53: the audio judges (singer service, CPU; it does not unload ComfyUI). items: [{"file": local path,
+    "ref": local path or None, "text": str or None, "want": [...]}]. The files are copied into the shared singer
+    folder. Returns one score dict per item, or None when the judges cannot be asked (the caller falls back)."""
+    if not SINGER_URL:
+        return None
+    sid = f"{jid}_{tag}"
+    work = SINGER_DIR / "work" / sid
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        copied, refs = [], {}
+        for k, it in enumerate(items):
+            f = work / f"take{k}{Path(it['file']).suffix.lower() or '.wav'}"
+            shutil.copyfile(it["file"], f)
+            ref = None
+            if it.get("ref"):
+                ref = refs.get(it["ref"])
+                if ref is None:
+                    ref = work / f"ref{len(refs)}{Path(it['ref']).suffix.lower() or '.wav'}"
+                    shutil.copyfile(it["ref"], ref)
+                    refs[it["ref"]] = ref
+            copied.append({"file": str(f), "ref": str(ref) if ref else None, "text": it.get("text"),
+                           "want": it.get("want") or ["aes"]})
+        with httpx.Client(base_url=SINGER_URL, timeout=30) as sc:
+            deadline = time.time() + 900
+            while True:
+                r = sc.post("/jobs", json={"id": sid, "kind": "score", "items": copied, "device": "cpu"})
+                if r.status_code != 409:
+                    break
+                if time.time() > deadline or (_get(jid) or {}).get("status") == "cancelled":
+                    return None
+                time.sleep(5)
+            if r.status_code not in (200, 202):
+                log.warning("job %s: the audio judges refused: HTTP %s %s", jid, r.status_code, r.text[:200])
+                return None
+            while time.time() < deadline:
+                st = sc.get(f"/status/{sid}")
+                if st.status_code != 200:
+                    return None
+                s = st.json()
+                if s.get("state") == "done":
+                    out = (s.get("result") or {}).get("scores")
+                    return out if isinstance(out, list) and len(out) == len(items) else None
+                if s.get("state") in ("failed", "cancelled"):
+                    log.warning("job %s: the audio judges failed: %s", jid, s.get("error"))
+                    return None
+                time.sleep(2)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: the audio judges could not be asked: %s", jid, exc)
+        return None
+    finally:
+        try:
+            httpx.delete(f"{SINGER_URL}/job/{sid}", timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _render_takes(client: httpx.Client, jid: str, job: dict, n: int, what: str) -> list:
+    """5.53: n-1 more renders of a ComfyUI job with new seeds (7919 apart), on the warm model. Returns
+    [(seed, entry)] for the ones that worked."""
+    p = job["params"]
+    base_seed = int(p.get("seed") or 0)
+    out = []
+    for k in range(1, n):
+        if (_get(jid) or {}).get("status") == "cancelled":
+            raise JobCancelled()
+        _update(jid, progress=f"best of {n}: {what} {k + 1} of {n}")
+        seed = (base_seed + 7919 * k) % (2 ** 63)
+        cj = dict(job, params=dict(p, seed=seed))
+
+        def graph(rj=cj):
+            names = {}
+            for key, local in (rj["params"].get("inputs") or {}).items():
+                names[key] = _comfy_upload(client, local, f"mcp_{jid}_{key}{Path(local).suffix.lower()}")
+            return BUILDERS[rj["workflow"]](rj["params"], f"mcp/{jid}/{job['kind']}_t{k}", names)
+        try:
+            out.append((seed, _comfy_exec(client, jid, f"take{k}", graph)))
+        except JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: take %d failed: %s", jid, k + 1, exc)
+    return out
+
+
+def _best_of_speech(client: httpx.Client, jid: str, job: dict, entry: dict) -> dict:
+    """5.53: at the best level, every line is spoken 3 times (new seeds); per line, takes that fail the words check
+    lose, then the judges pick: closest to the voice clip (when the line clones one) and best production quality.
+    Returns one entry holding each line's chosen take, for finish_speech."""
+    import quality as _q
+    p = job["params"]
+    level = _job_level(job)
+    n = _q.candidate_count(job["tool"], level)
+    lines = p.get("lines") or []
+    if n <= 1 or not lines:
+        return entry
+    takes = [(int(p.get("seed") or 0), entry)] + _render_takes(client, jid, job, n, "take")
+    if len(takes) == 1:
+        return entry
+    _update(jid, progress=f"best of {len(takes)}: judging every line")
+    per_line, items, where = [], [], []
+    for i, line in enumerate(lines):
+        row = []
+        for t, (seed, e) in enumerate(takes):
+            out = (e.get("outputs", {}).get(str(300 + i)) or {}).get("audio") or []
+            if not out:
+                continue
+            heard = [x for x in ((e.get("outputs", {}).get(f"asrp{i}") or {}).get("text") or []) if isinstance(x, str)]
+            wer = word_error_rate(line["text"], heard[0]) if heard else None
+            row.append({"take": t, "seed": seed, "item": out[0], "wer": wer})
+            ref = (p.get("inputs") or {}).get(line.get("voice_key")) if line.get("voice_key") else None
+            items.append({"file": str(_audio_src(out[0])), "ref": ref if ref and Path(ref).is_file() else None,
+                          "want": ["speaker", "aes"] if ref else ["aes"]})
+            where.append((i, len(row) - 1))
+        per_line.append(row)
+    scores = _singer_score(jid, items) if items else None
+    judge = "voice match + production quality" if scores else "words check only"
+    for (i, r), sc in zip(where, scores or [{}] * len(where)):
+        per_line[i][r]["scores"] = sc
+    combined = {"outputs": dict(entry.get("outputs") or {})}
+    report_lines, chosen_takes = [], []
+    for i, row in enumerate(per_line):
+        if not row:
+            continue
+        order = _q.rank_takes("speech", [x.get("scores") or {} for x in row], [x["wer"] for x in row], WORDS_WER_WARN)
+        best = row[order[0]]
+        e = takes[best["take"]][1]
+        combined["outputs"][str(300 + i)] = e["outputs"][str(300 + i)]
+        if f"asrp{i}" in e.get("outputs", {}):
+            combined["outputs"][f"asrp{i}"] = e["outputs"][f"asrp{i}"]
+        chosen_takes.append(best["take"] + 1)
+        report_lines.append({"line": i + 1, "kept_take": best["take"] + 1, "takes": [
+            {"take": x["take"] + 1, "seed": x["seed"], "word_error": None if x["wer"] is None else round(x["wer"], 3),
+             **(x.get("scores") or {}), "score": _q.audio_score("speech", x.get("scores") or {}, x["wer"])}
+            for x in (row[j] for j in order)]})
+        for j in order[1:]:
+            _drop_output(_audio_src(row[j]["item"]))
+    _update(jid, quality={"level": level, "candidates": len(takes), "judge": judge, "lines": report_lines},
+            notes=list((_get(jid) or {}).get("notes") or []) + [
+                f"best of {len(takes)} takes per line ({judge}): kept take "
+                + ", ".join(str(t) for t in chosen_takes) + (" (line by line)" if len(chosen_takes) > 1 else "") + "."])
+    return combined
+
+
+def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tuple:
+    """5.53: music, BGM and SFX at the best level: more takes with new seeds, ranked by the judges (text match for
+    sounds, production quality, enjoyment for music); the winner is finished as usual and the others are kept as
+    alt1_flac... (as rendered). Returns (entry, alternates, report or None)."""
+    import quality as _q
+    p = job["params"]
+    level = _job_level(job)
+    n = _q.candidate_count(job["tool"], level)
+    if job["tool"] == "generate_music" and str(p.get("engine") or "") in _q.SLOW_MUSIC_ENGINES:
+        n = 1
+    first = _outputs(entry, "audio")
+    if n <= 1 or len(first) != 1:
+        return entry, [], ({"level": level, "candidates": 1} if job["tool"] in _q.CANDIDATES else None)
+    takes = [(int(p.get("seed") or 0), entry)] + [(s, e) for s, e in _render_takes(client, jid, job, n, "take")
+                                                  if len(_outputs(e, "audio")) == 1]
+    if len(takes) == 1:
+        return entry, [], {"level": level, "candidates": 1, "note": "the extra takes failed"}
+    _update(jid, progress=f"best of {len(takes)}: judging")
+    kind = job["kind"]
+    text = p.get("prompt") or p.get("caption") or p.get("tags") or ""
+    want = ["clap", "aes"] if kind in ("sfx", "bgm") and text else ["aes"]
+    items = [{"file": str(_audio_src(_outputs(e, "audio")[0])), "text": str(text)[:400] or None, "want": want}
+             for _, e in takes]
+    scores = _singer_score(jid, items)
+    if scores:
+        order = _q.rank_takes(kind, scores)
+        judge = "text match + production quality" if "clap" in want else "production quality + enjoyment"
+    else:
+        order, judge = list(range(len(takes))), "unjudged (the judges did not answer): first take kept"
+    rows = [{"take": i + 1, "seed": takes[i][0], **((scores or [{}] * len(takes))[i]),
+             "score": _q.audio_score(kind, (scores or [{}] * len(takes))[i])} for i in order]
+    report = {"level": level, "candidates": len(takes), "judge": judge, "kept_seed": takes[order[0]][0], "takes": rows}
+    best = rows[0]
+    bits = [f"best of {len(takes)} ({judge}): kept take {order[0] + 1}"]
+    if best.get("aes"):
+        bits.append(f"production quality {best['aes'].get('PQ', 0):.1f}/10")
+    if best.get("clap") is not None:
+        bits.append(f"text match {best['clap']:.2f}")
+    _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + ["; ".join(bits) + "."])
+    alternates = [_outputs(takes[i][1], "audio")[0] for i in order[1:4]]
+    return takes[order[0]][1], alternates, report
 
 
 # ---------------------------------------------------------------- voice (VoxCPM2 / Breeze TTS 2 node packs)

@@ -542,13 +542,24 @@ def do_sing(spec: dict) -> dict:
             "conversion_shift": conv_shift if mode == "parody" and two_stage else None}
 
 
+def do_score(spec: dict) -> dict:
+    """5.53: the audio judges for Media_Gen's quality system (audio_judge.py): speaker match, Audiobox Aesthetics,
+    CLAP text match. CPU by default, so it never needs the GPU that ComfyUI or a singing job holds."""
+    import audio_judge
+    items = spec.get("items") or []
+    status(progress=f"judging {len(items)} take(s)")
+    t0 = time.time()
+    scores = audio_judge.score(items, device=str(spec.get("device") or "cpu"))
+    return {"scores": scores, "seconds": round(time.time() - t0, 1)}
+
+
 def main() -> None:
     global WORK
     WORK = Path(sys.argv[1])
     spec = json.loads((WORK / "spec.json").read_text())
     status(state="starting", progress="starting", kind=spec.get("kind"))
     try:
-        fn = {"analyze": do_analyze, "separate": do_separate, "sing": do_sing}[spec["kind"]]
+        fn = {"analyze": do_analyze, "separate": do_separate, "sing": do_sing, "score": do_score}[spec["kind"]]
         result = fn(spec)
         status(state="done", progress="done", result=result)
     except Exception as exc:  # noqa: BLE001

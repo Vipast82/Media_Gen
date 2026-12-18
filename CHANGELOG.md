@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.53.0 (2026-12-18)
+Quality system, batch 2 (audio). Deploy media-mcp and the singer service: `bash deploy.sh mcp singer` (the singer
+image gains the audio judges; their models, about 1.6 GB, download the first time they are used).
+
+- **5.52.1 checked live.** The Rusty Kettle sign: 4 renders in 2 min 13 s (7 before), all four judged, scores spread
+  from 11.4 to 8.8, the side-by-side look caught a physically impossible bracket, no false text note.
+- **Audio judges** (singer/audio_judge.py, a new "score" job in the singer service, CPU only so it never takes the
+  4060 Ti from ComfyUI or a singing job): voice match to the voice clip (WavLM x-vector cosine), production quality
+  and enjoyment (Meta Audiobox Aesthetics, CC-BY-4.0) and text match for sounds (LAION CLAP, Apache-2.0). Checked on
+  this week's files: the two-stage parody vocal matches the sw_her clip at 0.86 and the original male singer at 0.49;
+  added noise drops production quality from 6.2 to 4.0; a beep matches "a short electronic beep" at 0.32 and "a dog
+  barking" at 0.05. All three models judged six clips in 42 s on two CPU cores, loading included.
+- **Speech and dialogue, best of 3 per line.** Every line is spoken three times (new seeds, warm model). A take the
+  words check hears wrong (over 35 % of the words) only wins if every take does; then the closest match to the voice
+  clip (cloned voices) and the best production quality decide. Each line keeps its own best take, the others are
+  deleted, and the job's `quality` record lists every take's scores.
+- **SFX best of 4, BGM and music best of 2.** Sounds are ranked by text match and production quality, music by
+  production quality and enjoyment. The winner is finished as usual (trim, loop, loudness, OGG/MP3); the others are
+  kept as `alt1_flac`... as rendered. MiniMax Music 3 and YuE2 songs stay at one take for now (15-20 minutes each).
+- If the judges cannot be asked, speech falls back to the words check and music/sounds keep the first take; the note
+  says so. A pipeline's own speech and sounds (films, dubs, podcasts) stay at one take.
+- Tests: check_553 (32 checks: scoring rules, the judge module with a failing judge, the score round trip to a
+  stand-in singer service, speech per line with a misheard take, no judges, a child job, SFX with alternates, slow
+  song engines).
+
 ## 5.52.1 (2026-12-18)
 Fixes from the live test of 5.52.0. Deploy media-mcp: `bash deploy.sh`.
 

@@ -21,6 +21,11 @@ RUN pip install --extra-index-url https://download.pytorch.org/whl/cu128 -r /tmp
 RUN python -c "import nltk; [nltk.download(p, download_dir='/opt/nltk_data', quiet=True) for p in ('averaged_perceptron_tagger_eng', 'averaged_perceptron_tagger', 'cmudict')]" \
     && python -c "import g2p_en; print('g2p ok')"
 
-COPY singer_api.py singer_job.py parody_map.py soulx_compat.py word_check.py vocal_shape.py /app/
+# 5.53: audio judges for the quality system (WavLM speaker match and CLAP load through transformers, already here;
+# Audiobox Aesthetics is CC-BY-4.0 and needs only these small extras; --no-deps keeps torch 2.8 as it is)
+RUN pip install --no-deps audiobox_aesthetics==0.0.4 && pip install submitit "rich>=13.9.4" tqdm \
+    && python -c "import audiobox_aesthetics.infer, transformers; print('judges ok')"
+
+COPY singer_api.py singer_job.py parody_map.py soulx_compat.py word_check.py vocal_shape.py audio_judge.py /app/
 EXPOSE 8197
 CMD ["python", "/app/singer_api.py"]

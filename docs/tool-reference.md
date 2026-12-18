@@ -18,6 +18,10 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   kept as `alt1`, `alt2`, ... with every candidate's scores in the job's `quality` record and a one-line note.
   5.52: `generate_image` (4 candidates), `edit_image` (3, judged against the pictures being edited) and
   `create_character_sheet` (2 per view, judged against the original picture and the finished front view).
+  5.53: `generate_speech` and `generate_dialogue` (3 takes a line; the words check first, then voice match to the
+  voice clip and production quality, line by line), `generate_sfx` (4), `generate_bgm` and `generate_music` (2;
+  MiniMax and YuE2 songs stay at one take). Audio is judged by the singer service on the CPU: WavLM voice match,
+  Meta Audiobox Aesthetics (production quality, enjoyment) and LAION CLAP (text match for sounds).
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered

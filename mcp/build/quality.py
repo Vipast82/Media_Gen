@@ -23,7 +23,10 @@ log = logging.getLogger("media-mcp.quality")
 LEVELS = ("best", "standard", "fast")
 DEFAULT_LEVEL = "best"
 # candidates per tool at the best level (standard and fast: one)
-CANDIDATES = {"generate_image": 4, "edit_image": 3, "create_character_sheet": 2}
+CANDIDATES = {"generate_image": 4, "edit_image": 3, "create_character_sheet": 2,
+              # 5.53: audio, judged by the singer service's CPU judges (speaker match, Audiobox Aesthetics, CLAP)
+              "generate_speech": 3, "generate_dialogue": 3, "generate_sfx": 4, "generate_bgm": 2, "generate_music": 2}
+SLOW_MUSIC_ENGINES = ("minimax", "yue2")     # 15-20 min a song on the 4060 Ti: one take until measured
 SHEET_TILE = 640              # px, the longer side of each candidate on the contact sheet
 PAIR_SIDE = 1024              # px, the longer side of each picture in the close look
 CLOSE_CALL = 1.0              # composite points: closer than this and the close look decides
@@ -260,3 +263,44 @@ def summary(report: dict, n: int, labels: Optional[Sequence[str]] = None) -> str
     if report.get("why"):
         bits.append(report["why"].rstrip("."))
     return "; ".join(bits) + "."
+
+
+# ------------------------------------------------------------------ audio (5.53)
+def audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[float]:
+    """One number per take from the judges' scores (see the singer's audio_judge.py), higher is better; None when
+    nothing was scored.
+      speech: speaker match to the voice clip (x20: 0.03 of cosine is worth 0.6) + production quality, minus the
+              words check's error rate (x10)
+      sfx / bgm: text match (CLAP cosine x10) + production quality
+      music: production quality + content enjoyment"""
+    if not s:
+        return None
+    aes = s.get("aes") or {}
+    pq, ce = aes.get("PQ"), aes.get("CE")
+    if kind == "speech":
+        parts = []
+        if s.get("speaker") is not None:
+            parts.append(20.0 * float(s["speaker"]))
+        if pq is not None:
+            parts.append(float(pq))
+        if not parts:
+            return None
+        return round(sum(parts) - 10.0 * float(wer or 0.0), 3)
+    if kind in ("sfx", "bgm"):
+        parts = ([10.0 * float(s["clap"])] if s.get("clap") is not None else []) + ([float(pq)] if pq is not None else [])
+        return round(sum(parts), 3) if parts else None
+    parts = [float(x) for x in (pq, ce) if x is not None]
+    return round(sum(parts), 3) if parts else None
+
+
+def rank_takes(kind: str, scores: Sequence, wers: Optional[Sequence] = None, wer_limit: float = 0.25) -> list:
+    """Order of takes, best first. Speech: a take whose words check is over the limit only wins when every take is;
+    then judge scores; ties keep the first take."""
+    n = len(scores)
+    wers = list(wers) if wers is not None else [None] * n
+    ok = [w is None or w <= wer_limit for w in wers]
+    vals = [audio_score(kind, scores[i], wers[i]) for i in range(n)]
+
+    def key(i):
+        return (0 if ok[i] else 1, -(vals[i] if vals[i] is not None else -1e9), i)
+    return sorted(range(n), key=key)
