@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.56.0"
+SERVER_VERSION = "5.57.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2606,6 +2606,11 @@ def work_sweep_loop() -> None:
             sweep_work()
         except Exception as exc:  # noqa: BLE001
             log.warning("work sweep failed: %s", exc)
+        try:
+            import libtrash
+            libtrash.purge()                   # 5.57: library trash groups past LIB_TRASH_KEEP_DAYS
+        except Exception as exc:  # noqa: BLE001
+            log.warning("library trash purge failed: %s", exc)
         time.sleep(6 * 3600)
 
 
@@ -7986,6 +7991,10 @@ except ImportError as exc:
     engines28 = None
     log.warning("engines28.py not loaded (%s); ACE-Music Flash, RMBG 3.0, segment_image and remove_object_from_video "
                 "are off", exc)
+
+# ---------------------------------------------------------------- library trash (libtrash.py, 5.57.0)
+import libtrash  # noqa: E402
+libtrash.init(sys.modules[__name__])
 
 # ---------------------------------------------------------------- LongCat and Retake (engines29.py, 5.56.0)
 try:

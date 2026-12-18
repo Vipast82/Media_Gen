@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.57.0 (2026-12-18)
+Deploy media-mcp: `bash deploy.sh`.
+
+- **A trash for library files and jobs** (new libtrash.py; Victor wanted the old test data cleaned up recoverably).
+  Deleting a job, several jobs or files in the console now moves them into `<OUTPUT_ROOT>/.trash/<group>/` (a rename
+  on the same dataset, instant), keeping their place under the libraries, and keeps the job records (and their
+  pipeline steps) with them. Files > Trash lists each delete with its size and the day it goes for good: Restore puts
+  the files and job records back (a file whose name was taken again comes back as `<name>_restored`), Delete for good
+  and Empty trash free the space. Groups older than `LIB_TRASH_KEEP_DAYS` (7; 0 keeps them until emptied) are purged
+  by the 6-hourly work sweep. The delete prompts say the files go to the trash instead of "can't be undone".
+  API: `GET /api/library/trash`, `POST /api/library/trash/restore {ids}`, `POST /api/library/trash/empty {ids?}`.
+- **5.56.0 checked live.** `retake_video` on the fox take that walked out of frame (2.6-5.0 s, picture only): 3 min
+  52 s; the first 2.5 s are unchanged frame for frame, and in the redone stretch the fox stays centred and steps
+  toward the camera instead of leaving, though he stops waving (the prompt asked him to keep waving).
+- Tests: check_557 (21 checks, through the console API: a job with an alternate, a shots folder, a sidecar and a
+  pipeline step to the trash and back; files; a restore beside a newer file; delete for good; empty; the purge).
+
 ## 5.56.0 (2026-12-18)
 Quality system, batch 3 (video, second part). Deploy media-mcp: `bash deploy.sh` (the ComfyUI add-ons from 5.55.0
 must be installed: LongCat and Joy-LTX).

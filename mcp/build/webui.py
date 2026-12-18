@@ -673,28 +673,31 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if j["status"] in ("queued", "running") or j["id"] in (S.CURRENT_JOB.get("id"), S.CURRENT_JOB.get("light"), S.CURRENT_JOB.get("long")):
             raise ApiError("the job is still queued or running (a cancelled job stops at its next step); try again shortly")
         removed = 0
+        import libtrash                                       # 5.57: deletes go to the library trash (7 days)
+        tg = libtrash.Group("job", f"{j.get('name') or j['id']} ({j.get('tool')}, job {j['id']})", j.get("library"))
         if with_files:
             for u in _all_file_urls(j.get("files") or {}):      # only its own outputs, never URLs quoted in a prompt
                 p = S._url_to_path(u)
                 if not p or not _inside_library(p):
                     continue
-                if p.is_file():
-                    p.unlink()
+                sides = [side for side in _sidecars(p)
+                         if side.is_file() and _sidecar_owner(side) in (j["id"], None)]
+                if p.is_file() and tg.move(p):
                     removed += 1
-                for side in _sidecars(p):
-                    if side.is_file() and _sidecar_owner(side) in (j["id"], None) and not _media_left(side):
-                        side.unlink()
+                for side in sides:
+                    if side.is_file() and not _media_left(side):
+                        tg.move(side)
                 # the folders a pipeline keeps beside its result: <name>_<id>/ (shots) and <name>_<id>_parts/
                 for folder in (p.with_suffix(""), p.parent / f"{j['name']}_{j['id'][:8]}_parts"):
                     if folder.is_dir() and j["id"][:8] in folder.name and _inside_library(folder):
                         removed += sum(1 for _ in folder.rglob("*") if _.is_file())
-                        shutil.rmtree(folder, ignore_errors=True)
+                        tg.move(folder)
         if with_files and j.get("library") and re.fullmatch(r"[\w.-]+", j.get("name") or ""):
             # a failed or cancelled pipeline has no result file, but may have left its shots / parts folders
             for folder in (S.OUTPUT_ROOT / j["library"]).glob(f"*/{j['name']}_{j['id'][:8]}*"):
                 if folder.is_dir() and _inside_library(folder):
                     removed += sum(1 for _ in folder.rglob("*") if _.is_file())
-                    shutil.rmtree(folder, ignore_errors=True)
+                    tg.move(folder)
         if j.get("workflow") == "singer" and S.SINGER_URL:     # its working folder in the singer container
             try:
                 httpx.delete(f"{S.SINGER_URL}/job/{j['id']}", timeout=20)
@@ -702,11 +705,15 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 pass
         with S._lock:
             for cid in j.get("children") or []:               # its pipeline steps are records of their own
-                if S._jobs.pop(cid, None) is not None:
+                child = S._jobs.pop(cid, None)
+                if child is not None:
+                    tg.keep_job(child)
                     S._job_file(cid).unlink(missing_ok=True)
             S._jobs.pop(j["id"], None)
+        tg.keep_job(j)
         S._job_file(j["id"]).unlink(missing_ok=True)
-        return {"ok": True, "files_removed": removed}
+        g = tg.commit()
+        return {"ok": True, "files_removed": removed, "trash": g["id"] if g else None}
 
     @api("/api/jobs/{jid}", methods=("DELETE",))
     async def job_delete(request: Request):
@@ -997,7 +1004,9 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                              q.get("parts", "") in ("1", "true"), q.get("project", ""))
 
     def _delete_files(paths: list) -> dict:
+        import libtrash                                       # 5.57: into the library trash (7 days)
         removed, errors = 0, []
+        tg = libtrash.Group("files", f"{len(paths)} file(s)" if len(paths) != 1 else str(paths[0]))
         for rel in paths:
             p = out_root / str(rel)
             if ".." in Path(str(rel)).parts or not _inside_library(p):
@@ -1008,16 +1017,41 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                     errors.append(f"{rel}: a whole type folder can't be deleted here")
                     continue
                 removed += sum(1 for _ in p.rglob("*") if _.is_file())
-                shutil.rmtree(p, ignore_errors=True)
+                tg.move(p)
             elif p.is_file():
-                p.unlink()
+                sides = [side for side in _sidecars(p) if side.is_file()]
+                tg.move(p)
                 removed += 1
-                for side in _sidecars(p):
+                for side in sides:
                     if side.is_file() and not _media_left(side):
-                        side.unlink()
+                        tg.move(side)
             else:
                 errors.append(f"{rel}: not found")
-        return {"ok": not errors, "removed": removed, "errors": errors}
+        g = tg.commit()
+        return {"ok": not errors, "removed": removed, "errors": errors, "trash": g["id"] if g else None}
+
+    @api("/api/library/trash")
+    async def library_trash(request: Request):
+        import libtrash
+        return await _thread(libtrash.list_groups)
+
+    @api("/api/library/trash/restore", methods=("POST",))
+    async def library_trash_restore(request: Request):
+        import libtrash
+        body = await _json(request)
+        ids = body.get("ids") or []
+        if not isinstance(ids, list) or not ids:
+            raise ApiError("ids must be a list of trash groups")
+        return await _thread(lambda: libtrash.restore([str(x) for x in ids][:500]))
+
+    @api("/api/library/trash/empty", methods=("POST",))
+    async def library_trash_empty(request: Request):
+        import libtrash
+        body = await _json(request)
+        ids = body.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            raise ApiError("ids must be a list, or left out to empty the whole trash")
+        return await _thread(lambda: libtrash.empty([str(x) for x in ids] if ids else None))
 
     @api("/api/files/delete", methods=("POST",))
     async def files_delete(request: Request):

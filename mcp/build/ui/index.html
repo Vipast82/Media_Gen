@@ -2115,7 +2115,7 @@ async function pgJobs(main) {
     $$("[data-b]").forEach(b => b.onclick = async () => {
       const action = b.dataset.b;
       if (action === "clear") { S.sel.clear(); bulk(); load(); return; }
-      if (action === "delete" && !(await confirmBox("Delete jobs", `Delete ${n} job(s) and their files? Running or queued jobs are skipped.`))) return;
+      if (action === "delete" && !(await confirmBox("Delete jobs", `Delete ${n} job(s) and their files? They go to the trash (Files > Trash) for 7 days. Running or queued jobs are skipped.`))) return;
       try {
         const r = await api("/api/jobs/bulk", {method: "POST", body: {ids: [...S.sel], action, files: true}});
         const errs = Object.values(r.results).filter(v => typeof v === "string" && v.startsWith("error")).length;
@@ -2197,7 +2197,7 @@ async function pgJob(main, [jid]) {
     on("rn", () => retry(true));
     on("ed", async () => { await loadTools(); toast("Filled in what the job recorded; check the inputs"); sessionStorage.setItem("mg_prefill", JSON.stringify({tool: j.tool, args: prefillFrom(j)})); location.hash = "#/create/" + j.tool; });
     on("dl", async () => {
-      if (!(await confirmBox("Delete job", `Delete <b>${esc(j.name)}</b> and its ${d.files.length} file(s)? This can't be undone.`))) return;
+      if (!(await confirmBox("Delete job", `Delete <b>${esc(j.name)}</b> and its ${d.files.length} file(s)? They go to the trash (Files > Trash) for 7 days, where you can restore them.`))) return;
       await api(`/api/jobs/${jid}`, {method: "DELETE"}); toast("Deleted"); location.hash = "#/jobs";
     });
     return active;
@@ -2382,7 +2382,8 @@ function bindCards(root, onSel) {
 const filesState = {library: "", project: "", type: "", q: "", parts: false};
 async function pgFiles(main) {
   const S = filesState;
-  main.innerHTML = `<div class="head"><div><h1>Files</h1><p class="sub">Finished results in every library. Click a picture or video to view it.</p></div><div class="row" id="fsel"></div></div>
+  main.innerHTML = `<div class="head"><div><h1>Files</h1><p class="sub">Finished results in every library. Click a picture or video to view it.</p></div><div class="row"><div class="row" id="fsel"></div><button class="btn" id="ftrash" aria-expanded="false">Trash</button></div></div>
+    <section id="trashp" class="panel" hidden style="margin-bottom:16px"></section>
     <div class="row" style="margin-bottom:16px">
       <select id="flib" style="width:170px"><option value="">all libraries</option>${state.libs.map(l => `<option ${S.library === l.name ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select>
       ${(state.projects || []).length ? `<select id="fproj" style="width:170px"><option value="">all projects</option>${state.projects.map(p => `<option value="${esc(p.name)}" ${S.project === p.name ? "selected" : ""}>${esc(p.title || p.name)}</option>`).join("")}</select>` : ""}
@@ -2422,12 +2423,39 @@ async function pgFiles(main) {
     const clr = $("#fclr"); clr && (clr.onclick = () => state.pick && state.pick.clear());
     const b = $("#fdel");
     b && (b.onclick = async () => {
-      if (!(await confirmBox("Delete files", `Delete ${picked.length} file(s) from the library (every format of the selected results)? Jobs that made them keep their records, but their links stop working.`))) return;
+      if (!(await confirmBox("Delete files", `Delete ${picked.length} file(s) from the library (every format of the selected results)? They go to the trash for 7 days. Jobs that made them keep their records; their links work again if you restore the files.`))) return;
       const r = await api("/api/files/delete", {method: "POST", body: {paths: picked}});
-      toast(`Deleted ${r.removed} file(s)` + (r.errors.length ? `, ${r.errors.length} problem(s)` : ""), !!r.errors.length);
-      load();
+      toast(`Moved ${r.removed} file(s) to the trash` + (r.errors.length ? `, ${r.errors.length} problem(s)` : ""), !!r.errors.length);
+      load(); trash();
     });
   };
+  const trash = async () => {
+    const t = await api("/api/library/trash"), box = $("#trashp");
+    $("#ftrash").textContent = t.groups.length ? `Trash (${t.groups.length})` : "Trash";
+    if (box.hidden) return;
+    const keep = t.keep_days > 0 ? `Deleted jobs and files stay here for ${t.keep_days} days, then go for good.` : "Deleted jobs and files stay here until you empty the trash.";
+    box.innerHTML = `<div class="row" style="margin-bottom:8px"><h2 style="margin:0">Trash</h2><span class="muted">${t.groups.length} item(s) · ${fmtBytes(t.bytes)}</span><span class="grow"></span>${t.groups.length ? `<button class="btn sm danger" id="tempty">Empty trash</button>` : ""}</div>
+      <p class="muted" style="margin-top:0">${keep}</p>
+      ${t.groups.length ? `<table class="mtable"><thead><tr><th>Deleted</th><th>What</th><th>Library</th><th>Size</th><th>Goes for good</th><th></th></tr></thead><tbody>${t.groups.map(g => `<tr><td>${esc(g.deleted.replace("T", " ").slice(0, 16))}</td><td>${esc(g.label)}<div class="muted">${g.files.length} file(s)${g.jobs.length ? ` · ${g.jobs.length} job record(s)` : ""}</div></td><td>${esc(g.library || "")}</td><td>${fmtBytes(g.bytes)}</td><td>${g.expires ? esc(g.expires.slice(0, 10)) : "kept"}</td><td style="white-space:nowrap"><button class="btn sm" data-tr="${esc(g.id)}">Restore</button> <button class="btn sm ghost" data-tx="${esc(g.id)}">Delete for good</button></td></tr>`).join("")}</tbody></table>` : `<div class="empty">The trash is empty.</div>`}`;
+    $$("[data-tr]", box).forEach(b => b.onclick = async () => {
+      const r = await api("/api/library/trash/restore", {method: "POST", body: {ids: [b.dataset.tr]}});
+      toast(r.errors.length ? `Restored, with ${r.errors.length} problem(s): ${r.errors[0]}` : "Restored", !!r.errors.length);
+      trash(); load();
+    });
+    $$("[data-tx]", box).forEach(b => b.onclick = async () => {
+      if (!(await confirmBox("Delete for good", "Delete this for good? It can't be restored afterwards."))) return;
+      const r = await api("/api/library/trash/empty", {method: "POST", body: {ids: [b.dataset.tx]}});
+      toast(`Deleted for good (${fmtBytes(r.freed_bytes)} freed)`); trash();
+    });
+    const te = $("#tempty");
+    te && (te.onclick = async () => {
+      if (!(await confirmBox("Empty trash", `Delete everything in the trash (${fmtBytes(t.bytes)}) for good? It can't be restored afterwards.`))) return;
+      const r = await api("/api/library/trash/empty", {method: "POST", body: {}});
+      toast(`Trash emptied (${fmtBytes(r.freed_bytes)} freed)`); trash();
+    });
+  };
+  $("#ftrash").onclick = () => { const box = $("#trashp"); box.hidden = !box.hidden; $("#ftrash").setAttribute("aria-expanded", String(!box.hidden)); trash(); };
+  trash();
   $("#flib").onchange = e => { S.library = e.target.value; load(); };
   const fp = $("#fproj"); fp && (fp.onchange = e => { S.project = e.target.value; load(); });
   $("#fparts").onchange = e => { S.parts = e.target.checked; load(); };
