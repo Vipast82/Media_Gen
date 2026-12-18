@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.7"
+SERVER_VERSION = "5.51.8"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -4484,6 +4484,7 @@ def run_singer(client: httpx.Client, jid: str) -> None:
                        "kept from the original are unreliable; analyse a song with clearer singing for a better fit")
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, progress=None,
             line_report=result.get("lines"), voice_clip=result.get("voice_clip"),
+            sing_method=result.get("method"), conversion_shift=result.get("conversion_shift"),
             **({"notes": list((_get(jid) or {}).get("notes") or []) + an_note} if an_note else {}))
     try:
         httpx.delete(f"{SINGER_URL}/job/{jid}", timeout=30)

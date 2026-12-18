@@ -285,6 +285,17 @@ def voice_kind(f0_path: str) -> dict:
     return {"kind": "singing" if share >= 0.45 else "speech", "steady_share": round(share, 2)}
 
 
+def conversion_octave(src_hz, tgt_hz, tgt_sung):
+    """Octave shift for two-stage stage 2. People sing a few semitones above their speaking pitch (a spoken clip is
+    counted 25 % higher); the clip's voice sits an octave away from the original singer when it is more than about
+    5 semitones (1.34x) higher or lower. Otherwise 0, which keeps the original key."""
+    import numpy as np
+    if not src_hz or not tgt_hz:
+        return 0
+    gap = float(np.log2(tgt_hz * (1.0 if tgt_sung else 1.25) / src_hz))
+    return 12 if gap > 0.42 else (-12 if gap < -0.42 else 0)
+
+
 def original_singer_clip(an: Path, meta: list[dict], dest: Path, want_s: float = 18.0) -> Path | None:
     """5.51.7: up to ~18 s of the song's own lead vocal (its sung, de-reverbed lines), joined: the voice prompt for
     the first stage of a two-stage parody. Singing it in the original singer's voice keeps the model in its own
@@ -460,6 +471,23 @@ def do_sing(spec: dict) -> dict:
             pt_wav = load_wav(prompt["wav"], sr).to(DEVICE)
             pt_f0 = torch.from_numpy(np.load(prompt["f0"])).unsqueeze(0).to(DEVICE)
             (WORK / "stage1").mkdir(exist_ok=True)
+            # 5.51.8: the key for stage 2. SoulX's auto shift aims at the clip's SPEAKING pitch, so a woman's spoken
+            # clip turned a man's sung line into a low voice (151 Hz median on the first live test). Cross-gender
+            # conversions move a whole octave (it keeps the song's key, the usual choice in voice-conversion
+            # covers); otherwise no shift. A pitch_shift the user gave is kept.
+            conv_auto, conv_shift = auto, shift_n
+            if auto:
+                src = [np.load(str(an / "long_cut_wavs" / f"{m['index']}.wav").replace(".wav", "_f0.npy"))
+                       for m in meta if (an / "long_cut_wavs" / f"{m['index']}_f0.npy").is_file()]
+                src_f0 = np.concatenate([x.ravel() for x in src]) if src else np.zeros(1)
+                tgt_f0 = np.load(prompt["f0"]).ravel()
+                s_med = float(np.median(src_f0[src_f0 > 40])) if (src_f0 > 40).any() else 0.0
+                t_med = float(np.median(tgt_f0[tgt_f0 > 40])) if (tgt_f0 > 40).any() else 0.0
+                if s_med and t_med:
+                    octave = conversion_octave(s_med, t_med, (prompt.get("voice") or {}).get("kind") == "singing")
+                    conv_auto, conv_shift = False, octave
+                    print(time.strftime("%H:%M:%S"), f"two-stage key: original {s_med:.0f} Hz, target {t_med:.0f} Hz "
+                          f"-> {octave:+d} semitones", flush=True)
             for k, (i, seg, raw) in enumerate(stage1):
                 status(progress=f"turning part {k + 1} of {len(stage1)} into the target voice")
                 wav = WORK / "stage1" / f"{i}.wav"
@@ -468,8 +496,8 @@ def do_sing(spec: dict) -> dict:
                 gt_wav = load_wav(str(wav), sr).to(DEVICE)
                 gt_f0 = torch.from_numpy(np.load(str(wav).replace(".wav", "_f0.npy"))).unsqueeze(0).to(DEVICE)
                 with torch.no_grad():
-                    conv, _ = model.infer(pt_wav=pt_wav, gt_wav=gt_wav, pt_f0=pt_f0, gt_f0=gt_f0, auto_shift=auto,
-                                          pitch_shift=shift_n, n_steps=int(spec.get("steps", 32)),
+                    conv, _ = model.infer(pt_wav=pt_wav, gt_wav=gt_wav, pt_f0=pt_f0, gt_f0=gt_f0, auto_shift=conv_auto,
+                                          pitch_shift=conv_shift, n_steps=int(spec.get("steps", 32)),
                                           cfg=float(spec.get("cfg", 3.0)), use_fp16=fp16)
                 audio = shape(conv.squeeze().float().cpu().numpy(), seg, i, len(new_meta))
                 s0 = int(seg["time"][0] / 1000 * sr)
@@ -510,7 +538,8 @@ def do_sing(spec: dict) -> dict:
             "prompt_seconds": prompt.get("seconds"), "control": spec.get("control") or "score" if mode == "parody" else None,
             "tune": tune_strength,
             "legato": bool(spec.get("legato", True)) and (spec.get("control") or "score") != "melody" if mode == "parody" else None,
-            "voice_clip": prompt.get("voice"), "method": "two_stage" if mode == "parody" and two_stage else "direct"}
+            "voice_clip": prompt.get("voice"), "method": "two_stage" if mode == "parody" and two_stage else "direct",
+            "conversion_shift": conv_shift if mode == "parody" and two_stage else None}
 
 
 def main() -> None:

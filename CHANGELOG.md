@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.51.8 (2026-12-17)
+Deploy media-mcp and the singer service: `bash deploy.sh mcp singer`.
+
+- **Two-stage parody picks the right octave.** Live test of 5.51.7 (same song, lines and seed, loudness-matched):
+  two-stage from the spoken clip held notes far better than singing straight from it (0.29 s against 0.17 s on
+  average, both new lines heard clearly), but it sang low (about 151 Hz): the conversion's automatic key aims at the
+  clip's SPEAKING pitch, and the original singer was a man. Stage 2 now moves a whole octave when the clip's voice
+  (speaking pitch counted 25 % higher, since people sing above it) is more than about 5 semitones above or below the
+  original singer, which keeps the song's key; otherwise it keeps the original key. A pitch_shift you give is used
+  as given. The job records the shift (conversion_shift).
+
 ## 5.51.7 (2026-12-17)
 Deploy media-mcp and the singer service: `bash deploy.sh mcp singer`. Includes 5.51.6.
 

@@ -716,6 +716,17 @@ _sj = open(Path(__file__).resolve().parents[2] / "singer" / "singer_job.py").rea
 check("def original_singer_clip" in _sj and 'method == "auto" and (prompt.get("voice") or {}).get("kind") == "speech"' in _sj,
       "two-stage parody: auto picks it for a spoken voice clip")
 check("auto_shift=auto and not two_stage" in _sj and "turning part" in _sj, "stage 1 sings unshifted, stage 2 converts the timbre")
+# 5.51.8: stage 2 keeps the song's key, moving a whole octave only when the clip's voice is far from the singer's
+import ast as _ast
+_fn = next(n for n in _ast.parse(_sj).body if isinstance(n, _ast.FunctionDef) and n.name == "conversion_octave")
+_ns = {}
+exec(compile(_ast.Module(body=[_fn], type_ignores=[]), "conversion_octave", "exec"), _ns)
+_co = _ns["conversion_octave"]
+check(_co(130, 200, False) == 12, "a woman's spoken clip over a man's song goes up an octave (keeps the key)")
+check(_co(320, 200, False) == 0, "a woman's spoken clip over a high song stays in key (the 5.51.7 test song)")
+check(_co(330, 120, False) == -12 and _co(140, 230, True) == 12, "large gaps either way move a whole octave")
+check(_co(0, 200, False) == 0 and _co(200, 0, True) == 0, "no pitch found: no shift")
+check("pitch_shift=conv_shift" in _sj and "auto_shift=conv_auto" in _sj, "stage 2 uses the chosen shift")
 _t2 = S.mcp._tool_manager.get_tool("generate_parody_song")
 check(_t2.parameters["properties"]["method"].get("default") == "auto", "generate_parody_song takes method (default auto)")
 
