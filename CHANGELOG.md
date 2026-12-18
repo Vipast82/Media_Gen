@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.57.2 (2026-12-18)
+Fixes from the live LongCat presenter test. Deploy media-mcp: `bash deploy.sh` (no ComfyUI step).
+
+- **5.57.1 checked live.** With the clean-frame cache off, a 720p presenter (18.9 s of speech, invented presenter,
+  voice sw_her) rendered all 6 LongCat segments: 32 min of LongCat (W6A8, about 38-40 s a step, 3.6 GB of the model
+  kept in RAM) plus 4 min of 2x upscale, 37.5 min in all. The face, hair and blazer hold across the segment joins,
+  the mouth follows the words and the hands move naturally. Victor: "acceptable".
+- **Deleting a pipeline job takes its steps' files to the trash too.** Before, only the steps' records went, so the
+  deleted presenter left its raw LongCat take in the library (and the earlier cleanup found 638 such loose files in
+  the game library). Steps of steps are followed; Restore brings them all back.
+- **Honest time estimates for LongCat.** generate_video(engine="longcat") counts its 93-frame segments and says
+  5-6 minutes each (18.9 s: 6 segments, 30-36 min); the presenter estimates its speech from the script (about 2.6
+  words a second) and adds the 720p upscale. Was "3-5 minutes per 10 s of speech". The job label names the build
+  used (W6A8), not int8.
+- **A 720p presenter is 1280x720.** The LongCat take is 832x480 and the 2x upscale made 1664x960; the presenter now
+  fits it to the asked frame (cover, centred, Lanczos; 720x1280 for vertical). With captions, the uncaptioned file is
+  the fitted one too.
+- Tests: check_5572 (15 checks).
+
 ## 5.57.1 (2026-12-18)
 Fixes from the live LongCat tests. Deploy media-mcp: `bash deploy.sh`, then re-run the ComfyUI add-ons install (the
 "Run it" line in comfyui/addons/README.md) so the LongCat change below is applied.

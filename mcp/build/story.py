@@ -309,6 +309,21 @@ def run_presenter(client, jid: str) -> None:
     producer._hand_to_cpu(jid)
 
 
+def _presenter_longcat_eta(params: dict) -> str:
+    """5.57.2: measured on the 4060 Ti (18.9 s of speech: 32 min of LongCat, 4 min of 2x upscale)."""
+    e29 = sys.modules.get("engines29")
+    if params.get("script") and e29:
+        secs = len(params["script"].split()) / 2.6 + 1.5          # VoxCPM2 speaks about 2.6 words a second
+        lo, hi = e29.longcat_minutes(secs)
+        up = 2 + round(secs / 6) if params.get("resolution") in ("720p", "720p_vertical") else 0
+        return (f"about {lo + up}-{hi + up} minutes for about {secs:.0f} s of speech (LongCat renders 3.7 s in about "
+                f"5-6 minutes" + (", plus the 720p upscale)" if up else ")"))
+    return "about 15-20 minutes per 10 s of speech, plus about 4 minutes for the 720p upscale"
+
+
+PRESENTER_SIZE = {"720p": (1280, 720), "720p_vertical": (720, 1280)}
+
+
 def finish_presenter(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -320,6 +335,18 @@ def finish_presenter(client, jid: str) -> None:
     try:
         src = S._url_to_path(video["files"]["mp4"])
         cur = src
+        want, sized = PRESENTER_SIZE.get(p["resolution"]), None
+        info = S._probe(src)
+        if want and (info.get("width"), info.get("height")) != want:
+            # 5.57.2: LongCat renders 832x480 and the 2x upscale makes 1664x960; fit the asked 720p frame (cover, centred)
+            prog(f"fitting {info.get('width')}x{info.get('height')} to {want[0]}x{want[1]}")
+            cur = work / "sized.mp4"
+            S._ffmpeg_ok("-y", "-i", str(src), "-vf",
+                         f"scale={want[0]}:{want[1]}:force_original_aspect_ratio=increase:flags=lanczos,"
+                         f"crop={want[0]}:{want[1]},setsar=1",
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                         str(cur), what="presenter size")
+            src = sized = cur
         music = (p.get("inputs") or {}).get("music") or prod.get("music")
         if music:
             prog("adding the music bed")
@@ -351,6 +378,10 @@ def finish_presenter(client, jid: str) -> None:
             shutil.copyfile(cur, out)
             files["mp4"] = S._url(out)
         files["uncaptioned_mp4"] = video["files"]["mp4"]
+        if sized is not None and files["mp4"] != S._url(base.with_suffix(".mp4")):
+            clean = base.parent / (base.name + "_uncaptioned.mp4")      # the uncaptioned take at the asked size
+            shutil.copyfile(cur, clean)                                 # (with the music bed, if any)
+            files["uncaptioned_mp4"] = S._url(clean)
         files["narration_flac"] = S._url(Path(prod["narration"]))
         n = sum(1 for k in video["files"] if k.endswith("_keyframe"))
         notes.insert(0, f"{n} segment(s), {float(S._probe(S._url_to_path(files['mp4'])).get('duration') or 0):.0f} s; "
@@ -1501,8 +1532,8 @@ def register(server) -> None:
                         name=S.slug(name or (ch["name"] if ch else "presenter"), "presenter"), params=params,
                         model_label=("VoxCPM2 + LongCat-Video-Avatar 1.6 + studio" if lc
                                      else "VoxCPM2 + FLUX 3 Klein + LTX-2.3 + studio"),
-                        eta=("about 3-5 minutes per 10 s of speech, plus the upscale for 720p (an estimate until "
-                             "measured)" if lc else "about 1 minute per 2-3 s of video at 720p (half at 480p)"))
+                        eta=(_presenter_longcat_eta(params) if lc
+                             else "about 1 minute per 2-3 s of video at 720p (half at 480p)"))
 
     @S.mcp.tool(description=FILM_DOC)
     def create_short_film(

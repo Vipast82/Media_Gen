@@ -115,6 +115,22 @@ def longcat_unet() -> Optional[str]:
     return None
 
 
+LONGCAT_SEG_FRAMES, LONGCAT_COND_FRAMES, LONGCAT_FPS = 93, 13, 25
+LONGCAT_SEG_MINUTES = (5.0, 6.0)        # measured 5.57.1: W6A8, 480p, 8 steps at about 38-40 s, partly loaded
+
+
+def longcat_segments(seconds: float) -> int:
+    """93-frame segments that cover the speech, each continuing from the last 13 frames (the pack's segment_count)."""
+    frames = max(1, int(round(float(seconds) * LONGCAT_FPS)))
+    step = LONGCAT_SEG_FRAMES - LONGCAT_COND_FRAMES
+    return 1 + max(0, -(-(frames - LONGCAT_SEG_FRAMES) // step))
+
+
+def longcat_minutes(seconds: float) -> tuple:
+    n = longcat_segments(seconds)
+    return max(1, round(n * LONGCAT_SEG_MINUTES[0])), max(2, round(n * LONGCAT_SEG_MINUTES[1]))
+
+
 def longcat_ready() -> bool:
     """LongCat's nodes and a model file are on the server (auto choices only pick it then)."""
     try:
@@ -172,11 +188,13 @@ def longcat_submit(prompt: str, library: str, image: Optional[str], audio: Optio
     params = {"prompt": prompt, "duration": dur, "audio_start": start, "resolution": resolution,
               "seed": S._seed(seed), "engine": "longcat", "longcat_unet": unet,
               "inputs": {"image": img, "audio": str(cut)}}
-    mins = max(2, round(dur * 2.5 / 60))
+    lo, hi = longcat_minutes(dur)
+    build = next((k for k, v in LONGCAT_VARIANTS.items() if v == unet), "int8").upper()
     return S.submit(tool="generate_video", workflow="longcat", kind="video", library=S._check_library(library),
                     name=S.slug(name or prompt, "talking"), params=params,
-                    model_label="LongCat-Video-Avatar 1.6 (int8, 480p)",
-                    eta=f"about {mins}-{mins * 2} minutes (an estimate until measured on this card)")
+                    model_label=f"LongCat-Video-Avatar 1.6 ({build}, 480p)",
+                    eta=f"about {lo}-{hi} minutes ({longcat_segments(dur)} segment(s) of 3.7 s, about 5-6 minutes each "
+                        f"on the 4060 Ti)")
 
 
 # ------------------------------------------------------------------ Retake

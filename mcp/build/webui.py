@@ -675,23 +675,43 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         removed = 0
         import libtrash                                       # 5.57: deletes go to the library trash (7 days)
         tg = libtrash.Group("job", f"{j.get('name') or j['id']} ({j.get('tool')}, job {j['id']})", j.get("library"))
-        if with_files:
-            for u in _all_file_urls(j.get("files") or {}):      # only its own outputs, never URLs quoted in a prompt
+
+        def own_files(rec: dict) -> int:
+            n = 0
+            for u in _all_file_urls(rec.get("files") or {}):    # only its own outputs, never URLs quoted in a prompt
                 p = S._url_to_path(u)
                 if not p or not _inside_library(p):
                     continue
                 sides = [side for side in _sidecars(p)
-                         if side.is_file() and _sidecar_owner(side) in (j["id"], None)]
+                         if side.is_file() and _sidecar_owner(side) in (rec["id"], None)]
                 if p.is_file() and tg.move(p):
-                    removed += 1
+                    n += 1
                 for side in sides:
                     if side.is_file() and not _media_left(side):
                         tg.move(side)
                 # the folders a pipeline keeps beside its result: <name>_<id>/ (shots) and <name>_<id>_parts/
-                for folder in (p.with_suffix(""), p.parent / f"{j['name']}_{j['id'][:8]}_parts"):
-                    if folder.is_dir() and j["id"][:8] in folder.name and _inside_library(folder):
-                        removed += sum(1 for _ in folder.rglob("*") if _.is_file())
+                for folder in (p.with_suffix(""), p.parent / f"{rec.get('name')}_{rec['id'][:8]}_parts"):
+                    if folder.is_dir() and rec["id"][:8] in folder.name and _inside_library(folder):
+                        n += sum(1 for _ in folder.rglob("*") if _.is_file())
                         tg.move(folder)
+            return n
+
+        # 5.57.2: a pipeline's steps (and their own steps) are its work too: their files go with it. Before, only the
+        # records went, and a deleted presenter left its LongCat take in the library.
+        steps, todo = [], list(j.get("children") or [])
+        while todo:
+            cid = todo.pop()
+            child = S._get(cid)
+            if child is None or cid in steps:
+                continue
+            steps.append(cid)
+            todo += list(child.get("children") or [])
+        if with_files:
+            removed += own_files(j)
+            for cid in steps:
+                child = S._get(cid)
+                if child and child.get("status") not in ("queued", "running"):
+                    removed += own_files(child)
         if with_files and j.get("library") and re.fullmatch(r"[\w.-]+", j.get("name") or ""):
             # a failed or cancelled pipeline has no result file, but may have left its shots / parts folders
             for folder in (S.OUTPUT_ROOT / j["library"]).glob(f"*/{j['name']}_{j['id'][:8]}*"):
@@ -704,7 +724,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             except Exception:  # noqa: BLE001
                 pass
         with S._lock:
-            for cid in j.get("children") or []:               # its pipeline steps are records of their own
+            for cid in steps:                                 # its pipeline steps are records of their own
                 child = S._jobs.pop(cid, None)
                 if child is not None:
                     tg.keep_job(child)
