@@ -1138,7 +1138,8 @@ async function pgDashboard(main) {
     const svc = [["ComfyUI", h.comfyui], ["LeVo", h.levo], ["Voice nodes", h.voice_nodes], ["Prompt LLM", h.prompt_llm]];
     main.innerHTML = `
       <div class="head"><div><h1>Dashboard</h1><p class="sub">${d.paused ? '<span style="color:var(--molten)">The queue is paused: the running job finishes, nothing new starts.</span>' : "GPU jobs run one at a time; quick CPU jobs run beside them. New work waits in the queue."}</p></div>
-        <div class="row"><button class="btn" id="pz">${d.paused ? "Resume queue" : "Pause queue"}</button><a class="btn primary" href="#/create">Create</a></div></div>
+        <div class="row"><div class="seg" role="radiogroup" aria-label="Quality for new jobs" title="How hard new jobs work. Best: several takes, the vision judge keeps the best, the rest are kept as alternates. Standard: one careful take. Fast: one quick draft.">${["fast", "standard", "best"].map(q => `<button type="button" role="radio" aria-checked="${d.quality === q}" class="${d.quality === q ? "on" : ""}" data-quality="${q}">${q[0].toUpperCase() + q.slice(1)}</button>`).join("")}</div>
+        <button class="btn" id="pz">${d.paused ? "Resume queue" : "Pause queue"}</button><a class="btn primary" href="#/create">Create</a></div></div>
       <section class="pour ${run ? "" : "idle"}" aria-label="Running job">
         ${run ? `<div class="what">Running now · ${esc(toolName(run.tool))} · ${esc(run.model || "")}</div>
           <div class="title">${esc(run.name)}</div>
@@ -1167,6 +1168,11 @@ async function pgDashboard(main) {
         </section>
       </div>`;
     $("#pz").onclick = async () => { await api("/api/queue/pause", {method: "POST", body: {paused: !d.paused}}); toast(d.paused ? "Queue resumed" : "Queue paused"); draw(); };
+    $$("[data-quality]", main).forEach(b => b.onclick = async () => {
+      if (b.dataset.quality === d.quality) return;
+      await api("/api/prefs", {method: "POST", body: {quality: b.dataset.quality}});
+      toast(`New jobs run at ${b.dataset.quality} quality`); draw();
+    });
     if (focusId) { const f = document.getElementById(focusId); f && f.focus(); }   // a redraw keeps keyboard focus
     $$("[data-open]").forEach(b => b.onclick = () => location.hash = "#/job/" + b.dataset.open);
   };

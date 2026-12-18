@@ -527,6 +527,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             hs = {"healthy": False, "error": str(exc)}
         return {
             "version": S.SERVER_VERSION, "paused": S.QUEUE_PAUSED.is_set(), "counts": counts,
+            "quality": S.quality_for(),
             "last24": {s: sum(1 for j in last24 if j["status"] == s) for s in counts},
             "active": [_summary(j) for j in active], "recent": [_summary(j) for j in recent],
             "health": {k: hs.get(k) for k in ("healthy", "comfyui", "levo", "voice_nodes", "3d_models", "prompt_llm", "error")},

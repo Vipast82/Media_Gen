@@ -772,16 +772,47 @@ def run_char_sheet(client, jid: str) -> None:
     views = p["views"]
     eng = p["engine"]
     shots = []
+    import quality as _q
+    level = p.get("quality_level") or S.quality_for()
+    if job.get("parent") and not p.get("quality_asked"):
+        level = "standard"           # inside a pipeline: one take per view unless the pipeline asked for best
+    n_cand = _q.candidate_count("create_character_sheet", level)
+    picks = []
     for i, v in enumerate(views):
         deg, term, label = VIEWS[v]
-        _progress(jid, f"view {i + 1} of {len(views)}: {label.lower()} "
-                       f"({'Qwen-Image-Edit 2511 + Multiple Angles' if eng == 'qwen' else 'FLUX 3 Klein'})")
-        if eng == "qwen":
-            path = _comfy_step(client, jid, f"view_{v}", build_qwen_angle,
-                               {"prompt": f"<sks> {term} eye-level shot {p['distance']}", "seed": p["seed"]},
-                               {"image": src})
-        else:
-            path = _klein_edit(client, jid, f"view_{v}", KLEIN_VIEW.format(desc=KLEIN_DESC[v]), [src], p["seed"])
+        cands = []
+        for k in range(n_cand):         # 5.52: at the best level, two takes per view; the judge keeps the truer one
+            seed_k = (int(p["seed"]) + 7919 * k) % (2 ** 63)
+            key = f"view_{v}" if k == 0 else f"view_{v}_c{k}"
+            _progress(jid, f"view {i + 1} of {len(views)}: {label.lower()}"
+                           + (f", take {k + 1} of {n_cand}" if n_cand > 1 else "")
+                           + f" ({'Qwen-Image-Edit 2511 + Multiple Angles' if eng == 'qwen' else 'FLUX 3 Klein'})")
+            try:
+                if eng == "qwen":
+                    cands.append(_comfy_step(client, jid, key, build_qwen_angle,
+                                             {"prompt": f"<sks> {term} eye-level shot {p['distance']}", "seed": seed_k},
+                                             {"image": src}))
+                else:
+                    cands.append(_klein_edit(client, jid, key, KLEIN_VIEW.format(desc=KLEIN_DESC[v]), [src], seed_k))
+            except S.JobCancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                if k == 0 or not cands:
+                    raise
+                log.warning("job %s: view %s take %d failed", jid, v, k + 1)
+        path = cands[0]
+        if len(cands) > 1:
+            front = next((sp for sv, _, sp in shots if sv == "front"), None)
+            refs = [src] + ([front] if front and v != "front" else [])
+            rep = _q.judge_pictures(cands, f"The same character as the reference, seen from the {label.lower()} "
+                                    f"({term}), {p['distance']}, same face, outfit, colours and proportions, "
+                                    "plain background, nothing added or missing.", ask=S._vision_ask(), refs=refs,
+                                    ref_note="the character's original picture"
+                                    + (" and its finished front view" if len(refs) > 1 else ""))
+            path = cands[rep["order"][0]]
+            d = rep["details"][rep["order"][0]]
+            picks.append(f"{label.lower()}: take {rep['order'][0] + 1} of {len(cands)}"
+                         + (f" (match {d['match']:g}/10)" if "match" in d else ""))
         shots.append((v, label, path))
     folder = S._dest(job["library"], "image")
     base = _base(job, jid)
@@ -801,6 +832,9 @@ def run_char_sheet(client, jid: str) -> None:
         notes.append("FLUX 3 Klein turns characters less reliably than the Multiple-Angles model: if a view comes out "
                      "wrong, run again with another seed, or install Qwen-Image-Edit 2511 (about 31 GB) and use "
                      "engine \"qwen\".")
+    if picks:
+        notes.append(f"Best of {n_cand} per view ({'vision judge' if S._vision_ask() else 'sharpness'}): "
+                     + "; ".join(picks) + ".")
     if "front" in views:
         notes.append(f"The front view is a clean input for generate_3d_model (pass job_id '{jid}#"
                      f"{list(files).index('front_png')}' or the front_png link).")
@@ -1021,6 +1055,7 @@ def register(server) -> None:
                                                             "back-left", "left", "front-left"]]] = None,
                                engine: Literal["auto", "qwen", "klein"] = "auto",
                                framing: Literal["full", "close"] = "full", title: Optional[str] = None,
+                               quality_level: Optional[Literal["best", "standard", "fast"]] = None,
                                seed: Optional[int] = None, name: Optional[str] = None) -> str:
         vs = [str(v).strip().lower().replace(" ", "-").replace("_", "-") for v in (views or ["front", "right", "back", "left"])]
         vs = list(dict.fromkeys(vs))
@@ -1032,7 +1067,8 @@ def register(server) -> None:
             eng = "qwen" if qwen_angles_installed() else "klein"
         params = {"inputs": {"image": S._media(image, "image", "image")}, "views": vs, "engine": eng,
                   "distance": "medium shot" if framing == "full" else "close-up", "seed": S._seed(seed),
-                  "title": S._check_text("title", title or "", 80, required=False) or None}
+                  "title": S._check_text("title", title or "", 80, required=False) or None,
+                  "quality_level": S.quality_for(quality_level), "quality_asked": quality_level}
         label = "Qwen-Image-Edit 2511 + Multiple-Angles LoRA" if eng == "qwen" else "FLUX 3 Klein Edit"
         return S.submit(tool="create_character_sheet", workflow="char_sheet", kind="image",
                         library=S._check_library(library), name=S.slug(name or title or "character_sheet", "sheet"),

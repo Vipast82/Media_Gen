@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.51.9"
+SERVER_VERSION = "5.52.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -436,6 +436,7 @@ PREFS_ALLOWED = {
     "segment_engine": ("wevisone", "sam3"),               # segment_image engine="auto"
     "d3d_version": ("1.0", "1.1"),                        # Direct3D-V3 built-in refiner: stage files
     "refiner_auto": ("direct3d", "direct3d_native"),      # generate_3d_model refiner="auto" with several views
+    "quality": ("best", "standard", "fast"),              # 5.52: how hard every tool works (quality.py)
 }
 _prefs_cache: dict = {"mtime": None, "data": {}}
 _prefs_lock = threading.Lock()
@@ -460,6 +461,12 @@ def prefs() -> dict:
 
 def pref(key: str, default: str) -> str:
     return prefs().get(key, default)
+
+
+def quality_for(asked: Optional[str] = None) -> str:
+    """5.52: the quality level a new job runs at: the call's own choice, else the console setting, else best."""
+    import quality as _q
+    return _q.resolve_level(asked, pref("quality", _q.DEFAULT_LEVEL))
 
 
 def set_prefs(changes: dict) -> dict:
@@ -2855,7 +2862,7 @@ def _upscale_alpha(job: dict, out: Path) -> None:
     res.save(out)
 
 
-def finish_image(jid: str, entry: dict) -> None:
+def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quality_report: Optional[dict] = None) -> None:
     job = _get(jid)
     images = _outputs(entry, "images")
     if not images:
@@ -2866,6 +2873,13 @@ def finish_image(jid: str, entry: dict) -> None:
     for i, item in enumerate(images):
         out = _take(item, dest_dir / (f"{base}.png" if i == 0 else f"{base}_{i + 1}.png"))
         files["png" if i == 0 else f"png{i + 1}"] = _url(out)
+    for k, item in enumerate(alternates or [], 1):     # 5.52: the best level's runners-up, best first
+        try:
+            files[f"alt{k}"] = _url(_take(item, dest_dir / f"{base}_alt{k}.png"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+    if quality_report:
+        _update(jid, quality=quality_report)
     if job.get("tool") == "upscale_image":
         _upscale_alpha(job, dest_dir / f"{base}.png")
     if job.get("tool") == "remove_background" or (job.get("params") or {}).get("cutout"):
@@ -3049,7 +3063,9 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
     elif job["kind"] in AUDIO_KINDS:
         finish_audio(jid, entry)
     elif job["kind"] == "image":
-        finish_image(jid, _retry_for_text(client, jid, job, entry, make_graph))
+        entry = _retry_for_text(client, jid, job, entry, make_graph)
+        entry, alternates, report = _best_of_images(client, jid, job, entry)
+        finish_image(jid, entry, alternates=alternates, quality_report=report)
     elif job["kind"] in FINISHERS:
         FINISHERS[job["kind"]](jid, entry)
     else:
@@ -3119,6 +3135,101 @@ def _retry_for_text(client: httpx.Client, jid: str, job: dict, entry: dict, make
         _update(jid, notes=(_get(jid).get("notes") or []) + [note], progress=None)
     return best
 
+
+
+def _vision_ask():
+    """5.52: the judge's vision call (the prompt LLM's vision model), or None when it cannot be asked."""
+    if not (_llm_ready() and PROMPT_LLM_VISION) or str(_VISION.get("state", "")).startswith("not answering"):
+        return None
+    import producer as _producer
+    return lambda system, content, max_tokens: _producer._llm_json(system, content, max_tokens, 0.1)
+
+
+def _image_src(e: dict) -> Optional[Path]:
+    items = _outputs(e, "images")
+    if not items:
+        return None
+    return OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / items[0].get("subfolder", "") / items[0]["filename"]
+
+
+def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> tuple:
+    """5.52: at the best quality level, render more candidates with new seeds, let the vision judge rank them all
+    (quality.judge_pictures), and keep the winner; the others come back as alternates (best first). Returns
+    (winner entry, [alternate output items], report or None). Other levels and tools pass straight through."""
+    import quality as _q
+    p = job["params"]
+    level = p.get("quality_level") or quality_for()
+    if job.get("parent") and not p.get("quality_asked"):
+        level = "standard"       # a pipeline's own pictures: it has its own checks; it asks for best when it wants it
+    n = _q.candidate_count(job["tool"], level)
+    first = _image_src(entry)
+    if n <= 1 or first is None or len(_outputs(entry, "images")) != 1:
+        return entry, [], ({"level": level, "candidates": 1} if job["tool"] in _q.CANDIDATES else None)
+    cands = [(entry, first)]
+    base_seed = int(p.get("seed") or 0)
+    for k in range(1, n):
+        if (_get(jid) or {}).get("status") == "cancelled":
+            raise JobCancelled()
+        _update(jid, progress=f"best of {n}: candidate {k + 1} of {n}")
+        cj = dict(job, params=dict(p, seed=(base_seed + 7919 * k) % (2 ** 63)))
+
+        def graph(rj=cj):
+            names = {}
+            for key, local in (rj["params"].get("inputs") or {}).items():
+                names[key] = _comfy_upload(client, local, f"mcp_{jid}_{key}{Path(local).suffix.lower()}")
+            return BUILDERS[rj["workflow"]](rj["params"], f"mcp/{jid}/image", names)
+        try:
+            e = _comfy_exec(client, jid, f"cand{k}", graph)
+        except JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: candidate %d failed: %s", jid, k + 1, exc)
+            continue
+        src = _image_src(e)
+        if src is not None and src.is_file():
+            cands.append((e, src))
+    if len(cands) == 1:
+        return entry, [], {"level": level, "candidates": 1, "note": "the extra candidates failed"}
+    # quoted text must still read back: candidates well below the best reading drop out first
+    want = finisher._expected_text(job) if finisher is not None else []
+    text_scores = None
+    if want:
+        try:
+            import studio
+            text_scores = []
+            for _, src in cands:
+                found = " ".join(l["text"] for l in studio.ocr_lines(str(src)))
+                text_scores.append(min(studio.text_match(w, found) for w in want))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: text read-back for candidates failed: %s", jid, exc)
+            text_scores = None
+    pool = list(range(len(cands)))
+    if text_scores:
+        top = max(text_scores)
+        pool = [i for i in pool if text_scores[i] >= top - 0.15]
+    _update(jid, progress=f"best of {len(cands)}: judging")
+    refs = []
+    if job["tool"] == "edit_image":
+        refs = [v for k, v in sorted((p.get("inputs") or {}).items()) if Path(v).is_file()][:3]
+    brief = (f"Edit instruction for the reference picture(s): {p.get('prompt', '')}" if job["tool"] == "edit_image"
+             else p.get("prompt", ""))
+    rep = _q.judge_pictures([cands[i][1] for i in pool], brief, ask=_vision_ask(), refs=refs,
+                            ref_note="the picture(s) being edited" if refs else "")
+    order = [pool[i] for i in rep["order"]] + [i for i in range(len(cands)) if i not in pool]
+    seeds = [(base_seed + 7919 * k) % (2 ** 63) for k in range(len(cands))]
+    report = {"level": level, "candidates": len(cands), "judge": rep["judge"], "why": rep.get("why", ""),
+              "kept_seed": seeds[order[0]], "close_look": rep.get("close_look", False),
+              "scores": [{"seed": seeds[i], "score": (rep["scores"][pool.index(i)] if i in pool else None),
+                          **(rep["details"][pool.index(i)] if i in pool else {"dropped": "text read back worse"}),
+                          **({"text": round(text_scores[i], 2)} if text_scores else {})} for i in order]}
+    note = _q.summary(rep, len(pool), [f"seed {seeds[i]}" for i in pool])
+    if note:
+        _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [note])
+    winner = cands[order[0]][0]
+    alternates = [_outputs(cands[i][0], "images")[0] for i in order[1:4]]
+    for i in order[4:]:
+        cands[i][1].unlink(missing_ok=True)
+    return winner, alternates, report
 
 
 # ---------------------------------------------------------------- voice (VoxCPM2 / Breeze TTS 2 node packs)
@@ -5425,6 +5536,8 @@ style_reference: an image whose STYLE (palette, rendering, brushwork) should be 
 sketch_style: Krea only - muted minimalist sketch look (darkbrush LoRA).
 transparent_background: cut the subject out (BiRefNet) and save a PNG with alpha - ideal for icons, sprites and UI.
 variations: 1-4 versions with different seeds (default 1; more only when the user asks for options).
+quality_level: "best" (default, from the console setting) makes 4 candidates and keeps the one the vision judge
+  rates best for the prompt (the others come back as alt1-alt3); "standard" or "fast" make one. Leave it unset.
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
 
@@ -5447,13 +5560,15 @@ def generate_image(
     sketch_style: bool = False,
     transparent_background: bool = False,
     variations: int = 1,
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
     seed: Optional[int] = None,
     name: Optional[str] = None,
 ) -> str:
     prompt = _check_text("prompt", prompt, 4000)
     aspect, mp = _image_common(aspect_ratio, megapixels)
     params = {"prompt": prompt, "aspect": aspect, "megapixels": mp, "enhance": bool(enhance_prompt),
-              "cutout": bool(transparent_background), "seed": _seed(seed)}
+              "cutout": bool(transparent_background), "seed": _seed(seed), "quality_level": quality_for(quality_level),
+              "quality_asked": quality_level}
     if style_reference:
         params["inputs"] = {"style": _media(style_reference, "image", "style_reference")}
         params["style_strength"] = round(_check_range("style_strength", style_strength, 0.3, 1.5), 2)
@@ -5491,6 +5606,9 @@ megapixels: 0.25-2.0 (default 1.0).
 enhance_prompt: a vision-language model rewrites the instruction while looking at the images (default true).
 transparent_background: cut out the result (PNG with alpha).
 variations: 1-4 (default 1; more only when the user asks for options).
+quality_level: "best" (default, from the console setting) makes 3 candidates and keeps the one the vision judge rates
+  best for the instruction and the references (the others come back as alt1-alt2); "standard" or "fast" make one.
+  Leave it unset.
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
 
@@ -5505,6 +5623,7 @@ def edit_image(
     enhance_prompt: bool = True,
     transparent_background: bool = False,
     variations: int = 1,
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
     seed: Optional[int] = None,
     name: Optional[str] = None,
 ) -> str:
@@ -5520,7 +5639,8 @@ def edit_image(
         mp = round(_check_range("megapixels", megapixels, 0.25, 2.0), 2)
     inputs = {f"image{i}": _media(ref, "image", f"images[{i}]") for i, ref in enumerate(images)}
     params = {"prompt": prompt, "aspect": aspect_ratio or None, "megapixels": mp, "enhance": bool(enhance_prompt),
-              "cutout": bool(transparent_background), "seed": _seed(seed), "inputs": inputs}
+              "cutout": bool(transparent_background), "seed": _seed(seed), "inputs": inputs,
+              "quality_level": quality_for(quality_level), "quality_asked": quality_level}
     workflow, label = "klein_edit", "FLUX 3 Klein Edit (distilled)"
     if model in ("qwen", "qwen_hq"):
         params["variant"] = "base" if model == "qwen_hq" else "turbo"

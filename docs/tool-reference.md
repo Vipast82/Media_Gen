@@ -8,6 +8,24 @@ Media-Gen is a self-hosted MCP server that makes music, sound, speech, images, v
 
 The server is the `media-mcp` container. It drives three back ends: ComfyUI (`media-comfyui`, port 8188) for most models, LeVo 2 (`media-levo`) for personal songs, and the Strata LLM (port 34201) for video prompt rewriting. GPU jobs share one queue and run one at a time; quick CPU jobs run beside them.
 
+### Quality levels (5.52)
+
+Every new job runs at a quality level: **best** (the default), **standard** or **fast**. Set it on the console's
+Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`; a tool call can pass its own
+`quality_level`, which wins.
+
+- **best**: tools in the quality system make several candidates and keep the one the judge rates best; the others are
+  kept as `alt1`, `alt2`, ... with every candidate's scores in the job's `quality` record and a one-line note.
+  5.52: `generate_image` (4 candidates), `edit_image` (3, judged against the pictures being edited) and
+  `create_character_sheet` (2 per view, judged against the original picture and the finished front view).
+- **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
+  engine settings).
+- The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered
+  sheet scored for match to the brief, flaws and how bad they are, and look; a close call between the top two is
+  settled side by side in more detail. If the judge cannot be asked, sharpness picks and the note says so.
+- A pipeline's own pictures (3D drawings, assembly parts) stay at one take unless the pipeline asks for best: those
+  pipelines run their own checks.
+
 | Tool | What it makes | Engine | Library |
 | --- | --- | --- | --- |
 | generate\_music | Full songs with vocals or instrumentals | ACE-Step 1.5 XL Turbo / SFT | game (default) or personal |

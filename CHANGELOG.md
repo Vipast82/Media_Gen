@@ -1,5 +1,26 @@
 # Changelog
 
+## 5.52.0 (2026-12-18)
+Quality system, batch 1 of 4 (design: claude/media-gen-quality-design-2026-12-18.md in the project). Deploy media-mcp:
+`bash deploy.sh`.
+
+- **Quality levels.** Every new job runs at best (default), standard or fast. The Dashboard has a Fast / Standard /
+  Best switch (stored as the `quality` setting, `/api/prefs`); `generate_image`, `edit_image` and
+  `create_character_sheet` take `quality_level`, which wins over the setting. The job records the level it ran at.
+- **Best of N with a judge** (new quality.py). At best, `generate_image` renders 4 candidates and `edit_image` 3 (new
+  seeds, same warm model). The prompt LLM's vision model (Strata, on its own GPUs) judges all of them on one lettered
+  contact sheet: match to the brief, flaws and how bad they are, and look; edits are judged with the pictures being
+  edited in front. When the top two are within a point, a side-by-side look at both in more detail decides. Quoted
+  text must still read back (candidates well below the best reading drop out first). The winner is the main file;
+  the others are kept as `alt1`-`alt3`, best first, and the job's `quality` record lists every candidate's seed,
+  scores and flaws. If the judge cannot be asked, sharpness picks and the note says so.
+- **Character sheets**: at best, two takes per view; the judge keeps the one truest to the original picture and the
+  finished front view. The sheet's note says which take each view kept.
+- A pipeline's own pictures (3D drawings, assembly parts, clay passes) stay at one take unless the pipeline asks for
+  best: they run their own checks, and each pipeline gets its own judge in a later batch.
+- Tests: check_552 (42 checks: levels, the judge with clear, close, broken and partial answers, references, best of 4
+  end to end with alternates, standard and child jobs at one take, edits, the sheet's two takes per view, real tool calls storing the level).
+
 ## 5.51.9 (2026-12-17)
 Deploy media-mcp: `bash deploy.sh`.
 
