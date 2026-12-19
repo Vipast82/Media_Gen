@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.57.2"
+SERVER_VERSION = "5.58.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -734,6 +734,8 @@ _ltx25_blank_name: dict = {}
 
 def build_ltx25(p: dict, prefix: str, names: dict) -> dict:
     """LTX-2.5 distilled (int8): 8 steps at half size, x2 latent upscale, 3 refine steps; picture and sound."""
+    if p.get("dfr") and engines29 is not None and names.get("image"):
+        return engines29.build_ltx25_dfr(p, prefix, names)
     g = load_workflow(LTX25_FILE)
     fps = int(p["fps"])
     _, frames = ltx_frames(p["duration"], fps)
@@ -2231,6 +2233,8 @@ def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
 
 def _run_timeout(job: dict) -> int:
     """Seconds one ComfyUI run may take. A video clip longer than 10 s gets proportionally more."""
+    if (job.get("params") or {}).get("dfr"):   # 5.58: three passes; 10 s at 720p is about half an hour here
+        return int(max(JOB_TIMEOUT, 900 + float(job["params"].get("duration") or 5) * 300))
     if job.get("workflow") in ("ltx", "wan"):
         try:
             return int(JOB_TIMEOUT * max(1.0, float((job.get("params") or {}).get("duration") or 0) / 10.0))
@@ -3414,6 +3418,8 @@ def _best_of_video(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     n = _q.candidate_count(job["tool"], level)
     if float(p.get("duration") or 0) > _q.VIDEO_BEST_MAX_S:
         n = 1
+    if p.get("dfr"):                     # 5.58: the DFR graph is the best level's quality step: one take
+        return entry, [], {"level": level, "candidates": 1, "note": "one LTX-2.5 DFR take (three passes, 48 fps)"}
     first = _image_src(entry)
     if n <= 1 or first is None or not first.is_file():
         return entry, [], ({"level": level, "candidates": 1} if job["tool"] in _q.CANDIDATES else None)
@@ -6062,6 +6068,10 @@ engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 f
   minutes; 480p, 480p_vertical or square; duration_seconds left at its default takes the whole speech; for talking
   heads it is the better choice over infinitetalk).
 variations: 1-4 (default 1; more only when asked). About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
+quality_level: best | standard | fast (default: the console's setting). Best image to video (one clip, up to 10 s)
+  runs LTX-2.5 DFR when its files are installed: three passes (half size, x2 detail, x2 frames), 48 fps, one take,
+  about 12-15 minutes per 5 s at 720p; otherwise best renders two takes and keeps the one the judge prefers.
+  Standard and fast render one take.
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
 
@@ -6081,6 +6091,7 @@ def generate_video(
     seed: Optional[int] = None,
     name: Optional[str] = None,
     engine: Literal["auto", "ltx2.5", "ltx2.3", "infinitetalk", "longcat"] = "auto",
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
 ) -> str:
     prompt = _check_text("prompt", prompt, 4000)
     if engine == "longcat":
@@ -6123,14 +6134,19 @@ def generate_video(
     if audio:
         params.update(audio_start=round(start, 3), pad_audio=True, restore_audio=True)
     params["engine"] = video_engine(dict(params, engine=engine))
+    params.update(quality_level=quality_for(quality_level), quality_asked=quality_level)
     family = "LTX-2.5" if params["engine"] == "ltx2.5" else "LTX-2.3"
     label = {"t2v": f"{family} text to video", "i2v": f"{family} image to video", "ia2v": "LTX-2.3 image+audio to video"}[mode]
+    eta = "about 3-6 minutes per clip at 720p (longer for the first clip after other models)"
+    if engines29 is not None and engines29.dfr_wanted(params, params["quality_level"], long):
+        params["dfr"] = True                     # 5.58: best-level image to video on the three-pass DFR graph
+        label = "LTX-2.5 DFR image to video (3 passes, 48 fps)"
+        eta = engines29.dfr_eta(params)
     job = dict(tool="generate_video", workflow="ltx", kind="video", library=_check_library(library),
                name=slug(name or prompt, "video"), params=params, model_label=label)
     if long:
         return long_submit(job, duration, variations)
-    return submit(**job, variations=variations,
-                  eta="about 3-6 minutes per clip at 720p (longer for the first clip after other models)")
+    return submit(**job, variations=variations, eta=eta)
 
 
 IT_MAX_SECONDS = 600

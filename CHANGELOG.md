@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.58.0 (2026-12-18)
+Best-level image to video on LTX-2.5 DFR. Deploy media-mcp: `bash deploy.sh` (no ComfyUI step; the DFR files are
+already on the server).
+
+- **LTX-2.5 DFR image to video at the best level.** Comfy-Org's `video_ltx2_5_dfr_i2v` template, flattened to an API
+  graph (`mcp/workflows/ltx25_dfr_i2v.json`, its switched-off prompt-enhancer branch removed): a half-size first pass
+  (8 steps), a x2 spatial pass guided by Lightricks' pixel spatial upscaler IC-LoRA with the first pass as its
+  detailing reference (3 steps), and a x2 temporal pass (4 steps), so a 24 fps request comes out at 48 fps.
+  `generate_video` with a picture, one clip of up to 10 s on stock LTX-2.5, at the best level, uses it when the
+  IC-LoRA and both latent upscalers are installed; otherwise best keeps its two judged takes. One take (the graph is
+  the quality step), its own seed per pass, run limit 15 min + 5 min per second of video.
+- Live A/B (same invented presenter photo, prompt and seed, 5 s at 1280x704): DFR 12.8 min, one take; the current
+  best (two LTX-2.5 takes, judged) 7.6 min. The DFR clip did every beat of the prompt and kept the face, hair and the
+  waving hand sharp to the end; the chosen standard take drifted at the end (the face went soft and lost its likeness,
+  the hand smeared, a stray teal shape at the frame edge). DFR centre-crops the picture to the frame; the one-pass graph
+  scales the whole picture and lets the model fill the rest.
+- **`generate_video` takes `quality_level`** (best / standard / fast); before, it always followed the console.
+- The Models page has an "LTX-2.5 DFR image to video" set (the IC-LoRA is gated: accept its licence on Hugging Face).
+- Seen once during the first DFR test: ComfyUI restarted about 4 minutes in; the rerun finished, with free host RAM
+  down to about 13 GB at its lowest. Watch for it.
+- Tests: check_558 (22 checks).
+
 ## 5.57.2 (2026-12-18)
 Fixes from the live LongCat presenter test. Deploy media-mcp: `bash deploy.sh` (no ComfyUI step).
 

@@ -24,6 +24,10 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   Meta Audiobox Aesthetics (production quality, enjoyment) and LAION CLAP (text match for sounds).
   5.54: `generate_video` clips up to 10 s (2 takes, judged as strips of six frames in time order; a frozen take
   loses; the runner-up is `alt1_mp4`).
+  5.58: `generate_video` image to video (one clip up to 10 s on stock LTX-2.5) runs the **LTX-2.5 DFR** graph instead
+  when its files are installed: a half-size first pass, a x2 spatial pass guided by Lightricks' pixel-upscaler
+  IC-LoRA, and a x2 temporal pass, so the clip comes out at 48 fps (50 at 25). One take, about 12-15 minutes per 5 s
+  at 720p on the 4060 Ti. The picture is centre-cropped to the frame. `generate_video` now takes `quality_level` too.
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered

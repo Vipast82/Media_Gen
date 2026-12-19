@@ -52,6 +52,7 @@ TOOL_HELP = {
     # 5.52 quality system
     ("generate_image", "quality_level"): "best (the console default): 4 takes, the vision judge keeps the best; standard or fast: one take.",
     ("edit_image", "quality_level"): "best (the console default): 3 takes, the vision judge keeps the truest to the instruction; standard or fast: one.",
+    ("generate_video", "quality_level"): "best (the console default): image to video runs LTX-2.5 DFR (3 passes, 48 fps, one take, 12-15 min per 5 s) when installed, else 2 takes judged; standard or fast: one take.",
     ("create_character_sheet", "quality_level"): "best (the console default): 2 takes per view, the judge keeps the one truest to the character; standard or fast: one.",
     ("register_voice", "name"): 'the voice\'s name; later tools use it as voice="<name>".',
     ("generate_video", "audio"): "a song or speech the person in image sings/speaks (performance / lip-sync; needs image).",

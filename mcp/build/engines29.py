@@ -44,6 +44,23 @@ LTX25_UNET = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
 LTX25_TE = "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
 LTX25_VVAE = "ltx-2.5-video-vae-bf16.safetensors"
 LTX25_AVAE = "ltx-2.5-audio-vae-bf16.safetensors"
+# 5.58: LTX-2.5 DFR image to video (Comfy-Org template video_ltx2_5_dfr_i2v): a half-size first pass, a x2 spatial
+# pass guided by the pixel-upscaler IC-LoRA with the first pass as its detailing reference, then a x2 temporal pass
+# (24 -> 48 fps). Live on the 4060 Ti (5.57.2): 5 s at 1280x704 in 12.8 min; against the best-of-2 standard path
+# (7.6 min) it held the face and the waving hand where the standard takes drifted and smeared.
+DFR_FILE = "ltx25_dfr_i2v.json"
+DFR_LORA = "ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors"
+DFR_LORA_REPO = "Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler"
+DFR_SPATIAL = "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+DFR_TEMPORAL = "ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors"
+DFR_MAX_SECONDS = 10.0
+DFR_SIZES = {"720p": (1280, 704), "720p_vertical": (704, 1280), "square": (960, 960), "480p": (832, 448),
+             "480p_vertical": (448, 832)}
+DFR_NODES = {"1": "LoadImage", "2": "SaveVideo", "5508": "PrimitiveStringMultiline", "5509": "PrimitiveStringMultiline",
+             "5904": "ResizeImageMaskNode", "5917": "PrimitiveFloat", "5918": "PrimitiveFloat", "5808": "RandomNoise",
+             "5843": "RandomNoise", "5878": "RandomNoise", "5742": "UNETLoader", "5745": "CLIPLoader",
+             "5903": "LoraLoaderModelOnly", "5743": "LatentUpscaleModelLoader", "5747": "LatentUpscaleModelLoader"}
+DFR_MINUTES_PER_5S = (12, 15)                # 720p, measured; 480p about half
 RETAKE_MAX_SECONDS = 20.0                    # the whole clip is encoded; longer clips are cut to this
 RETAKE_MAX_SIDE = 1280
 RETAKE_MODES = {"video_and_audio": "video + audio (redo the moment)",
@@ -60,11 +77,19 @@ SOURCES = {
     LONGCAT_OPSD: ("loras", LONGCAT_REPO, f"loras/longcat-video-avatar/{LONGCAT_OPSD}"),
     WHISPER_ENC: ("audio_encoders", LONGCAT_REPO, f"audio_encoders/{WHISPER_ENC}"),
 }
+SOURCES.update({
+    DFR_LORA: ("loras", DFR_LORA_REPO, DFR_LORA),                       # gated: accept its licence on Hugging Face
+    DFR_SPATIAL: ("latent_upscale_models", "Lightricks/LTX-2.5", f"latent_upscale_models/{DFR_SPATIAL}"),
+    DFR_TEMPORAL: ("latent_upscale_models", "Lightricks/LTX-2.5", f"latent_upscale_models/{DFR_TEMPORAL}"),
+})
 SETS = {"longcat": [LONGCAT_VARIANTS["w6a8"], LONGCAT_DMD, LONGCAT_OPSD, WHISPER_ENC, UMT5, WAN_VAE],
-        "retake": [LTX25_UNET, LTX25_TE, LTX25_VVAE, LTX25_AVAE]}
-LABELS = {"longcat": "LongCat-Video-Avatar 1.6 (talking video)", "retake": "LTX-2.5 + JoyLTX Retake"}
+        "retake": [LTX25_UNET, LTX25_TE, LTX25_VVAE, LTX25_AVAE],
+        "ltx25_dfr": [LTX25_UNET, LTX25_TE, LTX25_VVAE, LTX25_AVAE, DFR_LORA, DFR_SPATIAL, DFR_TEMPORAL]}
+LABELS = {"longcat": "LongCat-Video-Avatar 1.6 (talking video)", "retake": "LTX-2.5 + JoyLTX Retake",
+          "ltx25_dfr": "LTX-2.5 DFR image to video (best level: 3 passes, 48 fps)"}
 LICENSES = {"LongCat-Video-Avatar 1.6": "MIT (Meituan); ComfyUI node pack GPL-3.0 (private use here)",
-            "JoyLTX Retake": "MIT node pack on the LTX-2 Community License model (private use here)"}
+            "JoyLTX Retake": "MIT node pack on the LTX-2 Community License model (private use here)",
+            "LTX-2.5 pixel spatial upscaler IC-LoRA": "LTX-2 Community License (gated on Hugging Face; private use here)"}
 
 
 class _G(dict):
@@ -137,6 +162,56 @@ def longcat_ready() -> bool:
         return longcat_unet() is not None and not nodes_ready("LongCatAvatarVideo")
     except Exception:  # noqa: BLE001
         return False
+
+
+# ------------------------------------------------------------------ LTX-2.5 DFR image to video
+def dfr_ready() -> bool:
+    """The DFR graph, its IC-LoRA and both latent upscalers are on the server (the best level only uses it then)."""
+    try:
+        if not (S.WORKFLOW_DIR / DFR_FILE).is_file() or not S.ltx25_installed():
+            return False
+        loras = {Path(n).name for n in S._available_models("loras")}
+        ups = {Path(n).name for n in S._available_models("latent_upscale_models")}
+        return DFR_LORA in loras and DFR_SPATIAL in ups and DFR_TEMPORAL in ups
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def dfr_wanted(params: dict, level: str, long: bool) -> bool:
+    """Image to video on stock LTX-2.5 at the best level, one clip of up to 10 s."""
+    return (params.get("mode") == "i2v" and params.get("engine") == "ltx2.5" and level == "best" and not long
+            and not params.get("ltx_model") and float(params.get("duration") or 0) <= DFR_MAX_SECONDS and dfr_ready())
+
+
+def dfr_eta(params: dict) -> str:
+    lo, hi = DFR_MINUTES_PER_5S
+    k = max(1.0, float(params.get("duration") or 5) / 5)
+    if params.get("resolution", "720p") not in ("720p", "720p_vertical", "square"):
+        k /= 2
+    return (f"about {max(3, round(lo * k))}-{max(5, round(hi * k))} minutes (best level: LTX-2.5 DFR, three passes, "
+            f"one take)")
+
+
+def build_ltx25_dfr(p: dict, prefix: str, names: dict) -> dict:
+    g = S.load_workflow(DFR_FILE)
+    w, h = DFR_SIZES[p.get("resolution") or "720p"]
+    seed = int(p["seed"])
+    g["1"]["inputs"]["image"] = names["image"]
+    g["5508"]["inputs"]["value"] = p["prompt"]
+    g["5509"]["inputs"]["value"] = p.get("negative") or S.LTX_NEGATIVE
+    g["5904"]["inputs"]["resize_type.width"] = w          # the picture is fitted (centre crop) to the frame
+    g["5904"]["inputs"]["resize_type.height"] = h
+    g["5918"]["inputs"]["value"] = float(p["duration"])
+    g["5917"]["inputs"]["value"] = float(p["fps"])        # the result runs at twice this (temporal x2)
+    for k, nid in enumerate(("5808", "5843", "5878")):      # one seed per pass
+        g[nid]["inputs"]["noise_seed"] = (seed + k) % (2 ** 63)
+    g["5742"]["inputs"]["unet_name"] = model_path("diffusion_models", LTX25_UNET)
+    g["5745"]["inputs"]["clip_name"] = model_path("text_encoders", LTX25_TE)
+    g["5903"]["inputs"]["lora_name"] = model_path("loras", DFR_LORA)
+    g["5743"]["inputs"]["model_name"] = model_path("latent_upscale_models", DFR_SPATIAL)
+    g["5747"]["inputs"]["model_name"] = model_path("latent_upscale_models", DFR_TEMPORAL)
+    g["2"]["inputs"]["filename_prefix"] = prefix
+    return g
 
 
 # ------------------------------------------------------------------ LongCat talking video
@@ -288,6 +363,7 @@ def register(server) -> None:
     S.RUN_TIMEOUTS["longcat"] = max(S.JOB_TIMEOUT, 4 * 3600)
     S.RUN_TIMEOUTS["retake"] = max(S.JOB_TIMEOUT, 3600)
     S.MODEL_LICENSES.update(LICENSES)
+    S.EXPECTED_NODES[DFR_FILE] = DFR_NODES
     try:
         import requirements as rq
         rq.SOURCES.update(SOURCES)

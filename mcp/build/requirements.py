@@ -228,6 +228,10 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             req.append("ltx23")
         else:
             req.append("ltx25")
+            if a.get("image"):
+                opt.append("ltx25_dfr")
+                notes.append("At the best level, image to video runs LTX-2.5 DFR when its IC-LoRA and latent upscalers "
+                             "are installed (the IC-LoRA is gated: accept its licence on Hugging Face first).")
             if eng == "auto":
                 opt.append("ltx23")
                 notes.append("LTX-2.3 is only needed for lip-sync (a picture with a song or voice).")
