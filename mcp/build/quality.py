@@ -302,7 +302,33 @@ def frame_jumps(video, max_jumps: int = 3) -> list:
         return []
 
 
-def both_orders(ask_once: Callable[[bool], dict]) -> tuple:
+BIAS_FILE = None              # 5.61.2: set by bench.init; how often each kind of pairwise judgement splits
+
+
+def _note_order(kind: str, outcome: str) -> None:
+    """Count one both-ways judgement (agree / split / tie) for kind; a split means the judge was guessing."""
+    if not BIAS_FILE or not kind:
+        return
+    try:
+        import threading
+        global _bias_lock
+        try:
+            _bias_lock
+        except NameError:
+            _bias_lock = threading.Lock()
+        with _bias_lock:
+            p = Path(BIAS_FILE)
+            data = json.loads(p.read_text()) if p.is_file() else {}
+            row = data.setdefault(kind, {"agree": 0, "split": 0, "tie": 0})
+            row[outcome] = int(row.get(outcome, 0)) + 1
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1))
+            tmp.replace(p)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def both_orders(ask_once: Callable[[bool], dict], kind: str = "") -> tuple:
     """5.61.2: a pairwise judgement asked with the two sides both ways round, against the judge's side bias. ask_once
     (swapped) shows A on the LEFT when swapped is False and on the RIGHT when it is True, and returns the judge's
     answer ({"better": "left"|"right"|"same", "why": ...}). Returns ("a" | "b" | None, why): a side wins only when it
@@ -310,13 +336,16 @@ def both_orders(ask_once: Callable[[bool], dict]) -> tuple:
     first = ask_once(False) or {}
     v1 = str(first.get("better", "")).strip().lower()
     if v1 not in ("left", "right"):
+        _note_order(kind, "tie")
         return None, str(first.get("why") or "")[:200]
     second = ask_once(True) or {}
     v2 = str(second.get("better", "")).strip().lower()
     win1 = "a" if v1 == "left" else "b"
     win2 = "a" if v2 == "right" else "b" if v2 == "left" else None
     if win2 == win1:
+        _note_order(kind, "agree")
         return win1, str(first.get("why") or second.get("why") or "")[:200]
+    _note_order(kind, "split")
     return None, "the judge changed its pick when the sides were swapped"
 
 
@@ -337,7 +366,7 @@ def compare_clips(before_frames: Sequence, after_frames: Sequence, brief: str, a
             content = [{"type": "image_url", "image_url": {"url": _jpeg_url(both)}},
                        {"type": "text", "text": f"The brief: {brief.strip()[:1200]}"}]
             return ask(VIDEO_PAIR_SYSTEM.format(refs=""), content, 300) or {}
-        win, _why = both_orders(once)                 # 5.61.2: the repair has to win with the rows both ways round
+        win, _why = both_orders(once, "video repair")  # 5.61.2: the repair has to win with the rows both ways round
         return "after" if win == "b" else "before"
     except Exception:  # noqa: BLE001
         return "before"
@@ -504,7 +533,7 @@ def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, 
                 c = list(content) + [{"type": "image_url", "image_url": {"url": _jpeg_url(pv)}},
                                      {"type": "text", "text": f"The brief: {brief.strip()[:1500]}"}]
                 return ask((VIDEO_PAIR_SYSTEM if video else PAIR_SYSTEM).format(refs=refs_line), c, 400) or {}
-            win, why = both_orders(once)              # 5.61.2: asked both ways round; a split keeps the scores' order
+            win, why = both_orders(once, "video close call" if video else "picture close call")   # 5.61.2: a split keeps the scores' order
             out["close_look"] = True
             if win == "b":
                 order[0], order[1] = b, a

@@ -234,4 +234,12 @@ fr2 = [tmp / "fr0.jpg"]
 Image.new("RGB", (64, 36), (10, 10, 10)).save(fr2[0])
 check(Q.compare_clips(fr2, fr2, "x", lambda s, c, n: {"better": "right"}) == "before",
       "a repair is not kept on a right-leaning judge's word alone")
-print(f"check_559 (5.61.2 additions) ok")
+Q.BIAS_FILE = tmp / "order.json"
+seq = iter([{"better": "right"}, {"better": "right"}, {"better": "left"}, {"better": "right"}])
+Q.both_orders(lambda sw: next(seq), "video repair")
+Q.both_orders(lambda sw: next(seq), "video repair")
+import json as _json  # noqa: E402
+rowv = _json.loads((tmp / "order.json").read_text())["video repair"]
+check(rowv["split"] == 1 and rowv["agree"] == 1, ("the split rate is logged per kind", rowv))
+Q.BIAS_FILE = None
+print("check_559 (5.61.2 additions) ok")

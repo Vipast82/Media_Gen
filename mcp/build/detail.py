@@ -170,7 +170,7 @@ def prefer_after(before, after, regs: Sequence, ask: Optional[Callable]) -> Opti
             l, r = (after, before) if swapped else (before, after)
             return ask(PREFER_SYSTEM, [{"type": "image_url", "image_url": {"url": _q._jpeg_url(compare_view(l, r, regs))}},
                                        {"type": "text", "text": "Which column is better?"}], 300) or {}
-        win, _why = _q.both_orders(once)              # 5.61.2: the touch-up has to win both ways round
+        win, _why = _q.both_orders(once, "face/hand touch-up")   # 5.61.2: the touch-up has to win both ways round
         return True if win == "b" else False if win == "a" else None
     except Exception:  # noqa: BLE001
         return None

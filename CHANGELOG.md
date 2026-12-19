@@ -29,6 +29,8 @@ Deploy: `bash deploy.sh mcp singer` (the singer image changed).
   the two leading candidates are now shown to the judge twice, with the sides swapped, and act only when both answers
   agree (a split keeps the picture or clip as it was, or the scores' order). The touch-up view and prompt no longer say
   which side is "before" or "after". A judge that leans to one side can no longer get a repair accepted by itself.
+  How often each kind of comparison splits is logged and shown on the Compare page ("Judge consistency"): a high
+  share for one kind means the judge cannot see that defect reliably.
 - **Job notes:** the high-resolution copy now says so ("A 2912x2912 copy upscaled 2x with SeedVR2 7B is saved as
   _hires.png"); the automatic repair says when it found nothing to fix, or why it left a fault alone.
 - **Progress label:** after the start picture is widened the job now says "rendering the video" (the widening label

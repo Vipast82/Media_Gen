@@ -3623,6 +3623,11 @@ async function pgCompare(main) {
       ${rows.map(([t, r]) => `<tr><td>${esc(t.replace(/_/g, " "))}</td><td class="num">${r.best}</td><td class="num">${r.standard}</td><td class="num">${r.level_same}</td><td class="num">${pct(r.best_share)}</td><td class="num">${r.agree}</td><td class="num">${r.disagree}</td><td class="num">${pct(r.agreement)}</td></tr>`).join("")}</tbody></table></div>
       <p class="muted">${d.votes} pick${d.votes === 1 ? "" : "s"} so far. ${w.length ? "The judge now weighs " + w.map(([k, v]) => `${k}s by match ${Math.round(v.match * 100)}%, cleanness ${Math.round(v.clean * 100)}%, look ${Math.round(v.look * 100)}% (from ${v.votes} picks)`).join("; ") + "." : "After 12 judge picks on pictures or on videos, the judge's weights are fitted to them."}</p>`
       : `<div class="empty">No picks yet. Compare a few pairs above and the results show up here.</div>`;
+    const jo = Object.entries(d.judge_order || {});
+    if (jo.length) $("#cstats").insertAdjacentHTML("beforeend", `<h3 style="margin-top:18px">Judge consistency</h3>
+      <p class="muted">Each comparison is shown to the judge twice with the sides swapped. A changed pick means the judge was guessing, and nothing changes on its word.</p>
+      <div class="tw"><table><thead><tr><th>Comparison</th><th class="num">Same pick both ways</th><th class="num">Changed pick</th><th class="num">Called it even</th><th class="num">Changed</th></tr></thead><tbody>
+      ${jo.map(([k, r]) => `<tr><td>${esc(k)}</td><td class="num">${r.agree || 0}</td><td class="num">${r.split || 0}</td><td class="num">${r.tie || 0}</td><td class="num" style="${(r.split_share || 0) > 0.3 ? "color:var(--slag)" : ""}">${pct(r.split_share)}</td></tr>`).join("")}</tbody></table></div>`);
   }
   async function loadRuns() {
     const d = await api("/api/bench/runs");

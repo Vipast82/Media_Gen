@@ -90,6 +90,7 @@ def init(server) -> None:
     threading.Thread(target=_feeder, name="bench-feeder", daemon=True).start()
     import quality as _q
     _q.WEIGHTS_FILE = _root() / "judge_weights.json"
+    _q.BIAS_FILE = _root() / "judge_order.json"          # 5.61.2: how often swapped sides change the judge's pick
 
 
 def _root() -> Path:
@@ -378,7 +379,12 @@ def stats() -> dict:
         t["agreement"] = round(t["agree"] / n, 2) if n else None
         m = t["best"] + t["standard"]
         t["best_share"] = round(t["best"] / m, 2) if m else None
-    return {"tools": tools, "weights": _read(_root() / "judge_weights.json", {}), "votes": len(votes())}
+    order = _read(_root() / "judge_order.json", {})
+    for row in order.values():
+        n = row.get("agree", 0) + row.get("split", 0)
+        row["split_share"] = round(row.get("split", 0) / n, 2) if n else None
+    return {"tools": tools, "weights": _read(_root() / "judge_weights.json", {}), "votes": len(votes()),
+            "judge_order": order}
 
 
 # ------------------------------------------------------------------ fitting the judge's weights
