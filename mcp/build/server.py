@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.59.0"
+SERVER_VERSION = "5.60.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2925,7 +2925,7 @@ def _detail_image(client: httpx.Client, jid: str, job: dict, entry: dict, altern
             before = src.with_name(src.stem + "_before_detail" + src.suffix)
             shutil.copyfile(src, before)
             shutil.copyfile(after, src)
-            alternates = [dict(_outputs(entry, "images")[0], filename=before.name)] + list(alternates)
+            alternates = list(alternates) + [dict(_outputs(entry, "images")[0], filename=before.name)]   # last
             notes.append(f"Faces and hands touched up ({kinds.count('face')} face(s), {kinds.count('hand')} hand(s)); "
                          "the picture before is kept as an alternate.")
         elif n:
@@ -3662,7 +3662,7 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
             shutil.copyfile(src, before)
             shutil.copyfile(fixed, src)
             item = dict(_outputs(entry, "images")[0], filename=before.name)
-            alternates = [item] + list(alternates)
+            alternates = list(alternates) + [item]          # last: alt1 stays the judge's runner-up
             notes.append(f"Repaired {start:.1f}-{end:.1f} s with Retake ({flaw['what']}); the clip before the repair "
                          "is kept as an alternate.")
         else:
@@ -5825,6 +5825,7 @@ def generate_music(
     name: Optional[str] = None,
     engine: Literal["auto", "ace", "ace_flash", "minimax", "yue2"] = "auto",
     cover_of: Optional[str] = None,
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
 ) -> str:
     caption = _check_text("caption", caption, 512)
     lyrics = _check_text("lyrics", lyrics, 4096, required=False)
@@ -5872,6 +5873,7 @@ def generate_music(
     label = "ACE-Step 1.5 XL Turbo" if quality == "fast" else "ACE-Step 1.5 XL SFT"
     if dropped:
         params["note_lyrics_dropped"] = True
+    params.update(quality_level=quality_for(quality_level), quality_asked=quality_level)   # 5.60
     reply = submit(tool="generate_music", workflow="ace", kind="music", library=_check_library(library),
                    name=slug(name or caption), params=params, model_label=label, variations=variations,
                    eta="about 40-90 seconds per job ('high' quality takes several minutes)")
@@ -6013,6 +6015,7 @@ def generate_bgm(
     name: Optional[str] = None,
     loop: bool = False,
     quality: Literal["auto", "standard", "high"] = "auto",
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
 ) -> str:
     if loop and bpm is None:
         bpm = 100                                # the loop is cut on bar lines, so the tempo has to be known
@@ -6024,6 +6027,7 @@ def generate_bgm(
     params["post"] = {"normalize": True}
     if loop:
         params["post"]["loop"] = {"bpm": int(bpm), "beats_per_bar": 4, "seconds": params["duration"]}
+    params.update(quality_level=quality_for(quality_level), quality_asked=quality_level)   # 5.60
     return submit(tool="generate_bgm", workflow="sa3", kind="bgm", library=_check_library(library), name=slug(name or prompt),
                   params=params, model_label="Stable Audio 3.0 Medium" + (" Base" if model == "medium_base" else ""),
                   variations=variations, eta="about 1-3 minutes" if model == "medium_base" else "15-90 seconds per job")
@@ -6059,6 +6063,7 @@ def generate_sfx(
     library: str = "game",
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
 ) -> str:
     model = model or SFX_DEFAULT_MODEL
     if model not in SA3_MODELS:
@@ -6066,6 +6071,7 @@ def generate_sfx(
     params = _sa3_params(prompt, category, duration_seconds, model, expand_prompt, None, seed, "sfx")
     params["post"] = {"normalize": True, "trim_silence": bool(trim_silence)}
     label = "Stable Audio 3.0 Small-SFX" if model == "small" else "Stable Audio 3.0 Medium"
+    params.update(quality_level=quality_for(quality_level), quality_asked=quality_level)   # 5.60
     return submit(tool="generate_sfx", workflow="sa3", kind="sfx", library=_check_library(library), name=slug(name or prompt),
                   params=params, model_label=label, variations=variations)
 
@@ -6844,6 +6850,7 @@ def generate_speech(
     variations: int = 1,
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
 ) -> str:
     library = _check_library(library)
     _check_engine(engine, library)
@@ -6859,6 +6866,7 @@ def generate_speech(
         raise ValueError("Breeze needs either a voice to clone or a voice_description to design one")
     params = dict(_speech_common(engine, quality, cfg), lines=[line], seed=_seed(seed), inputs=inputs)
     label = SPEECH_LABELS.get(engine, engine)
+    params.update(quality_level=quality_for(quality_level), quality_asked=quality_level)   # 5.60
     return submit(tool="generate_speech", workflow="speech", kind="speech", library=library,
                   name=slug(name or text, "speech"), params=params, model_label=label, variations=variations,
                   eta=("about 3-10 minutes (Drama 3 loads its 36 GB of experts first and speaks slower than real time)"
@@ -6919,6 +6927,7 @@ def generate_dialogue(
     cfg: float = 2.0,
     seed: Optional[int] = None,
     name: Optional[str] = None,
+    quality_level: Optional[Literal["best", "standard", "fast"]] = None,
 ) -> str:
     library = _check_library(library)
     _check_engine(engine, library)
@@ -6953,6 +6962,7 @@ def generate_dialogue(
     params = dict(_speech_common(engine, quality, cfg), lines=lines, seed=_seed(seed), inputs=inputs,
                   pause=_check_range("pause_seconds", pause_seconds, 0.0, 3.0))
     label = SPEECH_LABELS.get(engine, engine) + " dialogue"
+    params.update(quality_level=quality_for(quality_level), quality_asked=quality_level)   # 5.60
     jid = _enqueue(tool="generate_dialogue", workflow="speech", kind="speech", library=library,
                    name=slug(name or "scene", "scene"), params=params, model_label=label)
     return (f"job_id: {jid}  (queue position {_position(jid)})\nSTATUS: queued\n"
@@ -8232,6 +8242,8 @@ except ImportError as exc:
 # ---------------------------------------------------------------- library trash (libtrash.py, 5.57.0)
 import libtrash  # noqa: E402
 libtrash.init(sys.modules[__name__])
+import bench  # noqa: E402
+bench.init(sys.modules[__name__])
 
 # ---------------------------------------------------------------- LongCat and Retake (engines29.py, 5.56.0)
 try:

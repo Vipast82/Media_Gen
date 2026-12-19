@@ -1073,6 +1073,63 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             raise ApiError("ids must be a list, or left out to empty the whole trash")
         return await _thread(lambda: libtrash.empty([str(x) for x in ids] if ids else None))
 
+    # ---------------------------------------------------------------- 5.60: golden-set bench and compare page
+    @api("/api/bench/cases")
+    async def bench_cases(request: Request):
+        import bench
+        return {"cases": [{"id": c["id"], "tool": c["tool"], "slow": bool(c.get("slow"))} for c in bench.GOLDEN]}
+
+    @api("/api/bench/run", methods=("POST",))
+    async def bench_run(request: Request):
+        import bench
+        body = await _json(request)
+        ids = body.get("cases")
+        if ids is not None and not isinstance(ids, list):
+            raise ApiError("cases must be a list of case ids")
+        chosen = bench.cases(bool(body.get("include_slow")), [str(x) for x in ids] if ids else None)
+        if not chosen:
+            raise ApiError("no cases chosen")
+        rec = await _thread(lambda: bench.new_run(chosen))
+        queued = 0
+        for case_id, level, tool, args in bench.plan_calls(chosen, rec["id"]):
+            try:
+                res = await mcp.call_tool(tool, args)
+                text = _content_text(res)
+                m = re.search(r"job_id: ([0-9a-f]{12})", text)
+                bench.add_job(rec["id"], case_id, level, tool, m.group(1) if m else None,
+                              None if m else _clean_error(text))
+                queued += bool(m)
+            except Exception as exc:  # noqa: BLE001
+                bench.add_job(rec["id"], case_id, level, tool, None, _clean_error(str(exc)))
+        S.log.info("bench run %s: %d jobs queued", rec["id"], queued)
+        return {"ok": True, "run": rec["id"], "queued": queued, "planned": rec["planned"]}
+
+    @api("/api/bench/runs")
+    async def bench_runs(request: Request):
+        import bench
+        return {"runs": await _thread(bench.runs)}
+
+    @api("/api/compare/next")
+    async def compare_next(request: Request):
+        import bench
+        return {"pair": await _thread(bench.next_pair)}
+
+    @api("/api/compare/vote", methods=("POST",))
+    async def compare_vote(request: Request):
+        import bench
+        body = await _json(request)
+        try:
+            rec = await _thread(lambda: bench.vote(str(body.get("pair") or ""), bool(body.get("flip")),
+                                                   str(body.get("pick") or "")))
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        return {"ok": True, "picked": rec["picked"], "type": rec["type"]}
+
+    @api("/api/compare/stats")
+    async def compare_stats(request: Request):
+        import bench
+        return await _thread(bench.stats)
+
     @api("/api/files/delete", methods=("POST",))
     async def files_delete(request: Request):
         body = await _json(request)

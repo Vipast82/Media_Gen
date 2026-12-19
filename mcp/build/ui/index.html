@@ -253,6 +253,17 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .pick .pv{position:relative}
 /* misc */
 .empty{padding:34px;text-align:center;color:var(--muted);border:1px dashed var(--line2);border-radius:var(--r-m)}
+/* 5.60 compare page: two results for one request, blind */
+.cmp-brief{font-size:15px;line-height:1.5;max-width:78ch;margin:0 0 14px;color:var(--text)}
+.cmp-pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.cmp-side{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-m);padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.cmp-side h3{margin:0;font-size:13px;color:var(--muted);font-weight:600}
+.cmp-side img,.cmp-side video{width:100%;max-height:62vh;object-fit:contain;background:var(--bg);border-radius:var(--r-s)}
+.cmp-side audio{width:100%}
+.cmp-side.picked{border-color:var(--patina);box-shadow:0 0 0 1px var(--patina) inset}
+.cmp-vote{display:flex;gap:10px;justify-content:center;margin:16px 0 4px;flex-wrap:wrap}
+.cmp-vote .btn{min-width:150px;justify-content:center}
+@media (max-width:760px){.cmp-pair{grid-template-columns:1fr}}
 /* multi-select: tick boxes on rows and cards, a "select all" line above the list, the actions in a bar that stays in view */
 .pk{width:17px;height:17px;margin:0;flex:none;cursor:pointer;accent-color:var(--molten)}
 .pickable{position:relative;padding-left:40px!important;cursor:default}
@@ -885,7 +896,7 @@ function lightbox(item, items, index = 0) {
 const NAV = [
   ["dashboard","Dashboard"],["create","Create"],["parody","Parody studio"],["playthrough","Playthroughs"],["jobs","Jobs"],
   "Library",["projects","Projects"],["files","Files"],["characters","Characters"],["brands","Brand kits"],["voices","Voices"],["uploads","Uploads"],["libraries","Libraries"],["private","Private"],
-  "System",["models","Models"],["stats","Stats"],["health","Health"],["logs","Logs"],["connect","Connect"],
+  "System",["models","Models"],["compare","Compare"],["stats","Stats"],["health","Health"],["logs","Logs"],["connect","Connect"],
 ];
 const navGroups = () => { const out = [{key: "main", title: null, items: []}]; for (const n of NAV) typeof n === "string" ? out.push({key: n.toLowerCase(), title: n, items: []}) : out[out.length - 1].items.push(n); return out; };
 const navShut = () => { try { return new Set(JSON.parse(localStorage.getItem("mg_navshut") || "[]")); } catch { return new Set(); } };
@@ -1033,7 +1044,7 @@ async function route() {
   old.replaceWith(main);
   main.innerHTML = `<p class="muted">Loading…</p>`;
   const pages = {dashboard: pgDashboard, create: pgCreate, parody: pgParody, playthrough: pgPlaythrough, jobs: pgJobs, job: pgJob, files: pgFiles, uploads: pgUploads,
-                 voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, private: pgPrivate, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, stats: pgStats, health: pgHealth,
+                 voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, private: pgPrivate, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, compare: pgCompare, stats: pgStats, health: pgHealth,
                  logs: pgLogs, connect: pgConnect};
   try { await (pages[page] || pgDashboard)(main, rest.map(decodeURIComponent)); }
   catch (err) { if (err.status !== 401 && err.status !== 0) main.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -3554,6 +3565,74 @@ function brandModal(b, meta, done) {
 
 /* ------------------------------------------------------------------ stats */
 let statsDays = 30;
+/* ------------------------------------------------------------------ compare (5.60) */
+async function pgCompare(main) {
+  main.innerHTML = `<div class="head"><div><h1>Compare</h1><p class="sub">Two results for the same request, shown without labels. Pick the better one: your picks show whether the best level is worth its time, and they tune the judge that chooses between takes.</p></div></div>
+    <section id="cmp"><p class="muted">Loading…</p></section>
+    <section class="panel" style="margin-top:22px"><div class="row" style="margin-bottom:8px"><h2 style="margin:0">What your picks say</h2></div><div id="cstats"><p class="muted">Loading…</p></div></section>
+    <section class="panel" style="margin-top:18px"><div class="row" style="margin-bottom:8px"><h2 style="margin:0">Bench runs</h2><span class="grow"></span>
+      <label class="row" style="gap:6px"><input type="checkbox" id="bslow"> Include the two video cases (about 35 minutes more)</label>
+      <button class="btn" id="brun">Start a bench run</button></div>
+      <p class="muted" style="margin-top:0">A bench run makes every test case twice, at the standard and the best level, with the same seed, into the personal library. About an hour without the videos.</p>
+      <div id="bruns"><p class="muted">Loading…</p></div></section>`;
+  const navId = state.navId;
+  $("#brun").onclick = async () => {
+    $("#brun").disabled = true;
+    try { const r = await api("/api/bench/run", {method: "POST", body: {include_slow: $("#bslow").checked}}); toast(`Bench run started: ${r.queued} jobs queued`); loadRuns(); }
+    catch (e) { toast(e.message, true); }
+    finally { $("#brun").disabled = false; }
+  };
+  async function loadPair() {
+    const box = $("#cmp");
+    const d = await api("/api/compare/next");
+    if (navId !== state.navId) return;
+    const p = d.pair;
+    if (!p) { box.innerHTML = `<div class="empty">Nothing left to compare. Start a bench run below; its pairs appear here as the jobs finish.</div>`; document.onkeydown = null; return; }
+    const media = (url, gain, side) => p.kind === "image" ? `<img src="${esc(url)}" alt="${side} result">`
+      : p.kind === "video" ? `<video src="${esc(url)}" controls loop playsinline preload="metadata"></video>`
+      : `<audio src="${esc(url)}" controls preload="metadata" data-gain="${gain ?? 1}"></audio>`;
+    box.innerHTML = `${p.brief ? `<p class="cmp-brief">${esc(p.brief)}</p>` : ""}
+      <div class="cmp-pair"><div class="cmp-side" id="sl"><h3>Left</h3>${media(p.left, p.left_gain, "Left")}</div><div class="cmp-side" id="sr"><h3>Right</h3>${media(p.right, p.right_gain, "Right")}</div></div>
+      <div class="cmp-vote">${p.kind === "video" ? `<button class="btn ghost" id="both">Play both</button>` : ""}
+        <button class="btn" data-pick="left">Left is better <kbd>1</kbd></button><button class="btn" data-pick="same">About the same <kbd>2</kbd></button><button class="btn" data-pick="right">Right is better <kbd>3</kbd></button></div>
+      <p class="muted" style="text-align:center;margin:4px 0 0">${p.remaining} pair${p.remaining === 1 ? "" : "s"} left · ${esc(p.tool.replace(/_/g, " "))}${p.kind === "audio" ? " · both play at the same loudness" : ""}</p>`;
+    $$("audio[data-gain]", box).forEach(a => a.volume = Math.max(0, Math.min(1, +a.dataset.gain)));
+    $("#both") && ($("#both").onclick = () => $$("video", box).forEach(v => { v.currentTime = 0; v.play(); }));
+    const vote = async pick => {
+      document.onkeydown = null;
+      $$("[data-pick]", box).forEach(b => b.disabled = true);
+      if (pick !== "same") $(pick === "left" ? "#sl" : "#sr").classList.add("picked");
+      try {
+        const r = await api("/api/compare/vote", {method: "POST", body: {pair: p.pair, flip: p.flip, pick}});
+        const what = r.type === "level" ? (r.picked === "same" ? "Saved: no difference between standard and best." : `Saved: you picked the ${r.picked} level.`)
+          : (r.picked === "same" ? "Saved: no difference between the judge's two takes." : r.picked === "winner" ? "Saved: you agreed with the judge." : "Saved: you preferred the take the judge ranked second.");
+        toast(what); loadPair(); loadStats();
+      } catch (e) { toast(e.message, true); $$("[data-pick]", box).forEach(b => b.disabled = false); }
+    };
+    $$("[data-pick]", box).forEach(b => b.onclick = () => vote(b.dataset.pick));
+    document.onkeydown = e => { if (state.route !== "compare" || $(".scrim") || e.target.closest("input,textarea,select,button,video,audio")) return;
+      const k = {"1": "left", "ArrowLeft": "left", "2": "same", "3": "right", "ArrowRight": "right"}[e.key]; if (k) { e.preventDefault(); vote(k); } };
+  }
+  async function loadStats() {
+    const d = await api("/api/compare/stats");
+    if (navId !== state.navId) return;
+    const rows = Object.entries(d.tools);
+    const pct = v => v == null ? "–" : Math.round(100 * v) + "%";
+    const w = Object.entries(d.weights || {});
+    $("#cstats").innerHTML = rows.length ? `<div class="tw"><table><thead><tr><th>Tool</th><th class="num">Best preferred</th><th class="num">Standard preferred</th><th class="num">No difference</th><th class="num">Best wins</th><th class="num">Agreed with the judge</th><th class="num">Disagreed</th><th class="num">Agreement</th></tr></thead><tbody>
+      ${rows.map(([t, r]) => `<tr><td>${esc(t.replace(/_/g, " "))}</td><td class="num">${r.best}</td><td class="num">${r.standard}</td><td class="num">${r.level_same}</td><td class="num">${pct(r.best_share)}</td><td class="num">${r.agree}</td><td class="num">${r.disagree}</td><td class="num">${pct(r.agreement)}</td></tr>`).join("")}</tbody></table></div>
+      <p class="muted">${d.votes} pick${d.votes === 1 ? "" : "s"} so far. ${w.length ? "The judge now weighs " + w.map(([k, v]) => `${k}s by match ${Math.round(v.match * 100)}%, cleanness ${Math.round(v.clean * 100)}%, look ${Math.round(v.look * 100)}% (from ${v.votes} picks)`).join("; ") + "." : "After 12 judge picks on pictures or on videos, the judge's weights are fitted to them."}</p>`
+      : `<div class="empty">No picks yet. Compare a few pairs above and the results show up here.</div>`;
+  }
+  async function loadRuns() {
+    const d = await api("/api/bench/runs");
+    if (navId !== state.navId) return;
+    $("#bruns").innerHTML = d.runs.length ? `<div class="tw"><table><thead><tr><th>Run</th><th class="num">Finished</th><th class="num">Running or queued</th><th class="num">Failed</th></tr></thead><tbody>
+      ${d.runs.map(r => `<tr><td>${esc(r.id.replace(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2}).*/, "$1-$2-$3 $4:$5"))}</td><td class="num">${r.done} of ${r.planned}</td><td class="num">${r.active}</td><td class="num" style="${r.failed ? "color:var(--slag)" : ""}">${r.failed}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">No bench runs yet.</div>`;
+  }
+  await Promise.all([loadPair(), loadStats(), loadRuns()]);
+}
 async function pgStats(main) {
   main.innerHTML = `<div class="head"><div><h1>Stats</h1><p class="sub">How the GPU's time is spent, from the job history.</p></div>
     <div class="seg" id="days">${[7, 30, 90, 365].map(d => `<button data-d="${d}" class="${statsDays === d ? "on" : ""}">${d === 365 ? "1 year" : d + " days"}</button>`).join("")}</div></div><div id="sb"><p class="muted">Loading…</p></div>`;

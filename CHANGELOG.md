@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.60.0 (2026-12-19)
+Quality batch B: the bench and the blind compare page. Includes 5.59.0. Deploy media-mcp: `bash deploy.sh`.
+
+- **Console > Compare.** Two results for the same request side by side, unlabelled and in random order (audio played
+  at the quieter one's loudness, videos with "Play both"); pick Left, About the same or Right (keys 1, 2, 3). Two kinds
+  of pairs: the standard job against the best job of a case (does best win?) and the best job's winner against its
+  runner-up (does the judge pick what you would?). After a pick the page says what you chose.
+- **Bench runs.** A fixed test set of invented subjects with fixed seeds (6 pictures including lettering and hands,
+  3 voices, 4 sounds, 2 songs, 1 background piece; the 2 videos only when asked), each made at standard and at best
+  into the personal library. The page lists runs and their progress, and a table of what the picks say per tool
+  (how often best wins, how often you agree with the judge).
+- **Judge weights from your picks.** After 12 judge picks on pictures or on videos, the judge's weights for match,
+  cleanness and look are fitted to them (logistic regression on the score differences, pulled toward the current
+  weights); the vision judge uses them from then on.
+- `generate_speech`, `generate_dialogue`, `generate_sfx`, `generate_music` and `generate_bgm` take `quality_level`.
+- The copies kept before a repair or a touch-up (5.59) now come after the runner-up, so alt1 stays the judge's second.
+- Tests: check_560 (39 checks).
+
 ## 5.59.0 (2026-12-19)
 Quality batch A. Deploy media-mcp: `bash deploy.sh` (no ComfyUI step).
 

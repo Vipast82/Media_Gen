@@ -12,6 +12,7 @@ cannot be asked, sharpness picks, and the job says so.
 from __future__ import annotations
 
 import base64
+import json
 import io
 import logging
 import math
@@ -35,6 +36,20 @@ SHEET_TILE = 640              # px, the longer side of each candidate on the con
 PAIR_SIDE = 1024              # px, the longer side of each picture in the close look
 CLOSE_CALL = 1.0              # composite points: closer than this and the close look decides
 W_MATCH, W_CLEAN, W_LOOK = 0.45, 0.35, 0.20
+DEFAULT_WEIGHTS = {"image": (W_MATCH, W_CLEAN, W_LOOK), "video": (W_MATCH, W_CLEAN, W_LOOK)}
+WEIGHTS_FILE = None           # 5.60: set by bench.init; weights fitted to Victor's votes on the compare page
+
+
+def weights(kind: str) -> tuple:
+    """(match, clean, look) for "image" or "video": fitted ones when the compare page has enough votes."""
+    try:
+        if WEIGHTS_FILE is not None and WEIGHTS_FILE.is_file():
+            w = (json.loads(WEIGHTS_FILE.read_text()) or {}).get(kind)
+            if w:
+                return float(w["match"]), float(w["clean"]), float(w["look"])
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_WEIGHTS.get(kind, DEFAULT_WEIGHTS["image"])
 RANK_BONUS = 1.5              # points for first place in the judge's own ranking (5.52.1: its scores bunch up)
 
 
@@ -378,7 +393,8 @@ def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, 
                 m = _num(v.get("match"))
                 sev = _num(v.get("severity"))
                 look = _num(v.get("look"))
-                comp = W_MATCH * m + W_CLEAN * (10 - sev) + W_LOOK * look + 0.3 * sharp_r[i]
+                wm, wc, wl = weights("video" if video else "image")
+                comp = wm * m + wc * (10 - sev) + wl * look + 0.3 * sharp_r[i]
                 rank = [str(x).strip().upper()[:1] for x in (ans.get("ranking") or [])]
                 if sorted(rank) == letters and len(rank) == n:     # a full, valid ranking: worth up to 1.5 points
                     comp += RANK_BONUS * (n - 1 - rank.index(L)) / (n - 1)

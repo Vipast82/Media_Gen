@@ -38,6 +38,14 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   keyframes. Best-level pictures get a face and hand touch-up (YuNet faces, judge-boxed hands, FLUX 3 Klein at twice
   the size, kept only if the judge prefers it; `IMAGE_DETAIL=off`), and pictures asked at 1.5 MP or more also get a
   SeedVR2 x2 copy (`hires`).
+- **Measuring it (5.60).** Console > Compare shows two results for the same request without labels; pick the better
+  one with the buttons or the keys 1, 2, 3. "Start a bench run" makes the fixed test set (6 pictures, 3 voices,
+  4 sounds, 2 songs, 1 background piece; 2 videos when asked) at standard and at best with the same seeds, into the
+  personal library. Two kinds of pairs come out: standard against best (does best win?) and the best job's winner
+  against its runner-up (does the judge agree with you?). After 12 judge picks on pictures or on videos, the judge's
+  weights for match, cleanness and look are fitted to your picks. API: `/api/bench/cases`, `POST /api/bench/run`,
+  `/api/bench/runs`, `/api/compare/next`, `POST /api/compare/vote`, `/api/compare/stats`. `generate_speech`,
+  `generate_dialogue`, `generate_sfx`, `generate_music` and `generate_bgm` now take `quality_level` too.
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered
