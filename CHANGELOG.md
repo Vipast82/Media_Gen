@@ -1,5 +1,44 @@
 # Changelog
 
+## 5.61.0 (2026-12-19)
+Quality batches C and D, private-library safety gates and fixes. Includes 5.59.0 and 5.60.0. Deploy media-mcp and the
+singer: `bash deploy.sh mcp singer` (the singer image gains the song judges).
+
+- **Private library: safety gates block first.** A saved reference is checked by the vision model for a real public
+  figure and for anyone who looks under 18; it is not saved when either is found, when the model is unsure, or when
+  the check cannot run. Every finished private picture (the pipeline and the one-shot private_image) and every
+  finished clip (three frames) gets the age check again, and "unsure" or "could not check" counts as a block; the file
+  is removed and the job says why. Krea 2's community licence requires such input and output checks. Research (Haiku
+  group, report "Private library model review"): no open offline minor classifier is reliable on its own, so the
+  checks err toward blocking.
+- **Private library: audio models no longer picked as picture models.** ACE Music Flash (ace_music_...) sorted first
+  among the checkpoints and a private picture job used it ("ACE Music Flash provides a decode-only audio model"). The
+  picture-checkpoint list leaves out audio, video and 3D files (ACE Music, SongBloom, YuE, LeVo, MiniMax, MMAudio,
+  foley, LTX, Stable Audio, Hi3D), and a job that names no model only picks from it.
+- **repaint_music (new tool): render one stretch of a song again.** ComfyUI 0.49's noise masks do not reach ACE-Step
+  1.5's one-dimensional audio latent (tested live), so the whole song is rendered again from its own latent at partial
+  strength and only the chosen stretch is spliced in with 0.5 s equal-power crossfades. Live (40 s instrumental):
+  strength 0.55 stayed on the beat (onset correlation 0.74 at zero lag), 0.75 rewrote the rhythm (0.04); the splice is
+  refused when the stretch no longer lines up (rhythm match under 0.4). The whole new render is kept as render_flac.
+- **Song judges in the music best-of** (singer service, CPU): SongEval (coherence, musicality, memorability, clarity,
+  naturalness; CC BY-NC-SA, private use) on MuQ-large features, and for songs with words, Parakeet reads the words back
+  and scores how clearly they are sung. Score: production quality + enjoyment + 2 x (SongEval mean - 3) - 6 x (1 -
+  clarity). MuQ's weights (1.3 GB, CC BY-NC) download into the singer's cache at first use.
+- **InfiniteTalk renders the whole speech by default** (the default 5 s cut a 19 s line short, as LongCat's did
+  before 5.56).
+- **A/Bs, live, no change made:** character sheets on Qwen-Image 2.1 + Multiple-Angles LoRA v2 against the current
+  Qwen Edit 2511 + angles LoRA (four views of an invented fox): 2511 got all four views right on white; 2.1 + v2 drew
+  the back-right quarter view facing front, greyed the background and shrank the character, so 2511 stays.
+  InfiniteTalk against LongCat on the same photo and voice: the same speed (about 1.8 min per second of video) and
+  equal-looking faces; LongCat stays for presenters. Voice bandwidth: VoxCPM2 48 kHz, Ming and Drama 44.1 kHz full
+  band; only Breeze is 24 kHz (nothing above 12 kHz), so AudioSR (6 GB) is not worth adding for one engine.
+- **Left out, with reasons:** the Qwen-Image 2.1 Fun ControlNet for pose-locked sheets (ComfyUI core support is still
+  an open pull request; the only other route is a two-day-old third-party node pack); BLIP-3D (no release found);
+  ControlFoley (no ComfyUI nodes, its own environment; HunyuanVideo-Foley is already here); an LTX pixel-upscaler A/B
+  in upscale_video (DFR already uses it inside its passes); LongCat W4A8 (about 7 % faster than W6A8 with three times
+  the error).
+- Tests: check_561 (16), check_562 (23).
+
 ## 5.60.0 (2026-12-19)
 Quality batch B: the bench and the blind compare page. Includes 5.59.0. Deploy media-mcp: `bash deploy.sh`.
 

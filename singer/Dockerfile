@@ -26,6 +26,15 @@ RUN python -c "import nltk; [nltk.download(p, download_dir='/opt/nltk_data', qui
 RUN pip install --no-deps audiobox_aesthetics==0.0.4 && pip install submitit "rich>=13.9.4" tqdm \
     && python -c "import audiobox_aesthetics.infer, transformers; print('judges ok')"
 
+# 5.62: song judges. SongEval toolkit (CC BY-NC-SA 4.0, private use) with its 100 MB checkpoint, pinned; MuQ
+# (code MIT, weights CC BY-NC 4.0, about 1.3 GB, downloaded at first use into HF_HOME). --no-deps keeps torch 2.8;
+# MuQ's import of x_clip is answered by a stand-in in audio_judge.py.
+ARG SONGEVAL_COMMIT=848fb2ff3a2a9d64dcb20d46f07238c28abd7add
+RUN git clone https://github.com/ASLP-lab/SongEval.git /opt/songeval \
+    && cd /opt/songeval && git checkout "$SONGEVAL_COMMIT" && rm -rf .git \
+    && pip install --no-deps muq==0.1.0 easydict==1.15 \
+    && python -c "import easydict, safetensors; print('song judge ok')"
+
 COPY singer_api.py singer_job.py parody_map.py soulx_compat.py word_check.py vocal_shape.py audio_judge.py /app/
 EXPOSE 8197
 CMD ["python", "/app/singer_api.py"]

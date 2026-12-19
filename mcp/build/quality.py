@@ -476,7 +476,8 @@ def audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[flo
       speech: speaker match to the voice clip (x20: 0.03 of cosine is worth 0.6) + production quality, minus the
               words check's error rate (x10)
       sfx / bgm: text match (CLAP cosine x10) + production quality
-      music: production quality + content enjoyment"""
+      music: production quality + content enjoyment (5.62: + SongEval and, for songs with words, how clearly they
+             are sung)"""
     if not s:
         return None
     aes = s.get("aes") or {}
@@ -494,6 +495,11 @@ def audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[flo
         parts = ([10.0 * float(s["clap"])] if s.get("clap") is not None else []) + ([float(pq)] if pq is not None else [])
         return round(sum(parts), 3) if parts else None
     parts = [float(x) for x in (pq, ce) if x is not None]
+    song = (s.get("song") or {}).get("mean")
+    if song is not None:                          # 5.62: SongEval 1-5, centred on 3 (x2: a full point is worth 2)
+        parts.append(2.0 * (float(song) - 3.0))
+    if s.get("lyrics") is not None:               # words read back 0-1: garbled lyrics cost up to 6 points
+        parts.append(-6.0 * (1.0 - float(s["lyrics"])))
     return round(sum(parts), 3) if parts else None
 
 

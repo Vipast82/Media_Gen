@@ -46,6 +46,11 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   weights for match, cleanness and look are fitted to your picks. API: `/api/bench/cases`, `POST /api/bench/run`,
   `/api/bench/runs`, `/api/compare/next`, `POST /api/compare/vote`, `/api/compare/stats`. `generate_speech`,
   `generate_dialogue`, `generate_sfx`, `generate_music` and `generate_bgm` now take `quality_level` too.
+- **5.61:** `repaint_music(song, start_seconds, end_seconds, caption, lyrics, strength)` renders one stretch of a song
+  again (a partial-strength re-render spliced in with crossfades; refused when it drifts off the beat). Music best-of
+  adds SongEval and, for songs with words, a check of how clearly they are sung. Private library: references are
+  checked for public figures and apparent age when saved, and every finished picture and clip is age-checked again;
+  unsure, or no check possible, blocks.
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered

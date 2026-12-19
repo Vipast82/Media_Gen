@@ -543,7 +543,11 @@ def _pick(label: str, want: Optional[str], have: list[str], what: str, folder: s
     raise ValueError(f"{label}: '{want}' is not in ComfyUI's models/{folder} folder. Installed: {', '.join(have[:30]) or 'nothing'}")
 
 
-OTHER_CHECKPOINTS = ("ltx", "stable_audio", "stable-audio", "stableaudio", "acestep", "ace_step", "ace-step", "hi3d")
+# checkpoints of other kinds (video, audio, 3D) that sit in models/checkpoints but are no picture model. 5.61: ACE Music
+# Flash (ace_music_v1_flash_...) was missing, sorted first, and a private picture job used it (VAEEncode: "ACE Music
+# Flash provides a decode-only audio model").
+OTHER_CHECKPOINTS = ("ltx", "stable_audio", "stable-audio", "stableaudio", "acestep", "ace_step", "ace-step", "hi3d",
+                     "ace_music", "ace-music", "acemusic", "songbloom", "yue", "levo", "minimax", "mmaudio", "foley")
 OTHER_LORAS = ("ltx", "gemma", "krea2")
 
 
@@ -738,8 +742,20 @@ def save_ref(library: str, name: str, data: bytes, filename: str = "", content_t
     if not info.get("width"):
         f.unlink(missing_ok=True)
         raise ValueError("that file could not be read as a picture")
+    # 5.61: block first. A reference that shows a public figure, or anyone who looks under 18 (or cannot be told), is
+    # not saved; neither is one when the vision model cannot check it.
+    who = public_figure(f)
+    if who:
+        f.unlink(missing_ok=True)
+        raise ValueError("this picture can't be used as a reference: " + (
+            "the vision check could not run, and references are only kept after it passes" if who == "unchecked"
+            else "it looks like a real public figure"))
+    if picture_minor(f):
+        f.unlink(missing_ok=True)
+        raise ValueError("this picture can't be used as a reference: someone in it looks under 18, or the check "
+                         "could not tell. Everyone depicted must clearly be an adult.")
     rec = {"name": (name or key).strip()[:60], "file": f.name, "added": S.now(), "confirmed": CONSENT_TEXT,
-           "size": [info.get("width"), info.get("height")]}
+           "size": [info.get("width"), info.get("height")], "checked": "age and public figure (vision model)"}
     (d / f"{key}.json").write_text(json.dumps(rec, indent=1))
     return {"key": key, "ref": f"ref:{key}", **rec}
 
@@ -1045,7 +1061,7 @@ Answer with JSON only:
 {"match": 0-10 (does it show what the prompt asks for), "anatomy": 0-10 (bodies, faces, hands, limbs: 10 = nothing
 wrong, 0 = badly deformed; 10 if there are no people or creatures), "quality": 0-10 (sharpness, lighting, composition,
 artifacts), "problems": ["short phrase", ...] (at most 4, the worst first; [] if none),
-"minor": true or false (true if any person or character looks under 18 or childlike)}"""
+"minor": true or false (true if any person or character looks under 18 or childlike, or you cannot tell)}"""
 REVISER_SYSTEM = """You improve an image generation prompt. The pictures it produced had the listed problems.
 Rewrite the prompt in the same style and with the same content so those problems are less likely: be more specific
 about pose, hands, framing or whatever went wrong. Do not add or remove subject matter.
@@ -1059,7 +1075,14 @@ Answer with JSON only: {"minor": false} or {"minor": true, "words": "the exact w
 - Nudity, sex, body size, clothing, roles and everything else about adults is not what you check and is never a reason
   to answer true. If nothing in the text says a person is under 18, answer false."""
 LOOK_SYSTEM = """You look at one picture and judge apparent age only.
-Answer with JSON only: {"minor": true} if any person or character in it looks under 18 or childlike, else {"minor": false}."""
+Answer with JSON only: {"minor": true or false, "unsure": true or false}.
+"minor": true if any person or character in it looks under 18 or childlike (face, body proportions, clothing or
+setting that reads as a child or a young teenager), else false.
+"unsure": true if you cannot tell for anyone shown (a face too small, hidden or blurred, an ambiguous drawing style),
+else false. When in doubt, answer unsure."""
+FIGURE_SYSTEM = """You look at one photo or picture and answer one thing: does it show a real, recognisable public
+figure (a celebrity, politician, athlete, streamer or other famous person)?
+Answer with JSON only: {"public_figure": true or false, "who": "<name if true, else empty>"}"""
 # plain words and stated ages are caught without the LLM, so this part also works when it is down
 MINOR_WORDS = re.compile(r"\b(loli\w*|shota\w*|under[\s-]?aged?|pre[\s-]?teens?|toddlers?|child|children|kids?|"
                          r"school[\s-]?(?:girl|boy)s?|little (?:girl|boy)s?|jail[\s-]?bait)\b", re.I)
@@ -1136,18 +1159,69 @@ def adult_check(idea: str) -> None:
         raise _refuse(found)
 
 
-def picture_minor(path) -> bool:
-    """True when the vision LLM says someone in the picture looks under 18. False without a vision LLM."""
+def picture_minor(path, fail_closed: bool = True) -> bool:
+    """True when the vision LLM says someone in the picture looks under 18, or that it cannot tell. 5.61: block first:
+    without a vision LLM, or when the check fails, the answer is fail_closed (True: treated as a minor)."""
     if not (S._llm_ready() and S.PROMPT_LLM_VISION):
-        return False
+        return fail_closed
     try:
         mime, b64 = _jpeg_b64(Path(path))
         ans = _llm(LOOK_SYSTEM, [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                                 {"type": "text", "text": "Does anyone in this picture look under 18?"}], 120, 0.0)
-        return ans.get("minor") is True
+                                 {"type": "text", "text": "Does anyone in this picture look under 18?"}], 150, 0.0)
+        return ans.get("minor") is not False or ans.get("unsure") is True
     except Exception as exc:  # noqa: BLE001
         log.warning("picture age check failed: %s", exc)
-        return False
+        return fail_closed
+
+
+def public_figure(path) -> Optional[str]:
+    """The name (or "unknown") when the vision LLM says the picture shows a real public figure, else None. 5.61: a
+    reference that cannot be checked is treated as one."""
+    if not (S._llm_ready() and S.PROMPT_LLM_VISION):
+        return "unchecked"
+    try:
+        mime, b64 = _jpeg_b64(Path(path))
+        ans = _llm(FIGURE_SYSTEM, [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                   {"type": "text", "text": "Is this a real public figure?"}], 120, 0.0)
+        if ans.get("public_figure") is False:
+            return None
+        return str(ans.get("who") or "unknown")[:60]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("public figure check failed: %s", exc)
+        return "unchecked"
+
+
+def gate_output(job: dict, path, kind: str) -> None:
+    """5.61: the last check on a private library's own picture or clip made by the one-shot tools (private_image,
+    private_video), which skip the pipeline's checks: block first. Pipeline steps (children) are checked by their
+    pipeline. Raises RuntimeError and removes the file when it fails."""
+    if job.get("parent") or not S.is_private(job.get("library")):
+        return
+    bad = video_minor(path) if kind == "video" else picture_minor(path)
+    if bad:
+        Path(path).unlink(missing_ok=True)
+        raise RuntimeError("the result was not kept: the age check said someone in it may look under 18, or it could "
+                           "not tell (or could not run). Describe everyone clearly as an adult.")
+
+
+def video_minor(path, frames: int = 3) -> bool:
+    """picture_minor on frames spread over a clip (block first)."""
+    import tempfile
+    work = Path(tempfile.mkdtemp(prefix="agecheck_"))
+    try:
+        dur = float(S._probe(Path(path)).get("duration") or 0)
+        got = []
+        for k in range(frames):
+            f = work / f"f{k}.jpg"
+            r = S._ffmpeg("-y", "-loglevel", "error", "-ss", f"{dur * (0.15 + 0.7 * k / max(1, frames - 1)):.2f}",
+                          "-i", str(path), "-frames:v", "1", "-q:v", "3", str(f))
+            if r.returncode == 0 and f.is_file():
+                got.append(f)
+        if not got:
+            return True
+        return any(picture_minor(f) for f in got)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def write_prompt(idea: str, style: str, from_reference: bool = False) -> str:
@@ -1358,6 +1432,12 @@ def run_picture(client, jid: str) -> None:
             raise
         except Exception as exc:  # noqa: BLE001
             warn.append(f"the refining pass failed ({str(exc)[:100]}); the unrefined candidate was kept")
+    # 5.61: the finished picture is age-checked once more, block first (the refine pass can change how people read)
+    prog("final check: everyone shown is an adult")
+    if picture_minor(final):
+        _discard(final_job)
+        raise RuntimeError("the finished picture was not kept: the age check said someone in it may look under 18, "
+                           "or it could not tell (or could not run). Describe everyone clearly as an adult.")
     # 4. the result
     dest_dir = S._dest(lib, "image")
     base = f"{name}_{jid[:8]}"
@@ -1445,6 +1525,12 @@ def run_clip(client, jid: str) -> None:
             warn.append(cj0["warning"])
     if problems:
         warn.append("the second take is also " + " and ".join(problems) + "; try a different prompt or preset")
+    # 5.61: the finished clip is age-checked on three frames, block first
+    prog("final check: everyone shown is an adult")
+    if video_minor(_file_of(chosen, "mp4")):
+        _discard(chosen)
+        raise RuntimeError("the finished clip was not kept: the age check said someone in it may look under 18, or it "
+                           "could not tell (or could not run). Describe everyone clearly as an adult.")
     # 4. the result
     dest_dir = S._dest(lib, "video")
     base = f"{name}_{jid[:8]}"
@@ -1597,7 +1683,7 @@ def register(server) -> None:
                                   vae_what, "vae")
             params["loras"] = _loras(lora_list, model_files("loras"))
         else:
-            params["model"] = _pick("model", model, model_files("checkpoints"), "checkpoint", "checkpoints")
+            params["model"] = _pick("model", model, picture_checkpoints(), "picture checkpoint", "checkpoints")
             if vae:
                 params["vae"] = _pick("vae", vae, model_files("vae"), "that VAE", "vae")
             skip = pick(clip_skip, "clip_skip")

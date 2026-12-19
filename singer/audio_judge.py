@@ -22,6 +22,33 @@ import numpy as np
 SPEAKER_MODEL = os.environ.get("JUDGE_SPEAKER_MODEL", "microsoft/wavlm-base-plus-sv")
 CLAP_MODEL = os.environ.get("JUDGE_CLAP_MODEL", "laion/larger_clap_general")
 MAX_SECONDS = 30.0            # a judge listens to at most this much (the middle of a long file)
+# 5.62: song-level judges. SongEval (ASLP-lab, CC BY-NC-SA 4.0: private use) scores coherence, musicality,
+# memorability, clarity and naturalness 1-5 from MuQ-large features (OpenMuQ, CC BY-NC 4.0); Parakeet reads the
+# words back for songs with lyrics (on the whole mix: the takes of one song are compared with each other).
+SONGEVAL_DIR = os.environ.get("SONGEVAL_DIR", "/opt/songeval")
+MUQ_MODEL = os.environ.get("JUDGE_MUQ_MODEL", "OpenMuQ/MuQ-large-msd-iter")
+SONG_MAX_SECONDS = 120.0
+PARAKEET = os.environ.get("JUDGE_PARAKEET",
+                          "/singer/models/SoulX-Singer-Preprocess/parakeet-tdt-0.6b-v2/parakeet-tdt-0.6b-v2.nemo")
+LYRIC_CHUNK_S = 20.0
+
+
+def _xclip_stand_in() -> None:
+    """MuQ's package imports x_clip's tokenizer for a text model SongEval never uses; a stand-in keeps x_clip (and
+    its training dependencies) out of this image."""
+    import sys
+    import types
+    if "x_clip" in sys.modules:
+        return
+    try:
+        import x_clip  # noqa: F401
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    m, t = types.ModuleType("x_clip"), types.ModuleType("x_clip.tokenizer")
+    t.tokenizer = None
+    m.tokenizer = t
+    sys.modules["x_clip"], sys.modules["x_clip.tokenizer"] = m, t
 
 
 def load(path: str, rate: int, max_s: float = MAX_SECONDS) -> np.ndarray:
@@ -39,7 +66,7 @@ def load(path: str, rate: int, max_s: float = MAX_SECONDS) -> np.ndarray:
 class Judges:
     def __init__(self, device: str = "cpu"):
         self.device = device
-        self._spk = self._aes = self._clap = None
+        self._spk = self._aes = self._clap = self._song = self._ears = None
         self._ref_cache: dict = {}
 
     # ---- speaker similarity
@@ -75,6 +102,43 @@ class Judges:
         out = self._aes.forward([{"path": wav, "sample_rate": 16000}])[0]
         return {k: round(float(v), 3) for k, v in out.items()}
 
+    # ---- song aesthetics (SongEval)
+    def songeval(self, path: str) -> dict:
+        import importlib.util
+        import torch
+        if self._song is None:
+            _xclip_stand_in()
+            from muq import MuQ
+            from safetensors.torch import load_file
+            spec = importlib.util.spec_from_file_location("songeval_model", f"{SONGEVAL_DIR}/model.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            gen = mod.Generator(in_features=1024, ffd_hidden_size=4096, num_classes=5, attn_layer_num=4)
+            gen.load_state_dict(load_file(f"{SONGEVAL_DIR}/ckpt/model.safetensors", device="cpu"), strict=False)
+            self._song = (MuQ.from_pretrained(MUQ_MODEL).to(self.device).eval(), gen.to(self.device).eval())
+        muq, gen = self._song
+        wav = torch.from_numpy(load(path, 24000, SONG_MAX_SECONDS)).unsqueeze(0).to(self.device)
+        with torch.no_grad():
+            feats = muq(wav, output_hidden_states=True)["hidden_states"][6]
+            v = gen(feats).squeeze(0).cpu().tolist()
+        names = ("coherence", "musicality", "memorability", "clarity", "naturalness")
+        out = {n: round(float(x), 3) for n, x in zip(names, v)}
+        out["mean"] = round(sum(out.values()) / len(names), 3)
+        return out
+
+    # ---- the words of a song read back
+    def lyrics_clarity(self, path: str, lyrics: str) -> float:
+        import word_check as wc
+        import tempfile
+        if self._ears is None:
+            self._ears = wc.Listener(PARAKEET, self.device, tempfile.mkdtemp(prefix="judge_ears_"))
+        a = load(path, 16000, 600.0)
+        n = int(LYRIC_CHUNK_S * 16000)
+        chunks = [a[i:i + n] for i in range(0, len(a), n) if len(a[i:i + n]) > 16000]
+        heard = " ".join(self._ears.hear(chunks, 16000))
+        sung = " ".join(l for l in str(lyrics).splitlines() if l.strip() and not l.strip().startswith("["))
+        return wc.clarity(sung, heard)
+
     # ---- text-audio match
     def clap_sim(self, path: str, text: str) -> float:
         import torch
@@ -95,8 +159,8 @@ class Judges:
 
 
 def score(items: list, device: str = "cpu", judges: Optional[Judges] = None) -> list:
-    """items: [{"file": path, "ref": voice clip or None, "text": sound description or None,
-                "want": ["speaker", "aes", "clap"]}] -> [{...scores...}] in the same order. A judge that fails on an
+    """items: [{"file": path, "ref": voice clip or None, "text": sound description or None, "lyrics": song words or
+                None, "want": ["speaker", "aes", "clap", "song", "lyrics"]}] -> [{...scores...}] in the same order. A judge that fails on an
     item leaves its key out and adds "errors"."""
     j = judges or Judges(device)
     out = []
@@ -114,6 +178,16 @@ def score(items: list, device: str = "cpu", judges: Optional[Judges] = None) -> 
                 r["aes"] = j.aesthetics(it["file"])
             except Exception as exc:  # noqa: BLE001
                 errs.append(f"aes: {str(exc)[:120]}")
+        if "song" in want:
+            try:
+                r["song"] = j.songeval(it["file"])
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"song: {str(exc)[:120]}")
+        if "lyrics" in want and it.get("lyrics"):
+            try:
+                r["lyrics"] = j.lyrics_clarity(it["file"], it["lyrics"])
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"lyrics: {str(exc)[:120]}")
         if "clap" in want and it.get("text"):
             try:
                 r["clap"] = round(j.clap_sim(it["file"], it["text"]), 4)

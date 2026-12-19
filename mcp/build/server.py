@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.60.0"
+SERVER_VERSION = "5.61.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2735,6 +2735,20 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
             log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
     if quality_report:
         _update(jid, quality=quality_report)
+    sp = (job["params"].get("post") or {}).get("splice")
+    if sp and engines30 is not None:              # 5.62: repaint_music keeps only its stretch of the new render
+        render = master.with_name(master.stem + "_render.flac")
+        master.replace(render)
+        try:
+            info = engines30.splice(sp["original"], render, master, float(sp["start"]), float(sp["end"]),
+                                    float(sp.get("fade") or engines30.FADE_S))
+            _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [
+                f"Rendered {sp['start']:.1f}-{sp['end']:.1f} s again and spliced it in (rhythm match "
+                f"{info['rhythm_match']:.2f}); the whole new render is kept as _render.flac."])
+            alt_files["render_flac"] = _url(render)
+        except ValueError as exc:
+            render.replace(master)
+            raise RuntimeError(f"repaint not spliced: {exc}")
 
     pad, wanted = job["params"].get("tail_pad", 0), job["params"].get("duration")
     loop_cfg = (job["params"].get("post") or {}).get("loop")
@@ -2984,6 +2998,8 @@ def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quali
     for i, item in enumerate(images):
         out = _take(item, dest_dir / (f"{base}.png" if i == 0 else f"{base}_{i + 1}.png"))
         files["png" if i == 0 else f"png{i + 1}"] = _url(out)
+        if is_private(job.get("library")) and "private" in sys.modules:     # 5.61: block first
+            sys.modules["private"].gate_output(job, out, "image")
     for k, item in enumerate(alternates or [], 1):     # 5.52: the best level's runners-up, best first
         try:
             files[f"alt{k}"] = _url(_take(item, dest_dir / f"{base}_alt{k}.png"))
@@ -3021,6 +3037,8 @@ def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quali
     dest_dir = _dest(job["library"], "video")
     base = f"{job['name']}_{jid[:8]}"
     out = _take(videos[0], dest_dir / f"{base}.mp4")
+    if is_private(job.get("library")) and "private" in sys.modules:         # 5.61: block first
+        sys.modules["private"].gate_output(job, out, "video")
     alt_files = {}
     for k, item in enumerate(alternates or [], 1):   # 5.54: the best level's runner-up clip(s)
         try:
@@ -3761,12 +3779,17 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     kind = job["kind"]
     text = p.get("prompt") or p.get("caption") or p.get("tags") or ""
     want = ["clap", "aes"] if kind in ("sfx", "bgm") and text else ["aes"]
-    items = [{"file": str(_audio_src(_outputs(e, "audio")[0])), "text": str(text)[:400] or None, "want": want}
-             for _, e in takes]
+    lyrics = str(p.get("lyrics") or "").strip() if kind == "music" and not p.get("instrumental") else ""
+    if kind == "music":
+        want = ["aes", "song"] + (["lyrics"] if lyrics else [])     # 5.62: SongEval, and the words read back
+    items = [{"file": str(_audio_src(_outputs(e, "audio")[0])), "text": str(text)[:400] or None, "want": want,
+              **({"lyrics": lyrics[:3000]} if lyrics else {})} for _, e in takes]
     scores = _singer_score(jid, items)
     if scores:
         order = _q.rank_takes(kind, scores)
-        judge = "text match + production quality" if "clap" in want else "production quality + enjoyment"
+        judge = ("text match + production quality" if "clap" in want else
+                 "song judges (SongEval, production quality, enjoyment" + (", words read back)" if lyrics else ")")
+                 if kind == "music" else "production quality + enjoyment")
     else:
         order, judge = list(range(len(takes))), "unjudged (the judges did not answer): first take kept"
     rows = [{"take": i + 1, "seed": takes[i][0], **((scores or [{}] * len(takes))[i]),
@@ -3778,6 +3801,10 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
         bits.append(f"production quality {best['aes'].get('PQ', 0):.1f}/10")
     if best.get("clap") is not None:
         bits.append(f"text match {best['clap']:.2f}")
+    if best.get("song"):
+        bits.append(f"SongEval {best['song'].get('mean', 0):.2f}/5")
+    if best.get("lyrics") is not None:
+        bits.append(f"words {round(100 * best['lyrics'])}% clear")
     _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + ["; ".join(bits) + "."])
     alternates = [_outputs(takes[i][1], "audio")[0] for i in order[1:4]]
     return takes[order[0]][1], alternates, report
@@ -6327,7 +6354,8 @@ def generate_video(
         return engines29.longcat_submit(prompt, library, image, audio, audio_start_seconds,
                                         duration_seconds if duration_seconds != 5.0 else None, resolution, seed, name)
     if engine == "infinitetalk":
-        return _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, duration_seconds, resolution,
+        return _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds,
+                                    duration_seconds if duration_seconds != 5.0 else None, resolution,
                                     seed, name)
     duration = round(_check_range("duration_seconds", duration_seconds, 2.0, LONG_MAX_SECONDS), 2)
     long = duration > LTX_MAX_SECONDS
@@ -6394,6 +6422,8 @@ def _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, dur
     alen = float(_probe(inputs["audio"]).get("duration") or 0)
     start = round(_check_range("audio_start_seconds", audio_start_seconds, 0, max(0.0, alen - 1.0)), 3)
     most = min(IT_MAX_SECONDS, max(2.0, alen - start))
+    if duration_seconds is None:                            # 5.61: the whole speech (the default 5 s cut it short)
+        duration_seconds = most
     try:
         if most < float(duration_seconds) <= most + 0.1:     # rounding overshoot at the audio's end (5.46.4)
             duration_seconds = most
@@ -8252,6 +8282,14 @@ try:
 except ImportError as exc:
     engines29 = None
     log.warning("engines29.py not loaded (%s); LongCat talking videos and retake_video are off", exc)
+
+# ---------------------------------------------------------------- ACE-Step repaint (engines30.py, 5.62.0)
+try:
+    import engines30  # noqa: E402
+    engines30.register(sys.modules[__name__])
+except ImportError as exc:
+    engines30 = None
+    log.warning("engines30.py not loaded (%s); repaint_music is off", exc)
 
 # ---------------------------------------------------------------- whole-body dance and singing (bodymotion.py, 5.46.0)
 try:
