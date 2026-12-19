@@ -141,6 +141,12 @@ with TestClient(S.mcp.streamable_http_app()) as c:
     check(any(row["job_id"] == "fedcba987654" for row in c.get("/api/bench/runs", headers=H).json()["runs"][0]["rows"]),
           "the run records its job")
     check(c.get("/api/compare/next", headers=H).json()["pair"] is None, "no pair left")
+    real_next = B.next_pair
+    B.next_pair = lambda *a: {"pair": "p1", "left": S.PUBLIC_BASE_URL + "/files/personal/image/a.png",
+                              "right": S.PUBLIC_BASE_URL + "/files/personal/image/b.png"}
+    pr = c.get("/api/compare/next", headers=H).json()["pair"]
+    check(pr["left"] == "/files/personal/image/a.png" and pr["right"].startswith("/files/"), ("same-origin pair", pr))
+    B.next_pair = real_next
     check(c.post("/api/compare/vote", headers=H, json={"pair": "nope", "pick": "left"}).status_code == 400, "unknown pair")
     st = c.get("/api/compare/stats", headers=H).json()
     check("image" in st["weights"] and st["votes"] >= 14, st)

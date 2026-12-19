@@ -214,12 +214,12 @@ check({"alt1_flac", "alt2_flac", "alt3_flac"} <= set(js["files"]) and all(S._url
 check(js["quality"]["kept_seed"] == (3 + 7919 * 3) % (2 ** 63), "the kept seed is recorded")
 
 # music on a slow engine: one take
-mjob = dict(sjob, id="jmusic000001", tool="generate_music", kind="music",
-            params={"prompt": "x", "seed": 1, "engine": "minimax", "quality_level": "best"})
+mjob = dict(sjob, id="jmusic000001", tool="generate_music", kind="music", workflow="minimax_music",   # 5.61.1: the
+            params={"prompt": "x", "seed": 1, "duration": 180, "quality_level": "best"})          # real job shape
 S._jobs["jmusic000001"] = mjob
 e = sfx_entry(0)
 w2, a2, r2 = S._best_of_audio(None, "jmusic000001", S._get("jmusic000001"), e)
-check(w2 is e and r2 == {"level": "best", "candidates": 1}, "MiniMax songs stay at one take (15-20 min each)")
+check(w2 is e and r2 == {"level": "best", "candidates": 1}, "long MiniMax songs stay at one take")
 
 # singer side wiring and the image
 _sj = open(Path(S.__file__).resolve().parents[2] / "singer" / "singer_job.py").read()

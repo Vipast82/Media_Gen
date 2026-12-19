@@ -1,5 +1,43 @@
 # Changelog
 
+## 5.61.2 (2026-12-19)
+Includes 5.61.1 (which was not deployed). Fixes from the second live test of 5.61.0, plus a model-free video check.
+Deploy: `bash deploy.sh mcp singer` (the singer image changed).
+
+- **SongEval never ran (singer).** MuQ's text module reads `tokenizer.vocab_size` when it is imported, and the x_clip
+  stand-in was `None`, so every song take failed with "'NoneType' object has no attribute 'vocab_size'" and was ranked
+  on production quality alone. The stand-in now carries x_clip's vocab size and refuses text use plainly; the import
+  was checked against muq 0.1.0.
+- **The sung-word check never ran.** The takes were copied to the singer service without their lyrics, so the word
+  clarity score was silently skipped. Lyrics that are only section tags (such as `[Instrumental]`) no longer ask for
+  a word check.
+- **A judge that fails is named in the job note** ("not judged by SongEval (it failed; see the log)") instead of
+  disappearing.
+- **MiniMax Music 3, YuE2 and ACE Flash songs ignored the quality level.** Their params had no level, so a
+  "standard" song ran at the server default (best, two takes). They now record the level. The one-take rule for slow
+  engines never fired either (it looked for an `engine` param these jobs do not have); it now goes by workflow and
+  applies to songs over 90 s (a 45 s MiniMax take renders in about 2 minutes, live).
+- **Frame-jump check for best-level clips (new, no model).** Every best-level video is scanned at 64x36 grey for
+  sudden frame-to-frame jumps (a flash frame, a pop, an unwanted cut) far above the clip's own median change. Jumps
+  are noted on the job, and their frames are added to the sheet the repair judge looks at. Tested on real clips
+  (DFR, LTX city/dog, InfiniteTalk: no false alarms; an injected flash frame and a hard cut were both found).
+- **Clipping and dropout checks for music and BGM takes (new, no model).** Each raw take is checked for runs of
+  full-scale samples (more than 0.05 % of samples is "clipped") and, for music and BGM, an internal silence longer
+  than 2.5-3 s ("dropout"). A defective take loses 4 points in the best-of, and the note names it. Tested on today's
+  takes: the clipping repaint render is flagged; the bench songs and BGM are not.
+- **Pairwise judgements asked both ways round.** The face/hand touch-up, the video repair and the close call between
+  the two leading candidates are now shown to the judge twice, with the sides swapped, and act only when both answers
+  agree (a split keeps the picture or clip as it was, or the scores' order). The touch-up view and prompt no longer say
+  which side is "before" or "after". A judge that leans to one side can no longer get a repair accepted by itself.
+- **Job notes:** the high-resolution copy now says so ("A 2912x2912 copy upscaled 2x with SeedVR2 7B is saved as
+  _hires.png"); the automatic repair says when it found nothing to fix, or why it left a fault alone.
+- **Progress label:** after the start picture is widened the job now says "rendering the video" (the widening label
+  stayed up through the whole DFR render).
+- **InfiniteTalk estimate:** about 1.5-2.2 minutes per second of video (measured 2 min/s); it said 1-2 minutes for a
+  whole speech.
+- **Compare page pictures:** pairs are served as same-origin `/files/` paths; the absolute LAN `http://` address is
+  blocked as mixed content on the https console domain.
+
 ## 5.61.1 (2026-12-19)
 Fixes from the live test of 5.61.0. Deploy media-mcp: `bash deploy.sh mcp`.
 

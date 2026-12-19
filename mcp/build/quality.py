@@ -32,6 +32,8 @@ CANDIDATES = {"generate_image": 4, "edit_image": 3, "create_character_sheet": 2,
 VIDEO_BEST_MAX_S = 10.0       # longer clips stay at one take (4-5 min a clip on the 4060 Ti)
 STRIP_FRAMES = 6
 SLOW_MUSIC_ENGINES = ("minimax", "yue2")     # 15-20 min a song on the 4060 Ti: one take until measured
+SLOW_MUSIC_WORKFLOWS = ("minimax_music", "yue2")
+SLOW_MUSIC_SECONDS = 90.0     # 5.61.1: a 45 s MiniMax take renders in about 2 min (live); longer songs stay at one take
 SHEET_TILE = 640              # px, the longer side of each candidate on the contact sheet
 PAIR_SIDE = 1024              # px, the longer side of each picture in the close look
 CLOSE_CALL = 1.0              # composite points: closer than this and the close look decides
@@ -253,21 +255,90 @@ def find_flaw(frames: Sequence, times: Sequence[float], brief: str, ask: Optiona
         return None
 
 
+JUMP_RATIO = 6.0          # 5.61.1: a frame-to-frame change this many times the clip's median change...
+JUMP_MIN = 8.0            # ...and at least this big (mean absolute grey difference, 0-255, at 64x36) is a "jump"
+JUMP_EDGE_S = 0.15        # the first and last instants are left out (fades, encoder start-up)
+
+
+def frame_jumps(video, max_jumps: int = 3) -> list:
+    """5.61.1: sudden frame-to-frame jumps in one clip (a flash frame, a pop, an unwanted cut), found without any
+    model: every frame at 64x36 grey, the mean change from the frame before, and changes far above the clip's own
+    median. Returns [{"t": seconds, "ratio": size against the median, "snap_back": the next frame returns to the one
+    before (a single bad frame)}], biggest first; [] when the clip is smooth or cannot be read."""
+    try:
+        import subprocess
+        import numpy as np
+        w, h = 64, 36
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=avg_frame_rate", "-of", "csv=p=0", str(video)], capture_output=True, text=True)
+        num, _, den = (probe.stdout.strip() or "24/1").partition("/")
+        fps = float(num) / float(den or 1) if float(den or 1) else 24.0
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-vf", f"scale={w}:{h}:flags=area,format=gray",
+                              "-f", "rawvideo", "-"], capture_output=True, timeout=300).stdout
+        n = len(raw) // (w * h)
+        if n < 8:
+            return []
+        f = np.frombuffer(raw[:n * w * h], np.uint8).reshape(n, h, w).astype(np.float32)
+        d = np.abs(np.diff(f, axis=0)).mean(axis=(1, 2))           # d[i]: frame i+1 against frame i
+        med = float(np.median(d)) or 0.01
+        edge = int(JUMP_EDGE_S * fps)
+        out = []
+        for i in range(edge, len(d) - edge):
+            if d[i] >= JUMP_MIN and d[i] >= JUMP_RATIO * med:
+                back = float(np.abs(f[i + 2] - f[i]).mean()) if i + 2 < n else d[i]
+                out.append({"t": round((i + 1) / fps, 3), "ratio": round(float(d[i]) / med, 1),
+                            "snap_back": back < 0.5 * float(d[i])})
+        keep = []
+        for j in out:                       # one entry per moment: a flash frame is a jump in and a jump out
+            near = next((k for k in keep if abs(j["t"] - k["t"]) <= 0.25), None)
+            if near is None:
+                keep.append(j)
+            else:
+                near["ratio"] = max(near["ratio"], j["ratio"])
+                near["snap_back"] = near["snap_back"] or j["snap_back"]
+        keep.sort(key=lambda j: -j["ratio"])
+        return keep[:max_jumps]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def both_orders(ask_once: Callable[[bool], dict]) -> tuple:
+    """5.61.2: a pairwise judgement asked with the two sides both ways round, against the judge's side bias. ask_once
+    (swapped) shows A on the LEFT when swapped is False and on the RIGHT when it is True, and returns the judge's
+    answer ({"better": "left"|"right"|"same", "why": ...}). Returns ("a" | "b" | None, why): a side wins only when it
+    wins both times; a tie, a split or no answer is None (the caller keeps what it had)."""
+    first = ask_once(False) or {}
+    v1 = str(first.get("better", "")).strip().lower()
+    if v1 not in ("left", "right"):
+        return None, str(first.get("why") or "")[:200]
+    second = ask_once(True) or {}
+    v2 = str(second.get("better", "")).strip().lower()
+    win1 = "a" if v1 == "left" else "b"
+    win2 = "a" if v2 == "right" else "b" if v2 == "left" else None
+    if win2 == win1:
+        return win1, str(first.get("why") or second.get("why") or "")[:200]
+    return None, "the judge changed its pick when the sides were swapped"
+
+
 def compare_clips(before_frames: Sequence, after_frames: Sequence, brief: str, ask: Optional[Callable]) -> str:
     """'after' when the judge prefers the repaired stretch, else 'before' (also on a tie or when it cannot be asked)."""
     if ask is None or not before_frames or not after_frames:
         return "before"
     try:
         from PIL import Image
-        top, bottom = frame_strip(before_frames), frame_strip(after_frames)
-        w = max(top.width, bottom.width)
-        both = Image.new("RGB", (w, top.height + bottom.height + 8), (0, 0, 0))
-        both.paste(top, (0, 0))
-        both.paste(bottom, (0, top.height + 8))
-        content = [{"type": "image_url", "image_url": {"url": _jpeg_url(both)}},
-                   {"type": "text", "text": f"The brief: {brief.strip()[:1200]}"}]
-        ans = ask(VIDEO_PAIR_SYSTEM.format(refs=""), content, 300) or {}
-        return "after" if str(ans.get("better", "")).strip().lower() == "right" else "before"
+        strips = (frame_strip(before_frames), frame_strip(after_frames))
+
+        def once(swapped: bool) -> dict:
+            top, bottom = (strips[1], strips[0]) if swapped else strips
+            w = max(top.width, bottom.width)
+            both = Image.new("RGB", (w, top.height + bottom.height + 8), (0, 0, 0))
+            both.paste(top, (0, 0))
+            both.paste(bottom, (0, top.height + 8))
+            content = [{"type": "image_url", "image_url": {"url": _jpeg_url(both)}},
+                       {"type": "text", "text": f"The brief: {brief.strip()[:1200]}"}]
+            return ask(VIDEO_PAIR_SYSTEM.format(refs=""), content, 300) or {}
+        win, _why = both_orders(once)                 # 5.61.2: the repair has to win with the rows both ways round
+        return "after" if win == "b" else "before"
     except Exception:  # noqa: BLE001
         return "before"
 
@@ -427,18 +498,18 @@ def judge_pictures(paths: Sequence, brief: str, ask: Optional[Callable] = None, 
                 im = Image.open(r)
                 im.thumbnail((SHEET_TILE, SHEET_TILE))
                 content.append({"type": "image_url", "image_url": {"url": _jpeg_url(im)}})
-            pv = contact_sheet([paths[a], paths[b]], tile=2000, cols=1, labels=["L", "R"]) if video \
-                else pair_view(paths[a], paths[b])
-            content.append({"type": "image_url", "image_url": {"url": _jpeg_url(pv)}})
-            content.append({"type": "text", "text": f"The brief: {brief.strip()[:1500]}"})
-            ans = ask((VIDEO_PAIR_SYSTEM if video else PAIR_SYSTEM).format(refs=refs_line), content, 400) or {}
-            better = str(ans.get("better") or "").strip().lower()
+            def once(swapped: bool) -> dict:
+                l, r = (paths[b], paths[a]) if swapped else (paths[a], paths[b])
+                pv = contact_sheet([l, r], tile=2000, cols=1, labels=["L", "R"]) if video else pair_view(l, r)
+                c = list(content) + [{"type": "image_url", "image_url": {"url": _jpeg_url(pv)}},
+                                     {"type": "text", "text": f"The brief: {brief.strip()[:1500]}"}]
+                return ask((VIDEO_PAIR_SYSTEM if video else PAIR_SYSTEM).format(refs=refs_line), c, 400) or {}
+            win, why = both_orders(once)              # 5.61.2: asked both ways round; a split keeps the scores' order
             out["close_look"] = True
-            if better == "right":
+            if win == "b":
                 order[0], order[1] = b, a
-                out["why"] = str(ans.get("why") or out["why"])[:200]
-            elif better == "left":
-                out["why"] = str(ans.get("why") or out["why"])[:200]
+            if win and why:
+                out["why"] = why
         except Exception as exc:  # noqa: BLE001
             log.warning("close look failed: %s", exc)
     out.update(order=order, scores=scores)
@@ -470,7 +541,73 @@ def summary(report: dict, n: int, labels: Optional[Sequence[str]] = None) -> str
 
 
 # ------------------------------------------------------------------ audio (5.53)
+CLIP_LEVEL = 0.995          # 5.61.2: |sample| at or above this, in a run of CLIP_RUN or more, is clipped
+CLIP_RUN = 3
+CLIP_MAX_FRACTION = 0.0005  # more than 0.05 % of samples in clipped runs: audibly clipped
+GAP_DB = -50.0              # a 50 ms window this quiet counts as silence
+GAP_MAX_S = {"music": 2.5, "bgm": 3.0}     # an internal silence longer than this in a take is a dropout
+DEFECT_PENALTY = 4.0        # points off a take's score per defect (about the spread between good and poor takes)
+
+
+def audio_defects(path, kind: str) -> dict:
+    """5.61.2: model-free checks on one take: clipping (runs of full-scale samples) and, for music and BGM, internal
+    dropouts (a long silence away from the start and end). {"clipped": fraction of samples, "gap_s": longest internal
+    silence, "defects": ["clipped", "dropout"]}; {} when the file cannot be read."""
+    try:
+        import subprocess
+        import numpy as np
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+                             "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+        ch = max(1, int((pr.stdout.strip() or "1").split(",")[0]))
+        # native channels and rate: ffmpeg's mono-to-stereo upmix is -3 dB and resampling smooths peaks (both hide clips)
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le", "-"],
+                             capture_output=True, timeout=300).stdout
+        x = np.frombuffer(raw[:len(raw) // (4 * ch) * (4 * ch)], np.float32).reshape(-1, ch)
+        rate = int(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                   "stream=sample_rate", "-of", "csv=p=0", str(path)],
+                                  capture_output=True, text=True).stdout.strip() or 48000)
+        if len(x) < rate // 10:
+            return {}
+        hot = (np.abs(x) >= CLIP_LEVEL).any(axis=1).astype(np.int8)
+        clipped = 0
+        if hot.any():
+            edges = np.diff(np.concatenate(([0], hot, [0])))
+            starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
+            runs = ends - starts
+            clipped = int(runs[runs >= CLIP_RUN].sum())
+        frac = clipped / len(x)
+        out = {"clipped": round(frac, 6), "defects": []}
+        if frac > CLIP_MAX_FRACTION:
+            out["defects"].append("clipped")
+        if kind in GAP_MAX_S:
+            w = max(1, rate // 20)                               # 50 ms
+            m = x.mean(axis=1)[: len(x) // w * w].reshape(-1, w)
+            db = 20 * np.log10(np.sqrt((m ** 2).mean(axis=1)) + 1e-9)
+            quiet = db < GAP_DB
+            loud = np.where(~quiet)[0]
+            gap = 0.0
+            if len(loud) > 1:                                    # only between the first and last sound
+                inner = quiet[loud[0]:loud[-1] + 1].astype(np.int8)
+                e = np.diff(np.concatenate(([0], inner, [0])))
+                lens = np.where(e == -1)[0] - np.where(e == 1)[0]
+                gap = float(lens.max()) * 0.05 if len(lens) else 0.0
+            out["gap_s"] = round(gap, 2)
+            if gap > GAP_MAX_S[kind]:
+                out["defects"].append("dropout")
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[float]:
+    """One number per take; 5.61.2: minus DEFECT_PENALTY for each model-free defect found (s["defects"]).
+    """
+    v = _audio_score(kind, s, wer)
+    bad = len((s or {}).get("defects") or [])
+    return None if v is None else round(v - DEFECT_PENALTY * bad, 3)
+
+
+def _audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[float]:
     """One number per take from the judges' scores (see the singer's audio_judge.py), higher is better; None when
     nothing was scored.
       speech: speaker match to the voice clip (x20: 0.03 of cosine is worth 0.6) + production quality, minus the

@@ -94,8 +94,9 @@ seen.clear()
 
 def ask2(system, content, max_tokens):
     seen.setdefault("systems", []).append(system)
-    if "LEFT" in system:
-        return {"better": "right", "why": "the fox keeps its face in the right clip"}
+    if "LEFT" in system:          # 5.61.2: asked both ways round; take 2 is right first, then left
+        seen["pairs"] = seen.get("pairs", 0) + 1
+        return {"better": "right" if seen["pairs"] % 2 else "left", "why": "the fox keeps its face in take 2"}
     return {"pictures": {"A": {"match": 8, "severity": 1, "look": 8}, "B": {"match": 8, "severity": 1, "look": 8}},
             "best": "A"}
 

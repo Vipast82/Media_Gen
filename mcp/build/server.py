@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.61.1"
+SERVER_VERSION = "5.61.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2979,6 +2979,9 @@ def _hires_image(client: httpx.Client, jid: str, job: dict, entry: dict) -> Opti
         ga = sys.modules["gameassets"]
         got = ga._comfy_step(client, jid, "hires", build_seedvr2, {"scale": 2, "model": "7b", "seed": int(p.get("seed") or 0)},
                              {"image": str(src)})
+        w, h = int(info.get("width") or 0) * 2, int(info.get("height") or 0) * 2
+        _update(jid, notes=list((_get(jid) or {}).get("notes") or []) +       # 5.61.1: say so (it was silent)
+                [f"A {w}x{h} copy upscaled 2x with SeedVR2 7B is saved as _hires.png."])
         return {"hires": str(got)}
     except JobCancelled:
         raise
@@ -3203,6 +3206,8 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
         if ext:
             params = dict(params, inputs=dict(params["inputs"], image=ext))
             job = dict(job, params=params)
+        if str((_get(jid) or {}).get("progress") or "").startswith(("extending the picture", "the widened picture")):
+            _update(jid, progress="rendering the video")      # 5.61.1: the widening label stayed up for the render
 
     def make_graph() -> dict:
         names = {}
@@ -3474,7 +3479,8 @@ def _singer_score(jid: str, items: list, tag: str = "score") -> Optional[list]:
                     shutil.copyfile(it["ref"], ref)
                     refs[it["ref"]] = ref
             copied.append({"file": str(f), "ref": str(ref) if ref else None, "text": it.get("text"),
-                           "want": it.get("want") or ["aes"]})
+                           "want": it.get("want") or ["aes"],
+                           **({"lyrics": it["lyrics"]} if it.get("lyrics") else {})})   # 5.61.1: was dropped
         with httpx.Client(base_url=SINGER_URL, timeout=30) as sc:
             deadline = time.time() + 900
             while True:
@@ -3552,6 +3558,18 @@ def _clip_frames(video: Path, work: Path, n: int) -> list:
     return out
 
 
+def _frames_at(video: Path, work: Path, times: list) -> list:
+    """5.61.1: [(JPEG, time)] in order; a time that cannot be read is skipped (so frames and times stay paired)."""
+    work.mkdir(parents=True, exist_ok=True)
+    out = []
+    for k, t in enumerate(times):
+        f = work / f"t{k}.jpg"
+        r = _ffmpeg("-y", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1", "-q:v", "3", str(f))
+        if r.returncode == 0 and f.is_file():
+            out.append((f, t))
+    return out
+
+
 def _best_of_video(client: httpx.Client, jid: str, job: dict, entry: dict) -> tuple:
     """5.54: a short generate_video clip at the best level gets a second take (new seed); the vision judge compares
     both as strips of frames in time order (identity across frames, hands, motion against the brief), a frozen take
@@ -3626,9 +3644,18 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
     melts, an object that morphs) with its frames time-stamped; when the judge names one, that stretch is rendered
     again with JoyLTX Retake (the rest of the clip and its sound stay), and the repaired clip is kept only if the
     judge prefers it side by side. The clip before the repair is kept as an alternate. Returns (alternates, report)."""
+    import quality as _q
+    jumps = []
+    if _job_level(job) == "best" and job.get("tool") == "generate_video":     # 5.61.1: model-free frame-jump scan
+        s0 = _image_src(entry)
+        jumps = _q.frame_jumps(s0) if s0 is not None and s0.is_file() else []
+        if jumps:
+            report = dict(report or {"level": "best", "candidates": 1}, jumps=jumps)
+            _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [
+                "Sudden frame jump(s) at " + ", ".join(f"{j['t']:.2f} s" + (" (one bad frame)" if j["snap_back"] else "")
+                                                     for j in jumps) + " (frame-to-frame check)."])
     if not _repair_wanted(job):
         return alternates, report
-    import quality as _q
     e29 = sys.modules["engines29"]
     ask = _vision_ask()
     src = _image_src(entry)
@@ -3642,17 +3669,27 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
         dur = float(_probe(src).get("duration") or 0)
         n = _q.REPAIR_FRAMES
         times = [dur * (0.05 + 0.9 * k / (n - 1)) for k in range(n)]
-        frames = _clip_frames(src, work / "check", n)
+        for j in jumps:                     # 5.61.1: the judge sees the frames a jump was measured at
+            k = min(range(n), key=lambda i: abs(times[i] - j["t"]))
+            times[k] = min(max(0.0, j["t"]), max(0.0, dur - 0.05))
+        times.sort()
+        got = _frames_at(src, work / "check", times)
+        frames, times = [f for f, _ in got], [t for _, t in got]
         refs = [v for k, v in (p.get("inputs") or {}).items() if k == "image" and Path(v).is_file()][:1]
         flaw = _q.find_flaw(frames, times[:len(frames)], str(p.get("prompt") or ""), ask, refs)
         if not flaw:
             rep["repair"] = {"checked": True, "fault": None}
+            _update(jid, notes=list((_get(jid) or {}).get("notes") or []) +     # 5.61.1: say so
+                    ["Checked frame by frame for a fault worth repairing: none found."])
             return alternates, rep
         guard = 0.5 if p.get("mode") == "i2v" else 0.0            # keep the start picture's frames
         start = max(guard, flaw["start"] - 0.3)
         end = min(dur, max(flaw["end"] + 0.3, start + 1.0))
         if flaw["end"] <= guard or end - start < 0.5:
             rep["repair"] = {"checked": True, "fault": flaw, "skipped": "the fault is in the first half second"}
+            _update(jid, notes=list((_get(jid) or {}).get("notes") or []) +
+                    [f"The frame check found a fault in the first half second ({flaw['what'][:80]}); it was left alone "
+                     "because those frames come from the start picture."])
             return alternates, rep
         _update(jid, progress=f"repairing {start:.1f}-{end:.1f} s ({flaw['what'][:60]}) with Retake")
         dest = UPLOAD_DIR / f"{jid}_repair_src.mp4"
@@ -3767,8 +3804,9 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     p = job["params"]
     level = _job_level(job)
     n = _q.candidate_count(job["tool"], level)
-    if job["tool"] == "generate_music" and str(p.get("engine") or "") in _q.SLOW_MUSIC_ENGINES:
-        n = 1
+    if (job["tool"] == "generate_music" and str(job.get("workflow") or "") in _q.SLOW_MUSIC_WORKFLOWS
+            and float(p.get("duration") or 0) > _q.SLOW_MUSIC_SECONDS):
+        n = 1          # 5.61.1: these songs carry no "engine" param, so the old check never fired; short ones take ~2 min
     first = _outputs(entry, "audio")
     if n <= 1 or len(first) != 1:
         return entry, [], ({"level": level, "candidates": 1} if job["tool"] in _q.CANDIDATES else None)
@@ -3781,12 +3819,20 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     text = p.get("prompt") or p.get("caption") or p.get("tags") or ""
     want = ["clap", "aes"] if kind in ("sfx", "bgm") and text else ["aes"]
     lyrics = str(p.get("lyrics") or "").strip() if kind == "music" and not p.get("instrumental") else ""
+    if not any(l.strip() and not l.strip().startswith("[") for l in lyrics.splitlines()):
+        lyrics = ""                     # 5.61.1: only section tags such as "[Instrumental]": no words to read back
     if kind == "music":
         want = ["aes", "song"] + (["lyrics"] if lyrics else [])     # 5.62: SongEval, and the words read back
     items = [{"file": str(_audio_src(_outputs(e, "audio")[0])), "text": str(text)[:400] or None, "want": want,
               **({"lyrics": lyrics[:3000]} if lyrics else {})} for _, e in takes]
     scores = _singer_score(jid, items)
     if scores:
+        for sc, it in zip(scores, items):        # 5.61.2: model-free clipping / dropout checks on each raw take
+            d = _q.audio_defects(it["file"], kind)
+            if d.get("defects"):
+                sc["defects"] = d["defects"]
+            if d:
+                sc["checks"] = {k: v for k, v in d.items() if k != "defects"}
         order = _q.rank_takes(kind, scores)
         judge = ("text match + production quality" if "clap" in want else
                  "song judges (SongEval, production quality, enjoyment" + (", words read back)" if lyrics else ")")
@@ -3806,6 +3852,13 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
         bits.append(f"SongEval {best['song'].get('mean', 0):.2f}/5")
     if best.get("lyrics") is not None:
         bits.append(f"words {round(100 * best['lyrics'])}% clear")
+    flagged = [f"take {r['take']} {' and '.join(r['defects'])}" for r in rows if r.get("defects")]
+    if flagged:
+        bits.append("checks: " + ", ".join(flagged) + (" (the kept take too)" if best.get("defects") else ""))
+    failed = sorted({e.split(":", 1)[0] for e in (best.get("errors") or []) if ":" in e})
+    if failed:            # 5.61.1: a judge that errored was silent (SongEval failed on every take live)
+        bits.append("not judged by " + ", ".join({"song": "SongEval", "lyrics": "the word check", "aes": "audiobox",
+                                                   "clap": "CLAP"}.get(f, f) for f in failed) + " (it failed; see the log)")
     _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + ["; ".join(bits) + "."])
     alternates = [_outputs(takes[i][1], "audio")[0] for i in order[1:4]]
     return takes[order[0]][1], alternates, report
@@ -5863,10 +5916,10 @@ def generate_music(
         raise ValueError('cover_of works with engine="yue2" only')
     if engine == "ace_flash":
         return _music_ace_flash(caption, lyrics, instrumental, duration_seconds, bpm, key, variations, library, seed,
-                                name)
+                                name, quality_level)
     if engine in ("minimax", "yue2"):
         return _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations,
-                               library, seed, name)
+                               library, seed, name, quality_level)
     dropped = bool(instrumental) and bool(lyrics) and lyrics.strip().lower() != "[instrumental]"
     if instrumental is None:
         instrumental = not lyrics
@@ -5938,7 +5991,8 @@ def music_auto_engine(lyrics: str, instrumental, duration_seconds, language: str
         return "ace"
 
 
-def _music_ace_flash(caption, lyrics, instrumental, duration_seconds, bpm, key, variations, library, seed, name) -> str:
+def _music_ace_flash(caption, lyrics, instrumental, duration_seconds, bpm, key, variations, library, seed, name,
+                     quality_level=None) -> str:
     """generate_music with ACE-Music V1 Flash (engines28, ComfyUI 0.49)."""
     if engines28 is None:
         raise ValueError('engine "ace_flash" is not available in this build')
@@ -5948,14 +6002,15 @@ def _music_ace_flash(caption, lyrics, instrumental, duration_seconds, bpm, key, 
     if bpm is not None and not 30 <= int(bpm) <= 300:
         raise ValueError("bpm must be between 30 and 300")
     params = {"caption": caption, "lyrics": lyrics if sung else "[Instrumental]", "bpm": int(bpm) if bpm else None,
-              "key": key or None, "sung": sung, "duration": duration, "seed": _seed(seed), "post": {"normalize": True}}
+              "key": key or None, "sung": sung, "duration": duration, "seed": _seed(seed), "post": {"normalize": True},
+              "quality_level": quality_for(quality_level), "quality_asked": quality_level}    # 5.61.1: was missing
     return submit(tool="generate_music", workflow="ace_flash", kind="music", library=_check_library(library),
                   name=slug(name or caption), params=params, model_label="ACE-Music V1 Flash", variations=variations,
                   eta="about 1-3 minutes per song")
 
 
 def _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm, key, cover_of, variations, library,
-                    seed, name) -> str:
+                    seed, name, quality_level=None) -> str:
     """generate_music with MiniMax Music 3 or YuE2 (engines26)."""
     if engines26 is None:
         raise ValueError(f"engine {engine!r} is not available in this build")
@@ -5970,7 +6025,9 @@ def _music_engine26(engine, caption, lyrics, instrumental, duration_seconds, bpm
     # each engine gets the caption in the shape it was trained on (engines26.minimax_caption / yue2_style)
     params = {"caption": caption, "style": engines26.yue2_style(caption, bpm, key, sung),
               "lyrics": lyrics if sung else "[Instrumental]", "bpm": int(bpm) if bpm else None, "key": key or None,
-              "sung": sung, "duration": duration, "seed": _seed(seed), "post": {"normalize": True}}
+              "sung": sung, "duration": duration, "seed": _seed(seed), "post": {"normalize": True},
+              # 5.61.1: the level was missing, so a "standard" MiniMax or YuE2 song ran at the server default
+              "quality_level": quality_for(quality_level), "quality_asked": quality_level}
     if engine == "minimax":
         workflow, label, eta = "minimax_music", "MiniMax Music 3", "about 4-8 minutes per song"
     else:
@@ -6434,11 +6491,11 @@ def _infinitetalk_submit(prompt, library, image, audio, audio_start_seconds, dur
     duration = min(duration, math.floor(most * 100) / 100)
     params = {"prompt": prompt, "duration": duration, "audio_start": start, "resolution": resolution,
               "seed": _seed(seed), "inputs": inputs}
-    mins = max(1, round(duration * 1.3 / 60))
+    lo, hi = max(2, round(duration * 1.5)), max(3, round(duration * 2.2))   # 5.61.1: measured ~1.8 min per second
     return submit(tool="generate_video", workflow="it_long", kind="video", library=_check_library(library),
                   name=slug(name or prompt, "performance"), params=params,
                   model_label="InfiniteTalk (Wan 2.1 14B, 480p)",
-                  eta=f"about {mins}-{mins * 2} minutes (roughly 1-2 minutes of rendering per second of video)")
+                  eta=f"about {lo}-{hi} minutes (roughly 1.5-2 minutes of rendering per second of video)")
 
 
 @mcp.tool(description="""Make a video smoother by generating in-between frames (FILM frame interpolation).

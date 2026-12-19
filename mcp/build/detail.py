@@ -138,9 +138,9 @@ def refine(path, out_path, regs: Sequence, repaint: Callable) -> int:
     return done
 
 
-PREFER_SYSTEM = """You compare close-ups from two versions of one AI-made picture. Each row is one face or hand: LEFT is
-before, RIGHT is after a touch-up. Look at eyes, teeth, symmetry and likeness on faces, finger count and shape on
-hands, and at any seam or change of colour. Say which column is better overall; "same" when you cannot tell.
+PREFER_SYSTEM = """You compare close-ups from two versions of one AI-made picture. Each row is one face or hand, shown
+from the LEFT version and the RIGHT version. Look at eyes, teeth, symmetry and likeness on faces, finger count and
+shape on hands, and at any seam or change of colour. Say which column is better overall; "same" when you cannot tell.
 Answer only with JSON: {"better": "left" | "right" | "same", "why": "<one short sentence>"}"""
 
 
@@ -150,8 +150,8 @@ def compare_view(before, after, regs: Sequence, tile: int = 384):
     rows = len(regs)
     out = Image.new("RGB", (2 * tile + 36, rows * (tile + 12) + 40), (128, 128, 128))
     d = ImageDraw.Draw(out)
-    d.text((12, 10), "LEFT (before)", fill=(255, 255, 0))
-    d.text((tile + 24, 10), "RIGHT (after)", fill=(255, 255, 0))
+    d.text((12, 10), "LEFT", fill=(255, 255, 0))         # 5.61.2: no before/after words (they lead the judge)
+    d.text((tile + 24, 10), "RIGHT", fill=(255, 255, 0))
     for i, (_, box) in enumerate(regs):
         y = 40 + i * (tile + 12)
         out.paste(a.crop(box).resize((tile, tile)), (12, y))
@@ -166,9 +166,11 @@ def prefer_after(before, after, regs: Sequence, ask: Optional[Callable]) -> Opti
         return None
     try:
         import quality as _q
-        ans = ask(PREFER_SYSTEM, [{"type": "image_url", "image_url": {"url": _q._jpeg_url(compare_view(before, after, regs))}},
-                                  {"type": "text", "text": "Which column is better?"}], 300) or {}
-        v = str(ans.get("better", "")).strip().lower()
-        return True if v == "right" else False if v == "left" else None
+        def once(swapped: bool) -> dict:
+            l, r = (after, before) if swapped else (before, after)
+            return ask(PREFER_SYSTEM, [{"type": "image_url", "image_url": {"url": _q._jpeg_url(compare_view(l, r, regs))}},
+                                       {"type": "text", "text": "Which column is better?"}], 300) or {}
+        win, _why = _q.both_orders(once)              # 5.61.2: the touch-up has to win both ways round
+        return True if win == "b" else False if win == "a" else None
     except Exception:  # noqa: BLE001
         return None

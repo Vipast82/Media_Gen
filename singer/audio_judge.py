@@ -46,7 +46,12 @@ def _xclip_stand_in() -> None:
     except Exception:  # noqa: BLE001
         pass
     m, t = types.ModuleType("x_clip"), types.ModuleType("x_clip.tokenizer")
-    t.tokenizer = None
+
+    def _no_text(*_a, **_k):
+        raise RuntimeError("the x_clip text tokenizer is not installed (SongEval needs only MuQ's audio model)")
+    # muq_mulan/models/text.py reads tokenizer.vocab_size as a default argument when it is imported (5.61.1: the
+    # None stand-in failed with "'NoneType' object has no attribute 'vocab_size'"); 49408 is x_clip's CLIP BPE size
+    t.tokenizer = types.SimpleNamespace(vocab_size=49408, tokenize=_no_text, encode=_no_text, decode=_no_text)
     m.tokenizer = t
     sys.modules["x_clip"], sys.modules["x_clip.tokenizer"] = m, t
 

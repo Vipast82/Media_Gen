@@ -96,6 +96,17 @@ for bad in ((15, 16, "at least 2"), (39.5, 40, "start_seconds")):
         check(bad[2] in str(exc) or "between" in str(exc), str(exc))
 check("repaint_music" in {t.name for t in __import__("asyncio").run(S.mcp.list_tools())}, "the tool is listed")
 
+# 5.61.1: MiniMax / YuE2 / ACE Flash songs record the level asked for
+if S.engines26 is not None:
+    S.engines26._need_comfy = lambda *a, **k: None
+    S._music_engine26("minimax", "pop", "[verse]\nla", False, 45, None, None, None, 1, "personal", 3, "m", "standard")
+    check(got[-1]["params"]["quality_level"] == "standard" and got[-1]["params"]["quality_asked"] == "standard",
+          ("minimax keeps the level", got[-1]["params"]))
+if S.engines28 is not None:
+    S.engines28._need_comfy = lambda *a, **k: None
+    S._music_ace_flash("pop", "", True, 30, None, None, 1, "personal", 3, "m", "standard")
+    check(got[-1]["params"]["quality_level"] == "standard", "ace_flash keeps the level")
+
 # ---- the song judges in the music score
 base = {"aes": {"PQ": 7.0, "CE": 6.0}}
 check(Q.audio_score("music", base) == 13.0, "production quality + enjoyment as before")
@@ -105,6 +116,7 @@ check(Q.audio_score("music", good) > Q.audio_score("music", bad), "a better song
 check(abs(Q.audio_score("music", good) - (13 + 1.6 - 0.6)) < 1e-6, Q.audio_score("music", good))
 check(Q.rank_takes("music", [bad, good]) == [1, 0], "rank")
 
+SINGER_SCORE = S._singer_score
 items_seen = []
 S._singer_score = lambda jid, items: items_seen.extend(items) or [good, bad]
 S._render_takes = lambda client, jid, job, n, key: [(2, {"outputs": {"1": {"audio": [{"filename": "t2.flac", "subfolder": "", "type": "output"}]}}})]
@@ -121,6 +133,72 @@ items_seen.clear()
 job2 = dict(job, params=dict(job["params"], instrumental=True, lyrics=""))
 S._best_of_audio(None, "m1", job2, entry)
 check(items_seen[0]["want"] == ["aes", "song"] and "lyrics" not in items_seen[0], "an instrumental: SongEval only")
+# 5.61.1: the words reach the singer service (they were dropped when the takes were copied over)
+posted = []
+
+
+class FakeSinger:
+    def __init__(self, *a, **k): pass
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def post(self, url, json=None):
+        posted.append(json)
+        return type("R", (), {"status_code": 202, "text": ""})()
+    def get(self, url):
+        return type("R", (), {"status_code": 200, "json": lambda self: {"state": "done", "result": {"scores": [{"aes": {}}]}}})()
+
+
+orig_client, orig_url, orig_dir = S.httpx.Client, S.SINGER_URL, S.SINGER_DIR
+S.httpx.Client, S.SINGER_URL, S.SINGER_DIR = FakeSinger, "http://singer", tmp / "singer"
+(tmp / "w.flac").write_bytes(b"x")
+S._singer_score = SINGER_SCORE
+out = S._singer_score("m9", [{"file": str(tmp / "w.flac"), "want": ["aes", "lyrics"], "lyrics": "la la"}])
+S.httpx.Client, S.SINGER_URL, S.SINGER_DIR = orig_client, orig_url, orig_dir
+check(out == [{"aes": {}}] and posted and posted[0]["items"][0].get("lyrics") == "la la", ("lyrics sent", posted[:1]))
+# tag-only lyrics ("[Instrumental]") ask for no word check
+items_seen.clear()
+S._singer_score = lambda jid, items: items_seen.extend(items) or [good, bad]
+S._best_of_audio(None, "m1", dict(job, params=dict(job["params"], lyrics="[Instrumental]")), entry)
+check(items_seen[0]["want"] == ["aes", "song"], ("tag-only lyrics: no word check", items_seen[:1]))
+
+# 5.61.1: a long MiniMax song stays at one take; a short one gets the best-of
+calls = []
+prev_takes = S._render_takes
+S._render_takes = lambda client, jid, job, n, key: calls.append(n) or []
+mjob = dict(job, workflow="minimax_music", params=dict(job["params"], duration=180))
+S._best_of_audio(None, "m1", mjob, entry)
+check(not calls, "a 3-minute MiniMax song: one take")
+S._best_of_audio(None, "m1", dict(mjob, params=dict(mjob["params"], duration=45)), entry)
+check(calls == [2], ("a 45 s MiniMax song: best of 2", calls))
+S._render_takes = prev_takes
+
+# 5.61.2: model-free clipping / dropout checks on the raw takes
+sr = 48000
+tt = np.arange(sr * 12) / sr
+tone = (0.3 * np.sin(2 * np.pi * 220 * tt)).astype(np.float32)
+for name, sig in (("t1.flac", np.clip(tone * 5, -1, 1)), ("t2.flac", tone)):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "-", str(tmp / name)],
+                   input=sig.astype(np.float32).tobytes(), check=True)
+check(Q.audio_defects(tmp / "t1.flac", "music")["defects"] == ["clipped"] and not Q.audio_defects(tmp / "t2.flac", "music")["defects"],
+      "clipping is found, a clean take passes")
+drop = tone.copy()
+drop[4 * sr:8 * sr] = 0
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "-", str(tmp / "t3.flac")],
+               input=drop.tobytes(), check=True)
+check(Q.audio_defects(tmp / "t3.flac", "music")["defects"] == ["dropout"] and not Q.audio_defects(tmp / "t3.flac", "sfx").get("defects"),
+      "a 4 s dropout in music is found; SFX may have silences")
+S._jobs["m1"]["notes"] = []
+close = dict(base, song={"mean": 3.3})
+S._singer_score = lambda jid, items: [dict(close), dict(base, song={"mean": 3.2})]
+e3, alts3, rep3 = S._best_of_audio(None, "m1", job2, entry)
+check(rep3["takes"][0]["take"] == 2 and rep3["takes"][1].get("defects") == ["clipped"], ("the clean take wins", rep3["takes"]))
+check(any("take 1 clipped" in n for n in S._get("m1")["notes"]), S._get("m1")["notes"])
+
+# 5.61.1: a judge that errors is named in the note
+S._jobs["m1"]["notes"] = []
+S._singer_score = lambda jid, items: [dict(base, errors=["song: 'NoneType' object"]), dict(base, errors=["song: x"])]
+S._best_of_audio(None, "m1", job2, entry)
+check(any("not judged by SongEval" in n for n in S._get("m1")["notes"]), S._get("m1")["notes"])
 
 # ---- the singer's x_clip stand-in and SongEval wiring (the judge itself runs in the singer image)
 sys.path.insert(0, str(REPO / "singer"))
@@ -128,7 +206,15 @@ import audio_judge as AJ  # noqa: E402
 sys.modules.pop("x_clip", None)
 AJ._xclip_stand_in()
 import x_clip.tokenizer as xt  # noqa: E402
-check(xt.tokenizer is None, "x_clip is answered by the stand-in")
+# 5.61.1: muq_mulan/models/text.py does `from x_clip.tokenizer import tokenizer` and uses tokenizer.vocab_size as a
+# default argument at import time; a None stand-in broke SongEval live ("'NoneType' object has no attribute 'vocab_size'")
+exec("from x_clip.tokenizer import tokenizer\nVOCAB = tokenizer.vocab_size", ns := {})
+check(ns["VOCAB"] == 49408, "x_clip is answered by the stand-in, with the vocab size MuQ reads on import")
+try:
+    xt.tokenizer.tokenize(["text"])
+    check(False, "the stand-in must not pretend to tokenize")
+except RuntimeError:
+    check(True, "the stand-in refuses text use plainly")
 src = (REPO / "singer" / "audio_judge.py").read_text()
 check('hidden_states"][6]' in src and "load(path, 24000, SONG_MAX_SECONDS)" in src, "SongEval reads MuQ layer 6 at 24 kHz")
 dock = (REPO / "singer" / "Dockerfile").read_text()

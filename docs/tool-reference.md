@@ -51,6 +51,12 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   adds SongEval and, for songs with words, a check of how clearly they are sung. Private library: references are
   checked for public figures and apparent age when saved, and every finished picture and clip is age-checked again;
   unsure, or no check possible, blocks.
+- **5.61.2: model-free checks and fairer comparisons.** Best-level video clips are scanned for sudden frame jumps
+  (flash frames, pops, cuts); jumps are noted and shown to the repair judge. Music and BGM takes are checked for
+  clipping and dropouts, and a defective take loses the best-of. Every pairwise judgement (touch-up before/after,
+  video repair before/after, close calls between candidates) is asked with the sides swapped too, and acts only when
+  both answers agree. Bench runs larger than the 20-job queue wait and are fed in as the queue has room. The repaint
+  keeps the song's own level. MiniMax, YuE2 and ACE Flash songs honour `quality_level`.
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered

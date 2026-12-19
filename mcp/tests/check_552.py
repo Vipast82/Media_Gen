@@ -84,15 +84,15 @@ calls.clear()
 
 def ask_close(system, content, max_tokens):
     calls.append(system)
-    if "LEFT" in system:
-        return {"better": "right", "why": "right hand has five fingers"}
+    if "LEFT" in system:          # 5.61.2: asked both ways round; B is right first, then left
+        return {"better": "right" if calls.count(system) % 2 else "left", "why": "right hand has five fingers"}
     return {"pictures": {"A": {"match": 8, "flaws": [], "severity": 1, "look": 7},
                          "B": {"match": 8, "flaws": [], "severity": 1, "look": 7},
                          "C": {"match": 1, "flaws": [], "severity": 9, "look": 1}}, "best": "A", "why": "close"}
 
 
 r = Q.judge_pictures(paths, "x", ask=ask_close)
-check(r["close_look"] and len(calls) == 2, "a close call gets the side-by-side look")
+check(r["close_look"] and len(calls) == 3, "a close call gets the side-by-side look, both ways round")
 check(r["order"][0] == 1 and "five fingers" in r["why"], f"the side-by-side verdict decides ({r['order']}, {r['why']})")
 
 

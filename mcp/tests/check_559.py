@@ -96,7 +96,8 @@ E.nodes_ready = lambda *n: []
 ran = []
 GA._comfy_step = lambda client, jid, key, builder, params, inputs, kind="images", suffix=".png": ran.append(
     (key, builder, params)) or fixed
-answers = iter([bad(0, 0, 0), {"better": "right", "why": "the hand is whole"}])
+answers = iter([bad(0, 0, 0), {"better": "right", "why": "the hand is whole"},       # 5.61.2: asked both
+                {"better": "left", "why": "the hand is whole"}])                     # ways round
 S._vision_ask = lambda: (lambda system, content, n: next(answers))
 alts, rep = S._repair_video(None, "r1", job, entry, [], {"level": "best", "candidates": 2})
 check(ran and ran[0][1] is E.build_retake and ran[0][2]["mode"] == "video_only"
@@ -107,7 +108,8 @@ check(rep["repair"]["kept"] and alts and alts[0]["filename"].endswith("_before_r
 check(S._probe(clip)["duration"] > 3 and (clip_dir / "video_00001__before_repair.mp4").is_file(),
       "the winner file now holds the repaired clip")
 check(any("Repaired 1.7-2.9 s" in n for n in S._get("r1")["notes"]), S._get("r1")["notes"])
-answers = iter([bad(0, 0, 0), {"better": "left", "why": "the original reads better"}])
+answers = iter([bad(0, 0, 0), {"better": "left", "why": "the original reads better"},
+                {"better": "right", "why": "the original reads better"}])
 alts, rep = S._repair_video(None, "r1", dict(job), entry, [], None)
 check(rep["repair"]["kept"] is False and alts == [], "the judge prefers the original: nothing changes")
 check(S._repair_video(None, "r1", dict(job, params=dict(job["params"], quality_level="standard")), entry, [], None)
@@ -117,6 +119,23 @@ i2v = dict(job, params=dict(job["params"], mode="i2v"))
 answers = iter([{"flaw": True, "severity": 8, "start": 0.0, "end": 0.2, "what": "a flicker"}])
 alts, rep = S._repair_video(None, "r1", i2v, entry, [], None)
 check(rep["repair"].get("skipped"), "a fault inside the first half second of an image-to-video clip is left alone")
+
+# ---- 5.61.1: the frame-jump scan notes a flash frame and puts it in front of the judge
+flash = clip_dir / "video_00001_.mp4"
+ff("-f", "lavfi", "-i", "testsrc2=s=320x192:d=4:r=24", "-f", "lavfi", "-i", "sine=d=4", "-shortest", "-vf",
+   "drawbox=enable='eq(n,48)':x=0:y=0:w=iw:h=ih:color=white@1:t=fill", "-c:v", "libx264", "-preset", "ultrafast",
+   "-c:a", "aac", str(flash))
+jm = Q.frame_jumps(flash)
+check(jm and abs(jm[0]["t"] - 2.0) < 0.1 and jm[0]["snap_back"], ("the flash frame is found", jm))
+seen_times = []
+real_find = Q.find_flaw
+Q.find_flaw = lambda frames, times, *a, **k: seen_times.extend(times) or None
+S._jobs["r1"]["notes"] = []
+alts, rep = S._repair_video(None, "r1", dict(job), entry, [], None)
+Q.find_flaw = real_find
+check(rep.get("jumps") and any(abs(t - jm[0]["t"]) < 0.01 for t in seen_times), ("the judge sees the jump", seen_times))
+check(any("frame jump" in n for n in S._get("r1")["notes"]) and any("none found" in n for n in S._get("r1")["notes"]),
+      S._get("r1")["notes"])
 
 # ---- 3. DFR text to video
 S._available_models = lambda folder: {"loras": [E.DFR_LORA], "latent_upscale_models": [E.DFR_SPATIAL, E.DFR_TEMPORAL],
@@ -168,7 +187,9 @@ def paint(client, jid, key, builder, params, inputs, kind="images", suffix=".png
 
 ran.clear()
 GA._comfy_step = paint
-S._vision_ask = lambda: (lambda system, content, n: {"better": "right"})
+import itertools  # noqa: E402
+flip = itertools.cycle([{"better": "right"}, {"better": "left"}])        # 5.61.2: the after side, both ways round
+S._vision_ask = lambda: (lambda system, content, n: next(flip))
 alts, rep = S._detail_image(None, "d1", ijob, ientry, [], {"level": "best", "candidates": 4})
 check([r[2]["denoise"] for r in ran] == [D.DENOISE["face"], D.DENOISE["hand"]] and ran[0][1] is GA.build_klein_inpaint,
       f"one light Klein repaint per region: {[r[2] for r in ran]}")
@@ -176,15 +197,20 @@ px = np.asarray(Image.open(pic))
 check(px[200, 200][1] > 150 and tuple(px[10, 10]) == (200, 180, 160), "the regions are blended back, the rest untouched")
 check(rep["detail"]["kept"] and alts[0]["filename"].endswith("_before_detail.png"), rep)
 Image.new("RGB", (512, 512), (200, 180, 160)).save(pic)
-S._vision_ask = lambda: (lambda system, content, n: {"better": "left"})
+flip = itertools.cycle([{"better": "left"}, {"better": "right"}])
+S._vision_ask = lambda: (lambda system, content, n: next(flip))
 alts, rep = S._detail_image(None, "d1", ijob, ientry, [], None)
 check(not rep["detail"]["kept"] and tuple(np.asarray(Image.open(pic))[200, 200]) == (200, 180, 160),
       "the judge prefers the original: the picture is unchanged")
+S._vision_ask = lambda: (lambda system, content, n: {"better": "right"})
+alts, rep = S._detail_image(None, "d1", ijob, ientry, [], None)
+check(not rep["detail"]["kept"], "a judge that always says right (side bias) does not get the touch-up kept")
 check(S._detail_image(None, "d1", dict(ijob, params=dict(ijob["params"], cutout=True)), ientry, [], None) == ([], None),
       "cut-out pictures are not touched up")
 ran.clear()
 ex = S._hires_image(None, "d1", ijob, ientry)
 check(ex and ran[0][1] is S.build_seedvr2 and ran[0][2]["scale"] == 2, f"a 2 MP best picture gets a x2 copy: {ex}")
+check(any("1024x1024 copy upscaled 2x" in n for n in S._jobs["d1"].get("notes") or []), "the copy is noted on the job")
 check(S._hires_image(None, "d1", dict(ijob, params=dict(ijob["params"], megapixels=1.0)), ientry) is None,
       "1 MP: no x2 copy")
 S._jobs["d1"]["name"] = "portrait"
@@ -195,3 +221,17 @@ S.finish_image("d1", ientry, extras=ex)
 f = S._get("d1")["files"]
 check("hires" in f and S._url_to_path(f["hires"]).name == "portrait_d1_hires.png", f)
 print(f"check_559: {ok} checks passed")
+
+# ---- 5.61.2: pairwise judgements asked both ways round
+seq = iter([{"better": "right"}, {"better": "left"}])
+check(Q.both_orders(lambda sw: next(seq))[0] == "b", "B wins both ways round")
+seq = iter([{"better": "right"}, {"better": "right"}])
+check(Q.both_orders(lambda sw: next(seq))[0] is None, "a side-biased judge (always right) decides nothing")
+calls = []
+check(Q.both_orders(lambda sw: calls.append(sw) or {"better": "same"}) == (None, "") and calls == [False],
+      "a tie is not asked again")
+fr2 = [tmp / "fr0.jpg"]
+Image.new("RGB", (64, 36), (10, 10, 10)).save(fr2[0])
+check(Q.compare_clips(fr2, fr2, "x", lambda s, c, n: {"better": "right"}) == "before",
+      "a repair is not kept on a right-leaning judge's word alone")
+print(f"check_559 (5.61.2 additions) ok")

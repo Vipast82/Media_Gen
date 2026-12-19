@@ -1104,7 +1104,11 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     @api("/api/compare/next")
     async def compare_next(request: Request):
         import bench
-        return {"pair": await _thread(bench.next_pair)}
+        pair = await _thread(bench.next_pair)
+        if isinstance(pair, dict):            # 5.61.1: same-origin /files/ paths (the LAN http:// address is blocked
+            for k in ("left", "right"):       # as mixed content on the https console domain)
+                pair[k] = _rel(pair.get(k))
+        return {"pair": pair}
 
     @api("/api/compare/vote", methods=("POST",))
     async def compare_vote(request: Request):
