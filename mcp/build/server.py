@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.61.0"
+SERVER_VERSION = "5.61.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2744,7 +2744,8 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
                                     float(sp.get("fade") or engines30.FADE_S))
             _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [
                 f"Rendered {sp['start']:.1f}-{sp['end']:.1f} s again and spliced it in (rhythm match "
-                f"{info['rhythm_match']:.2f}); the whole new render is kept as _render.flac."])
+                f"{info['rhythm_match']:.2f}, level {info.get('gain_db', 0):+.1f} dB to match the song); the whole "
+                f"new render is kept as _render.flac."])
             alt_files["render_flac"] = _url(render)
         except ValueError as exc:
             render.replace(master)

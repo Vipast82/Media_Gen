@@ -144,6 +144,29 @@ with TestClient(S.mcp.streamable_http_app()) as c:
     check(c.post("/api/compare/vote", headers=H, json={"pair": "nope", "pick": "left"}).status_code == 400, "unknown pair")
     st = c.get("/api/compare/stats", headers=H).json()
     check("image" in st["weights"] and st["votes"] >= 14, st)
+# ---- 5.61.1: a run bigger than the queue waits and is fed in
+S.MAX_QUEUE = 5
+B.FEED_HEADROOM = 0
+S._jobs.clear()
+fed = []
+def fake_image(**kw):
+    fed.append(kw)
+    jid = f"{len(fed):012d}"
+    S._jobs[jid] = {"id": jid, "status": "queued"}
+    return f"job_id: {jid}"
+
+
+S.generate_image = fake_image
+r2 = B.new_run(B.cases(ids=["img_sign"]))
+B.queue_run(r2["id"], [("img_sign", "standard", "generate_image", {"prompt": "a"}),
+                       ("img_sign", "best", "generate_image", {"prompt": "b"})])
+for k in range(4):
+    S._jobs[f"busy{k:08d}"] = {"id": f"busy{k:08d}", "status": "queued"}
+n1 = B.feed_once()
+check(n1 == 1 and B.runs()[0]["waiting"] == 1, "one place free: one job sent, one waits")
+check(B.feed_once() == 0, "a full queue sends nothing")
+S._jobs.pop("busy00000000")
+check(B.feed_once() == 1 and B.runs()[0]["waiting"] == 0 and len(B.runs()[0]["rows"]) == 2, "the rest follow")
 html = (REPO / "mcp" / "build" / "ui" / "index.html").read_text()
 check('["compare","Compare"]' in html and "compare: pgCompare" in html and "/api/compare/vote" in html, "the page")
 print(f"check_560: {ok} checks passed")

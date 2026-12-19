@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.61.1 (2026-12-19)
+Fixes from the live test of 5.61.0. Deploy media-mcp: `bash deploy.sh mcp`.
+
+- **Best-level text to video (LTX-2.5 DFR) failed in pass 2.** With no start picture the in-place picture nodes are
+  bypassed, so the latents of passes 2 and 3 had no noise mask, and ComfyUI's LTXVAddGeneratedKeyframes counted every
+  frame as taken ("Every candidate detailing-keyframe pixel already has an image keyframe or a guide"). Those latents
+  now get an all-ones noise mask (nothing frozen) built from core nodes, and the keyframe nodes place their keyframes
+  as they do for image to video.
+- **repaint_music keeps the song's level.** The new render can be louder or clip (the live test's render hit full
+  scale 992 times inside the stretch); the finisher then turned the whole song down 1.7 dB to stay under -1 dBTP. The
+  new stretch is now matched to the original's level around it and kept under the original's own peak, so the rest of
+  the song stays exactly as it was. The job note gives the gain used. (The 5.61.0 notes called the crossfades
+  equal-power; they are equal-gain, sin^2/cos^2, which suits two renders of the same song.)
+- **Bench runs bigger than the job queue.** A full bench run is 36 jobs and the queue holds 20, so 17 were refused
+  ("The queue is full"). The run now keeps the rest waiting and feeds them in as the queue has room (checked every 30
+  s, leaving 3 places free for other jobs); the Compare page's run list shows how many are still waiting.
+
 ## 5.61.0 (2026-12-19)
 Quality batches C and D, private-library safety gates and fixes. Includes 5.59.0 and 5.60.0. Deploy media-mcp and the
 singer: `bash deploy.sh mcp singer` (the singer image gains the song judges).

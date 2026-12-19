@@ -1090,18 +1090,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if not chosen:
             raise ApiError("no cases chosen")
         rec = await _thread(lambda: bench.new_run(chosen))
-        queued = 0
-        for case_id, level, tool, args in bench.plan_calls(chosen, rec["id"]):
-            try:
-                res = await mcp.call_tool(tool, args)
-                text = _content_text(res)
-                m = re.search(r"job_id: ([0-9a-f]{12})", text)
-                bench.add_job(rec["id"], case_id, level, tool, m.group(1) if m else None,
-                              None if m else _clean_error(text))
-                queued += bool(m)
-            except Exception as exc:  # noqa: BLE001
-                bench.add_job(rec["id"], case_id, level, tool, None, _clean_error(str(exc)))
-        S.log.info("bench run %s: %d jobs queued", rec["id"], queued)
+        calls = bench.plan_calls(chosen, rec["id"])
+        await _thread(lambda: bench.queue_run(rec["id"], calls))
+        queued = await _thread(bench.feed_once)          # 5.61.1: the rest follow as the queue has room
+        S.log.info("bench run %s: %d of %d jobs queued, the rest wait", rec["id"], queued, len(calls))
         return {"ok": True, "run": rec["id"], "queued": queued, "planned": rec["planned"]}
 
     @api("/api/bench/runs")

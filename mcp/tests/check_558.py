@@ -45,6 +45,19 @@ check((g["5904"]["inputs"]["resize_type.width"], g["5904"]["inputs"]["resize_typ
 check([g[n]["inputs"]["noise_seed"] for n in ("5808", "5843", "5878")] == [41, 42, 43], "one seed per pass")
 check(g["5903"]["inputs"]["lora_name"] == E.DFR_LORA and g["5747"]["inputs"]["model_name"] == E.DFR_TEMPORAL
       and g["5745"]["inputs"]["clip_name"] == E.LTX25_TE, "the IC-LoRA, temporal upscaler and int8 Gemma 12B")
+# 5.61.1: text to video gives passes 2 and 3 an all-ones noise mask, so the keyframe nodes find free frames
+gt = E.build_ltx25_dfr(p, "mcp/job1/video", {"blank": "mcp_blank.png"})
+check(gt["5767"]["inputs"]["value"] is True and gt["1"]["inputs"]["image"] == "mcp_blank.png", "t2v: blank and bypass")
+for k, nid in enumerate(E.DFR_REFINE_INPLACE):
+    m = gt[nid]["inputs"]["latent"][0]
+    z = gt[m]["inputs"]["samples1"][0]
+    a = gt[z]["inputs"]["samples"][0]
+    check(gt[m]["class_type"] == "LatentAdd" and gt[z]["class_type"] == "LatentMultiply"
+          and gt[z]["inputs"]["multiplier"] == 0.0 and gt[a]["class_type"] == "LTXVImgToVideoInplace"
+          and gt[a]["inputs"]["strength"] == 0.0 and gt[a]["inputs"]["bypass"] is False
+          and gt[m]["inputs"]["samples2"] == gt[a]["inputs"]["latent"], f"t2v mask chain for {nid}")
+gi = E.build_ltx25_dfr(p, "mcp/job1/video", {"image": "i.png"})
+check(not any(k.startswith("97") for k in gi), "i2v: no mask chain")
 g = E.build_ltx25_dfr(dict(p, resolution="720p_vertical", negative="no text"), "x", {"image": "i.png"})
 check((g["5904"]["inputs"]["resize_type.width"], g["5904"]["inputs"]["resize_type.height"]) == (704, 1280)
       and g["5509"]["inputs"]["value"] == "no text", "vertical frame and an own negative")

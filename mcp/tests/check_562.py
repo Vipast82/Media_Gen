@@ -55,6 +55,23 @@ inside, outside = x[int(5.5 * 48000):int(6.5 * 48000)], x[int(1 * 48000):int(2 *
 freq = lambda a: np.argmax(spec(a)) * 48000 / len(a)
 check(abs(freq(inside) - 520) < 10 and abs(freq(outside) - 330) < 10, (freq(inside), freq(outside)))
 check(np.allclose(x[:int(3 * 48000)], o[:int(3 * 48000)], atol=1e-4), "outside the stretch the original is untouched")
+# 5.61.1: a louder, clipping render is brought to the original's level and peak; the rest stays untouched
+def loud(path, sr=48000):
+    t = np.arange(int(12.0 * sr)) / sr
+    env = np.zeros_like(t)
+    for c in np.arange(0, 12.0, 0.5):
+        k = int(c * sr)
+        env[k:k + 2400] = np.exp(-np.arange(min(2400, len(env) - k)) / 300)
+    x = np.clip(1.6 * env * np.sin(2 * np.pi * 520 * t), -1, 1).astype(np.float32)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "-", str(path)],
+                   input=x.tobytes(), check=True)
+
+
+loud(tmp / "loud.flac")
+info3 = E.splice(tmp / "orig.flac", tmp / "loud.flac", tmp / "out3.flac", 4.0, 8.0)
+x3 = E._load(tmp / "out3.flac")[:, 0]
+check(info3["gain_db"] < -3 and np.abs(x3).max() <= np.abs(o).max() + 1e-3, ("level and peak kept", info3))
+check(np.allclose(x3[:int(3 * 48000)], o[:int(3 * 48000)], atol=1e-4), "the rest of the song keeps its level")
 try:
     E.splice(tmp / "orig.flac", tmp / "drift.flac", tmp / "out2.flac", 4.0, 8.0)
     check(False, "a render off the beat is refused")

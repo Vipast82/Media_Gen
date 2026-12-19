@@ -79,10 +79,15 @@ GOLDEN = [
 ]
 
 
+FEED_SECONDS = 30           # 5.61.1: how often the feeder tops the queue up with a run's waiting jobs
+FEED_HEADROOM = 3           # leave this many queue places free for Victor's own jobs
+
+
 def init(server) -> None:
     global S
     S = server
     (_root() / "runs").mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=_feeder, name="bench-feeder", daemon=True).start()
     import quality as _q
     _q.WEIGHTS_FILE = _root() / "judge_weights.json"
 
@@ -125,9 +130,69 @@ def plan_calls(case_list: list, run_id: str) -> list:
 
 def new_run(case_list: list) -> dict:
     run_id = time.strftime("%Y%m%d_%H%M%S")
+    k = 2
+    while (_root() / "runs" / f"{run_id}.json").exists():       # two runs in one second
+        run_id, k = f"{time.strftime('%Y%m%d_%H%M%S')}_{k}", k + 1
     rec = {"id": run_id, "created": S.now(), "cases": [], "planned": len(case_list) * len(LEVELS)}
     _write(_root() / "runs" / f"{run_id}.json", rec)
     return rec
+
+
+def queue_run(run_id: str, calls: list) -> None:
+    """5.61.1: a run's tool calls wait in its record; the feeder submits them as the job queue has room (the queue
+    holds 20 jobs, and a full run is 36)."""
+    with _lock:
+        path = _root() / "runs" / f"{run_id}.json"
+        rec = _read(path, None)
+        if rec is None:
+            return
+        rec["waiting"] = [{"case": c, "level": lv, "tool": t, "args": a} for c, lv, t, a in calls]
+        _write(path, rec)
+
+
+def _queue_room() -> int:
+    try:
+        busy = sum(1 for j in list(S._jobs.values()) if j.get("status") in ("queued", "running") and not j.get("parent"))
+        return max(0, int(getattr(S, "MAX_QUEUE", 20)) - busy - FEED_HEADROOM)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def feed_once() -> int:
+    """Submit waiting calls while the queue has room. Returns how many were submitted."""
+    sent = 0
+    for f in sorted((_root() / "runs").glob("*.json")):
+        rec = _read(f, None) or {}
+        while rec.get("waiting") and _queue_room() > 0:
+            call = rec["waiting"][0]
+            try:
+                text = str(getattr(S, call["tool"])(**call["args"]))
+                m = re.search(r"job_id: ([0-9a-f]{12})", text)
+                err = None if m else text[:300]
+                if not m and "queue is full" in text.lower():
+                    break
+            except Exception as exc:  # noqa: BLE001
+                if "queue is full" in str(exc).lower():
+                    break
+                m, err = None, str(exc)[:300]
+            with _lock:
+                cur = _read(f, None) or rec
+                cur["waiting"] = [w for w in cur.get("waiting", []) if w != call]
+                cur["cases"].append({"case": call["case"], "level": call["level"], "tool": call["tool"],
+                                     "job_id": m.group(1) if m else None, **({"error": err} if err else {})})
+                _write(f, cur)
+                rec = cur
+            sent += 1
+    return sent
+
+
+def _feeder() -> None:
+    while True:
+        time.sleep(FEED_SECONDS)
+        try:
+            feed_once()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("bench feeder: %s", exc)
 
 
 def add_job(run_id: str, case_id: str, level: str, tool: str, job_id: Optional[str], error: Optional[str] = None) -> None:
@@ -162,7 +227,8 @@ def run_status(rec: dict) -> dict:
         rows.append({**c, "status": st, "seconds": _secs(j), "candidates": q.get("candidates"),
                      "note": ((j or {}).get("notes") or [""])[-1][:160] if j else c.get("error")})
     return {"id": rec["id"], "created": rec["created"], "planned": rec.get("planned"), "done": done,
-            "failed": failed, "active": active, "rows": rows}
+            "failed": failed, "active": active + len(rec.get("waiting") or []),
+            "waiting": len(rec.get("waiting") or []), "rows": rows}
 
 
 def _secs(j: Optional[dict]) -> Optional[int]:

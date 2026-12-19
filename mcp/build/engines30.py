@@ -144,7 +144,7 @@ def onset_corr(a, b, sr: int = 48000, hop: int = 1024) -> float:
 
 
 def splice(original, render, dest, start: float, end: float, fade: float = FADE_S, sr: int = 48000) -> dict:
-    """The render's start-end stretch in the original, with equal-power crossfades of fade seconds at both edges.
+    """The render's start-end stretch in the original, with equal-gain crossfades of fade seconds at both edges.
     Refused (ValueError) when the render no longer lines up with the original around the stretch."""
     import subprocess
     import numpy as np
@@ -155,6 +155,16 @@ def splice(original, render, dest, start: float, end: float, fade: float = FADE_
     corr = onset_corr(o[pa:pb], r[pa:pb], sr)
     if corr < ALIGN_MIN:
         raise ValueError(f"the new render drifted off the beat (rhythm match {corr:.2f}); try a lower strength")
+    # 5.61.1: the new stretch keeps the original's level, and never peaks above the original's own peak (a render
+    # that clips made the finisher turn the whole song down 1.7 dB to stay under -1 dBTP; live run 8fdffe7cabe1)
+    rms_o = float(np.sqrt((o[a:b] ** 2).mean())) if b > a else 0.0
+    rms_r = float(np.sqrt((r[a:b] ** 2).mean())) if b > a else 0.0
+    gain = min(2.0, max(0.5, rms_o / rms_r)) if rms_o > 1e-5 and rms_r > 1e-5 else 1.0
+    peak_o = float(np.abs(o).max()) if len(o) else 1.0
+    peak_r = float(np.abs(r[a:b]).max()) * gain if b > a else 0.0
+    if peak_o > 1e-3 and peak_r > peak_o:
+        gain *= peak_o / peak_r
+    r = r * np.float32(gain)
     out = o.copy()
     f = max(1, int(fade * sr))
     t = np.linspace(0, np.pi / 2, f, dtype=np.float32)[:, None]
@@ -165,4 +175,4 @@ def splice(original, render, dest, start: float, end: float, fade: float = FADE_
     out[:n] = o[:n] * (1 - w[:n]) + r[:n] * w[:n]
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-", "-c:a", "flac",
                     str(dest)], input=np.clip(out, -1, 1).astype(np.float32).tobytes(), check=True)
-    return {"rhythm_match": round(corr, 3), "start": start, "end": end}
+    return {"rhythm_match": round(corr, 3), "start": start, "end": end, "gain_db": round(20 * np.log10(gain), 2)}

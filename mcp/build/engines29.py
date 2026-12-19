@@ -213,7 +213,29 @@ def build_ltx25_dfr(p: dict, prefix: str, names: dict) -> dict:
     g["5743"]["inputs"]["model_name"] = model_path("latent_upscale_models", DFR_SPATIAL)
     g["5747"]["inputs"]["model_name"] = model_path("latent_upscale_models", DFR_TEMPORAL)
     g["2"]["inputs"]["filename_prefix"] = prefix
+    if t2v:
+        _t2v_noise_masks(g)
     return g
+
+
+DFR_REFINE_INPLACE = ("5832", "5872")      # the in-place picture nodes of passes 2 and 3
+
+
+def _t2v_noise_masks(g: dict) -> None:
+    """5.61.1: text to video bypasses the in-place picture nodes, so passes 2 and 3 got a latent with no noise mask,
+    and ComfyUI's LTXVAddGeneratedKeyframes then counts every non-empty latent frame as taken ("Every candidate
+    detailing-keyframe pixel already has an image keyframe or a guide"; live job da8d9a3d6625). Each of those latents
+    gets an all-ones mask (nothing frozen, the same as no mask for the sampler) from core nodes: the in-place node at
+    strength 0 makes the mask, LatentMultiply by 0 clears its samples, LatentAdd puts the real latent back under it."""
+    for k, nid in enumerate(DFR_REFINE_INPLACE):
+        node = g[nid]["inputs"]
+        src = node["latent"]
+        a, z, m = f"97{k}1", f"97{k}2", f"97{k}3"
+        g[a] = {"class_type": "LTXVImgToVideoInplace", "inputs": {"vae": node["vae"], "image": node["image"],
+                                                                   "latent": src, "strength": 0.0, "bypass": False}}
+        g[z] = {"class_type": "LatentMultiply", "inputs": {"samples": [a, 0], "multiplier": 0.0}}
+        g[m] = {"class_type": "LatentAdd", "inputs": {"samples1": [z, 0], "samples2": src}}
+        node["latent"] = [m, 0]
 
 
 # ------------------------------------------------------------------ LongCat talking video
