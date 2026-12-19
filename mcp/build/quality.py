@@ -177,6 +177,86 @@ clip is better. LEFT and RIGHT here only name the two rows; for hands and sides,
 Answer only with JSON: {{"better": "left" | "right" | "same", "why": "<one short sentence>"}}"""
 
 
+FLAW_SYSTEM = """You are a strict film editor checking one AI-made video clip for a fault that re-rendering a short
+stretch of it could fix. The frames are in time order, left to right and top to bottom, each marked with its time in
+seconds. The brief is given.{refs}
+Look for: a face or body that melts, warps or changes identity; hands or fingers that smear, multiply or vanish;
+limbs appearing or disappearing; objects that morph, appear or vanish; a sudden jump or glitch. Ignore small softness,
+ordinary motion blur and anything that is the same in every frame (that is not fixable by re-rendering a stretch).
+Answer only with JSON: {{"flaw": true or false, "severity": 0-10 (6 obvious, 10 ruined), "start": <seconds where it
+begins>, "end": <seconds where it is over>, "what": "<the fault, under 20 words>"}}"""
+
+
+def timed_sheet(frames: Sequence, times: Sequence[float], cols: int = 4, tile: int = 360):
+    """Frames in a grid, each marked with its time in seconds."""
+    from PIL import Image, ImageDraw
+    ims = [Image.open(f).convert("RGB") for f in frames]
+    if not ims:
+        return Image.new("RGB", (64, 36))
+    k = tile / max(ims[0].size)
+    w, h = int(ims[0].width * k), int(ims[0].height * k)
+    rows = -(-len(ims) // cols)
+    sheet = Image.new("RGB", (cols * w, rows * h), (16, 16, 16))
+    d = ImageDraw.Draw(sheet)
+    for i, (im, t) in enumerate(zip(ims, times)):
+        x, y = (i % cols) * w, (i // cols) * h
+        sheet.paste(im.resize((w, h)), (x, y))
+        d.rectangle((x, y, x + 64, y + 22), fill=(0, 0, 0))
+        d.text((x + 5, y + 4), f"{t:.1f} s", fill=(255, 230, 0))
+    return sheet
+
+
+def find_flaw(frames: Sequence, times: Sequence[float], brief: str, ask: Optional[Callable],
+              refs: Sequence = ()) -> Optional[dict]:
+    """5.59: the worst fixable fault in one clip as {"start", "end", "what", "severity"}, or None (clean, minor, or the
+    judge cannot be asked)."""
+    if ask is None or not frames:
+        return None
+    try:
+        system = FLAW_SYSTEM.format(refs=(" The first picture is the start picture the clip begins from."
+                                          if refs else ""))
+        content = []
+        for r in refs[:1]:
+            from PIL import Image
+            im = Image.open(r).convert("RGB")
+            im.thumbnail((512, 512))
+            content.append({"type": "image_url", "image_url": {"url": _jpeg_url(im)}})
+        content.append({"type": "image_url", "image_url": {"url": _jpeg_url(timed_sheet(frames, times))}})
+        content.append({"type": "text", "text": f"The brief: {brief.strip()[:1200]}"})
+        ans = ask(system, content, 400) or {}
+        flaw = ans.get("flaw")
+        if isinstance(flaw, str):
+            flaw = flaw.strip().lower() in ("true", "yes")
+        sev = _num(ans.get("severity"))
+        if not flaw or sev < REPAIR_MIN_SEVERITY:
+            return None
+        start, end = _num(ans.get("start")), _num(ans.get("end"))
+        if end <= start:
+            end = start + 0.5
+        return {"start": start, "end": end, "what": str(ans.get("what") or "")[:160], "severity": sev}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def compare_clips(before_frames: Sequence, after_frames: Sequence, brief: str, ask: Optional[Callable]) -> str:
+    """'after' when the judge prefers the repaired stretch, else 'before' (also on a tie or when it cannot be asked)."""
+    if ask is None or not before_frames or not after_frames:
+        return "before"
+    try:
+        from PIL import Image
+        top, bottom = frame_strip(before_frames), frame_strip(after_frames)
+        w = max(top.width, bottom.width)
+        both = Image.new("RGB", (w, top.height + bottom.height + 8), (0, 0, 0))
+        both.paste(top, (0, 0))
+        both.paste(bottom, (0, top.height + 8))
+        content = [{"type": "image_url", "image_url": {"url": _jpeg_url(both)}},
+                   {"type": "text", "text": f"The brief: {brief.strip()[:1200]}"}]
+        ans = ask(VIDEO_PAIR_SYSTEM.format(refs=""), content, 300) or {}
+        return "after" if str(ans.get("better", "")).strip().lower() == "right" else "before"
+    except Exception:  # noqa: BLE001
+        return "before"
+
+
 def frame_strip(frames: Sequence, height: int = 288):
     """A clip's frames in one row, in time order."""
     from PIL import Image
@@ -209,6 +289,46 @@ def motion_level(frames: Sequence) -> float:
 
 
 FROZEN_MOTION = 0.6           # below this the clip is treated as frozen (a hard flaw)
+REPAIR_MIN_SEVERITY = 6.0     # 5.59: only an obvious fault is worth a Retake of its stretch
+REPAIR_FRAMES = 12
+
+
+EXTEND_SYSTEM = """You check a picture that was widened by an AI painter. Inside the RED frame is the original photo;
+everything outside the red frame was newly painted to extend it. Look only at the newly painted parts.
+They must be plain continuation of the surroundings (wall, floor, sky, furniture, scenery).
+A FAIL is any of: a person or part of a person (arm, hand, sleeve, shoulder, head, hair) in the new parts; a second
+copy of the subject or of anything the subject wears or holds; a body part of the subject that ends in the wrong place
+or grows into the new parts the wrong way; text or a logo; a clear seam, smear or a change of lighting at the frame.
+Answer only with JSON: {"clean": true or false, "problem": "<what and where, under 25 words, empty when clean>"}"""
+
+
+def extension_view(path, box: Sequence[int], side: int = 1024):
+    """The widened picture with a red frame around the original photo's area (box = left, top, right, bottom)."""
+    from PIL import Image, ImageDraw
+    im = Image.open(path).convert("RGB")
+    k = min(1.0, side / max(im.size))
+    im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))))
+    d = ImageDraw.Draw(im)
+    l, t, r, b = (int(v * k) for v in box)
+    w = max(3, int(min(im.size) / 160))
+    d.rectangle((l, t, r - 1, b - 1), outline=(255, 0, 0), width=w)
+    return im
+
+
+def check_extension(path, box: Sequence[int], ask: Optional[Callable]) -> dict:
+    """5.59: {"clean": bool|None, "problem": str}. None when the judge cannot be asked (the caller keeps the picture)."""
+    if ask is None:
+        return {"clean": None, "problem": ""}
+    try:
+        content = [{"type": "image_url", "image_url": {"url": _jpeg_url(extension_view(path, box))}},
+                   {"type": "text", "text": "Is everything outside the red frame clean?"}]
+        ans = ask(EXTEND_SYSTEM, content, 300) or {}
+        clean = ans.get("clean")
+        if isinstance(clean, str):
+            clean = clean.strip().lower() in ("true", "yes", "1")
+        return {"clean": bool(clean) if clean is not None else None, "problem": str(ans.get("problem") or "")[:200]}
+    except Exception as exc:  # noqa: BLE001
+        return {"clean": None, "problem": f"judge failed: {exc}"[:200]}
 
 
 def _refs_text(n_refs: int, ref_note: str) -> tuple:

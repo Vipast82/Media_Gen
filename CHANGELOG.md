@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.59.0 (2026-12-19)
+Quality batch A. Deploy media-mcp: `bash deploy.sh` (no ComfyUI step).
+
+- **Start-picture widening fixed.** A picture of another shape than the video is widened by FLUX 3 Klein; its prompt
+  carried the video prompt ("the woman in the teal blazer ..."), and Klein painted a second teal sleeve into the new
+  strip (seen twice live). The prompt now asks for background only, and the vision judge checks the new strips (the
+  original framed in red) for people, body parts, copies of the subject, text and seams; a flawed widening is painted
+  again with a new seed, up to 3 times (`EXTEND_TRIES`), then the picture is only cropped. The job note says which.
+- **Automatic repair of a faulty stretch (best level, LTX-2.5 clips up to 20 s).** The kept clip is checked with 12
+  time-stamped frames; when the judge names an obvious fault (severity 6+: a face or hand melting, an object
+  morphing, a glitch), that stretch, padded 0.3 s, is rendered again with JoyLTX Retake (picture only, the sound
+  stays; never inside the first 0.5 s of an image-to-video clip), and the repaired clip is kept only if the judge
+  prefers its frames side by side. The clip before the repair stays as an alternate. `VIDEO_REPAIR=off` turns it off.
+- **DFR for text to video.** The template's text-to-video switch bypasses its three picture-conditioning nodes; the
+  blank picture only sets the frame size.
+- **Colour matching of shots.** Each film and music-video shot is pulled toward its own keyframe (per-channel gain and
+  offset from a few frames, 60 % strength, clamped, skipped when the drift is small), which removes LTX's colour drift
+  without flattening a deliberate change of scene.
+- **Face and hand touch-up of best-level pictures.** Faces from OpenCV's YuNet detector (MIT, bundled in vendor/),
+  hands from boxes the vision judge gives; each is repainted by FLUX 3 Klein at 1024 px (denoise 0.32 faces, 0.42
+  hands) and feathered back; the result is kept only if the judge prefers the close-ups, and the picture before stays
+  as an alternate. Not for cut-outs or Ideogram lettering. `IMAGE_DETAIL=off` turns it off.
+- **SeedVR2 x2 copy** (`hires`) for best-level pictures asked at 1.5 MP or more (up to 4096 px).
+- Correction to 5.58.0: DFR does not crop a picture of another shape in practice; generate_video widens it first.
+- Tests: check_559 (35 checks).
+
 ## 5.58.0 (2026-12-18)
 Best-level image to video on LTX-2.5 DFR. Deploy media-mcp: `bash deploy.sh` (no ComfyUI step; the DFR files are
 already on the server).

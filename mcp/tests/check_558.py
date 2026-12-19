@@ -76,7 +76,8 @@ check(kw["params"].get("dfr") and "DFR" in kw["model_label"] and "minutes" in kw
       and kw["params"]["quality_level"] == "best", f"best image to video runs DFR: {kw['model_label']} / {kw['eta']}")
 check(S._run_timeout({"workflow": "ltx", "params": kw["params"]}) >= 2400, "a DFR run may take 40 minutes")
 check(not run(image="pic", quality_level="standard")[1]["params"].get("dfr"), "standard stays on the one-pass graph")
-check(not run(quality_level="best")[1]["params"].get("dfr"), "text to video is not DFR")
+check(run(quality_level="best")[1]["params"].get("dfr") and "text to video" in calls[-1][1]["model_label"],
+      "5.59: best text to video is DFR too")
 kind, job = run(image="pic", quality_level="best", duration_seconds=20)
 check(kind == "long" and not job["params"].get("dfr"), "a long video (several clips) is not DFR")
 check(not run(image="pic", quality_level="best", engine="ltx2.3")[1]["params"].get("dfr"), "LTX-2.3 is not DFR")

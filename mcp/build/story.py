@@ -920,6 +920,12 @@ def run_film(client, jid: str) -> None:
             cnote = check_clip_cast(client, jid, i, s, chars, clip, cp, names, prod)
             if cnote:
                 prod.setdefault("frame_notes", []).append(cnote)
+            if not steps[i].get("graded"):          # 5.59: pull the clip's colours back toward its keyframe
+                import colormatch
+                c = colormatch.match_clip(clip, Path(steps[i]["keyframe"]))
+                steps[i]["graded"] = c or "close enough"
+                if c:
+                    prod.setdefault("graded", {})[str(i + 1)] = c
             _save(jid, prod)
         # 5. sound effects and the score
         sfx = prod.setdefault("sfx", {})

@@ -58,7 +58,7 @@ DFR_SIZES = {"720p": (1280, 704), "720p_vertical": (704, 1280), "square": (960, 
              "480p_vertical": (448, 832)}
 DFR_NODES = {"1": "LoadImage", "2": "SaveVideo", "5508": "PrimitiveStringMultiline", "5509": "PrimitiveStringMultiline",
              "5904": "ResizeImageMaskNode", "5917": "PrimitiveFloat", "5918": "PrimitiveFloat", "5808": "RandomNoise",
-             "5843": "RandomNoise", "5878": "RandomNoise", "5742": "UNETLoader", "5745": "CLIPLoader",
+             "5843": "RandomNoise", "5878": "RandomNoise", "5767": "PrimitiveBoolean", "5742": "UNETLoader", "5745": "CLIPLoader",
              "5903": "LoraLoaderModelOnly", "5743": "LatentUpscaleModelLoader", "5747": "LatentUpscaleModelLoader"}
 DFR_MINUTES_PER_5S = (12, 15)                # 720p, measured; 480p about half
 RETAKE_MAX_SECONDS = 20.0                    # the whole clip is encoded; longer clips are cut to this
@@ -178,8 +178,8 @@ def dfr_ready() -> bool:
 
 
 def dfr_wanted(params: dict, level: str, long: bool) -> bool:
-    """Image to video on stock LTX-2.5 at the best level, one clip of up to 10 s."""
-    return (params.get("mode") == "i2v" and params.get("engine") == "ltx2.5" and level == "best" and not long
+    """Image or (5.59) text to video on stock LTX-2.5 at the best level, one clip of up to 10 s."""
+    return (params.get("mode") in ("i2v", "t2v") and params.get("engine") == "ltx2.5" and level == "best" and not long
             and not params.get("ltx_model") and float(params.get("duration") or 0) <= DFR_MAX_SECONDS and dfr_ready())
 
 
@@ -189,14 +189,16 @@ def dfr_eta(params: dict) -> str:
     if params.get("resolution", "720p") not in ("720p", "720p_vertical", "square"):
         k /= 2
     return (f"about {max(3, round(lo * k))}-{max(5, round(hi * k))} minutes (best level: LTX-2.5 DFR, three passes, "
-            f"one take)")
+            f"one take; a repair of one faulty stretch can add about 5)")
 
 
 def build_ltx25_dfr(p: dict, prefix: str, names: dict) -> dict:
     g = S.load_workflow(DFR_FILE)
     w, h = DFR_SIZES[p.get("resolution") or "720p"]
     seed = int(p["seed"])
-    g["1"]["inputs"]["image"] = names["image"]
+    t2v = not names.get("image")
+    g["1"]["inputs"]["image"] = names.get("image") or names["blank"]   # text to video: the blank only sets the frame size
+    g["5767"]["inputs"]["value"] = t2v                                 # bypasses the three picture-conditioning nodes
     g["5508"]["inputs"]["value"] = p["prompt"]
     g["5509"]["inputs"]["value"] = p.get("negative") or S.LTX_NEGATIVE
     g["5904"]["inputs"]["resize_type.width"] = w          # the picture is fitted (centre crop) to the frame

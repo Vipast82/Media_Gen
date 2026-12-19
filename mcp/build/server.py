@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.58.0"
+SERVER_VERSION = "5.59.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -734,7 +734,7 @@ _ltx25_blank_name: dict = {}
 
 def build_ltx25(p: dict, prefix: str, names: dict) -> dict:
     """LTX-2.5 distilled (int8): 8 steps at half size, x2 latent upscale, 3 refine steps; picture and sound."""
-    if p.get("dfr") and engines29 is not None and names.get("image"):
+    if p.get("dfr") and engines29 is not None and (names.get("image") or names.get("blank")):
         return engines29.build_ltx25_dfr(p, prefix, names)
     g = load_workflow(LTX25_FILE)
     fps = int(p["fps"])
@@ -2880,7 +2880,100 @@ def _upscale_alpha(job: dict, out: Path) -> None:
     res.save(out)
 
 
-def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quality_report: Optional[dict] = None) -> None:
+IMAGE_DETAIL = os.environ.get("IMAGE_DETAIL", "on").strip().lower() not in ("off", "0", "false", "no")
+HIRES_MIN_MP = 1.5        # 5.59: best-level pictures asked at this size or more also get a SeedVR2 x2 copy
+
+
+def _detail_image(client: httpx.Client, jid: str, job: dict, entry: dict, alternates: list,
+                  report: Optional[dict]) -> tuple:
+    """5.59: at the best level, faces (YuNet) and hands (the vision judge's boxes) of the kept picture are repainted
+    lightly by FLUX 3 Klein at twice their size and blended back; the touched-up picture is kept only when the judge
+    prefers its close-ups, and the picture before is kept as an alternate. Returns (alternates, report)."""
+    p = job.get("params") or {}
+    if (not IMAGE_DETAIL or job.get("tool") not in ("generate_image", "edit_image") or _job_level(job) != "best"
+            or p.get("cutout") or job.get("workflow") == "ideogram" or "gameassets" not in sys.modules):
+        return alternates, report
+    src = _image_src(entry)
+    if src is None or not src.is_file():
+        return alternates, report
+    import detail as _d
+    ask = _vision_ask()
+    rep = dict(report or {"level": "best", "candidates": 1})
+    try:
+        regs = _d.regions(src, ask)
+        if not regs:
+            rep["detail"] = {"regions": 0}
+            return alternates, rep
+        _update(jid, progress=f"touching up {len(regs)} face(s)/hand(s) (FLUX 3 Klein at twice the size)")
+        ga = sys.modules["gameassets"]
+        work = studio_work(jid)
+        seed = int(p.get("seed") or 0)
+
+        def repaint(kind, crop, mask, key):
+            return ga._comfy_step(client, jid, key, ga.build_klein_inpaint,
+                                  {"prompt": _d.PROMPTS[kind] + " " + str(p.get("prompt") or "")[:200],
+                                   "seed": seed + 31, "denoise": _d.DENOISE[kind]},
+                                  {"image": str(crop), "mask": str(mask)})
+        after = work / "detailed.png"
+        n = _d.refine(src, after, regs, repaint)
+        kinds = [k for k, _ in regs]
+        verdict = _d.prefer_after(src, after, regs, ask) if n else None
+        rep["detail"] = {"regions": len(regs), "faces": kinds.count("face"), "hands": kinds.count("hand"),
+                         "repainted": n, "kept": bool(verdict)}
+        notes = list((_get(jid) or {}).get("notes") or [])
+        if verdict:
+            before = src.with_name(src.stem + "_before_detail" + src.suffix)
+            shutil.copyfile(src, before)
+            shutil.copyfile(after, src)
+            alternates = [dict(_outputs(entry, "images")[0], filename=before.name)] + list(alternates)
+            notes.append(f"Faces and hands touched up ({kinds.count('face')} face(s), {kinds.count('hand')} hand(s)); "
+                         "the picture before is kept as an alternate.")
+        elif n:
+            notes.append("A face and hand touch-up was tried, but the judge preferred the picture as it was.")
+        _update(jid, notes=notes)
+        return alternates, rep
+    except JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: detail pass skipped (%s)", jid, exc)
+        rep["detail"] = {"error": str(exc)[:200]}
+        return alternates, rep
+
+
+def studio_work(jid: str) -> Path:
+    w = STATE_DIR / "work" / jid
+    w.mkdir(parents=True, exist_ok=True)
+    return w
+
+
+def _hires_image(client: httpx.Client, jid: str, job: dict, entry: dict) -> Optional[dict]:
+    """5.59: a best-level picture asked at HIRES_MIN_MP megapixels or more also gets a SeedVR2 7B x2 copy (hires),
+    up to 4096 px on the long side. The main picture stays as rendered."""
+    p = job.get("params") or {}
+    if (job.get("tool") not in ("generate_image", "edit_image") or _job_level(job) != "best"
+            or float(p.get("megapixels") or 1) < HIRES_MIN_MP or p.get("cutout") or "gameassets" not in sys.modules):
+        return None
+    src = _image_src(entry)
+    if src is None or not src.is_file():
+        return None
+    try:
+        info = _probe(src)
+        if max(info.get("width") or 0, info.get("height") or 0) * 2 > 4096:
+            return None
+        _update(jid, progress="making a 2x high-resolution copy (SeedVR2 7B)")
+        ga = sys.modules["gameassets"]
+        got = ga._comfy_step(client, jid, "hires", build_seedvr2, {"scale": 2, "model": "7b", "seed": int(p.get("seed") or 0)},
+                             {"image": str(src)})
+        return {"hires": str(got)}
+    except JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: high-resolution copy skipped (%s)", jid, exc)
+        return None
+
+
+def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quality_report: Optional[dict] = None,
+                 extras: Optional[dict] = None) -> None:
     job = _get(jid)
     images = _outputs(entry, "images")
     if not images:
@@ -2896,6 +2989,13 @@ def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quali
             files[f"alt{k}"] = _url(_take(item, dest_dir / f"{base}_alt{k}.png"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+    for key, local in (extras or {}).items():           # 5.59: e.g. hires, the SeedVR2 x2 copy
+        try:
+            dest = dest_dir / f"{base}_{key}.png"
+            shutil.move(str(local), dest)
+            files[key] = _url(dest)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: %s not kept: %s", jid, key, exc)
     if quality_report:
         _update(jid, quality=quality_report)
     if job.get("tool") == "upscale_image":
@@ -2952,6 +3052,7 @@ def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quali
 START_EXTEND = os.environ.get("START_EXTEND", "auto").strip().lower()     # auto | off
 START_EXTEND_MIN = 1.12    # aspect ratios this far apart (either way) get extended instead of only cropped
 START_EXTEND_MAX = 2.0     # a side grows at most to this many times its length; the graph crops what is left
+EXTEND_TRIES = int(os.environ.get("EXTEND_TRIES", "3"))   # 5.59: widenings tried before the picture is only cropped
 
 
 def start_extension(w: int, h: int, tw: int, th: int) -> Optional[dict]:
@@ -3015,23 +3116,44 @@ def fit_picture(client: httpx.Client, jid: str, src_path: str, tw: int, th: int,
         gin, gm = UPLOAD_DIR / f"{jid}_{key}_in.png", UPLOAD_DIR / f"{jid}_{key}_mask.png"
         base.resize((gw, gh), Image.LANCZOS).save(gin)
         Image.fromarray((soft * 255).astype(np.uint8)).resize((gw, gh), Image.BILINEAR).save(gm)
-        text = ("The same scene continues naturally beyond the edges of the picture, with the same lighting, "
-                "colours, style and camera. " + str(prompt or "")[:300])
-        got = ga._comfy_step(client, jid, key, ga.build_klein_inpaint,
-                             {"prompt": text, "seed": int(seed or 0), "denoise": 1.0},
-                             {"image": str(gin), "mask": str(gm)})
-        gen = np.asarray(Image.open(got).convert("RGB").resize((cw, ch), Image.LANCZOS), np.float32)
-        m3 = soft[..., None]
-        final = gen * m3 + np.asarray(base, np.float32) * (1 - m3)
-        out = UPLOAD_DIR / f"{jid}_{key}_extended.png"
-        Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)).save(out)
-        j = _get(jid) or {}
-        notes = list(j.get("notes") or [])          # 5.51: a job note the user sees (it went into params, unseen)
-        notes.append(f"the picture ({W}x{H}) was extended to {cw}x{ch} by FLUX 3 Klein to fit the video's shape "
-                     "instead of being cropped (START_EXTEND=off turns this off)")
-        _update(jid, notes=notes)
+        # 5.59: background only. The video prompt used to ride along ("the woman in the teal blazer ..."), and Klein
+        # painted a second teal sleeve into the new strip (seen twice live, 5.57.2 and 5.58.0).
+        text = ("Extend only the background and surroundings beyond the edges of the picture: the same room or place, "
+                "lighting, colours, style and camera. Empty background in the new areas: no people, no arms, hands or "
+                "clothing, no second copy of anything in the picture, no text.")
+        box = (ex["left"], ex["top"], ex["left"] + W, ex["top"] + H)
+        ask = _vision_ask()
+        import quality as _q
+        out, problems = None, []
+        for attempt in range(EXTEND_TRIES):
+            got = ga._comfy_step(client, jid, f"{key}{attempt or ''}", ga.build_klein_inpaint,
+                                 {"prompt": text, "seed": int(seed or 0) + 101 * attempt, "denoise": 1.0},
+                                 {"image": str(gin), "mask": str(gm)})
+            gen = np.asarray(Image.open(got).convert("RGB").resize((cw, ch), Image.LANCZOS), np.float32)
+            m3 = soft[..., None]
+            final = gen * m3 + np.asarray(base, np.float32) * (1 - m3)
+            cand = UPLOAD_DIR / f"{jid}_{key}_extended{attempt or ''}.png"
+            Image.fromarray(np.clip(final + 0.5, 0, 255).astype(np.uint8)).save(cand)
+            verdict = _q.check_extension(cand, box, ask)
+            if verdict["clean"] is not False:
+                out = cand
+                break
+            problems.append(verdict["problem"] or "something painted into the new area")
+            _update(jid, progress=f"the widened picture had a flaw ({problems[-1][:80]}); painting it again")
         for pth in (gin, gm):
             pth.unlink(missing_ok=True)
+        j = _get(jid) or {}
+        notes = list(j.get("notes") or [])          # 5.51: a job note the user sees (it went into params, unseen)
+        if out is None:
+            notes.append(f"the picture ({W}x{H}) was cropped to the video's shape: {EXTEND_TRIES} widenings by FLUX 3 "
+                         f"Klein all added something to the new area ({'; '.join(problems)[:240]})")
+            _update(jid, notes=notes)
+            return None
+        notes.append(f"the picture ({W}x{H}) was extended to {cw}x{ch} by FLUX 3 Klein to fit the video's shape "
+                     "instead of being cropped" + (f", on try {len(problems) + 1} (the vision check turned down: "
+                                                   f"{'; '.join(problems)[:200]})" if problems else "")
+                     + " (START_EXTEND=off turns this off)")
+        _update(jid, notes=notes)
         return str(out)
     except JobCancelled:
         raise
@@ -3092,11 +3214,14 @@ def run_comfy_job(client: httpx.Client, jid: str) -> None:
     elif job["kind"] == "image":
         entry = _retry_for_text(client, jid, job, entry, make_graph)
         entry, alternates, report = _best_of_images(client, jid, job, entry)
-        finish_image(jid, entry, alternates=alternates, quality_report=report)
+        alternates, report = _detail_image(client, jid, job, entry, alternates, report)
+        extras = _hires_image(client, jid, job, entry)
+        finish_image(jid, entry, alternates=alternates, quality_report=report, extras=extras)
     elif job["kind"] in FINISHERS:
         FINISHERS[job["kind"]](jid, entry)
     elif job["tool"] == "generate_video":
         entry, alternates, report = _best_of_video(client, jid, job, entry)
+        alternates, report = _repair_video(client, jid, job, entry, alternates, report)
         finish_video(jid, entry, alternates=alternates, quality_report=report)
     else:
         finish_video(jid, entry)
@@ -3463,6 +3588,97 @@ def _best_of_video(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     for i in order[2:]:
         _drop_output(_image_src(takes[i][1]))
     return takes[order[0]][1], alternates, report
+
+
+VIDEO_REPAIR = os.environ.get("VIDEO_REPAIR", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def _repair_wanted(job: dict) -> bool:
+    p = job.get("params") or {}
+    e29 = sys.modules.get("engines29")
+    return (VIDEO_REPAIR and e29 is not None and _job_level(job) == "best" and job.get("tool") == "generate_video"
+            and p.get("engine") == "ltx2.5" and p.get("mode") in ("t2v", "i2v") and not p.get("ltx_model")
+            and 0 < float(p.get("duration") or 0) <= e29.RETAKE_MAX_SECONDS)
+
+
+def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, alternates: list,
+                  report: Optional[dict]) -> tuple:
+    """5.59: at the best level, the kept LTX-2.5 clip is checked once more for a fixable fault (a face or hand that
+    melts, an object that morphs) with its frames time-stamped; when the judge names one, that stretch is rendered
+    again with JoyLTX Retake (the rest of the clip and its sound stay), and the repaired clip is kept only if the
+    judge prefers it side by side. The clip before the repair is kept as an alternate. Returns (alternates, report)."""
+    if not _repair_wanted(job):
+        return alternates, report
+    import quality as _q
+    e29 = sys.modules["engines29"]
+    ask = _vision_ask()
+    src = _image_src(entry)
+    if ask is None or src is None or not src.is_file() or e29.nodes_ready("JoyLTX_Retake"):
+        return alternates, report
+    p = job["params"]
+    rep = dict(report or {"level": "best", "candidates": 1})
+    work = STATE_DIR / "tmp" / f"repair_{jid}"
+    try:
+        _update(jid, progress="checking the clip frame by frame for a fault to repair")
+        dur = float(_probe(src).get("duration") or 0)
+        n = _q.REPAIR_FRAMES
+        times = [dur * (0.05 + 0.9 * k / (n - 1)) for k in range(n)]
+        frames = _clip_frames(src, work / "check", n)
+        refs = [v for k, v in (p.get("inputs") or {}).items() if k == "image" and Path(v).is_file()][:1]
+        flaw = _q.find_flaw(frames, times[:len(frames)], str(p.get("prompt") or ""), ask, refs)
+        if not flaw:
+            rep["repair"] = {"checked": True, "fault": None}
+            return alternates, rep
+        guard = 0.5 if p.get("mode") == "i2v" else 0.0            # keep the start picture's frames
+        start = max(guard, flaw["start"] - 0.3)
+        end = min(dur, max(flaw["end"] + 0.3, start + 1.0))
+        if flaw["end"] <= guard or end - start < 0.5:
+            rep["repair"] = {"checked": True, "fault": flaw, "skipped": "the fault is in the first half second"}
+            return alternates, rep
+        _update(jid, progress=f"repairing {start:.1f}-{end:.1f} s ({flaw['what'][:60]}) with Retake")
+        dest = UPLOAD_DIR / f"{jid}_repair_src.mp4"
+        info = e29.prepare_retake(src, dest)
+        rp = {"prompt": str(p.get("prompt") or ""), "negative": p.get("negative"), "start": round(start, 3),
+              "end": round(min(end, info["seconds"]), 3), "mode": "video_only", "fps": info["fps"],
+              "seed": (int(p.get("seed") or 0) + 7) % (2 ** 63)}
+        fixed = sys.modules["gameassets"]._comfy_step(client, jid, "repair", e29.build_retake, rp, {"video": str(dest)},
+                                                      suffix=".mp4")
+        win = [start + (end - start) * k / 5 for k in range(6)]
+
+        def at(video: Path, tag: str) -> list:
+            out = []
+            for i, t in enumerate(win):
+                f = work / f"{tag}{i}.jpg"
+                r = _ffmpeg("-y", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
+                            "-q:v", "3", str(f))
+                if r.returncode == 0 and f.is_file():
+                    out.append(f)
+            return out
+        verdict = _q.compare_clips(at(src, "b"), at(fixed, "a"), str(p.get("prompt") or ""), ask)
+        rep["repair"] = {"checked": True, "fault": flaw, "window": [round(start, 2), round(end, 2)], "kept": verdict == "after"}
+        notes = list((_get(jid) or {}).get("notes") or [])
+        if verdict == "after":
+            before = src.with_name(src.stem + "_before_repair" + src.suffix)
+            shutil.copyfile(src, before)
+            shutil.copyfile(fixed, src)
+            item = dict(_outputs(entry, "images")[0], filename=before.name)
+            alternates = [item] + list(alternates)
+            notes.append(f"Repaired {start:.1f}-{end:.1f} s with Retake ({flaw['what']}); the clip before the repair "
+                         "is kept as an alternate.")
+        else:
+            notes.append(f"Tried to repair {start:.1f}-{end:.1f} s ({flaw['what']}), but the judge preferred the "
+                         "original, so it was kept.")
+        _update(jid, notes=notes)
+        dest.unlink(missing_ok=True)
+        return alternates, rep
+    except JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: repair skipped (%s)", jid, exc)
+        rep["repair"] = {"checked": False, "error": str(exc)[:200]}
+        return alternates, rep
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def _best_of_speech(client: httpx.Client, jid: str, job: dict, entry: dict) -> dict:
@@ -4322,6 +4538,9 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
                 log.warning("job %s clip %d attempt %d failed: %s", jid, i + 1, attempt + 1, exc)
                 if attempt == 1:
                     raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}")
+        if not steps[i].get("graded"):              # 5.59: pull the clip's colours back toward its keyframe
+            import colormatch
+            steps[i]["graded"] = colormatch.match_clip(clip, Path(steps[i]["keyframe"])) or "close enough"
         progress(f"video clips: {i + 1}/{n} done")
 
     # 3) assembly: exact frame counts per shot (cuts land on the planned times), song as the soundtrack
@@ -6071,6 +6290,8 @@ variations: 1-4 (default 1; more only when asked). About 3-7 minutes per 5 s cli
 quality_level: best | standard | fast (default: the console's setting). Best image to video (one clip, up to 10 s)
   runs LTX-2.5 DFR when its files are installed: three passes (half size, x2 detail, x2 frames), 48 fps, one take,
   about 12-15 minutes per 5 s at 720p; otherwise best renders two takes and keeps the one the judge prefers.
+  Best text to video (5.59) runs DFR too. At the best level the kept clip is then checked frame by frame and one
+  faulty stretch (a melting face or hand, a morphing object) is rendered again with Retake when the judge prefers it.
   Standard and fast render one take.
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
 
@@ -6140,7 +6361,7 @@ def generate_video(
     eta = "about 3-6 minutes per clip at 720p (longer for the first clip after other models)"
     if engines29 is not None and engines29.dfr_wanted(params, params["quality_level"], long):
         params["dfr"] = True                     # 5.58: best-level image to video on the three-pass DFR graph
-        label = "LTX-2.5 DFR image to video (3 passes, 48 fps)"
+        label = f"LTX-2.5 DFR {'image' if mode == 'i2v' else 'text'} to video (3 passes, 48 fps)"
         eta = engines29.dfr_eta(params)
     job = dict(tool="generate_video", workflow="ltx", kind="video", library=_check_library(library),
                name=slug(name or prompt, "video"), params=params, model_label=label)

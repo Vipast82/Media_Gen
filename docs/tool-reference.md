@@ -27,7 +27,17 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
   5.58: `generate_video` image to video (one clip up to 10 s on stock LTX-2.5) runs the **LTX-2.5 DFR** graph instead
   when its files are installed: a half-size first pass, a x2 spatial pass guided by Lightricks' pixel-upscaler
   IC-LoRA, and a x2 temporal pass, so the clip comes out at 48 fps (50 at 25). One take, about 12-15 minutes per 5 s
-  at 720p on the 4060 Ti. The picture is centre-cropped to the frame. `generate_video` now takes `quality_level` too.
+  at 720p on the 4060 Ti. A picture of another shape is first widened to the frame by FLUX 3 Klein (below), so DFR
+  crops nothing. `generate_video` now takes `quality_level` too.
+  5.59: best text to video runs DFR too. At the best level the kept LTX-2.5 clip is checked once more with its frames
+  time-stamped; when the judge names an obvious fault (a face or hand melting, an object morphing), that stretch is
+  rendered again with JoyLTX Retake (picture only; the sound stays) and kept if the judge prefers it side by side
+  (`VIDEO_REPAIR=off` turns this off). The widening of a start picture asks for background only, is checked by the
+  vision judge for people, body parts or copies of the subject in the new strips, and is painted again (3 tries,
+  `EXTEND_TRIES`) before the picture is only cropped. Film and music-video shots are colour-matched to their own
+  keyframes. Best-level pictures get a face and hand touch-up (YuNet faces, judge-boxed hands, FLUX 3 Klein at twice
+  the size, kept only if the judge prefers it; `IMAGE_DETAIL=off`), and pictures asked at 1.5 MP or more also get a
+  SeedVR2 x2 copy (`hires`).
 - **standard** and **fast**: one take (in 5.52 both behave the same; later releases give standard the higher-quality
   engine settings).
 - The judge for pictures is the prompt LLM's vision model (Strata, on its own GPUs): all candidates on one lettered
