@@ -11,13 +11,15 @@ services:
               driver: nvidia
     environment:
       COMFYUI_REF: v0.49.0        # the tested tag (5.51); '' follows the moving default branch
-      EXPECT_GPU: '4060'          # refuse to start on any other card (5.45.2 image); pin the card in NVIDIA_VISIBLE_DEVICES
+      EXPECT_GPU: '4060'          # refuse to start on any other card (5.61.4 image checks the CUDA_VISIBLE_DEVICES card)
       # --cache-ram 14: ComfyUI drops cached models when less than 14 GB of RAM is free (default 10), leaving room
       # for Strata and the host; media-gen's own guard (COMFY_MIN_FREE_RAM_GB, default 5) is only for emergencies
       COMFY_ARGS: >-
         --disable-dynamic-vram --disable-async-offload --disable-pinned-memory
         --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2 --cache-ram 14
       CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # the media-gen card: its index in PCI order, or better its UUID, which survives a board or slot change
+      # (nvidia-smi --query-gpu=index,name,uuid --format=csv). Use the same value in every GPU service below.
       CUDA_VISIBLE_DEVICES: '0'
       HF_HOME: /data/hf-cache
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
@@ -41,6 +43,7 @@ services:
       - comfyui
     environment:
       COMFY_URL: http://comfyui:8188
+      EXPECT_GPU: '4060'          # 5.61.4: jobs refuse to run (and health says so) if ComfyUI reports another card
       PUBLIC_BASE_URL: http://SERVER_IP:8190
       PORT: '8190'
       SFX_DEFAULT_MODEL: medium

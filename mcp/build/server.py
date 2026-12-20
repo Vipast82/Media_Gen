@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.61.3"
+SERVER_VERSION = "5.61.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2370,6 +2370,27 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
 # box), so free RAM normally sits near 10 GB; a 10 GB guard here then released every model before nearly every step
 # and each step reloaded them from disk. The guard is for emergencies only; set ComfyUI's own headroom with --cache-ram.
 COMFY_MIN_FREE_RAM_GB = float(os.environ.get("COMFY_MIN_FREE_RAM_GB", "5"))
+# 5.61.4: the card ComfyUI must be on (part of its name, e.g. "4060"); empty = no check. After the move to the X299
+# board the cards enumerated in a new order and CUDA_VISIBLE_DEVICES '0' put ComfyUI on a 2080 Ti beside Strata.
+EXPECT_GPU = os.environ.get("EXPECT_GPU", "").strip()
+
+
+def wrong_gpu(stats: dict) -> Optional[str]:
+    """The card ComfyUI reports when it is not EXPECT_GPU, else None."""
+    if not EXPECT_GPU:
+        return None
+    try:
+        name = str(((stats.get("devices") or [])[0]).get("name") or "")
+    except Exception:  # noqa: BLE001
+        return None
+    clean = re.sub(r"^cuda:\d+\s*", "", name).split(" : ")[0].strip()      # "cuda:0 NVIDIA ... : cudaMallocAsync"
+    return None if not name or EXPECT_GPU.lower() in name.lower() else clean
+
+
+def wrong_gpu_message(card: str) -> str:
+    return (f"ComfyUI is on the wrong graphics card ({card}; EXPECT_GPU={EXPECT_GPU}). Set CUDA_VISIBLE_DEVICES in "
+            f"the compose file to the {EXPECT_GPU}'s UUID (nvidia-smi --query-gpu=index,name,uuid --format=csv) and "
+            "restart the app.")
 
 
 # 5.51: other processes on the card (a node pack's own worker, a desktop session, a transcode) leave ComfyUI too little room; a
@@ -2422,6 +2443,9 @@ def _ram_guard(client: httpx.Client, jid: str) -> None:
         free = float(stats["system"]["ram_free"]) / 1e9
     except Exception:  # noqa: BLE001
         return
+    card = wrong_gpu(stats)
+    if card:                     # 5.61.4: fail at once rather than fill a card another service (Strata) is using
+        raise RuntimeError(wrong_gpu_message(card))
     out, mine = vram_outside_gb(stats)
     if VRAM_OUTSIDE_WARN_GB > 0 and out >= VRAM_OUTSIDE_WARN_GB:
         notes = list(_get(jid).get("notes") or [])
@@ -7958,6 +7982,9 @@ async def health_info() -> tuple[dict, bool]:
             r = await c.get("/system_stats")
             info["comfyui"] = "ok" if r.status_code == 200 else f"HTTP {r.status_code}"
             try:                                    # 5.46.1: memory and the fast-attention option at a glance
+                card = wrong_gpu(r.json() or {}) if r.status_code == 200 else None
+                if card:
+                    info["comfyui"] = wrong_gpu_message(card)
                 sysd = (r.json() or {}).get("system") or {}
                 free, total = float(sysd.get("ram_free") or 0) / 2 ** 30, float(sysd.get("ram_total") or 0) / 2 ** 30
                 out_gb, mine_gb = vram_outside_gb(r.json() or {})

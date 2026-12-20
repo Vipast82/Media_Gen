@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.61.4 (2026-12-20)
+After the move to the X299 board. Includes 5.61.3. Deploy: `bash deploy.sh mcp comfyui` (the ComfyUI image's
+entrypoint changed).
+
+- **ComfyUI was on a 2080 Ti.** On the X299 board the cards enumerate in a new order (0 and 1 are the 2080 Tis, 2 the
+  4060 Ti), so `CUDA_VISIBLE_DEVICES: '0'` put ComfyUI and the Hunyuan3D-Part worker beside Strata, with 532 MB of
+  that card free. Pin every GPU service to the 4060 Ti: index `'2'` on this board, or its UUID, which survives a slot
+  change. The example compose file says so.
+- **The EXPECT_GPU start-up guard checked the wrong card.** It asked nvidia-smi for its first card, but nvidia-smi
+  ignores CUDA_VISIBLE_DEVICES, so on this board the guard would refuse to start ComfyUI even when it was correctly
+  pinned. It now checks the CUDA_VISIBLE_DEVICES card (index or UUID) and lists every card with its UUID when it
+  refuses.
+- **New: EXPECT_GPU on media-mcp.** When set (e.g. `'4060'`), a job refuses to send anything to ComfyUI while
+  ComfyUI reports another card ("ComfyUI is on the wrong graphics card ..."), and the console health says the same.
+
 ## 5.61.3 (2026-12-19)
 Fixes from the live test of 5.61.2. Deploy media-mcp: `bash deploy.sh mcp`.
 

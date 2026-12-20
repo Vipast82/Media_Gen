@@ -31,11 +31,21 @@ fi
 
 # 1b. the GPU this container sees (EXPECT_GPU, e.g. "4060": refuse to start on another card, so a slot or driver
 # change can't quietly put media-gen on a card another service owns)
-GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)
-echo "[boot] GPU: ${GPU_NAME:-none found}"
+# 5.61.4: check the card CUDA will use. nvidia-smi ignores CUDA_VISIBLE_DEVICES, so with NVIDIA_VISIBLE_DEVICES=all
+# its first card is whatever sits in the lowest PCI slot (on the X299 board a 2080 Ti); ask for the CUDA_VISIBLE_DEVICES
+# card itself (an index in PCI order, or a GPU-... UUID) when one is set
+CUDA_PICK="${CUDA_VISIBLE_DEVICES%%,*}"
+if [ -n "$CUDA_PICK" ]; then
+    GPU_NAME=$(nvidia-smi -i "$CUDA_PICK" --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)
+else
+    GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)
+fi
+echo "[boot] GPU: ${GPU_NAME:-none found} (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset})"
 if [ -n "${EXPECT_GPU:-}" ] && ! printf '%s' "$GPU_NAME" | grep -qi -- "$EXPECT_GPU"; then
-    echo "[boot] EXPECT_GPU=$EXPECT_GPU but this container sees '${GPU_NAME:-no GPU}': fix NVIDIA_VISIBLE_DEVICES (use the"
-    echo "[boot] card's UUID from 'nvidia-smi -L') and start again"
+    echo "[boot] EXPECT_GPU=$EXPECT_GPU but CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset} is '${GPU_NAME:-no GPU}'."
+    echo "[boot] Set CUDA_VISIBLE_DEVICES to the card's UUID (nvidia-smi --query-gpu=index,name,uuid --format=csv)"
+    echo "[boot] and start again."
+    nvidia-smi --query-gpu=index,name,uuid --format=csv 2>/dev/null | sed 's/^/[boot]   /' || true
     exit 1
 fi
 
