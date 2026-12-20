@@ -45,6 +45,17 @@ check((g["5904"]["inputs"]["resize_type.width"], g["5904"]["inputs"]["resize_typ
 check([g[n]["inputs"]["noise_seed"] for n in ("5808", "5843", "5878")] == [41, 42, 43], "one seed per pass")
 check(g["5903"]["inputs"]["lora_name"] == E.DFR_LORA and g["5747"]["inputs"]["model_name"] == E.DFR_TEMPORAL
       and g["5745"]["inputs"]["clip_name"] == E.LTX25_TE, "the IC-LoRA, temporal upscaler and int8 Gemma 12B")
+# 5.61.3: ComfyUI 0.49's SaveVideo reads the codec as "format.codec" (the console's graph check flagged DFR)
+import glob as _glob  # noqa: E402
+for wf in sorted(_glob.glob(str(REPO / "mcp" / "workflows" / "*.json"))):
+    try:
+        gg = json.load(open(wf))
+    except Exception:  # noqa: BLE001
+        continue
+    for nid, node in (gg.items() if isinstance(gg, dict) else []):
+        if isinstance(node, dict) and node.get("class_type") == "SaveVideo":
+            check("format.codec" in node["inputs"], f"{Path(wf).name} node {nid}: SaveVideo has format.codec")
+
 # 5.61.1: text to video gives passes 2 and 3 an all-ones noise mask, so the keyframe nodes find free frames
 gt = E.build_ltx25_dfr(p, "mcp/job1/video", {"blank": "mcp_blank.png"})
 check(gt["5767"]["inputs"]["value"] is True and gt["1"]["inputs"]["image"] == "mcp_blank.png", "t2v: blank and bypass")

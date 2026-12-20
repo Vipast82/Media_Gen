@@ -143,6 +143,16 @@ def onset_corr(a, b, sr: int = 48000, hop: int = 1024) -> float:
     return float(max(0.0, np.corrcoef(ea[:k], eb[:k])[0, 1]))
 
 
+def _true_peak(x) -> float:
+    """Peak of x after 4x oversampling (close to the true peak an EBU R128 meter reports)."""
+    import numpy as np
+    try:
+        from scipy.signal import resample_poly
+        return float(np.abs(resample_poly(np.asarray(x, np.float64), 4, 1, axis=0)).max())
+    except Exception:  # noqa: BLE001
+        return float(np.abs(x).max()) * 1.12          # about 1 dB of margin without scipy
+
+
 def splice(original, render, dest, start: float, end: float, fade: float = FADE_S, sr: int = 48000) -> dict:
     """The render's start-end stretch in the original, with equal-gain crossfades of fade seconds at both edges.
     Refused (ValueError) when the render no longer lines up with the original around the stretch."""
@@ -160,8 +170,10 @@ def splice(original, render, dest, start: float, end: float, fade: float = FADE_
     rms_o = float(np.sqrt((o[a:b] ** 2).mean())) if b > a else 0.0
     rms_r = float(np.sqrt((r[a:b] ** 2).mean())) if b > a else 0.0
     gain = min(2.0, max(0.5, rms_o / rms_r)) if rms_o > 1e-5 and rms_r > 1e-5 else 1.0
-    peak_o = float(np.abs(o).max()) if len(o) else 1.0
-    peak_r = float(np.abs(r[a:b]).max()) * gain if b > a else 0.0
+    # 5.61.3: true peaks (4x oversampled), as the finisher's -1 dBTP limiter measures them; a clipped render's
+    # flattened tops overshoot between samples, and a sample-peak cap still let the finisher turn the song down 0.4 dB
+    peak_o = _true_peak(o) if len(o) else 1.0
+    peak_r = _true_peak(r[a:b]) * gain if b > a else 0.0
     if peak_o > 1e-3 and peak_r > peak_o:
         gain *= peak_o / peak_r
     r = r * np.float32(gain)
@@ -175,4 +187,4 @@ def splice(original, render, dest, start: float, end: float, fade: float = FADE_
     out[:n] = o[:n] * (1 - w[:n]) + r[:n] * w[:n]
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-", "-c:a", "flac",
                     str(dest)], input=np.clip(out, -1, 1).astype(np.float32).tobytes(), check=True)
-    return {"rhythm_match": round(corr, 3), "start": start, "end": end, "gain_db": round(20 * np.log10(gain), 2)}
+    return {"rhythm_match": round(corr, 3), "start": start, "end": end, "gain_db": round(float(20 * np.log10(gain)), 2)}

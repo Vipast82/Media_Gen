@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.61.2"
+SERVER_VERSION = "5.61.3"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2934,7 +2934,8 @@ def _detail_image(client: httpx.Client, jid: str, job: dict, entry: dict, altern
         kinds = [k for k, _ in regs]
         verdict = _d.prefer_after(src, after, regs, ask) if n else None
         rep["detail"] = {"regions": len(regs), "faces": kinds.count("face"), "hands": kinds.count("hand"),
-                         "repainted": n, "kept": bool(verdict)}
+                         "repainted": n, "kept": bool(verdict),
+                         "verdict": "after" if verdict else "before" if verdict is False else "undecided"}
         notes = list((_get(jid) or {}).get("notes") or [])
         if verdict:
             before = src.with_name(src.stem + "_before_detail" + src.suffix)
@@ -2943,8 +2944,11 @@ def _detail_image(client: httpx.Client, jid: str, job: dict, entry: dict, altern
             alternates = list(alternates) + [dict(_outputs(entry, "images")[0], filename=before.name)]   # last
             notes.append(f"Faces and hands touched up ({kinds.count('face')} face(s), {kinds.count('hand')} hand(s)); "
                          "the picture before is kept as an alternate.")
-        elif n:
+        elif n and verdict is False:
             notes.append("A face and hand touch-up was tried, but the judge preferred the picture as it was.")
+        elif n:                 # 5.61.3: a split or a tie is not a preference
+            notes.append("A face and hand touch-up was tried, but the judge could not tell it was better (its pick "
+                         "changed when the two were swapped, or it called them even), so the picture is unchanged.")
         _update(jid, notes=notes)
         return alternates, rep
     except JobCancelled:
@@ -3722,8 +3726,15 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
             notes.append(f"Repaired {start:.1f}-{end:.1f} s with Retake ({flaw['what']}); the clip before the repair "
                          "is kept as an alternate.")
         else:
-            notes.append(f"Tried to repair {start:.1f}-{end:.1f} s ({flaw['what']}), but the judge preferred the "
-                         "original, so it was kept.")
+            # 5.61.3: the attempt is kept as the last alternate, so it can be looked at (it cost a Retake render)
+            tried = src.with_name(src.stem + "_repair_try" + src.suffix)
+            shutil.copyfile(fixed, tried)
+            alternates = list(alternates) + [dict(_outputs(entry, "images")[0], filename=tried.name)]
+            why = ("the judge preferred the original" if verdict == "before" else
+                   "the judge could not tell it was better (its pick changed when the two were swapped)")
+            notes.append(f"Tried to repair {start:.1f}-{end:.1f} s ({flaw['what']}), but {why}, so the original is "
+                         "kept; the attempt is kept as an alternate.")
+        rep["repair"]["verdict"] = verdict
         _update(jid, notes=notes)
         dest.unlink(missing_ok=True)
         return alternates, rep

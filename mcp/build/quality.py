@@ -367,7 +367,7 @@ def compare_clips(before_frames: Sequence, after_frames: Sequence, brief: str, a
                        {"type": "text", "text": f"The brief: {brief.strip()[:1200]}"}]
             return ask(VIDEO_PAIR_SYSTEM.format(refs=""), content, 300) or {}
         win, _why = both_orders(once, "video repair")  # 5.61.2: the repair has to win with the rows both ways round
-        return "after" if win == "b" else "before"
+        return "after" if win == "b" else "before" if win == "a" else "undecided"     # 5.61.3: a split is not "before"
     except Exception:  # noqa: BLE001
         return "before"
 

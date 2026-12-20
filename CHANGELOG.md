@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.61.3 (2026-12-19)
+Fixes from the live test of 5.61.2. Deploy media-mcp: `bash deploy.sh mcp`.
+
+- **Graph check: the two DFR graphs failed validation on ComfyUI 0.49** ("SaveVideo (node 2): 'format.codec' is
+  missing for format 'auto'"). The DFR graph converted from the Comfy template only had the old `codec` key; it now
+  carries `format.codec` like the other video graphs, and a test checks every workflow's SaveVideo node.
+- **repaint_music: the rest of the song now keeps its exact level.** The cap on the new stretch compared sample
+  peaks, but the finisher limits to -1 dB true peak, and a render with clipped (flattened) tops overshoots between
+  samples, so the whole song was still turned down 0.4 dB (live). The cap now uses 4x-oversampled true peaks; on the
+  live render the spliced song comes out at the original's -1.0 dBTP and passes the finisher untouched.
+- **Touch-up note:** when the judge changes its pick with the sides swapped (or calls it even) the note now says it
+  could not tell the touch-up was better, instead of "the judge preferred the picture as it was"; the quality report
+  records the verdict as after / before / undecided.
+- **Video repair:** the same honest note when the judge splits on a repair, and a repair attempt that is not kept is
+  now saved as the last alternate (`_repair_try`) so it can be looked at; it cost a full Retake render (about 6
+  minutes at 720p/48 fps, live). First live repair: a pedestrian vanishing at 2.5-3.5 s in the city bench clip; the
+  judge split on the result, so the original was kept.
+
 ## 5.61.2 (2026-12-19)
 Includes 5.61.1 (which was not deployed). Fixes from the second live test of 5.61.0, plus a model-free video check.
 Deploy: `bash deploy.sh mcp singer` (the singer image changed).

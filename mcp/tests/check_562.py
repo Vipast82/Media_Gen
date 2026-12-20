@@ -72,6 +72,8 @@ info3 = E.splice(tmp / "orig.flac", tmp / "loud.flac", tmp / "out3.flac", 4.0, 8
 x3 = E._load(tmp / "out3.flac")[:, 0]
 check(info3["gain_db"] < -3 and np.abs(x3).max() <= np.abs(o).max() + 1e-3, ("level and peak kept", info3))
 check(np.allclose(x3[:int(3 * 48000)], o[:int(3 * 48000)], atol=1e-4), "the rest of the song keeps its level")
+check(E._true_peak(E._load(tmp / "out3.flac")) <= E._true_peak(E._load(tmp / "orig.flac")) * 1.01,
+      "5.61.3: the clipped render stays under the original's true peak (not just its sample peak)")
 try:
     E.splice(tmp / "orig.flac", tmp / "drift.flac", tmp / "out2.flac", 4.0, 8.0)
     check(False, "a render off the beat is refused")

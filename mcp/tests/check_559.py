@@ -111,7 +111,10 @@ check(any("Repaired 1.7-2.9 s" in n for n in S._get("r1")["notes"]), S._get("r1"
 answers = iter([bad(0, 0, 0), {"better": "left", "why": "the original reads better"},
                 {"better": "right", "why": "the original reads better"}])
 alts, rep = S._repair_video(None, "r1", dict(job), entry, [], None)
-check(rep["repair"]["kept"] is False and alts == [], "the judge prefers the original: nothing changes")
+check(rep["repair"]["kept"] is False and rep["repair"]["verdict"] == "before" and len(alts) == 1
+      and alts[0]["filename"].endswith("_repair_try.mp4"),
+      ("the judge prefers the original: the clip stays, the attempt is kept as an alternate", rep, alts))
+check(any("judge preferred the original" in n for n in S._get("r1")["notes"]), S._get("r1")["notes"])
 check(S._repair_video(None, "r1", dict(job, params=dict(job["params"], quality_level="standard")), entry, [], None)
       == ([], None), "standard level: no repair")
 check(not S._repair_wanted(dict(job, params=dict(job["params"], mode="ia2v"))), "lip-sync clips are not repaired")
@@ -205,6 +208,8 @@ check(not rep["detail"]["kept"] and tuple(np.asarray(Image.open(pic))[200, 200])
 S._vision_ask = lambda: (lambda system, content, n: {"better": "right"})
 alts, rep = S._detail_image(None, "d1", ijob, ientry, [], None)
 check(not rep["detail"]["kept"], "a judge that always says right (side bias) does not get the touch-up kept")
+check(rep["detail"]["verdict"] == "undecided" and any("could not tell" in n for n in S._get("d1")["notes"]),
+      "5.61.3: a split is noted as undecided, not as a preference")
 check(S._detail_image(None, "d1", dict(ijob, params=dict(ijob["params"], cutout=True)), ientry, [], None) == ([], None),
       "cut-out pictures are not touched up")
 ran.clear()
@@ -232,7 +237,7 @@ check(Q.both_orders(lambda sw: calls.append(sw) or {"better": "same"}) == (None,
       "a tie is not asked again")
 fr2 = [tmp / "fr0.jpg"]
 Image.new("RGB", (64, 36), (10, 10, 10)).save(fr2[0])
-check(Q.compare_clips(fr2, fr2, "x", lambda s, c, n: {"better": "right"}) == "before",
+check(Q.compare_clips(fr2, fr2, "x", lambda s, c, n: {"better": "right"}) == "undecided",
       "a repair is not kept on a right-leaning judge's word alone")
 Q.BIAS_FILE = tmp / "order.json"
 seq = iter([{"better": "right"}, {"better": "right"}, {"better": "left"}, {"better": "right"}])

@@ -1002,7 +1002,8 @@
    ],
    "filename_prefix": "mcp/ltx25_dfr/video",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "format.codec": "auto"
   }
  }
 }
