@@ -1286,8 +1286,8 @@ checked against Media_Gen's own build. New generate_3d_model options:
 | `unwrap_method` | "pec" | "adaptive": the CPU charting, can give fewer, larger UV islands. |
 | `clay` | "auto" | When a refiner runs, FLUX Klein first redraws the picture as a grey clay render and the refiner reads that (ComfyUI's Direct3D-V3: "clay renders or normal maps give the most surface detail"). "shape": the shape model reads it too; colours still come from the colour picture. Not used when its outline moved (match under 0.85). |
 | `refine_strength` | 1.0 | Direct3D-V3 built-in: under 1 starts from the coarse mesh's own SDF and adds detail without regenerating the shape (keeps eyes and glasses). |
-| `d3d_guidance` | "fdg" | Direct3D-V3 built-in: frequency-decoupled guidance (fine relief at scale 9, the shape at 4), 16 steps. Needs the 5.47 ComfyUI-MediaGen node; plain CFG until it is installed. |
-| `clean_resolution` | 512 | 1024 keeps thinner parts through the clean-up. |
+| `d3d_guidance` | "auto" | Direct3D-V3 built-in. "auto": on 1.1 "override", the 1.1 recipe (15 lcm steps, cfg 1 with CFGOverride 4 over 10-90 % of each stage); on 1.0 "fdg". "fdg": frequency-decoupled guidance (fine relief at 9 on 1.0, 5.5 on 1.1; needs the 5.47 ComfyUI-MediaGen node). "apg", "cfg" also. (5.62.0) |
+| `clean_resolution` | "auto" | "auto": a Direct3D-V3 build is cleaned up at its own detail (1024 or 1536) so the refined relief reaches the bakes (a 1536 clean-up feeds a 2M-face bake copy, and falls back to 1024 if the card runs out of memory); other builds at 512. 512, 1024 or 1536 to choose. (5.62.0) |
 | `ultratex_pass2` | false | UltraTex's second pass from four 45-degree cameras (denoise 0.6), replacing only texels the first six views saw at a slant. |
 
 Every game model's maps and UVs are now read back (`bakecheck.py`): a black or white AO map, a flipped, scrambled or

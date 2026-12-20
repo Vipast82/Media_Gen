@@ -189,6 +189,14 @@ def _direct(m: dict) -> list[tuple[str, str, dict, dict]]:
                      "clay_use": "refiner", "d3d_guidance": "fdg", "d3d_guidance_node": True, "refine_strength": 0.8,
                      "unwrap_method": "adaptive", "clean_resolution": 1024},
                     {"image": "wfcheck_image.png", "clay_image": "wfcheck_image.png"}))
+        # 5.62.0: Direct3D-V3 1.1 on the built-in nodes with its own recipe (int8 stages, CFGOverride + lcm), 1536,
+        # the clean-up at 1536 and a 2M-face bake source
+        out.append(("3D model: Direct3D-V3 1.1 int8 at 1536, clean-up at 1536", "mesh3d",
+                    {"model": "trellis2", "refiner": "direct3d_native", "files": files, "seed": 1, "detail": "1536",
+                     "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": True,
+                     "shape_resolution": 1024, "steps": 25, "clean_mesh": True, "d3d_version": "1.1",
+                     "d3d_precision": "int8", "d3d_guidance": "auto", "clean_resolution": "auto"},
+                    {"image": "wfcheck_image.png"}))
         out.append(("3D model: shape from the clay render, colours from the picture", "mesh3d",
                     {"model": "trellis2", "refiner": "none", "files": files, "seed": 1, "detail": "1024",
                      "game_faces": 20000, "texture": True, "texture_size": 1024, "keep_detail": False,

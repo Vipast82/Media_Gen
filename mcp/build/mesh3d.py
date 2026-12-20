@@ -60,6 +60,19 @@ CORE_NODES = ["Trellis2Conditioning", "Trellis2UpsampleStage", "Trellis2TextureS
 HI3D_NODES_REPO = "https://github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D"
 PASSES = {"512": ["512"], "1024": ["512", "1024"], "1536": ["512", "1024", "1536"]}
 CLEAN_RES = 512                     # voxel grid of the clean-up remesh before the game mesh (about 1M faces)
+CLEAN_FALLBACK = 1024               # 5.62.0: a Direct3D-V3 build whose 1536 clean-up runs out of memory retries here
+
+
+def clean_res(p: dict) -> int:
+    """5.62.0: the clean-up grid. "auto" (default): a Direct3D-V3 build is cleaned at its own detail (1024 / 1536), so
+    the relief it added reaches the bakes (PixelArtistry's 1.1 workflows remesh at 1536 after refining; at 512 the
+    clean-up threw most of it away), every other build at 512 as before."""
+    v = p.get("clean_resolution")
+    if v in (None, "", "auto"):
+        if p.get("refiner") in ("direct3d", "direct3d_native"):
+            return max(CLEAN_RES, int(p.get("detail") or 1024))
+        return CLEAN_RES
+    return int(v)
 LATO_INPUT_FACES = 300_000          # LATO.2's input is cut to this first (PixelArtistry: 300k -> 8.5k in 71 s)
 LATO_NODES = ["LATO2Remesh"]
 
@@ -120,8 +133,10 @@ def d3d_native_status(detail: str = "1024") -> dict:
         return {"ready": False, "missing_files": [], "missing_nodes": ["engines27"], "notes": ["engines27.py not loaded"],
                 "files": [], "download_gb": 0.0}
     root = _models_dir()
-    version = e27.d3d_version(lambda f: bool(root and (root / "diffusion_models" / f).is_file()))
-    stages = e27.d3d_stages(version)
+    have = lambda f: bool(root and (root / "diffusion_models" / f).is_file())   # noqa: E731
+    version = e27.d3d_version(have)
+    precision = e27.d3d_precision(have) if version == "1.1" else "bf16"
+    stages = e27.d3d_stages(version, precision)
     want = [(stages[r], "diffusion_models") for r in (512, 1024, 1536) if r <= max(512, int(detail or 1024))]
     want.append((e27.D3D_DINO, "clip_vision"))
     sizes = {e27.D3D_DINO: 1.68, **e27.D3D_SIZES_GB}
@@ -134,7 +149,8 @@ def d3d_native_status(detail: str = "1024") -> dict:
     nodes = missing_nodes_only(e27.D3D_NATIVE_NODES)
     notes = ["update ComfyUI to 0.48 or newer (it has the Direct3D-V3 nodes built in)"] if nodes else []
     return {"ready": not missing and not nodes, "missing_files": missing, "missing_nodes": nodes, "notes": notes,
-            "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2), "version": version}
+            "files": files, "download_gb": round(sum(f["size_gb"] for f in missing), 2), "version": version,
+            "precision": precision}
 
 
 def roles(model: str, texture: bool, refiner: str = "hi3d") -> list[str]:
@@ -309,7 +325,8 @@ def quality_kw(p: dict) -> dict:
             gm = "decimate"
     return {"game_mesh": gm, "unwrap_method": p.get("unwrap_method") or "pec",
             "clay": p.get("clay") or "auto", "refine_strength": float(p.get("refine_strength") or 1.0),
-            "d3d_guidance": p.get("d3d_guidance") or "fdg", "clean_resolution": int(p.get("clean_resolution") or CLEAN_RES),
+            "d3d_guidance": p.get("d3d_guidance") or "auto",
+            "clean_resolution": p.get("clean_resolution") if p.get("clean_resolution") not in (None, "") else "auto",
             "ultratex_pass2": bool(p.get("ultratex_pass2"))}
 
 
@@ -536,13 +553,18 @@ def build_mesh3d(p: dict, prefix: str, names: dict) -> dict:
             # self-intersected, and up to 41 % of a model's 20 000 triangles sat where no view can see them, so the
             # unwrap cut the atlas into up to 1500 islands. Solid mode closes it into one skin and drops the crumbs;
             # the triangle budget then goes to surface that shows, and the bakes read this clean mesh, not the shards
-            n("55", "RemeshMesh", mesh=mesh, resolution=min(int(p.get("clean_resolution") or CLEAN_RES),
-                                                           384 if p.get("shape_512") else 4096),
+            cres = min(clean_res(p), 384 if p.get("shape_512") else 4096)
+            n("55", "RemeshMesh", mesh=mesh, resolution=cres,
               **{"sign_mode": "solid", "sign_mode.fill": 20.0,
                                                                       "sign_mode.qef": False},
               band=1.0, project_back=0.0, fix_poles=True, smooth_iters=2, drop_small_components=0.01,
               precluster_max_verts=20_000_000)
             src = high = ["55", 0]
+            if cres > 1024:
+                # 5.62.0: a 1536 clean-up gives several million faces: the bakes read a 2M-face copy (PixelArtistry's
+                # 1.1 workflows: remesh 1536, then decimate to 2M)
+                n("56", "DecimateMesh", mesh=["55", 0], target_face_count=BAKE_SOURCE_FACES, placement_mode="midpoint")
+                src = high = ["56", 0]
         else:
             n("60", "DecimateMesh", mesh=mesh, target_face_count=BAKE_SOURCE_FACES, placement_mode="midpoint")
             high = ["60", 0]
@@ -1877,6 +1899,19 @@ def run_mesh3d_d3d(client, jid: str) -> None:
         if job.get("status") == "cancelled":
             raise S.JobCancelled()
         p = dict(job["params"])
+        if _is_oom(exc) and clean_res(p) > CLEAN_FALLBACK:
+            # 5.62.0: the 1536 clean-up is the heaviest step on the 16 GB card: once more at 1024
+            log.warning("job %s: out of GPU memory at the %s clean-up; once more at %s", jid, clean_res(p), CLEAN_FALLBACK)
+            S._update(jid, params={**p, "clean_resolution": CLEAN_FALLBACK}, pending=None,
+                      progress=f"out of GPU memory: cleaning up at {CLEAN_FALLBACK} instead")
+            S._comfy_free(client)
+            S._wait_vram(client, timeout=180, slack_gb=1.0)
+            out = S.run_comfy_job(client, jid)
+            done = S._get(jid) or {}
+            S._update(jid, notes=list(done.get("notes") or []) + [
+                f"the {clean_res(p)} clean-up ran out of GPU memory, so the refined mesh was cleaned up at "
+                f"{CLEAN_FALLBACK} (a little less fine relief in the bakes)"])
+            return out
         if p.get("refiner_forced"):
             raise
         hst = status(p["model"], bool(p.get("texture")), "hi3d", p.get("detail", "1024"))
@@ -2775,7 +2810,7 @@ model comes out as a flat relief. Works alone or with change_picture. A finished
 its warning.
 Takes about 10-25 minutes on a 16 GB card with Hi3D, 35-60 with Direct3D-V3 and four views. Files: <name>.glb
 (game version), <name>_detail.glb.
-"""+'game_mesh: (5.47.0) how the game mesh is cut from the detailed one. "auto" (default) and "decimate": the triangles are\ncollapsed down to game_faces. "lato2" (opt-in, needs the LATO.2 node pack): LATO.2 rebuilds the surface with\nartist-like topology (about 2 triangles per vertex, at most about 10,000 triangles) and the detail goes into the\nnormal map. In the 5.47 tests decimation looked as good or better on every model (LATO.2 left loose pieces and, on\na wrench at the same face count, 250 UV islands against 33).\nunwrap_method: "pec" (default, GPU) or "adaptive" (CPU, slower, can give fewer, larger UV islands).\nclay: (5.47.0) "auto" (default): when a refiner runs, FLUX Klein first redraws the picture as a grey clay render (same\npose and framing, no paint) and the refiner reads that: refiners read form from shading, and detail that is only\npainted in a colour picture is mostly lost. "shape": the shape model reads the clay render too (the colour picture\nstill gives the colours). "off": the colour picture only. A clay render whose outline moved is not used.\nrefine_strength: (Direct3D-V3 built-in) 1.0 (default) re-generates the surface; 0.6-0.9 starts from the coarse shape\nand only adds detail, keeping small parts (eyes, glasses) where the full strength broke them.\nd3d_guidance: (Direct3D-V3 built-in) "fdg" (default): frequency-decoupled guidance, more guidance on the fine relief\n(scale 9) than on the overall shape; "apg" gentler; "cfg" the plain one.\nclean_resolution: 512 (default) or 1024: the voxel grid of the clean-up before the game mesh; 1024 keeps thinner\nparts (ears, horns, straps), slower.\nultratex_pass2: (default false) a second UltraTex pass from four cameras 45 degrees round, for the surfaces the first\nsix views saw at a slant. The drawings-first paint already gives those surfaces the shape model\'s own colours, so this\nmatters most for single-picture builds.\nEvery game model\'s maps are read back after the bake (a black ambient-occlusion map, a flipped or noisy normal map, a\nflat colour map) and the UV layout is measured (islands, share of the texture used, stretch): the notes say so, and a\nbroken normal or occlusion map is taken off the material.\n'+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
+"""+'game_mesh: (5.47.0) how the game mesh is cut from the detailed one. "auto" (default) and "decimate": the triangles are\ncollapsed down to game_faces. "lato2" (opt-in, needs the LATO.2 node pack): LATO.2 rebuilds the surface with\nartist-like topology (about 2 triangles per vertex, at most about 10,000 triangles) and the detail goes into the\nnormal map. In the 5.47 tests decimation looked as good or better on every model (LATO.2 left loose pieces and, on\na wrench at the same face count, 250 UV islands against 33).\nunwrap_method: "pec" (default, GPU) or "adaptive" (CPU, slower, can give fewer, larger UV islands).\nclay: (5.47.0) "auto" (default): when a refiner runs, FLUX Klein first redraws the picture as a grey clay render (same\npose and framing, no paint) and the refiner reads that: refiners read form from shading, and detail that is only\npainted in a colour picture is mostly lost. "shape": the shape model reads the clay render too (the colour picture\nstill gives the colours). "off": the colour picture only. A clay render whose outline moved is not used.\nrefine_strength: (Direct3D-V3 built-in) 1.0 (default) re-generates the surface; 0.6-0.9 starts from the coarse shape\nand only adds detail, keeping small parts (eyes, glasses) where the full strength broke them.\nd3d_guidance: (Direct3D-V3 built-in) "auto" (default): on 1.1 "override", the 1.1 recipe (lcm, cfg 1 with 4 over the\nmiddle 80 % of each stage, 15 steps); on 1.0 "fdg". "fdg": frequency-decoupled guidance, more guidance on the fine\nrelief (scale 9 on 1.0, 5.5 on 1.1) than on the overall shape; "apg" gentler; "cfg" the plain one.\nclean_resolution: "auto" (default): a Direct3D-V3 build is cleaned up at its own detail (1024 or 1536, so the added\nrelief reaches the normal map; 1536 falls back to 1024 if the card runs out of memory), every other build at 512.\n512, 1024 or 1536 to choose; higher keeps thinner parts (ears, horns, straps), slower.\nultratex_pass2: (default false) a second UltraTex pass from four cameras 45 degrees round, for the surfaces the first\nsix views saw at a slant. The drawings-first paint already gives those surfaces the shape model\'s own colours, so this\nmatters most for single-picture builds.\nEvery game model\'s maps are read back after the bake (a black ambient-occlusion map, a flipped or noisy normal map, a\nflat colour map) and the UV layout is measured (islands, share of the texture used, stretch): the notes say so, and a\nbroken normal or occlusion map is taken off the material.\n'+"{LIBRARY_NOTE}\nseed, name: optional.\n\n{MEDIA_NOTE}\n\n{REMOTE_NOTE}"
 
 
 def register(server) -> None:
@@ -2855,8 +2890,8 @@ def register(server) -> None:
         unwrap_method: Literal["pec", "adaptive"] = "pec",
         clay: Literal["auto", "shape", "off"] = "auto",
         refine_strength: float = 1.0,
-        d3d_guidance: Literal["fdg", "apg", "cfg"] = "fdg",
-        clean_resolution: Literal[512, 1024] = 512,
+        d3d_guidance: Literal["auto", "override", "fdg", "apg", "cfg"] = "auto",
+        clean_resolution: Union[Literal["auto"], Literal[512, 1024, 1536]] = "auto",
         ultratex_pass2: bool = False,
     ) -> str:
         lib = S._check_library(library)
@@ -2930,15 +2965,17 @@ def register(server) -> None:
             raise ValueError('unwrap_method must be "pec" or "adaptive"')
         if clay not in ("auto", "shape", "off"):
             raise ValueError('clay must be "auto", "shape" or "off"')
-        if d3d_guidance not in ("fdg", "apg", "cfg"):
-            raise ValueError('d3d_guidance must be "fdg", "apg" or "cfg"')
-        if int(clean_resolution) not in (512, 1024):
-            raise ValueError("clean_resolution must be 512 or 1024")
+        if d3d_guidance not in ("auto", "override", "fdg", "apg", "cfg"):
+            raise ValueError('d3d_guidance must be "auto", "override", "fdg", "apg" or "cfg"')
+        if clean_resolution != "auto":
+            if str(clean_resolution) not in ("512", "1024", "1536"):
+                raise ValueError('clean_resolution must be "auto", 512, 1024 or 1536')
+            clean_resolution = int(clean_resolution)
         refine_strength = float(S._check_range("refine_strength", refine_strength, 0.3, 1.0))
         QUAL = {"game_mesh": gm, "unwrap_method": unwrap_method, "clay": clay, "refine_strength": refine_strength,
-                "d3d_guidance": d3d_guidance, "clean_resolution": int(clean_resolution),
+                "d3d_guidance": d3d_guidance, "clean_resolution": clean_resolution,
                 "ultratex_pass2": bool(ultratex_pass2),
-                "d3d_guidance_node": d3d_guidance == "cfg" or nodes_ready(["MediaGenD3DGuidance"])}
+                "d3d_guidance_node": d3d_guidance in ("cfg", "override") or nodes_ready(["MediaGenD3DGuidance"])}
         CHK = {**QUAL, "expected_parts": expected_parts, "other_ground_contacts": other_ground_contacts,
                "shape_from_arg": shape_from, "anchor_model": anchor_model, "clean_mesh": bool(clean_mesh),
                "clean_always": clean_mesh == "always", "wings_arg": wings,
@@ -3397,6 +3434,7 @@ def register(server) -> None:
                   "shape_resolution": int(shape_resolution), "steps": 25, "seed": S._seed(seed), "files": files,
                   "refiner": used, "refiner_arg": refiner, "refiner_forced": refiner in ("direct3d", "direct3d_native"),
                   "d3d_version": d3d_native_status(detail).get("version") if used == "direct3d_native" else None,
+                  "d3d_precision": d3d_native_status(detail).get("precision") if used == "direct3d_native" else None,
                   "refiner_notes": refiner_notes, "drop_strays": bool(drop_strays), "description": description,
                   "qa": bool(qa), "mv_fov": mv_fov, "leg_retry": bool(leg_retry), "expected_legs": expected_legs,
                   **CHK}

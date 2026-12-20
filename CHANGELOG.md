@@ -1,5 +1,24 @@
 # Changelog
 
+## 5.62.0 (2026-12-20)
+Direct3D-V3 1.1 brought up to the recipe PixelArtistry tested on 16 GB (their Direct3D-V3 1.1 update, 16-20 Dec).
+Deploy: `bash deploy.sh mcp`.
+
+- **The 1.1 recipe on ComfyUI's built-in nodes.** With 1.1 stages the refiner now samples as ComfyUI's own graph
+  and PixelArtistry's workflows 01/05 do: 15 steps, lcm / simple, KSampler cfg 1 with CFGOverride 4 over 10-90 % of
+  each stage, every stage from 512 at full denoise (`d3d_guidance` "auto" = "override" on 1.1). Before, 1.1 ran the
+  1.0 settings (euler, cfg 4, 16 steps, fdg 9). "fdg" stays an option, at PixelArtistry's 1.1 fine-detail value 5.5
+  (9 on 1.0). 1.0 is unchanged.
+- **int8 1.1 stages.** Comfy-Org's `direct3d_v3_1.1_{512,1024,1536}_int8_convrot` (1.58 GB each against 3.04) are
+  used when installed (prefs `d3d_precision`, int8 by default), falling back to the bf16 set. Model set
+  `d3d_native_11_int8` on the Models page.
+- **The clean-up keeps the refined relief.** A Direct3D-V3 build was cleaned up at 512 before the game mesh, and the
+  normal and AO maps were baked from that 512 remesh, so most of what a 1024 or 1536 refine added never reached the
+  bakes. `clean_resolution` "auto" (new default) now cleans a Direct3D-V3 build at its own detail (1024 or 1536);
+  every other build stays at 512. A 1536 clean-up is cut to a 2M-face copy for the bakes, and if it runs out of GPU
+  memory the job runs once more with the clean-up at 1024 (noted on the job). 1536 can also be asked for directly.
+- **Graph check:** the 1.1 int8 graph at 1536 with the 1536 clean-up is checked against ComfyUI with the others.
+
 ## 5.61.4 (2026-12-20)
 After the move to the X299 board. Includes 5.61.3. Deploy: `bash deploy.sh mcp comfyui` (the ComfyUI image's
 entrypoint changed).

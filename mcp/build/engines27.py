@@ -54,18 +54,39 @@ D3D_STAGES = {512: "direct3d_v3_512_fp16.safetensors", 1024: "direct3d_v3_1024_f
 # finer relief and surface patterns (the authors' notes). bf16 only (its decoder overflows fp16). Official sampling
 # is unchanged: 15 steps at cfg 4 per stage.
 D3D_STAGES_11 = {r: f"direct3d_v3_1.1_{r}_bf16.safetensors" for r in (512, 1024, 1536)}
-D3D_SIZES_GB = {**{f: 2.49 for f in D3D_STAGES.values()}, **{f: 3.04 for f in D3D_STAGES_11.values()}}
+# 5.62.0: Comfy-Org's int8 (convrot) 1.1 stages, 1.58 GB each against 3.04: about 1.5 GB less per stage on the 16 GB
+# card, and ComfyUI 0.49 dropped the redundant dequantization in quantized linears (PR #18415)
+D3D_STAGES_11_INT8 = {r: f"direct3d_v3_1.1_{r}_int8_convrot.safetensors" for r in (512, 1024, 1536)}
+D3D_SIZES_GB = {**{f: 2.49 for f in D3D_STAGES.values()}, **{f: 3.04 for f in D3D_STAGES_11.values()},
+                **{f: 1.58 for f in D3D_STAGES_11_INT8.values()}}
 
 
-def d3d_stages(version: str) -> dict:
-    return D3D_STAGES_11 if str(version) == "1.1" else D3D_STAGES
+def d3d_stages(version: str, precision: str = "bf16") -> dict:
+    if str(version) == "1.1":
+        return D3D_STAGES_11_INT8 if str(precision) == "int8" else D3D_STAGES_11
+    return D3D_STAGES
+
+
+def d3d_precision(have_file=None) -> str:
+    """int8 or bf16 1.1 stages: the server's choice (prefs d3d_precision, int8 by default), falling back to whichever
+    set has its 512 and 1024 stages installed."""
+    want = S.pref("d3d_precision", "int8") if S is not None and hasattr(S, "pref") else "int8"
+    if have_file is None:
+        return want
+    sets = {"int8": D3D_STAGES_11_INT8, "bf16": D3D_STAGES_11}
+    ok = {k: all(have_file(v[r]) for r in (512, 1024)) for k, v in sets.items()}
+    if ok.get(want):
+        return want
+    other = "bf16" if want == "int8" else "int8"
+    return other if ok.get(other) else want
 
 
 def d3d_version(have_file=None) -> str:
     """The stage files to use: the server's choice (prefs d3d_version, 1.1 by default), falling back to 1.0 while
-    1.1's 512 and 1024 stages are not installed."""
+    neither the int8 nor the bf16 1.1 set has its 512 and 1024 stages installed."""
     want = S.pref("d3d_version", "1.1") if S is not None and hasattr(S, "pref") else "1.1"
-    if want == "1.1" and have_file is not None and not all(have_file(D3D_STAGES_11[r]) for r in (512, 1024)):
+    if want == "1.1" and have_file is not None and not any(
+            all(have_file(st[r]) for r in (512, 1024)) for st in (D3D_STAGES_11, D3D_STAGES_11_INT8)):
         return "1.0"
     return want
 D3D_DINO = "dino_v3_vit_h_bf16.safetensors"
@@ -73,6 +94,22 @@ D3D_NATIVE_NODES = ["Direct3DV3Conditioning", "Direct3DV3UpsampleStage", "Direct
 D3D_STEPS = 16          # 5.47.0 (was 15): PixelArtistry's max-detail setting; 25 gave eye artefacts there
 D3D_CFG = 4.0
 D3D_HIGH_SCALE = 9.0    # fdg guidance on the fine relief (MediaGenD3DGuidance)
+# 5.62.0: the 1.1 recipe of ComfyUI's own graph and PixelArtistry's 1.1 workflows 01/05 (16 Dec 2026): 15 steps,
+# lcm / simple, KSampler cfg 1 with CFGOverride 4 over 10-90 % of each stage, every stage from 512 at full denoise
+D3D11_STEPS = 15
+D3D11_CFG = 4.0
+D3D11_WINDOW = (0.1, 0.9)
+D3D11_HIGH_SCALE = 5.5  # fdg on 1.1 (PixelArtistry's 1.1 values: guidance 4, fine detail 5.5)
+
+
+def d3d_guidance_for(p: dict) -> str:
+    """auto: "override" (the 1.1 recipe) on 1.1, "fdg" on 1.0."""
+    g = str(p.get("d3d_guidance") or "auto")
+    if g == "auto":
+        g = "override" if str(p.get("d3d_version") or "1.0") == "1.1" else "fdg"
+    if g == "fdg" and not p.get("d3d_guidance_node", True):
+        g = "override" if str(p.get("d3d_version") or "1.0") == "1.1" else "cfg"   # the MediaGen pack is older
+    return g
 
 # file name -> (folder, repo, path in repo): merged into requirements.SOURCES
 SOURCES = {
@@ -88,6 +125,7 @@ SOURCES = {
     HVF_VAE: ("foley", "phazei/HunyuanVideo-Foley", HVF_VAE),
     **{f: ("diffusion_models", "Comfy-Org/Direct3D-v3", f"diffusion_models/{f}") for f in D3D_STAGES.values()},
     **{f: ("diffusion_models", "Comfy-Org/Direct3D-v3", f"diffusion_models/{f}") for f in D3D_STAGES_11.values()},
+    **{f: ("diffusion_models", "Comfy-Org/Direct3D-v3", f"diffusion_models/{f}") for f in D3D_STAGES_11_INT8.values()},
     D3D_DINO: ("clip_vision", "Comfy-Org/Direct3D-v3", f"clip_vision/{D3D_DINO}"),
 }
 SETS = {
@@ -100,11 +138,13 @@ SETS = {
     "d3d_native_1536": [D3D_STAGES[1536]],
     "d3d_native_11": [D3D_STAGES_11[512], D3D_STAGES_11[1024], D3D_DINO],
     "d3d_native_11_1536": [D3D_STAGES_11[1536]],
+    "d3d_native_11_int8": [D3D_STAGES_11_INT8[512], D3D_STAGES_11_INT8[1024], D3D_STAGES_11_INT8[1536], D3D_DINO],
 }
 LABELS = {"ming3": "Ming-3.0 TTS 0.5B", "ming3_hq": "Ming-3.0 TTS tiny (7.9B MoE)", "drama3": "Fish Audio Drama 3",
           "qwen3_asr": "Qwen3-ASR 1.7B + forced aligner", "hvfoley": "HunyuanVideo-Foley XXL",
           "d3d_native": "Direct3D-V3 (ComfyUI built-in)", "d3d_native_1536": "Direct3D-V3 1536 stage",
-          "d3d_native_11": "Direct3D-V3 1.1 (ComfyUI built-in)", "d3d_native_11_1536": "Direct3D-V3 1.1 1536 stage"}
+          "d3d_native_11": "Direct3D-V3 1.1 (ComfyUI built-in)", "d3d_native_11_1536": "Direct3D-V3 1.1 1536 stage",
+          "d3d_native_11_int8": "Direct3D-V3 1.1 int8, all three stages (ComfyUI built-in)"}
 LICENSES = {
     "Ming-3.0": "MIT",
     "Drama 3": "Fish Audio Research License (open weights; private use here)",
@@ -430,7 +470,7 @@ About 1-2 minutes per 15 s of video."""
 # ------------------------------------------------------------------ Direct3D-V3 on ComfyUI's own nodes
 def d3d_native_installed(have_file, have_node) -> list[str]:
     """What the built-in Direct3D-V3 refiner still needs (empty = ready)."""
-    st = d3d_stages(d3d_version(have_file))
+    st = d3d_stages(d3d_version(have_file), d3d_precision(have_file))
     miss = [f for f in (st[512], st[1024], D3D_DINO) if not have_file(f)]
     miss += [n for n in D3D_NATIVE_NODES if not have_node(n)]
     return miss
@@ -451,29 +491,38 @@ def d3d_native_graph(n, p: dict, names: dict, seed: int, coarse: list, image: li
             extra[f"{v}_mask"] = [str(b + 1), 0]
     n("94", "Direct3DV3Conditioning", clip_vision=["93", 0], resolution="512", mesh=coarse, front_image=image,
       front_mask=mask, **extra)
-    steps = int(p.get("d3d_steps") or D3D_STEPS)
-    guidance = p.get("d3d_guidance") or "fdg"
-    if guidance != "cfg" and not p.get("d3d_guidance_node", True):
-        guidance = "cfg"                      # the ComfyUI-MediaGen pack is older than 5.47.0: plain CFG
+    version = str(p.get("d3d_version") or "1.0")
+    v11 = version == "1.1"
+    guidance = d3d_guidance_for(p)
+    steps = int(p.get("d3d_steps") or (D3D11_STEPS if v11 else D3D_STEPS))
     strength = float(p.get("refine_strength") or 1.0)
     pos, neg, lat = ["94", 0], ["94", 1], ["94", 2]
     for k, res in enumerate(stages):
         u, ks = str(960 + 3 * k), str(961 + 3 * k)
-        n(u, "UNETLoader", unet_name=d3d_stages(p.get("d3d_version") or "1.0")[res], weight_dtype="default")
+        n(u, "UNETLoader", unet_name=d3d_stages(version, p.get("d3d_precision") or "bf16")[res], weight_dtype="default")
         if k:
             up = str(962 + 3 * (k - 1))
             n(up, "Direct3DV3UpsampleStage", positive=pos, samples=lat, resolution=str(res))
             pos, neg, lat = [up, 0], [up, 1], [up, 2]
         model = [u, 0]
-        if guidance != "cfg":
+        cfg, sampler = D3D_CFG, "euler"
+        if guidance == "override":
+            # 5.62.0: the 1.1 recipe: cfg 1 at the ends of each stage, 4 over the middle 80 %, lcm
+            n(str(990 + k), "CFGOverride", model=model, cfg=D3D11_CFG, start_percent=D3D11_WINDOW[0],
+              end_percent=D3D11_WINDOW[1])
+            model, cfg, sampler = [str(990 + k), 0], 1.0, "lcm"
+        elif guidance != "cfg":
             # 5.47.0: frequency-decoupled guidance (ComfyUI-MediaGen node): the KSampler's cfg guides the overall
-            # shape, D3D_HIGH_SCALE the fine relief (PixelArtistry's max-detail recipe: fdg, high scale 9, 16 steps)
-            n(str(990 + k), "MediaGenD3DGuidance", model=model, mode=guidance, high_scale=D3D_HIGH_SCALE)
+            # shape, the high scale the fine relief (1.0: 9 as in PixelArtistry's 1.0 max-detail file; 1.1: 5.5)
+            n(str(990 + k), "MediaGenD3DGuidance", model=model, mode=guidance,
+              high_scale=D3D11_HIGH_SCALE if v11 else D3D_HIGH_SCALE)
             model = [str(990 + k), 0]
+        elif v11:
+            sampler = "lcm"
         # refine_strength < 1 starts from the coarse mesh's own SDF instead of noise (the first stage only: the
         # later stages start from the stage before), so the shape and its small parts stay and detail is added
         n(ks, "KSampler", model=model, positive=pos, negative=neg, latent_image=lat, seed=seed + k, steps=steps,
-          cfg=D3D_CFG, sampler_name="euler", scheduler="simple", denoise=strength if k == 0 else 1.0)
+          cfg=cfg, sampler_name=sampler, scheduler="simple", denoise=strength if k == 0 else 1.0)
         lat = [ks, 0]
     n("99", "Direct3DV3Decode", samples=lat)
     return ["99", 0]
