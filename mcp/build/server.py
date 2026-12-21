@@ -8114,9 +8114,9 @@ def compaction_note(vmstat: str | None = None, defrag: str | None = None, env: s
     counts = f"{stall:,} compaction stalls since boot, {fail / stall:.0%} failed" if stall else "no compaction stalls"
     if env == "0":
         return f"NumPy's huge-page requests are off in media-mcp, so its work does not wait on compaction ({counts})"
-    if mode in ("always", "madvise") and stall >= 10000 and fail >= 0.5 * stall:
+    if mode in ("always", "madvise", "defer+madvise") and stall >= 10000 and fail >= 0.5 * stall:
         return (f"slow: {counts} (THP defrag \"{mode}\"); NumPy work in media-mcp (3D clean-up) waits on them - set "
-                "NUMPY_MADVISE_HUGEPAGE=0 on media-mcp, or THP defrag to defer+madvise on the host")
+                "NUMPY_MADVISE_HUGEPAGE=0 on media-mcp, or THP defrag to defer on the host")
     return f"ok ({counts}; THP defrag \"{mode}\")"
 
 

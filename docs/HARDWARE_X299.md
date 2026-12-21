@@ -53,14 +53,14 @@ Apps > Settings > GPU, and the app's GPU selection may need picking again.
 ## Measured on the running box (2026-12-20/21, i9-10900X, 128 GB, driver 580.173.02)
 
 - **Memory compaction was the bottleneck.** THP is `enabled=always`, `defrag=madvise`; NumPy madvises every large
-  array, so each one waited for the kernel to build a 2 MB page. Strata's pinned memory (29 GB locked, 56 GB in all)
-  fragments RAM, so 98.5 % of 1.2 million compactions failed and every task stalled (memory PSI "full" 40 %). The 3D
+  array, so each one waited for the kernel to build a 2 MB page. RAM is too fragmented for that (locked and pinned
+  memory and the ZFS cache are the likely reasons, not proven), so 98.5 % of 1.2 million compactions failed and every task stalled (memory PSI "full" 40 %). The 3D
   texture clean-up took 30-60 minutes instead of 1-2. Inside media-mcp, `NUMPY_MADVISE_HUGEPAGE=0` took a k-d tree
   from 20.5 s to 4.3 s and a 4k matmul from 6.1 s to 0.15 s. 5.62.3 sets it in the media-mcp image and the ComfyUI
   entrypoint; Health shows a "memory compaction" line.
-- **Host option (helps everything on the box, Strata too):** `echo defer+madvise >
-  /sys/kernel/mm/transparent_hugepage/defrag` (System > Advanced > Init/Shutdown Scripts, post-init, to keep it).
-  Compaction then happens in the background and nothing stalls on it.
+- **Host option:** `echo defer > /sys/kernel/mm/transparent_hugepage/defrag` (add it to the post-init script to keep
+  it). Not `defer+madvise`, which an earlier version of this page said: that still compacts on the spot for programs
+  that ask for huge pages, as NumPy does. media-mcp no longer needs it; whether it helps other programs is untested.
 - **CPU:** AVX-512 + VNNI are on and used (PyTorch `AVX512`, NumPy `X86_V4`). CAPTION_THREADS 10 (one per core),
   GRAPHICS_WORKERS 6. The texture code's neighbour searches use every core (5.62.2/5.62.3).
 - **RAM held by ComfyUI:** 27 GB idle after `/free`; "Release GPU and system memory" (5.62.2, also the idle timer)
@@ -74,6 +74,8 @@ Apps > Settings > GPU, and the app's GPU selection may need picking again.
 
 - Keep the four channels even: add four sticks (4 x 8 GB = 160 GB, or 4 x 16 GB = 192 GB), same speed and timings
   as the sticks in now, ideally the same kit. Uneven channels fall back to slower interleaving.
+- Check the chip layout before buying: X299 does not support 1Rx16 sticks, which many 8 GB (and some 16 GB) DDR4
+  modules are. Look for 1Rx8 or 2Rx8.
 - Two sticks per channel (8 in all) usually will not hold 3600 MT/s on a 10900X (its rated speed is 2933); expect to
   set 3200 or lower, then run a full memory test before putting jobs on it. The loss in bandwidth is small next to
   what the extra RAM buys.

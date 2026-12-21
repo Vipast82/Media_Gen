@@ -9,7 +9,9 @@ dm = "always defer defer+madvise [madvise] never\n"
 n = S.compaction_note(vm, dm, env="")
 assert n.startswith("slow:") and "98%" in n and "NUMPY_MADVISE_HUGEPAGE=0" in n, n
 assert "are off" in S.compaction_note(vm, dm, env="0")
-assert S.compaction_note(vm, "always defer [defer+madvise] madvise never", env="").startswith("ok")
+# defer+madvise still compacts directly for madvised regions (NumPy's); only defer / never do not
+assert S.compaction_note(vm, "always defer [defer+madvise] madvise never", env="").startswith("slow:")
+assert S.compaction_note(vm, "always [defer] defer+madvise madvise never", env="").startswith("ok")
 assert S.compaction_note("compact_stall 0\ncompact_fail 0\n", dm, env="").startswith("ok (no compaction")
 assert "NUMPY_MADVISE_HUGEPAGE=0" in open(os.path.join(here, "..", "build", "Dockerfile")).read()
 assert 'NUMPY_MADVISE_HUGEPAGE="${NUMPY_MADVISE_HUGEPAGE:-0}"' in open(os.path.join(here, "..", "..", "comfyui", "entrypoint.sh")).read()

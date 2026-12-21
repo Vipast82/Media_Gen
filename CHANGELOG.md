@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+- **Correction:** the host setting that stops compaction stalls is THP defrag `defer`, not `defer+madvise` (5.62.3's
+  Health text and HARDWARE_X299.md said the latter). `defer+madvise` still stalls programs that ask for huge pages.
+  Health now treats it as slow too. media-mcp is not affected: NumPy's requests are off in its image.
+- HARDWARE_X299.md: X299 does not take 1Rx16 memory sticks.
+
 ## 5.62.4 (2026-12-21)
 Deploy: `bash deploy.sh mcp singer` (the singer image changed).
 
