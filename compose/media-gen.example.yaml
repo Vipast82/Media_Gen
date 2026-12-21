@@ -67,7 +67,7 @@ services:
       PUPPET_DIR: /puppet
       CAPTION_MODEL: small
       CAPTION_THREADS: '8'
-      COMFY_IDLE_FREE_SECONDS: '600'
+      COMFY_IDLE_FREE_SECONDS: '600'     # idle this long: ComfyUI unloads its models and hands its RAM back (5.62.2)
       GRAPHICS_WORKERS: '4'
       COMFY_UI_URL: https://comfyui.example.lan
       COMFY_HOST_DIR: /mnt/POOL/media-gen/comfyui

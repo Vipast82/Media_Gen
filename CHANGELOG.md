@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.62.2 (2026-12-21)
+Deploy: `bash deploy.sh mcp addons` (the add-ons carry the new ComfyUI endpoint; no image rebuild).
+
+- **The 3D texture blend is several times faster.** After 5.62.1 the blend with the Hi3D paint still took 11 minutes
+  on the server (one core busy, the box 87 % idle). 80 % of it was one neighbour search, run on a single core, and
+  `np.nanmedian`. The search now uses every core, the median comes from one sort, and each mark is checked inside its
+  own bounding box instead of a full 2048 x 2048 mask per mark. The colour map is identical texel for texel (checked on
+  the A/B bear); here the whole clean-up went from 63 to 33 s on 2 cores, and the server has 20 threads. All the
+  texture code's neighbour searches use every core now.
+- **"Release GPU and system memory" in Health.** Free GPU memory unloads ComfyUI's models, but media-comfyui still
+  held 27 GB of RAM afterwards. The new button (and the 10-minute idle timer) calls ComfyUI-MediaGen's
+  `/mediagen/release_ram`: it does what /free does, then empties PyTorch's pinned-host cache and trims the heap, and
+  says how much memory ComfyUI held before and after. It refuses while a job runs. Between a job's stages the plain
+  /free is still used. With an older add-on it falls back to /free and says so.
+
 ## 5.62.1 (2026-12-21)
 Fixes from the Direct3D-V3 1.1 refine A/B. Deploy: `bash deploy.sh mcp`.
 

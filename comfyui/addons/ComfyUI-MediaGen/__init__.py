@@ -13,6 +13,11 @@ MediaGenD3DGuidance (5.47.0): frequency-decoupled guidance for ComfyUI's Direct3
 as MostAadTech's Direct3D-V3 nodes apply it). The guidance difference of each 8x8x8 SDF patch is split into a low-pass
 part (3x3x3 box filter inside the patch) and the rest; the low part gets the KSampler's CFG, the fine relief
 high_scale. On x0 predictions, like the original sampler. "apg" (adaptive projected guidance) is the gentler option.
+
+POST /mediagen/release_ram (5.62.2): what /free does (unload every model, clear the node cache) and then hand the system
+RAM back: the CUDA pinned-host cache PyTorch keeps for weight transfers is emptied and glibc trims its heap, which
+/free leaves in place (media-comfyui still held 27 GB after a /free, 2026-12-21). Refuses while a prompt runs.
+Answers {"ok", "rss_before_gb", "rss_after_gb", "cgroup_after_gb", "steps": [...]}.
 """
 from __future__ import annotations
 
@@ -23,6 +28,93 @@ from comfy_api.latest import IO, ComfyExtension, Types
 from typing_extensions import override
 
 log = logging.getLogger("ComfyUI-MediaGen")
+
+
+def _rss_gb() -> float:
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 2**20, 2)
+    except OSError:
+        pass
+    return -1.0
+
+
+def _cgroup_gb() -> float:
+    for f in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            return round(int(open(f).read().strip()) / 2**30, 2)
+        except (OSError, ValueError):
+            continue
+    return -1.0
+
+
+def release_ram(wait_s: float = 20.0) -> dict:
+    """Unload, clear the cache (through the prompt worker's own flags, as /free does), then empty the pinned-host
+    cache and trim the heap. -> the report (see the module text). Raises RuntimeError while a prompt runs."""
+    import ctypes
+    import gc
+    import time
+
+    import comfy.model_management as mm
+    from server import PromptServer
+    q = PromptServer.instance.prompt_queue
+    running, _pending = q.get_current_queue()
+    if running:
+        raise RuntimeError("a prompt is running")
+    before = _rss_gb()
+    steps = []
+    q.set_flag("unload_models", True)
+    q.set_flag("free_memory", True)
+    t0 = time.time()
+    while getattr(q, "flags", {}) and time.time() - t0 < wait_s:     # the worker takes the flags within a second idle
+        time.sleep(0.25)
+    steps.append("models unloaded and node cache cleared" if not getattr(q, "flags", {}) else
+                 "the prompt worker did not take the free flags in time (unloaded here instead)")
+    if getattr(q, "flags", {}):
+        mm.unload_all_models()
+    gc.collect()
+    mm.soft_empty_cache(True)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        host_empty = getattr(torch._C, "_host_emptyCache", None)
+        if host_empty is not None:
+            try:
+                host_empty()
+                steps.append("CUDA pinned-host cache emptied")
+            except Exception as exc:  # noqa: BLE001
+                steps.append(f"pinned-host cache: {exc}")
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        steps.append("heap trimmed")
+    except (OSError, AttributeError) as exc:
+        steps.append(f"malloc_trim: {exc}")
+    after = _rss_gb()
+    rep = {"ok": True, "rss_before_gb": before, "rss_after_gb": after, "cgroup_after_gb": _cgroup_gb(), "steps": steps}
+    log.info("MediaGen release_ram: RSS %.1f -> %.1f GB (%s)", before, after, "; ".join(steps))
+    return rep
+
+
+def _add_routes() -> None:
+    try:
+        from aiohttp import web
+        from server import PromptServer
+        routes = PromptServer.instance.routes
+    except Exception as exc:  # noqa: BLE001
+        log.warning("MediaGen: no /mediagen/release_ram route (%s)", exc)
+        return
+
+    @routes.post("/mediagen/release_ram")
+    async def _release(request):
+        import asyncio
+        try:
+            rep = await asyncio.get_running_loop().run_in_executor(None, release_ram)
+        except RuntimeError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=409)
+        return web.json_response(rep)
+
+
+_add_routes()
 
 
 def _item(mesh, index: int = 0):

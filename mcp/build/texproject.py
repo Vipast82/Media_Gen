@@ -393,7 +393,7 @@ def symmetry_yaw(glb: Path, span: float = 18.0, step: float = 1.0, pre: float = 
     def cost(deg: float) -> float:
         p = pts @ _yaw(deg).T
         p = p - np.array([(p[:, 0].min() + p[:, 0].max()) / 2, 0.0, 0.0])
-        d, _ = cKDTree(p).query(p * np.array([-1.0, 1.0, 1.0]))
+        d, _ = cKDTree(p).query(p * np.array([-1.0, 1.0, 1.0]), workers=-1)
         return float(np.mean(d)) / size
     cands = np.arange(-span, span + 1e-6, step)
     costs = np.array([cost(float(c)) for c in cands])
@@ -631,7 +631,7 @@ def _thin_faces(pos: np.ndarray, faces: np.ndarray, thin: float, n: int = 200000
     # within thin/2 is another surface behind it (the asking from the surface itself is crowded out by its own side)
     q = c - fn * (thin * 0.5)
     k = 16
-    d, idx = cKDTree(pts).query(q, k=k, distance_upper_bound=thin * 0.55)
+    d, idx = cKDTree(pts).query(q, k=k, distance_upper_bound=thin * 0.55, workers=-1)
     out = np.zeros(len(faces), bool)
     for j in range(k):
         ii = np.nonzero(np.isfinite(d[:, j]))[0]
@@ -845,7 +845,7 @@ def cap_lenses(glb: Path, front_drawing, out: Optional[Path] = None) -> dict:
         inside = h["mask"][py, px]
         if inside.any() and (~inside).any():
             from scipy.spatial import cKDTree
-            near = cKDTree(pts[inside]).query(pts[~inside], k=1)[1]
+            near = cKDTree(pts[inside]).query(pts[~inside], k=1, workers=-1)[1]
             puv[~inside] = puv[inside][near]
         X = (pts[:, 0] - 8) / sc + lo[0]
         Y = (pts[:, 1] - 8) / sc + lo[1]
@@ -2346,7 +2346,7 @@ def _closest_on_mesh(pts: np.ndarray, pos: np.ndarray, faces: np.ndarray, k: int
     out_b = np.zeros((len(pts), 3))
     for s in range(0, len(pts), chunk):
         p = pts[s: s + chunk]
-        _d, cand = tree.query(p, k=k)
+        _d, cand = tree.query(p, k=k, workers=-1)
         cand = cand.reshape(len(p), k)
         best_d = np.full(len(p), np.inf)
         for j in range(k):
@@ -2390,16 +2390,25 @@ def _quiet_unseen_marks(hi_s, ut_s, w, p3, ys, xs, ta, size, extent):
     qs = q[(ys[q] % 2 == 0) & (xs[q] % 2 == 0)]
     if len(qs) < 100:
         qs = q
-    d, idx = tree.query(p3[qs], k=MARK_K, distance_upper_bound=MARK_RADIUS * extent)
+    # 5.62.2: the neighbour search runs on every core (workers=-1) and the median comes from one sort (NaNs sort to
+    # the end; the middle of the c finite values, the mean of the two middle ones when c is even, as nanmedian):
+    # these two lines were 80 % of the blend's time, single-threaded
+    d, idx = tree.query(p3[qs], k=MARK_K, distance_upper_bound=MARK_RADIUS * extent, workers=-1)
     ok = np.isfinite(d)
     cnt = ok.sum(1)
     med_s = np.full((len(qs), 3), np.nan, np.float32)
     good = np.nonzero(cnt >= 12)[0]
+    lab_sub = lab_all[sub]
     for a in range(0, len(good), 20000):
         g = good[a:a + 20000]
-        nb = np.where(ok[g][:, :, None], lab_all[sub][np.where(ok[g], idx[g], 0)], np.nan)
-        med_s[g] = np.nanmedian(nb, axis=1)
-    near_i = cKDTree(p3[qs]).query(p3[q], k=1)[1]
+        nb = np.where(ok[g][:, :, None], lab_sub[np.where(ok[g], idx[g], 0)], np.nan)
+        nb.sort(axis=1)
+        c = cnt[g]
+        lo = ((c - 1) // 2)[:, None, None]
+        hi = (c // 2)[:, None, None]
+        med_s[g] = 0.5 * (np.take_along_axis(nb, np.broadcast_to(lo, (len(g), 1, 3)), 1)[:, 0]
+                          + np.take_along_axis(nb, np.broadcast_to(hi, (len(g), 1, 3)), 1)[:, 0])
+    near_i = cKDTree(p3[qs]).query(p3[q], k=1, workers=-1)[1]
     med = med_s[near_i]
     has = np.isfinite(med).all(1)
     de = np.linalg.norm(lab_all[q] - med, axis=1)
@@ -2420,9 +2429,16 @@ def _quiet_unseen_marks(hi_s, ut_s, w, p3, ys, xs, ta, size, extent):
     k_n, lab_c, st, _cen = cv2.connectedComponentsWithStats(cmap, connectivity=8)
     total = float(ta.sum()) or 1.0
     changed = np.zeros(n, bool)
+    # 5.62.2: each patch is worked on inside its own bounding box (padded by the 7x7 rim's reach), not as a full
+    # size x size mask per patch: thousands of patches made this the slowest step of a 3D build (11 minutes on the
+    # server for a 2048 map, 54 s here); the result is the same texel for texel
+    kernel = np.ones((7, 7), np.uint8)
+    pad = 3
     for c in range(1, k_n):
-        sel = lab_c == c
-        ti = tex_i[sel]
+        x, y, bw, bh = (int(v) for v in st[c, :4])
+        x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(size, x + bw + pad), min(size, y + bh + pad)
+        sel = lab_c[y0:y1, x0:x1] == c
+        ti = tex_i[y0:y1, x0:x1][sel]
         ti = ti[ti >= 0]
         if not len(ti):
             continue
@@ -2432,8 +2448,8 @@ def _quiet_unseen_marks(hi_s, ut_s, w, p3, ys, xs, ta, size, extent):
         span = float(np.ptp(p3[ti], axis=0).max()) / extent
         if span > MARK_EXTENT:
             continue
-        rim = (cv2.dilate(sel.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0) & ~sel & (inside > 0)
-        if rim.any() and float(seen_map[rim].mean()) > MARK_SEEN:
+        rim = (cv2.dilate(sel.astype(np.uint8), kernel) > 0) & ~sel & (inside[y0:y1, x0:x1] > 0)
+        if rim.any() and float(seen_map[y0:y1, x0:x1][rim].mean()) > MARK_SEEN:
             continue
         qi = q_pos[ti]
         ti, qi = ti[qi >= 0], qi[qi >= 0]
@@ -2725,7 +2741,7 @@ def separate_parts(glb: Path, min_share: float = 0.02, gap: float = 0.015) -> li
         if share < min_share:
             break
         pts = spread(flab == k, max(4000, int(120000 * share)))
-        d, _ = tree.query(pts)
+        d, _ = tree.query(pts, workers=-1)
         if float(d.min()) / extent > gap:
             out.append({"share": round(share, 3), "gap": round(float(d.min()) / extent, 3),
                         "centre": [round(float(v), 3) for v in pts.mean(axis=0)]})

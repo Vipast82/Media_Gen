@@ -2080,6 +2080,32 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             raise ApiError(f"ComfyUI answered HTTP {r.status_code}")
         return {"ok": True}
 
+    @api("/api/comfy/release", methods=("POST",))
+    async def comfy_release(request: Request):
+        """5.62.2: Free GPU memory and hand ComfyUI's system RAM back too (its pinned-host cache and heap), through
+        ComfyUI-MediaGen's /mediagen/release_ram; an older ComfyUI image without it gets a plain /free."""
+        running = [j for j in _jobs_snapshot() if j["status"] == "running"]
+        if running:
+            raise ApiError(f"job {running[0]['id']} is running; releasing memory now would slow or break it")
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post(f"{S.COMFY_URL}/mediagen/release_ram")
+            if r.status_code == 404:
+                r2 = await c.post(f"{S.COMFY_URL}/free", json={"unload_models": True, "free_memory": True})
+                if r2.status_code != 200:
+                    raise ApiError(f"ComfyUI answered HTTP {r2.status_code}")
+                return {"ok": True, "old_image": True,
+                        "message": "ComfyUI unloaded its models; its image predates the RAM release "
+                                   "(deploy the comfyui image to hand system RAM back too)"}
+        if r.status_code == 409:
+            raise ApiError("ComfyUI is running a prompt; try again when it is idle")
+        if r.status_code != 200:
+            raise ApiError(f"ComfyUI answered HTTP {r.status_code}")
+        rep = r.json() or {}
+        b, a = rep.get("rss_before_gb", -1), rep.get("rss_after_gb", -1)
+        rep["message"] = (f"ComfyUI released its models; its memory went from {b:.1f} to {a:.1f} GB"
+                          if b >= 0 and a >= 0 else "ComfyUI released its models and RAM")
+        return rep
+
     # ------------------------------------------------------------ docker (logs, state, restart)
     def _docker(method: str, path: str, timeout: float = 15, **kw) -> httpx.Response:
         if not Path(DOCKER_SOCK).exists():

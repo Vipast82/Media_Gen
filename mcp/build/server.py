@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.62.1"
+SERVER_VERSION = "5.62.2"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2583,7 +2583,7 @@ def idle_free_loop() -> None:
         if (COMFY_IDLE_FREE_SECONDS > 0 and t and not CURRENT_JOB.get("id") and _queue.empty()
                 and time.time() - t >= COMFY_IDLE_FREE_SECONDS):
             _gpu_last_used["t"] = None
-            _comfy_free(client)
+            _comfy_free(client, release_ram=True)
             log.info("GPU lane idle %d s: asked ComfyUI to release its models and RAM", COMFY_IDLE_FREE_SECONDS)
 
 
@@ -2644,8 +2644,27 @@ def work_sweep_loop() -> None:
         time.sleep(6 * 3600)
 
 
-def _comfy_free(client: httpx.Client) -> None:
-    """Ask ComfyUI to unload every model and release cached VRAM (it reloads from RAM cache in seconds)."""
+def _comfy_free(client: httpx.Client, release_ram: bool = False) -> None:
+    """Ask ComfyUI to unload every model and release cached VRAM (/free). release_ram (5.62.2, the idle timer): hand
+    system RAM back too through ComfyUI-MediaGen's /mediagen/release_ram (its pinned-host cache and heap, which /free
+    leaves), falling back to /free on an older image. Between a job's stages the plain /free is enough."""
+    if not release_ram:
+        try:
+            client.post("/free", json={"unload_models": True, "free_memory": True}, timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("ComfyUI /free failed: %s", exc)
+        return
+    try:
+        r = client.post("/mediagen/release_ram", timeout=60)
+        if r.status_code == 200:
+            rep = r.json() or {}
+            log.info("ComfyUI released its models and RAM: %.1f -> %.1f GB", rep.get("rss_before_gb", -1),
+                     rep.get("rss_after_gb", -1))
+            return
+        if r.status_code == 409:
+            return                                  # a prompt started in the meantime: nothing to free now
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ComfyUI /mediagen/release_ram failed: %s", exc)
     try:
         client.post("/free", json={"unload_models": True, "free_memory": True}, timeout=30)
     except Exception as exc:  # noqa: BLE001

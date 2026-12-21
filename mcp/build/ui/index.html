@@ -3725,7 +3725,7 @@ async function pgHealth(main) {
   const wfBad = wf.filter(([, v]) => v !== "ok");
   const dev = (c.devices || []);
   main.innerHTML = `<div class="head"><div><h1>Health</h1><p class="sub">Checked just now. ${s.healthy ? "Everything needed for jobs is answering." : '<span style="color:var(--slag)">Something needed for jobs is not answering.</span>'}</p></div>
-    <div class="row"><button class="btn" id="pz">${srv.paused ? "Resume queue" : "Pause queue"}</button><button class="btn" id="free">Free GPU memory</button><button class="btn ghost" id="rf">Check again</button></div></div>
+    <div class="row"><button class="btn" id="pz">${srv.paused ? "Resume queue" : "Pause queue"}</button><button class="btn" id="free">Free GPU memory</button><button class="btn" id="release" title="Free GPU memory and hand ComfyUI's system RAM back too">Release GPU and system memory</button><button class="btn ghost" id="rf">Check again</button></div></div>
     <div class="grid3">
       <section class="panel"><h2><span class="dot ${okc(s.comfyui === "ok")}"></span>ComfyUI</h2>
         ${c.error ? `<div class="err">${esc(c.error)}</div>` : `<dl class="kv"><dt>Answer time</dt><dd>${c.latency_ms} ms</dd>
@@ -3778,6 +3778,7 @@ async function pgHealth(main) {
   $("#rf").onclick = () => pgHealth(main);
   wfCheckPanel($("#wfc"));
   $("#pz").onclick = async () => { await api("/api/queue/pause", {method: "POST", body: {paused: !srv.paused}}); toast(srv.paused ? "Queue resumed" : "Queue paused"); pgHealth(main); };
+  $("#release").onclick = async () => { try { const r = await api("/api/comfy/release", {method: "POST", body: {}}); toast(r.message || "ComfyUI released its memory"); pgHealth(main); } catch (err) { toast(err.message, true); } };
   $("#free").onclick = async () => { try { await api("/api/comfy/free", {method: "POST", body: {}}); toast("ComfyUI unloaded its models"); pgHealth(main); } catch (err) { toast(err.message, true); } };
   $$("[data-rs]").forEach(b => b.onclick = async () => {
     if (!(await confirmBox("Restart container", `Restart ${esc(b.dataset.rs)}? It takes about a minute to come back.`, "Restart"))) return;
