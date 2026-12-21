@@ -9,6 +9,11 @@ Fixes from the Direct3D-V3 1.1 refine A/B. Deploy: `bash deploy.sh mcp`.
   13 GB free, the box swapped, and these steps took 29 to 40+ minutes on the A/B builds; the same steps take under
   a minute at 2048. The bake is now reduced to its final size first and the blends run at that size; the blend masks
   are feathered, so the result looks the same.
+- **A 1536 Direct3D-V3 refine that comes out as thin sheets is flagged.** On the A/B, 1536 looked the same as 1024 on
+  the bear and the fox at about twice the GPU time (bear 20 against 10 minutes), and on the lantern it punched holes in
+  the candle and chipped the base (52 % thin sheets against 0 % at 1024). A 1536 refine above 30 % thin sheets now
+  carries a warning to rebuild at 1024 (a warning only: feathers and capes are thin on purpose). 1024 stays the
+  default detail.
 - **Progress labels for every UltraTex clean-up step** (reducing, blending with Hi3D, repainting invented detail and
   matching colours, mending seams). Before, "painting six views" stayed up through all of them.
 - **Clay picture label** says whether the clay render is for the shape or for the refiner, and the build step after it

@@ -1323,6 +1323,13 @@ def build_checks(job: dict, glb: Path) -> dict:
     if sq:
         notes.append(sq.get("note") or "")
         probs += list(sq.get("problems") or [])
+        thin = float(sq.get("thin_sheet_share") or 0)
+        if (p.get("refiner") in ("direct3d", "direct3d_native") and str(p.get("detail")) == "1536"
+                and thin > D3D_1536_THIN_WARN and not sq.get("problems")):
+            # 5.62.1: the A/B lantern at 1536 came out 52 % thin sheets with holes in the candle and a chipped base;
+            # at 1024 it was 0 %. A warning, not a rebuild: feathers and capes are thin on purpose
+            probs.append(f"the 1536 Direct3D-V3 refine built {thin:.0%} of the surface as thin sheets (on a solid "
+                         "object that means holes and chipped edges); rebuild with detail 1024")
     legs_off = 0
     if lc and want is not None and not (seated and not lc.get("problems")):
         st = lc.get("stubs") or 0
@@ -1360,6 +1367,7 @@ def build_checks(job: dict, glb: Path) -> dict:
             "score": (len(probs), legs_off, float((sq or {}).get("roughness") or 0))}
 
 
+D3D_1536_THIN_WARN = 0.30   # thin-sheet share above which a 1536 Direct3D-V3 refine is flagged (5.62.1)
 SEPARATE_RETRY = 0.05   # a separate piece this large (share of the surface) is worth a rebuild from the other drawing
 REVIEW_RETRY = os.environ.get("MESH_REVIEW_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
 _STRUCT_RX = re.compile(r"(?i)\b(split|missing|extra|doubled|double|second|two|detached|separate|floating|fused|"
@@ -2781,7 +2789,9 @@ clean_mesh: (default true) before the game mesh is cut, the refined mesh is rebu
 shards, double shells and faces buried inside the body removed), so the triangle budget goes to surface that shows,
 the texture atlas has fewer islands, and the mesh is one skin for rigging. false keeps the refined mesh as it is.
 "always": the same rebuild for refiner="none" too (by default an unrefined shape is used as the shape model made it).
-detail: refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow).
+detail: refinement grid "512", "1024" (default) or "1536" (8-17 million faces, very large file, slow). On the
+  Direct3D-V3 1.1 A/B (5.62.1) 1536 looked the same as 1024 on a character at twice the GPU time, and on a lantern it
+  punched holes in the candle and chipped the base (52 % thin sheets, flagged): keep 1024 unless you check the result.
 game_faces: triangle budget of the textured game version (default 20000; 0 = no game version, detailed mesh only).
 texture: true (default) bakes colours from the picture; false gives a grey model with normal and AO maps.
 texture_size: 1024, 2048 or 4096 (default 1024 in the game library: Roblox uses PBR maps at up to 1024x1024; 2048

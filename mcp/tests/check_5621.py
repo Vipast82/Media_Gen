@@ -18,3 +18,18 @@ clay = inspect.getsource(mesh3d._ensure_clay)
 assert "\"refiner\"" in clay and "\"shape\" if use" in clay and "Direct3D-V3 refine" in clay
 print("  clay label ok")
 print("5.62.1 checks ok")
+
+# the 1536 thin-sheet warning: flagged, not rebuilt; 1024 and feathery thin with a crumpled surface are left alone
+import geomcheck, legs, texproject  # noqa: E402
+legs.count_legs = lambda *a, **k: None
+texproject.separate_parts = lambda *a, **k: []
+def run(detail, thin, refiner="direct3d_native", problems=()):
+    geomcheck.surface_quality = lambda g: {"thin_sheet_share": thin, "problems": list(problems), "note": "surface"}
+    return mesh3d.build_checks({"params": {"refiner": refiner, "detail": detail}}, pathlib.Path("x.glb"))
+r = run("1536", 0.52)
+assert any("1536 Direct3D-V3 refine" in x for x in r["problems"]) and not r["retry"], r
+assert not run("1024", 0.52)["problems"]
+assert not run("1536", 0.10)["problems"]
+assert not run("1536", 0.52, refiner="hi3d")["problems"]
+assert not any("1536 Direct3D" in x for x in run("1536", 0.52, problems=["crumpled"])["problems"])
+print("  1536 thin-sheet warning ok")
