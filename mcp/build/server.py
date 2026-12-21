@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.62.2"
+SERVER_VERSION = "5.62.3"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -8079,8 +8079,36 @@ async def health_info() -> tuple[dict, bool]:
             await anyio.to_thread.run_sync(extra, info)
         except Exception as exc:  # noqa: BLE001
             log.warning("health check %s failed: %s", getattr(extra, "__name__", extra), exc)
+    try:
+        info["memory_compaction"] = compaction_note()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("compaction note failed: %s", exc)
     healthy = info["comfyui"] == "ok" and all(v == "ok" for v in info["workflows"].values())
     return info, healthy
+
+
+def compaction_note(vmstat: str | None = None, defrag: str | None = None, env: str | None = None) -> str:
+    """5.62.3: the host's huge-page compaction, as it bears on media-mcp's NumPy work. With THP defrag "always" or
+    "madvise", every large NumPy array (NumPy madvises them) waits for the kernel to compact memory into a 2 MB page;
+    with pinned memory fragmenting RAM (Strata) those compactions mostly fail and stall: on 2026-12-21 the box showed
+    1.2 million stalls, 98.5 % failed, and the 3D clean-up ran 20-50x slow (a k-d tree 20.5 s against 4.3 s, a 4k
+    matmul 6.1 s against 0.15 s). NUMPY_MADVISE_HUGEPAGE=0 (set in the image) stops NumPy asking."""
+    if vmstat is None:
+        vmstat = Path("/proc/vmstat").read_text()
+    if defrag is None:
+        p = Path("/sys/kernel/mm/transparent_hugepage/defrag")
+        defrag = p.read_text() if p.exists() else ""
+    env = os.environ.get("NUMPY_MADVISE_HUGEPAGE", "") if env is None else env
+    vals = dict(line.split() for line in vmstat.splitlines() if line.count(" ") == 1)
+    stall, fail = int(vals.get("compact_stall", 0)), int(vals.get("compact_fail", 0))
+    mode = next((w.strip("[]") for w in defrag.split() if w.startswith("[")), "unknown")
+    counts = f"{stall:,} compaction stalls since boot, {fail / stall:.0%} failed" if stall else "no compaction stalls"
+    if env == "0":
+        return f"NumPy's huge-page requests are off in media-mcp, so its work does not wait on compaction ({counts})"
+    if mode in ("always", "madvise") and stall >= 10000 and fail >= 0.5 * stall:
+        return (f"slow: {counts} (THP defrag \"{mode}\"); NumPy work in media-mcp (3D clean-up) waits on them - set "
+                "NUMPY_MADVISE_HUGEPAGE=0 on media-mcp, or THP defrag to defer+madvise on the host")
+    return f"ok ({counts}; THP defrag \"{mode}\")"
 
 
 STRUCTURED_FROM = "2025-06-18"      # the first MCP revision with structuredContent

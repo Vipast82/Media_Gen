@@ -282,7 +282,7 @@ class Body:
         if self._edt is None:
             self._edt = (ndimage.distance_transform_edt(~self.S) - ndimage.distance_transform_edt(self.S)) * self.pitch
         lim = 3.0 * self.pitch
-        d, k = self.kd.query(P, distance_upper_bound=lim)
+        d, k = self.kd.query(P, distance_upper_bound=lim, workers=-1)
         near = np.isfinite(d)
         out = np.empty(len(P))
         if near.any():

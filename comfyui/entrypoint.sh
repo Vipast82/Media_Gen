@@ -95,6 +95,8 @@ fi
 echo "[boot] starting ComfyUI"
 cd "$APP"
 # shellcheck disable=SC2086
+# 5.62.3: NumPy without huge-page requests, so CPU-side mesh and audio work does not stall on the host's compaction
+export NUMPY_MADVISE_HUGEPAGE="${NUMPY_MADVISE_HUGEPAGE:-0}"
 exec "$VENV/bin/python" main.py \
     --listen 0.0.0.0 --port 8188 \
     --output-directory "$OUT" \

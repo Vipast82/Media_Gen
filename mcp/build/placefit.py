@@ -489,7 +489,7 @@ def _seat(B, P, M, n, kind: str) -> np.ndarray:
         # still floating: the gap is not along the normal (the Turtle's bucket, at the picture's place behind the shell
         # rim, floated off its back edge): toward the body's nearest point, at most NEAREST_MAX of its height
         W = A._apply(M, P.surf)
-        dd, jj = B.kd.query(W)
+        dd, jj = B.kd.query(W, workers=-1)
         i = int(np.argmin(dd))
         d = W[i] - B.sp[jj[i]]
         if np.linalg.norm(d) > 1e-9:

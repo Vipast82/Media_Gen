@@ -3,7 +3,8 @@
 What changes for media-gen when the server moves from the Ryzen 9 5900X board (4060 Ti on PCIe 3.0 x4, dual-channel
 DDR4-2400) to X299 (Core i9-10900X, 10 cores / 20 threads, AVX-512 + VNNI, quad-channel DDR4-2933, 48 PCIe 3.0 lanes,
 4060 Ti on PCIe 3.0 x8). Nothing in media-gen has to change for the move; this page says what gets faster, what to
-keep, and what is worth testing once the new board runs.
+keep, and what is worth testing once the new board runs. **Measured on the running box (2026-12-21): see the last
+section - the big one was memory compaction, not the CPU.**
 
 ## What gets faster
 
@@ -48,3 +49,34 @@ and the CPU lanes (light, long) never use more than a few threads at once.
 Nothing in the media-gen app YAML depends on the CPU or the PCIe link. After the move, check that the GPU is still
 passed to the comfyui (and singer / levo / puppet) containers by its new PCI address: TrueNAS shows the GPU under
 Apps > Settings > GPU, and the app's GPU selection may need picking again.
+
+## Measured on the running box (2026-12-20/21, i9-10900X, 128 GB, driver 580.173.02)
+
+- **Memory compaction was the bottleneck.** THP is `enabled=always`, `defrag=madvise`; NumPy madvises every large
+  array, so each one waited for the kernel to build a 2 MB page. Strata's pinned memory (29 GB locked, 56 GB in all)
+  fragments RAM, so 98.5 % of 1.2 million compactions failed and every task stalled (memory PSI "full" 40 %). The 3D
+  texture clean-up took 30-60 minutes instead of 1-2. Inside media-mcp, `NUMPY_MADVISE_HUGEPAGE=0` took a k-d tree
+  from 20.5 s to 4.3 s and a 4k matmul from 6.1 s to 0.15 s. 5.62.3 sets it in the media-mcp image and the ComfyUI
+  entrypoint; Health shows a "memory compaction" line.
+- **Host option (helps everything on the box, Strata too):** `echo defer+madvise >
+  /sys/kernel/mm/transparent_hugepage/defrag` (System > Advanced > Init/Shutdown Scripts, post-init, to keep it).
+  Compaction then happens in the background and nothing stalls on it.
+- **CPU:** AVX-512 + VNNI are on and used (PyTorch `AVX512`, NumPy `X86_V4`). CAPTION_THREADS 10 (one per core),
+  GRAPHICS_WORKERS 6. The texture code's neighbour searches use every core (5.62.2/5.62.3).
+- **RAM held by ComfyUI:** 27 GB idle after `/free`; "Release GPU and system memory" (5.62.2, also the idle timer)
+  brought 18.0 GB down to 2.9 GB.
+- **ZFS ARC** is allowed 24 GB (c_max). With 128 GB and Strata at 56 GB keep it at 15-24 GB.
+- **Driver is 580.173.02 now, not 590.44.** The three ComfyUI disables (dynamic VRAM, async offload, pinned memory)
+  were for 590.44's crashes; test them again one at a time (below), pinned memory first, with a smoke run each.
+  Pinned memory adds unmovable RAM, so test it after the compaction fix is in.
+
+## Adding RAM (planned: +32 to 64 GB)
+
+- Keep the four channels even: add four sticks (4 x 8 GB = 160 GB, or 4 x 16 GB = 192 GB), same speed and timings
+  as the sticks in now, ideally the same kit. Uneven channels fall back to slower interleaving.
+- Two sticks per channel (8 in all) usually will not hold 3600 MT/s on a 10900X (its rated speed is 2933); expect to
+  set 3200 or lower, then run a full memory test before putting jobs on it. The loss in bandwidth is small next to
+  what the extra RAM buys.
+- What the extra RAM buys media-gen: ComfyUI keeps more models cached between jobs (fewer reloads from disk), the ARC
+  can go back to 24-32 GB, and Strata's pinned memory no longer squeezes the rest. `--cache-ram 14` (the headroom
+  ComfyUI keeps free) can stay as it is.

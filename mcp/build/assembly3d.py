@@ -375,7 +375,7 @@ def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.
             if not len(vs):
                 break
             y, _ = fit(vs)
-            err = float(np.mean(tree.query(y)[0])) / size
+            err = float(np.mean(tree.query(y, workers=-1)[0])) / size
             if err < best_err:
                 best, best_err = (perm, signs), err
     if best is None:
@@ -992,7 +992,7 @@ def _underside(body, cell: float = 0.05):
     tree = cKDTree((cells + 0.5) * cell)
 
     def f(xz):
-        _, i = tree.query(np.asarray(xz, float))
+        _, i = tree.query(np.asarray(xz, float), workers=-1)
         return low[i]
     return f
 
@@ -1728,7 +1728,7 @@ def run_assembly(client, jid: str) -> None:
         sm.apply_transform(M)
         lab = seg["labels"]
         tree = cKDTree(sm.triangles_center)
-        _, idx = tree.query(whole.triangles_center)
+        _, idx = tree.query(whole.triangles_center, workers=-1)
         flab = lab[idx]
         for L in np.unique(flab[flab >= 0]):
             fm = flab == L

@@ -974,7 +974,7 @@ def _thin_parts(pos: np.ndarray, faces: np.ndarray, size: float):
     lab[thin] = comp[thin]
     rest = trimesh.Trimesh(pos, faces[~thin], process=False)
     pts, _ = trimesh.sample.sample_surface(rest, 80000, seed=0)
-    so[thin] = cKDTree(pts).query(pos[faces[thin]].mean(1))[0] / size
+    so[thin] = cKDTree(pts).query(pos[faces[thin]].mean(1), workers=-1)[0] / size
     return thin, lab, so, full
 
 
@@ -1491,7 +1491,7 @@ def build_eyewear(glb: Path, front_drawing: Path, side_drawing: Optional[Path] =
                            np.clip(flat[:, 0].round().astype(int), 0, R - 1)]
         if inside.any() and (~inside).any():
             from scipy.spatial import cKDTree
-            puv[~inside] = puv[inside][cKDTree(flat[inside]).query(flat[~inside], k=1)[1]]
+            puv[~inside] = puv[inside][cKDTree(flat[inside]).query(flat[~inside], k=1, workers=-1)[1]]
         tuv = puv.reshape(-1, 3, 2)
         span = np.max(np.linalg.norm(tuv - tuv[:, :1], axis=2), axis=1)
         L["uv"] = np.where((span > T.LENS_UV_SPAN)[:, None, None], tuv[:, :1].repeat(3, axis=1), tuv)

@@ -67,6 +67,7 @@ services:
       PUPPET_DIR: /puppet
       CAPTION_MODEL: small
       CAPTION_THREADS: '8'
+      NUMPY_MADVISE_HUGEPAGE: '0'        # 5.62.3: also set in the image; NumPy work does not wait on memory compaction
       COMFY_IDLE_FREE_SECONDS: '600'     # idle this long: ComfyUI unloads its models and hands its RAM back (5.62.2)
       GRAPHICS_WORKERS: '4'
       COMFY_UI_URL: https://comfyui.example.lan

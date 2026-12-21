@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.62.3 (2026-12-21)
+Deploy: `bash deploy.sh mcp` (and `comfyui` when convenient, for the same setting in ComfyUI).
+
+- **The real cause of the slow 3D clean-up: memory compaction.** NumPy asks Linux for huge pages for every large
+  array, and with THP defrag on "madvise" each request waits for the kernel to compact memory into a 2 MB page.
+  Strata's pinned memory leaves RAM too fragmented for that: the box showed 1.2 million compaction stalls since boot,
+  98.5 % failed. With NumPy's requests turned off (`NUMPY_MADVISE_HUGEPAGE=0`) the same container ran a k-d tree in
+  4.3 s instead of 20.5 s and a 4k matmul in 0.15 s instead of 6.1 s; the texture blend had taken 631 s. The setting
+  is now in the media-mcp image (and the ComfyUI entrypoint, and the example compose).
+- **Every other large neighbour search in the 3D code uses all cores** (3D assembly fitting, part attachment and
+  placement, eyewear), as the texture code does since 5.62.2. Same results.
+- **docs/HARDWARE_X299.md** has the measurements from the running box and notes for the planned RAM upgrade.
+- **Health shows host memory compaction**: "slow" with the counts and the fix when NumPy work would stall on it,
+  "off" once the setting is in.
+
 ## 5.62.2 (2026-12-21)
 Deploy: `bash deploy.sh mcp addons` (the add-ons carry the new ComfyUI endpoint; no image rebuild).
 
