@@ -2629,12 +2629,22 @@ def _recheck_drawn(client, jid: str, job: dict, p: dict, views: dict, draws: dic
     return notes
 
 
-def pick_refiner(refiner: str, multi: bool, detail: str) -> tuple[str, list[str]]:
+def pick_refiner(refiner: str, multi: bool, detail: str, single_picture: bool = False) -> tuple[str, list[str]]:
     """(refiner to use, notes). auto: Direct3D-V3 for several views when it is installed, else Hi3D (with a note
-    saying what Direct3D-V3 still needs). An explicit choice is used as given (status() refuses it if not installed)."""
+    saying what Direct3D-V3 still needs). An explicit choice is used as given (status() refuses it if not installed).
+    single_picture (5.62.1, a plain one-picture build, not one drawing cut from a sheet): Direct3D-V3 1.1 on ComfyUI's
+    own nodes when it is ready (prefs refiner_single, "direct3d_native" by default), else Hi3D. On the 2026-12-21 A/B
+    (bear king, fox knight, lantern; seed 611) it was sharper than Hi3D on the bear and the fox, level on the lantern,
+    and quicker on the GPU (581 against 686 s, 251 against 320 s); Hi3D left grey specks on the bear's cape hem."""
     if refiner in ("hi3d", "direct3d", "direct3d_native", "none"):
         return refiner, []
     if not multi:
+        if single_picture and S is not None and S.pref("refiner_single", "direct3d_native") == "direct3d_native":
+            try:
+                if d3d_native_status(detail)["ready"]:
+                    return "direct3d_native", []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Direct3D-V3 status check failed, using Hi3D: %s", exc)
         return "hi3d", []
     if S is not None and S.pref("refiner_auto", "direct3d") == "direct3d_native" and d3d_native_status(detail)["ready"]:
         return "direct3d_native", []              # 5.51: chosen after the 1.0 / 1.1 A/B (prefs refiner_auto)
@@ -2767,7 +2777,8 @@ model: "trellis2" (default, all-rounder) or "pixal3d" (follows the picture's cam
 refiner: what adds the fine detail. "auto" (default): none for a character built from one drawing of a sheet (since
   5.38.2: the refiner's relief broke eyes, glasses and other small parts on the test builds); for builds from every
   view, Direct3D-V3 when it is installed (it refines the back and sides from their own drawings; about 35-60 minutes
-  for four views); Hi3D for a single picture. "hi3d": Hi3D 1.0 from the front picture (10-25 minutes). "direct3d":
+  for four views); for a single picture, Direct3D-V3 1.1 at the chosen detail when it is installed (5.62.1: sharper
+  than Hi3D on the A/B and quicker on the GPU), else Hi3D. "hi3d": Hi3D 1.0 from the front picture (10-25 minutes). "direct3d":
   Direct3D-V3 for any input (one picture: front only); if a Direct3D-V3 run fails, the model is refined with Hi3D
   instead and the notes say why. "direct3d_native": the same Direct3D-V3 cascade on ComfyUI's built-in nodes (0.48+;
   no add-on to maintain), front plus the drawn side and back views. "none": no refiner; the shape model's own 1024
@@ -3063,7 +3074,7 @@ def register(server) -> None:
                             model_label="FLUX 3 Klein Edit (turnaround) + Pixal3D multi-view",
                             eta="about 3 minutes for the three views, then the model (10-60 minutes)")
         tex = bool(texture) and bool(game_faces)
-        used, refiner_notes = pick_refiner(refiner, multi, detail)
+        used, refiner_notes = pick_refiner(refiner, multi, detail, single_picture=not multi)
         st = status(model, tex, used, detail)
         if not st["ready"] and not S.install_check_off():
             raise ValueError(_not_ready(st))

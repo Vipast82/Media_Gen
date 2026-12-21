@@ -436,6 +436,8 @@ PREFS_ALLOWED = {
     "segment_engine": ("wevisone", "sam3"),               # segment_image engine="auto"
     "d3d_version": ("1.0", "1.1"),                        # Direct3D-V3 built-in refiner: stage files
     "refiner_auto": ("direct3d", "direct3d_native"),      # generate_3d_model refiner="auto" with several views
+    "refiner_single": ("direct3d_native", "hi3d"),        # 5.62.1: refiner="auto" for one picture (A/B 2026-12-21)
+    "d3d_precision": ("int8", "bf16"),                    # 5.62.1: was read (5.62.0) but never allowed, so ignored
     "quality": ("best", "standard", "fast"),              # 5.52: how hard every tool works (quality.py)
 }
 _prefs_cache: dict = {"mtime": None, "data": {}}

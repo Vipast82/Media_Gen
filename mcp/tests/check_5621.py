@@ -33,3 +33,21 @@ assert not run("1536", 0.10)["problems"]
 assert not run("1536", 0.52, refiner="hi3d")["problems"]
 assert not any("1536 Direct3D" in x for x in run("1536", 0.52, problems=["crumpled"])["problems"])
 print("  1536 thin-sheet warning ok")
+
+# one picture: Direct3D-V3 1.1 native when ready (prefs refiner_single), Hi3D otherwise; several views and a sheet
+# drawing (single_picture False) unchanged; d3d_precision is an allowed setting
+import server as S_  # noqa: E402
+assert "refiner_single" in S_.PREFS_ALLOWED and "d3d_precision" in S_.PREFS_ALLOWED
+mesh3d.S = S_
+_ready = {"v": True}
+mesh3d.d3d_native_status = lambda detail="1024": {"ready": _ready["v"]}
+S_.pref = lambda k, d: d
+assert mesh3d.pick_refiner("auto", False, "1024", single_picture=True)[0] == "direct3d_native"
+assert mesh3d.pick_refiner("auto", False, "1024")[0] == "hi3d"                  # sheet drawing path
+assert mesh3d.pick_refiner("hi3d", False, "1024", single_picture=True)[0] == "hi3d"
+_ready["v"] = False
+assert mesh3d.pick_refiner("auto", False, "1024", single_picture=True)[0] == "hi3d"
+_ready["v"] = True
+S_.pref = lambda k, d: "hi3d" if k == "refiner_single" else d
+assert mesh3d.pick_refiner("auto", False, "1024", single_picture=True)[0] == "hi3d"
+print("  one-picture refiner default ok")

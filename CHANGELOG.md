@@ -9,6 +9,14 @@ Fixes from the Direct3D-V3 1.1 refine A/B. Deploy: `bash deploy.sh mcp`.
   13 GB free, the box swapped, and these steps took 29 to 40+ minutes on the A/B builds; the same steps take under
   a minute at 2048. The bake is now reduced to its final size first and the blends run at that size; the blend masks
   are feathered, so the result looks the same.
+- **One picture now refines with Direct3D-V3 1.1 at 1024 by default.** `refiner="auto"` for a plain one-picture
+  build picks the built-in Direct3D-V3 1.1 refiner when its stages are installed (else Hi3D, as before). On the A/B
+  (bear king, fox knight, lantern, seed 611) it was clearly sharper than Hi3D on the bear (buckle, crown; Hi3D left
+  grey specks on the cape hem), a little sharper on the fox (breastplate emblem, plate edges), level on the lantern,
+  and quicker on the GPU (bear 581 against 686 s, fox 251 against 320 s). Console setting `refiner_single`
+  (direct3d_native / hi3d) switches it back. One drawing cut from a sheet keeps its 5.38.2 rule (no refiner).
+- **`d3d_precision` setting works.** 5.62.0 read it but the settings list did not allow it, so bf16 could not be
+  chosen; int8 / bf16 are now accepted.
 - **A 1536 Direct3D-V3 refine that comes out as thin sheets is flagged.** On the A/B, 1536 looked the same as 1024 on
   the bear and the fox at about twice the GPU time (bear 20 against 10 minutes), and on the lantern it punched holes in
   the candle and chipped the base (52 % thin sheets against 0 % at 1024). A 1536 refine above 30 % thin sheets now
