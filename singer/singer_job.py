@@ -553,8 +553,44 @@ def do_score(spec: dict) -> dict:
     return {"scores": scores, "seconds": round(time.time() - t0, 1)}
 
 
+_JUDGES: dict = {}
+
+
+def serve_score() -> None:
+    """5.62.4: a long-lived scoring worker (singer_api starts it with --serve-score). It reads one job folder per line
+    on stdin, scores with judges it keeps loaded, and writes status.json as a job process does. Each score job used
+    to start a new process that imported PyTorch and loaded every judge model again (12-14 s for three or four short
+    takes, most of it start-up). singer_api stops the worker after SCORE_KEEP_SECONDS idle to give the RAM back."""
+    global WORK
+    import audio_judge
+    for line in sys.stdin:
+        d = line.strip()
+        if not d:
+            continue
+        WORK = Path(d)
+        STATUS.clear()
+        try:
+            spec = json.loads((WORK / "spec.json").read_text())
+            status(state="starting", progress="starting", kind="score")
+            dev = str(spec.get("device") or "cpu")
+            warm = dev in _JUDGES
+            j = _JUDGES.setdefault(dev, audio_judge.Judges(dev))
+            j._ref_cache.clear()                    # reference clips are per job
+            items = spec.get("items") or []
+            status(progress=f"judging {len(items)} take(s)")
+            t0 = time.time()
+            scores = audio_judge.score(items, device=dev, judges=j)
+            status(state="done", progress="done",
+                   result={"scores": scores, "seconds": round(time.time() - t0, 1), "warm": warm})
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            status(state="failed", error=f"{type(exc).__name__}: {exc}"[:1500])
+
+
 def main() -> None:
     global WORK
+    if sys.argv[1:] == ["--serve-score"]:
+        return serve_score()
     WORK = Path(sys.argv[1])
     spec = json.loads((WORK / "spec.json").read_text())
     status(state="starting", progress="starting", kind=spec.get("kind"))

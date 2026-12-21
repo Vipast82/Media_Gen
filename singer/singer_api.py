@@ -1,6 +1,8 @@
 """
 Tiny HTTP API for the singer container (SoulX-Singer: stem separation, song analysis, parody / cover singing).
 One job at a time; each job runs as its own process (singer_job.py) so GPU memory is fully returned afterwards.
+Score jobs (5.62.4) go to one long-lived scoring process instead, which keeps the judge models loaded and is stopped
+after SCORE_KEEP_SECONDS (default 900) without a score job, so its RAM is given back.
 
 Files are exchanged through the shared /singer folder (mounted in media-mcp too): media-mcp writes the inputs
 into /singer/work/<id>/ and reads the outputs from there.
@@ -57,8 +59,76 @@ def write_status(jid: str, **fields):
     tmp.replace(p)
 
 
+SCORE_KEEP_SECONDS = int(os.environ.get("SCORE_KEEP_SECONDS", "900"))
+_scorer: dict = {"proc": None, "last": 0.0, "log": None}
+
+
+def _scorer_proc():
+    """The long-lived scoring process (singer_job.py --serve-score), started on first use or after it stopped."""
+    p = _scorer["proc"]
+    if p is None or p.poll() is not None:
+        if _scorer["log"]:
+            _scorer["log"].close()
+        _scorer["log"] = open(WORK / "scorer.log", "a")
+        p = subprocess.Popen([sys.executable, str(Path(__file__).with_name("singer_job.py")), "--serve-score"],
+                             stdin=subprocess.PIPE, stdout=_scorer["log"], stderr=subprocess.STDOUT,
+                             cwd=str(SOULX_DIR), text=True)
+        _scorer["proc"] = p
+    return p
+
+
+def _scorer_reaper():
+    while True:
+        time.sleep(30)
+        with _lock:
+            p, busy = _scorer["proc"], _busy["id"]
+            if (p is not None and p.poll() is None and not busy
+                    and time.time() - _scorer["last"] > SCORE_KEEP_SECONDS):
+                p.terminate()
+                _scorer["proc"] = None
+                log("scorer", f"stopped after {SCORE_KEEP_SECONDS} s idle (RAM given back)")
+
+
+def run_score(jid: str):
+    """A score job on the long-lived scorer; status.json is written by the scorer as by a job process."""
+    try:
+        with _lock:
+            p = _scorer_proc()
+            _busy["proc"] = p
+        if (read_status(jid) or {}).get("cancel_requested"):
+            write_status(jid, state="cancelled", progress="cancelled")
+            return
+        p.stdin.write(str(WORK / jid) + "\n")
+        p.stdin.flush()
+        while True:
+            st = read_status(jid) or {}
+            if st.get("state") in ("done", "failed", "cancelled"):
+                break
+            if p.poll() is not None:
+                if st.get("cancel_requested"):
+                    write_status(jid, state="cancelled", progress="cancelled")
+                else:
+                    tail = (WORK / "scorer.log").read_text(errors="replace")[-600:]
+                    write_status(jid, state="failed", error=f"the scoring process exited: {tail}")
+                break
+            time.sleep(0.1)
+        log(jid, "finished:", (read_status(jid) or {}).get("state"))
+    except (OSError, BrokenPipeError) as exc:
+        write_status(jid, state="failed", error=f"could not reach the scoring process: {exc}")
+    finally:
+        with _lock:
+            _scorer["last"] = time.time()
+            _busy.update(id=None, proc=None)
+
+
 def run(jid: str):
     d = WORK / jid
+    try:
+        kind = json.loads((d / "spec.json").read_text()).get("kind")
+    except (OSError, json.JSONDecodeError):
+        kind = None
+    if kind == "score" and SCORE_KEEP_SECONDS > 0:
+        return run_score(jid)
     logf = open(d / "job.log", "a")
     try:
         try:
@@ -189,6 +259,7 @@ def main():
             continue
         if st.get("state") not in ("done", "failed", "cancelled"):
             write_status(p.parent.name, state="failed", error="interrupted: the singer service restarted")
+    threading.Thread(target=_scorer_reaper, daemon=True).start()
     log(f"singer api on :{PORT}, work in {WORK}, models in {MODELS}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 

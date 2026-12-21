@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.62.3"
+SERVER_VERSION = "5.62.4"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -2195,10 +2195,18 @@ def _comfy_submit_error(resp: httpx.Response) -> str:
     return "; ".join(parts)[:800] or f"HTTP {resp.status_code}"
 
 
+def _poll_gap(elapsed: float) -> float:
+    """5.62.4: how long to wait before asking ComfyUI again. A flat 2 s cost every step a second on average after it
+    finished, more than the work itself for the short steps (frame grabs, judges, UltraTex's frame step); the job
+    API is a cheap local call, so short steps are polled often and long ones every 2 s."""
+    return 0.25 if elapsed < 5 else 0.5 if elapsed < 30 else 1.0 if elapsed < 120 else 2.0
+
+
 def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
     """Poll ComfyUI's job API until the prompt finishes; returns its /history entry."""
     limit = _run_timeout(_get(jid) or {})
-    deadline = time.time() + limit
+    started = time.time()
+    deadline = started + limit
     missing = 0
     while time.time() < deadline:
         if (_get(jid) or {}).get("status") == "cancelled":
@@ -2228,7 +2236,7 @@ def _wait(client: httpx.Client, jid: str, pid: str) -> dict:
                 )
             if status == "cancelled":
                 raise JobCancelled()
-        time.sleep(2)
+        time.sleep(_poll_gap(time.time() - started))
     _comfy_cancel_prompt(client, pid)            # or it keeps the GPU and the next jobs time out behind it
     raise RuntimeError(f"timed out after {limit} seconds")
 
@@ -3538,10 +3546,11 @@ def _singer_score(jid: str, items: list, tag: str = "score") -> Optional[list]:
                     break
                 if time.time() > deadline or (_get(jid) or {}).get("status") == "cancelled":
                     return None
-                time.sleep(5)
+                time.sleep(1)                   # 5.62.4: was 5 s; the singer is usually free again within a second
             if r.status_code not in (200, 202):
                 log.warning("job %s: the audio judges refused: HTTP %s %s", jid, r.status_code, r.text[:200])
                 return None
+            t_judge = time.time()
             while time.time() < deadline:
                 st = sc.get(f"/status/{sid}")
                 if st.status_code != 200:
@@ -3553,7 +3562,7 @@ def _singer_score(jid: str, items: list, tag: str = "score") -> Optional[list]:
                 if s.get("state") in ("failed", "cancelled"):
                     log.warning("job %s: the audio judges failed: %s", jid, s.get("error"))
                     return None
-                time.sleep(2)
+                time.sleep(_poll_gap(time.time() - t_judge))     # 5.62.4: was a flat 2 s
         return None
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: the audio judges could not be asked: %s", jid, exc)

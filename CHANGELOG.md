@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.62.4 (2026-12-21)
+Deploy: `bash deploy.sh mcp singer` (the singer image changed).
+
+From a timing pass over pictures, text-to-video, speech, sound effects, songs, instrumentals and background music
+(total time against ComfyUI's own time per job).
+
+- **The audio judges stay loaded between jobs.** Every scoring call started a new process that imported PyTorch and
+  loaded its judge models again; scoring took 12-14 s for speech and sound effects and 34 s for a song. Score jobs now
+  go to one long-lived process in the singer service, stopped after 15 idle minutes (`SCORE_KEEP_SECONDS`, 0 = the old
+  way) so its RAM comes back. Singing, separation and analysis keep a process per job. Not yet timed on the server.
+- **Shorter waits between steps.** ComfyUI and the audio judges were asked every 2 s whether a step had finished; now
+  every 0.25 s at first, easing to 2 s for long steps. A busy singer is retried after 1 s instead of 5 s.
+- **Setting worth changing:** `VOICE_FORCE_OFFLOAD: 'true'` makes VoxCPM2 load its model again for every take. The
+  default is false.
+
 ## 5.62.3 (2026-12-21)
 Deploy: `bash deploy.sh mcp` (and `comfyui` when convenient, for the same setting in ComfyUI).
 
