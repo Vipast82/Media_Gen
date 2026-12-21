@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.62.1 (2026-12-21)
+Fixes from the Direct3D-V3 1.1 refine A/B. Deploy: `bash deploy.sh mcp`.
+
+- **UltraTex clean-up no longer stalls for half an hour.** The UltraTex bake (twice the final size, 4096 for a 2048
+  map) was blended with the Hi3D paint, checked for invented detail and colour-matched before it was reduced. At
+  4096 the blend needs about 10 GB in media-mcp. With Strata's locked memory and ComfyUI's model cache leaving about
+  13 GB free, the box swapped, and these steps took 29 to 40+ minutes on the A/B builds; the same steps take under
+  a minute at 2048. The bake is now reduced to its final size first and the blends run at that size; the blend masks
+  are feathered, so the result looks the same.
+- **Progress labels for every UltraTex clean-up step** (reducing, blending with Hi3D, repainting invented detail and
+  matching colours, mending seams). Before, "painting six views" stayed up through all of them.
+- **Clay picture label** says whether the clay render is for the shape or for the refiner, and the build step after it
+  says "building the 3D model (shape, then Direct3D-V3 refine)" instead of keeping the clay label.
+
 ## 5.62.0 (2026-12-20)
 Direct3D-V3 1.1 brought up to the recipe PixelArtistry tested on 16 GB (their Direct3D-V3 1.1 update, 16-20 Dec).
 Deploy: `bash deploy.sh mcp`.

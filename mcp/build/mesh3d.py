@@ -1183,7 +1183,19 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
                        "Hi3D's texture"), None
     files["glb_hi3d"] = S._url(hi3d)
     sizes["glb_hi3d"] = hi3d.stat().st_size
+    # 5.62.1: reduce the bake (BAKE_OVER x the final size, 4096 for a 2048 map) to its final size BEFORE the blends.
+    # Blending at 4096 took ~10 GB in media-mcp; with Strata's locked memory and ComfyUI's cache leaving 13 GB free
+    # the box swapped and these CPU steps took 30-40 minutes instead of under one (the A1 bear and fox, 2026-12-21).
+    # The blend masks are feathered, so blending at the final size looks the same.
+    S._update(jid, progress="UltraTex: reducing the baked colour map to its final size")
+    try:
+        import texproject
+        texproject.resize_colour_map(glb_path, int(res.get("final_size") or p.get("texture_size") or 1024))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: could not reduce the colour map: %s", jid, exc)
+    S._update(jid, progress="UltraTex: blending with the Hi3D paint where no drawing sees the surface")
     hy_note = hybrid_with(jid, glb_path, hi3d, res.get("references"))
+    S._update(jid, progress="UltraTex: repainting detail no drawing shows, matching the drawings' colours")
     try:                                         # decoration UltraTex invented on a surface the drawings show plain
         import texproject
         ins_ = p.get("inputs") or {}
@@ -1207,11 +1219,7 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
                 f"{'s' if len(cm['views']) != 1 else ''})")
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: colour match failed: %s", jid, exc)
-    try:                                         # baked at twice the size: reduce once, after the blend
-        import texproject
-        texproject.resize_colour_map(glb_path, int(res.get("final_size") or p.get("texture_size") or 1024))
-    except Exception as exc:  # noqa: BLE001
-        log.warning("job %s: could not reduce the colour map: %s", jid, exc)
+    S._update(jid, progress="UltraTex: mending the texture seams")
     try:                                         # pale or dark one-texel rims the bake leaves along the UV seams
         import texproject
         texproject.mend_seams(glb_path)
@@ -1768,7 +1776,8 @@ def _ensure_clay(client, jid: str) -> None:
                 "edit_image", prompt=CLAY_PROMPT, images=[ref], library=job.get("library") or "personal",
                 enhance_prompt=False, seed=int(p.get("seed") or 0), name=f"{job.get('name') or 'model'}_clay"))
             S._update(jid, prod=prod, children=list(job.get("children") or []) + [prod["clay"]])
-        S._update(jid, progress="redrawing the picture as a clay render for the shape (FLUX Klein)")
+        S._update(jid, progress="redrawing the picture as a clay render for the "
+                  + ("shape" if use == "shape" else "refiner") + " (FLUX Klein)")
         cj = S.run_child(client, prod["clay"], "the clay render")
         url = (cj.get("files") or {}).get("png") or next(iter((cj.get("files") or {}).values()), None)
         clay = S._url_to_path(url) if url else None
@@ -1796,6 +1805,9 @@ def _ensure_clay(client, jid: str) -> None:
     if note:
         cur = S._get(jid) or {}
         S._update(jid, refiner_notes=list(cur.get("refiner_notes") or []) + [note])
+    # 5.62.1: the clay label stayed up through the whole shape + refine graph
+    S._update(jid, progress="building the 3D model" + (" (shape, then Direct3D-V3 refine)"
+                                                       if p.get("refiner") in ("direct3d", "direct3d_native") else ""))
 
 
 def _lato_failed(jid: str, exc) -> bool:
