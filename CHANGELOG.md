@@ -7,6 +7,9 @@ Deploy: `bash deploy.sh mcp`.
   clip with 4.3 s of speech: moving each line's start to where the voice is first heard made a 1.3 s line 1.0 s
   long, too short to count towards the voice sample. The voice sample is taken by the transcript's own times again;
   only the placing of the dubbed lines uses the heard start.
+- **Torn wheels get the good wheel's copy again.** 5.63.1's guard against a copy in mid-air refused it for exactly
+  the wheels that needed it (a torn cut's circle is another size): live, two rear wheels stayed torn. The test is now
+  whether the model has a wheel where the copy would go (half of the copy's points on the model's surface).
 
 ## 5.63.1 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.

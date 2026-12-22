@@ -1315,7 +1315,7 @@ def _wheel_fit(m, axis: Optional[int] = None) -> tuple:
 
 
 def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: Optional[dict] = None,
-                    skipped: Optional[list] = None) -> list:
+                    skipped: Optional[list] = None, whole=None) -> list:
     """Repeated spinning parts (the wheels of a car, the gears of a set) cut from the model come out with different
     detail. The most complete one is copied to the others, mirrored to the other side and fitted to where each one
     really is. -> [(copied part id, source part id)].
@@ -1326,7 +1326,18 @@ def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: O
     5.63.1: a copy goes only where the other cut is a wheel too. Live, a wheel's place was wrong (the model stood the
     wrong way round), its box cut out a piece of something else, and the good wheel's copy was hung on that piece: a
     wheel in mid-air beside the cart. A cut whose circle is another size (outside 0.8-1.25) or, for wheels on a
-    cross axle, sits at another height (more than 0.35 radius) is left as it is and named in `skipped`."""
+    cross axle, sits at another height (more than 0.35 radius) is left as it is and named in `skipped`.
+    5.63.2: with the whole model at hand the test is whether the model has a wheel where the copy would go: at least
+    half of the copy's points lie on the model's surface there (within a fifth of the radius). The size-and-height
+    test refused the copy for exactly the wheels that needed it: live, two rear wheels that were cut torn (so their
+    circles were off) stayed torn. The size-and-height test is used only when the model is not given."""
+    tree = None
+    if whole is not None:
+        try:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(np.asarray(whole.vertices, float))
+        except Exception:  # noqa: BLE001
+            tree = None
     groups: dict = {}
     for q in parts:
         if (q["id"] in meshes and q["id"] != root_id and q.get("group") and q.get("source") == "whole"
@@ -1349,10 +1360,22 @@ def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: O
                 mc[0] = -mc[0]
             tc, tr, _ = _wheel_fit(meshes[q["id"]], ax)
             k = tr / max(sr, 1e-9)
-            if not 0.8 <= k <= 1.25 or (ax == 0 and abs(float(tc[1]) - float(sc[1])) > 0.35 * sr):
+            odd = not 0.8 <= k <= 1.25 or (ax == 0 and abs(float(tc[1]) - float(sc[1])) > 0.35 * sr)
+            if tree is None and odd:
                 if skipped is not None:
                     skipped.append(q["name"])
                 continue
+            k = k if 0.8 <= k <= 1.25 else 1.0
+            if tree is not None:
+                if ax == 0 and abs(float(tc[1]) - float(sc[1])) > 0.35 * sr:
+                    tc = tc.copy()
+                    tc[1] = sc[1]                       # a torn cut's circle: wheels on one axle line sit at one height
+                trial = (np.asarray(m.vertices, float) - mc) * k + tc
+                near = float((tree.query(trial, workers=-1)[0] < 0.2 * sr * k).mean())
+                if near < 0.5:
+                    if skipped is not None:
+                        skipped.append(q["name"])
+                    continue
             lo, hi = meshes[q["id"]].bounds
             thick = float(src.extents[ax]) * k
             dest = tc.copy()
@@ -2572,11 +2595,11 @@ def run_assembly(client, jid: str) -> None:
     # 5.49: repeated spinning parts share the best copy; box-cut parts get an inner panel behind them
     if p.get("reuse_instances", True):
         odd: list = []
-        for qid, src in reuse_instances(parts, meshes, boxes, root_id, how, odd):
+        for qid, src in reuse_instances(parts, meshes, boxes, root_id, how, odd, whole):
             how[qid] = f"a copy of {byid[src]['name']} (repeated part, the most complete cut)"
         if odd:
-            warns.append("not the repeated part they should be (another size or height than the best one, so no "
-                         "copy was put there; their place in the plan is probably wrong): " + ", ".join(odd))
+            warns.append("no copy of the best one was put there, because the model has nothing like it at that "
+                         "place (their place in the plan is probably wrong): " + ", ".join(odd))
     # 5.63.1: a part the plan puts in the middle (a handle, a mast, a spine) that the 3D model has off to one side.
     # The shape model builds what one three-quarter picture seems to show; nothing said so, and the owner saw a cart
     # with its handle on a corner. Only for parts cut by their own outline (a box cut sits where the plan says).

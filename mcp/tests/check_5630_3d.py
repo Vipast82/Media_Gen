@@ -583,6 +583,21 @@ for bad, why in ((junk, "a small piece of something else"),
     done = A.reuse_instances(qs, ms, bxs, "body", {}, odd)
     check(done == [] and len(odd) == 1 and all(np.array_equal(ms[k].vertices, before[k]) for k in ms),
           f"no copy is put on {why}, and the part is named ({odd})")
+# 5.63.2: with the whole model given, a torn wheel at a real wheel's place gets the copy (live: two torn rear wheels
+# were refused it for their odd circles), and a piece in mid-air still does not
+model = trimesh.util.concatenate([full.copy(), PRIMS[3].copy()])
+badly = trimesh.intersections.slice_mesh_plane(PRIMS[3].copy(), [0, 1.0, 0.3], PRIMS[3].centroid + np.array([0, 0.25 * R_W, 0]))
+ms = {"wheel_fl": full.copy(), "wheel_rl": badly.copy()}
+odd = []
+done = A.reuse_instances(qs, ms, bxs, "body", {}, odd, model)
+e = ms["wheel_rl"].extents
+check(done == [("wheel_rl", "wheel_fl")] and odd == [] and abs(e[1] - 2 * R_W) < 0.06 and abs(e[1] - e[2]) < 1e-6
+      and np.allclose(ctr(ms["wheel_rl"])[1:], c_true[1:], atol=0.05),
+      f"a badly torn wheel where the model has a wheel gets the whole copy ({done}, {e.round(3)}, {ctr(ms['wheel_rl']).round(3)})")
+ms = {"wheel_fl": full.copy(), "wheel_rl": junk.copy()}
+odd = []
+done = A.reuse_instances(qs, ms, bxs, "body", {}, odd, model)
+check(done == [] and len(odd) == 1, f"a piece where the model has no wheel gets no copy ({done}, {odd})")
 print(f"check_5630_3d (cuts, copies): {ok} checks passed")
 
 # ------------------------------------------------------------------ TEX-01: loose pieces leave the file
