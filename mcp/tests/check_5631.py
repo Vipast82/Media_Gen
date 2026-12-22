@@ -254,10 +254,46 @@ assert Q[0]["region"]["back_front"][0] == 0.0
 assert abs(now["wheel_rl"] + 0.18) < 0.06 and abs(now["wheel_fl"] - 0.18) < 0.06, now
 assert all(share(long_cart, q) > 0.01 for q in Q), {q["id"]: share(long_cart, q) for q in Q}
 assert A.fit_plan_length(long_cart, Q, "body") is None
-# a part of its own behind the body: that end is not empty, and the plan's back is left as written
+# a part of its own behind the body: that part goes to the model's end, and the body starts after it
 Q = live_plan() + [{"id": "tow_hook", "region": reg([0.4, 0.6], [0.2, 0.4], [0.1, 0.27])}]
 A.fit_plan_length(long_cart, Q, "body")
-assert Q[0]["region"]["back_front"][0] == 0.27, Q[0]
+assert Q[-1]["region"]["back_front"][0] == 0.0 and Q[0]["region"]["back_front"][0] > 0.08, (Q[0], Q[-1])
+
+# ---- 5.63.5: one rule for every plan (live, 5.63.4: the handle overlapped the body in the plan and the wheels poked
+# out past both of its ends; neither of the two earlier rules applied, and only the rear wheels were found)
+def plan_5634():
+    return [{"id": "body", "region": reg([0.1, 0.9], [0.15, 0.45], [0.2, 0.8])},
+            {"id": "handle", "name": "Handle", "region": reg([0.45, 0.55], [0.4, 1.0], [0.75, 1.0])},
+            {"id": "wheel_fl", "region": reg([0.0, 0.3], [0.0, 0.45], [0.7, 0.9])},
+            {"id": "wheel_fr", "region": reg([0.7, 1.0], [0.0, 0.45], [0.7, 0.9])},
+            {"id": "wheel_rl", "region": reg([0.0, 0.3], [0.0, 0.45], [0.1, 0.3])},
+            {"id": "wheel_rr", "region": reg([0.7, 1.0], [0.0, 0.45], [0.1, 0.3])}]
+
+
+Q = plan_5634()
+assert share(long_cart, Q[2]) < 0.002                  # the front wheels' places: under the handle, in empty air
+note = A.fit_plan_length(long_cart, Q, "body")
+now = {q["id"]: zmid(long_cart, q) for q in Q}
+assert note and "goes to Handle" in note, note
+assert abs(now["wheel_rl"] + 0.18) < 0.06 and abs(now["wheel_fl"] - 0.18) < 0.06, now
+assert all(share(long_cart, q) > 0.01 for q in Q), {q["id"]: share(long_cart, q) for q in Q}
+h = next(q for q in Q if q["id"] == "handle")["region"]
+assert h["left_right"] == [0.0, 1.0] and h["bottom_top"] == [0.0, 1.0] and h["back_front"][1] == 1.0
+assert max(q["region"]["back_front"][1] for q in Q if q["id"] != "handle") <= h["back_front"][0] + 1e-6   # nothing else there
+assert A.fit_plan_length(long_cart, Q, "body") is None
+# the handle at the back of the model, the plan the other way round too
+back_cart = cart(False, 0.9)
+Q = plan_5634()
+for q in Q:
+    a, b = q["region"]["back_front"]
+    q["region"]["back_front"] = [round(1 - b, 4), round(1 - a, 4)]
+note = A.fit_plan_length(back_cart, Q, "body")
+assert note and "back" in note and all(share(back_cart, q) > 0.01 for q in Q), (note, {q["id"]: share(back_cart, q) for q in Q})
+# a model with a thin end that the plan has no part for: that end is left as planned
+Q = [{"id": "body", "region": reg([0, 1], [0, 1], [0.0, 1.0])}, {"id": "lid", "region": reg([0.1, 0.9], [0.6, 0.7], [0.1, 0.5])}]
+keep = json.dumps(Q)
+assert A.fit_plan_length(long_cart, Q, "body") is None and json.dumps(Q) == keep
+print("5.63.5 plan fit checks ok")
 # a body that already runs to both ends: nothing to do
 Q = [{"id": "body", "region": reg([0, 1], [0, 1], [0.03, 0.97])}, {"id": "door", "region": reg([0.9, 1.0], [0.3, 0.8], [0.4, 0.6])}]
 assert A.fit_plan_length(trimesh.creation.box(extents=(0.3, 0.2, 0.5)), Q, "body") is None

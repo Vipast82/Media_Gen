@@ -419,58 +419,83 @@ def bulk_range(whole) -> tuple:
     return float(idx[0]) / BULK_BINS, float(idx[-1] + 1) / BULK_BINS
 
 
+END_PART_BEYOND = 0.5      # a part with at least this share of its length beyond the body's end is an end part
+FIT_MIN_SHIFT = 0.05       # places that would move less than this are left as planned
+
+
 def fit_plan_length(whole, parts: list, root_id: str) -> Optional[str]:
-    """5.63.3: the plan's places along the length are fitted to the model that was built. The planner writes them from
-    the picture, before there is a model, as shares of the whole length, and guesses how much of it a part that sticks
+    """The plan's places along the length are fitted to the model that was built. The planner writes them from the
+    picture, before there is a model, as shares of the whole length, and guesses how much of it a part that sticks
     out takes: for the wooden cart "body 10-90 %, handle 90-100 %", while on the model the body ends at 60 % and the
-    handle is the other 40 %. Every place was then wrong: the front wheels' boxes lay under the handle in empty air
-    (three live runs, three different failures). When the model has a thin end (bulk_range) and the plan has its own
-    part beyond the body at that end, the body's stretch of the plan is laid on the model's body and the end part's on
-    the thin end; a part that lies wholly in the thin end gets the model's whole width there (the cart's handle stood
-    27 % off centre, outside its narrow box). Changes the parts' regions; -> a note, or None when nothing was changed."""
+    handle is the other 40 %. The front wheels' places then lay under the handle in empty air.
+    5.63.5: one rule in place of 5.63.3's and 5.63.4's two, which each fitted the plan of the run before and missed
+    the next one (the planner writes a different plan every run; the last put the handle at 75-100 %, overlapping the
+    body, with the wheels poking out past both ends of it, and neither rule applied):
+    - an END PART is a part that lies mostly beyond the body's end, at an end where the model is thin (bulk_range).
+      It gets the model's thin end, at the full width (the cart's handle stood 27 % off centre, outside its narrow
+      place) and, when it is the only one there, the full height;
+    - ALL THE OTHER PARTS together get the rest of the model: the stretch of the plan they take up, from the
+      rearmost to the foremost of them, is laid on the model's body stretch, or on the model's end where no end part
+      is. A plan that leaves an end empty is thereby stretched to the model's end (5.63.4).
+    Changes the parts' regions; -> a note, or None when nothing moved by more than FIT_MIN_SHIFT."""
     root = next((q for q in parts if q["id"] == root_id and q.get("region")), None)
     if root is None:
         return None
     r0, r1 = (float(v) for v in root["region"]["back_front"])
     b0, b1 = bulk_range(whole)
     others = [q for q in parts if q["id"] != root_id and q.get("region")]
-    front = b1 < 0.88 and r1 < 0.97 and r1 > b1 + 0.08 and any(q["region"]["back_front"][0] >= r1 - 0.02 for q in others)
-    back = b0 > 0.12 and r0 > 0.03 and r0 < b0 - 0.08 and any(q["region"]["back_front"][1] <= r0 + 0.02 for q in others)
-    # 5.63.4: an end where the plan leaves room beyond the body and puts nothing there. The model fills its own
-    # length, so what is at that end is the body: the cart's plan began its body at 27 % with nothing behind it, the
-    # model's body began at 0, and the rear wheels' places, a quarter of the body too far forward, took a bump under
-    # the floor for the wheels (live, 5.63.3) while the real rear wheels stayed in the body.
-    free_back = not back and r0 > 0.05 and not any(q["region"]["back_front"][0] < r0 - 0.02 for q in others)
-    free_front = not front and r1 < 0.95 and not any(q["region"]["back_front"][1] > r1 + 0.02 for q in others)
-    if not (front or back or free_back or free_front) or r1 - r0 < 0.2:
-        return None
-    n0 = b0 if back else 0.0 if free_back else r0
-    n1 = b1 if front else 1.0 if free_front else r1
 
-    def f(t: float) -> float:
-        t = float(t)
-        if t <= r0:
-            return n0 * t / max(r0, 1e-9)
-        if t >= r1:
-            return n1 + (1 - n1) * (t - r1) / max(1 - r1, 1e-9)
-        return n0 + (n1 - n0) * (t - r0) / (r1 - r0)
-    for q in [root] + others:
-        bf = q["region"]["back_front"]
-        was = (float(bf[0]), float(bf[1]))
-        q["region"]["back_front"] = [round(f(was[0]), 4), round(f(was[1]), 4)]
-        if q is not root and ((front and was[0] >= r1 - 0.02) or (back and was[1] <= r0 + 0.02)):
-            q["region"]["left_right"] = [0.0, 1.0]
+    def bf(q):
+        return float(q["region"]["back_front"][0]), float(q["region"]["back_front"][1])
+
+    def beyond(q, front: bool) -> bool:
+        a, b = bf(q)
+        out = (b - max(a, r1)) if front else (min(b, r0) - a)
+        return out > 0.02 and out / max(b - a, 1e-9) >= END_PART_BEYOND
+    e_front = [q for q in others if beyond(q, True)] if b1 < 0.88 else []
+    e_back = [q for q in others if beyond(q, False) and not any(q is e for e in e_front)] if b0 > 0.12 else []
+    inner = [root] + [q for q in others if not any(q is e for e in e_front + e_back)]
+    o0, o1 = min(bf(q)[0] for q in inner), max(bf(q)[1] for q in inner)
+    if o1 - o0 < 0.2:
+        return None
+    n0 = b0 if e_back else 0.0
+    n1 = b1 if e_front else 1.0
+    if b1 < 0.88 and not e_front:          # a thin end no part of the plan is planned for: that end stays as planned
+        n1 = o1
+    if b0 > 0.12 and not e_back:
+        n0 = o0
+    moved = 0.0
+    before = {q["id"]: bf(q) for q in inner + e_front + e_back}
+    for q in inner:
+        a, b = bf(q)
+        q["region"]["back_front"] = [round(n0 + (n1 - n0) * (a - o0) / (o1 - o0), 4),
+                                     round(n0 + (n1 - n0) * (b - o0) / (o1 - o0), 4)]
+    for ends, lo_, hi_ in ((e_front, n1, 1.0), (e_back, 0.0, n0)):
+        if not ends:
+            continue
+        x0, x1 = min(bf(q)[0] for q in ends), max(bf(q)[1] for q in ends)
+        for q in ends:
+            a, b = bf(q)
+            q["region"]["back_front"] = [round(lo_ + (hi_ - lo_) * (a - x0) / max(x1 - x0, 1e-9), 4),
+                                         round(lo_ + (hi_ - lo_) * (b - x0) / max(x1 - x0, 1e-9), 4)]
+            for k in (["left_right", "bottom_top"] if len(ends) == 1 else ["left_right"]):
+                if [float(v) for v in q["region"].get(k) or [0, 1]] != [0.0, 1.0]:
+                    q["region"][k] = [0.0, 1.0]
+                    moved = 1.0
+    moved = max([moved] + [abs(x - y) for q in inner + e_front + e_back for x, y in zip(before[q["id"]], bf(q))])
+    if moved <= FIT_MIN_SHIFT:
+        for q in inner + e_front + e_back:                     # nothing worth moving: exactly as planned
+            q["region"]["back_front"] = [before[q["id"]][0], before[q["id"]][1]]
+        return None
     said = []
-    if front or back:
-        ends = " and ".join(x for x in (f"its front {1 - b1:.0%} is a thin part" if front else "",
-                                        f"its back {b0:.0%} is a thin part" if back else "") if x)
-        said.append(f"{ends}, where the plan allowed "
-                    + " and ".join(x for x in (f"{1 - r1:.0%} at the front" if front else "",
-                                               f"{r0:.0%} at the back" if back else "") if x))
-    if free_back or free_front:
-        said.append("the plan left " + " and ".join(x for x in (f"{r0:.0%} at the back" if free_back else "",
-                                                                 f"{1 - r1:.0%} at the front" if free_front else "") if x)
-                    + " empty, so the body was taken to the model's end there")
+    for ends, word, share in ((e_front, "front", 1 - b1), (e_back, "back", b0)):
+        if ends:
+            was = max(bf_[1] for bf_ in (before[q["id"]] for q in ends)) - min(bf_[0] for bf_ in (before[q["id"]] for q in ends))
+            said.append(f"the model's {word} {share:.0%} is a thin part and goes to "
+                        + ", ".join(q.get("name") or q["id"] for q in ends) + f" (the plan gave {was:.0%} of the length)")
+    said.append(f"the other parts, planned from {o0:.0%} to {o1:.0%} of the length, were laid over {n0:.0%} to {n1:.0%}"
+                + (" (the plan left an end empty)" if (not e_back and o0 > FIT_MIN_SHIFT and n0 == 0.0)
+                   or (not e_front and o1 < 1 - FIT_MIN_SHIFT and n1 == 1.0) else ""))
     return "the plan's places were fitted to the model's length: " + "; ".join(said)
 
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.63.5 (2026-12-22)
+Deploy: `bash deploy.sh mcp`.
+
+From the live run of 5.63.4. The dub is on time with its wording kept (line 1 ends 0.1 s after the speaker, line 2
+with her). The cart went backwards: only the two rear wheels came off.
+
+- **3D assemblies: one rule fits the plan to the model, for every plan.** The planner writes a different plan each
+  run, and 5.63.3's and 5.63.4's two rules each fitted the plan of the run before. This run's plan had the handle at
+  75-100 % of the length, overlapping the body (20-80 %), with the wheels poking out past both ends of the body;
+  neither rule applied, the front wheels' places lay under the handle in empty air, and the handle's narrow place
+  missed the handle. Now: a part that lies mostly beyond the body's end, at an end where the model is thin, gets the
+  model's thin end (full width, and full height when it is the only part there); all the other parts together are
+  laid over the rest of the model, from the rearmost to the foremost of them. Checked on the models and plans of the
+  last three live runs (5.63.2, 5.63.3, 5.63.4): in each, every part's place then holds model surface where the
+  front wheels' and the handle's held none, and the rear wheels' places lie over the real rear wheels. Not yet run
+  live; the plan still decides which parts exist and what they are called.
+
 ## 5.63.4 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
 
