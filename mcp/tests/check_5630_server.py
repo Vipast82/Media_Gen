@@ -734,7 +734,7 @@ class FakeStream:
 
 socket.getaddrinfo = lambda host, port, **k: [(2, 1, 6, "", ("93.184.216.34", port))]      # the check sees a public address
 try:
-    httpx.stream = lambda method, url, **k: FakeStream(("192.168.1.1", 80))               # the connection went inside
+    httpx.stream = lambda method, url, **k: FakeStream(("10.1.2.3", 80))               # the connection went inside
     try:
         S.safe_fetch("http://rebind.example/x.png")
         check(False, "a connection that ended at an inside address must be refused")
@@ -745,7 +745,7 @@ try:
     httpx.stream = lambda method, url, **k: FakeStream(None)
     check(S.safe_fetch("http://rebind.example/x.png")[0] == b"PNG-bytes", "no address to read: as before")
     os.environ["HTTPS_PROXY"] = "http://proxy.example:3128"
-    httpx.stream = lambda method, url, **k: FakeStream(("192.168.1.1", 3128))
+    httpx.stream = lambda method, url, **k: FakeStream(("10.1.2.3", 3128))
     check(S.safe_fetch("http://rebind.example/x.png")[0] == b"PNG-bytes", "through a proxy the peer is the proxy: not judged")
 finally:
     socket.getaddrinfo, httpx.stream = real_gai, real_stream

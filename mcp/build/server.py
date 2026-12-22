@@ -2153,7 +2153,7 @@ def _fetch_host_ok(url: str) -> tuple[bool, str]:
 def _fetch_peer_inside(resp, url: str) -> bool:
     """5.63.0: True when the connection behind this answer went to an inside address although the link's name passed
     _fetch_host_ok. The name is looked up once for the check and again for the connection, and a hostile name can
-    answer the two differently (a public address, then 192.168.x.x). Nothing is concluded when the address cannot be
+    answer the two differently (a public address, then a private one). Nothing is concluded when the address cannot be
     read, or when a proxy makes the connection (HTTP_PROXY and the like)."""
     import ipaddress
     from urllib.parse import urlsplit
