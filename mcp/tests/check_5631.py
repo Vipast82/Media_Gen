@@ -154,3 +154,19 @@ on = R.speech_onsets(wav, [{"start": 0.34, "end": 1.9}, {"start": 2.2, "end": 5.
 assert abs(on[0] - 0.7) < 0.05 and abs(on[1] - 2.2) < 0.05, on
 assert R.speech_onsets(tmp / "missing.wav", [{"start": 1.0, "end": 2.0}]) == [1.0]
 print("5.63.1 dub timing checks ok")
+
+# ---- 5.63.2: the voice sample goes by the transcript's own times (5.63.1 refused a clip with 4.3 s of speech)
+calls = []
+S._ffmpeg_ok = lambda *a, **k: calls.append(a)
+moved = [{"start": 0.7, "said_from": 0.34, "end": 1.68, "text": "Welcome to the workshop."},
+         {"start": 2.2, "end": 5.12, "text": "Today we fix a chair that has outlived three owners."}]
+ref, said = R._voice_reference(tmp / "a.wav", moved, tmp)
+cuts = [(float(a[1]), float(a[5])) for a in calls if a[0] == "-ss"]
+assert len(cuts) == 2 and abs(cuts[0][0] - 0.29) < 0.01 and abs(cuts[0][1] - 1.44) < 0.01, cuts      # from 0.34, not 0.7
+assert said.startswith("Welcome") and said.endswith("owners.")
+try:
+    R._voice_reference(tmp / "a.wav", [{"start": 0.0, "end": 1.0, "text": "x"}, {"start": 2.0, "end": 3.5, "text": "y"}], tmp)
+    raise SystemExit("a clip with under 3 s of usable speech must still be refused")
+except RuntimeError as exc:
+    assert "under 3 s" in str(exc)
+print("5.63.2 voice sample checks ok")

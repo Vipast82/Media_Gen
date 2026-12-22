@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.63.2 (2026-12-22)
+Deploy: `bash deploy.sh mcp`.
+
+- **Dub of a short clip failed in 5.63.1** ("too little clear speech (under 3 s) to copy the speaker's voice") on a
+  clip with 4.3 s of speech: moving each line's start to where the voice is first heard made a 1.3 s line 1.0 s
+  long, too short to count towards the voice sample. The voice sample is taken by the transcript's own times again;
+  only the placing of the dubbed lines uses the heard start.
+
 ## 5.63.1 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
 

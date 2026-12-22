@@ -304,9 +304,14 @@ def translate_lines(lines: list[dict], lang: str) -> list[str]:
 
 def _voice_reference(src_audio: Path, lines: list[dict], work: Path) -> tuple[Path, str]:
     """Up to ~15 s of the speaker's clearest (longest) lines, joined: the reference VoxCPM2 clones."""
+    # 5.63.2: by the transcript's own times ("said_from"). 5.63.1 moved each line's start to where the voice is first
+    # heard, which made a 1.3 s line 1.0 s long: too short to count here, and a clip with 4.3 s of speech was refused
+    # as having "under 3 s"
+    def span(l):
+        return float(l.get("said_from", l["start"])), float(l["end"])
     picks, total = [], 0.0
-    for l in sorted(lines, key=lambda x: x["end"] - x["start"], reverse=True):
-        d = l["end"] - l["start"]
+    for l in sorted(lines, key=lambda x: span(x)[1] - span(x)[0], reverse=True):
+        d = span(l)[1] - span(l)[0]
         if d < 1.2:
             continue
         picks.append(l)
@@ -320,8 +325,9 @@ def _voice_reference(src_audio: Path, lines: list[dict], work: Path) -> tuple[Pa
     parts = []
     for i, l in enumerate(picks):
         p = work / f"ref{i}.wav"
-        S._ffmpeg_ok("-ss", f"{max(0, l['start'] - 0.05):.3f}", "-i", str(src_audio), "-t",
-                     f"{l['end'] - l['start'] + 0.1:.3f}", "-ac", "1", "-ar", "48000", str(p), what="voice reference")
+        a0, a1 = span(l)
+        S._ffmpeg_ok("-ss", f"{max(0, a0 - 0.05):.3f}", "-i", str(src_audio), "-t",
+                     f"{a1 - a0 + 0.1:.3f}", "-ac", "1", "-ar", "48000", str(p), what="voice reference")
         parts.append(p)
     lst = work / "ref.txt"
     lst.write_text("".join(f"file '{p}'\n" for p in parts))
@@ -381,8 +387,8 @@ def run_dub(client, jid: str) -> None:
             raise RuntimeError("no speech was found in the video")
         _progress(jid, f"step 2 of 5: translating {len(lines)} lines into {p['language']} (prompt LLM)")
         for l, on in zip(lines, speech_onsets(audio, lines)):      # 5.63.1: where the voice is first heard
-            if l["end"] - on > 0.3:
-                l["start"] = on
+            if l["end"] - on > 0.3 and on > l["start"]:
+                l["said_from"], l["start"] = l["start"], on        # 5.63.2: the transcript's time is kept
         for l, t in zip(lines, translate_lines(lines, p["language"])):
             l["dub"] = t
         S._update(jid, dub_lines=lines)
