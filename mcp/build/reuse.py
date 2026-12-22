@@ -188,9 +188,20 @@ Answer with JSON only: {{"lines": [{{"n": 1, "text": "..."}}, ...]}} with one en
 
 SYLLABLES_PER_SECOND = 6.5   # a target, not a limit: 5.63.1's 5.6 as a hard limit made "Welcome to the workshop" "Bienvenidos"
 SHORTEN_FLOOR = 0.75         # a line said again in fewer words keeps at least this share of its syllables
-OWN_SLOT_STRETCH = 1.15      # a dubbed line may take this much longer than the speaker took ...
-OWN_SLOT_EXTRA = 0.25        # ... plus this many seconds into the pause after it
-DUB_MAX_TEMPO = 1.25         # faster than this sounds rushed
+OWN_SLOT_STRETCH = 1.0       # 5.63.4: a dubbed line gets the speaker's own time for it (was 1.15 times it) ...
+OWN_SLOT_EXTRA = 0.2         # ... plus this many seconds into the pause after it (was 0.25)
+DUB_MAX_TEMPO = 1.25         # speech at a normal pace: faster than this sounds rushed
+DUB_SLOW_TEMPO = 1.5         # ... but a slow take may be sped up this far, up to a normal pace and no further
+
+
+def tempo_cap(text: str, seconds: float) -> float:
+    """5.63.4: how far one spoken line may be sped up. The cloned voice copies the speaker's pace, and a slow speaker
+    gives slow takes: live, "Bienvenidos al taller" took 2.1 s (under 4 syllables a second), and at the fixed limit of
+    1.25 it still ended 0.4 s after her "Welcome to the workshop" and pushed the next line 0.3 s late. A take slower
+    than a normal pace (SYLLABLES_PER_SECOND) may be brought up to that pace, at most DUB_SLOW_TEMPO; a take at a
+    normal pace keeps the old limit."""
+    rate = syllables(text) / max(float(seconds), 0.05)
+    return round(max(DUB_MAX_TEMPO, min(DUB_SLOW_TEMPO, SYLLABLES_PER_SECOND / max(rate, 0.1))), 3)
 
 
 def syllables(text: str) -> int:
@@ -400,7 +411,8 @@ def own_room(slot: dict) -> float:
     return (float(slot["end"]) - float(slot["start"])) * OWN_SLOT_STRETCH + OWN_SLOT_EXTRA
 
 
-def place_lines(slots: list[dict], durs: list[float], total: float, max_tempo: float = DUB_MAX_TEMPO) -> list[dict]:
+def place_lines(slots: list[dict], durs: list[float], total: float, max_tempo: float = DUB_MAX_TEMPO,
+                caps: Optional[list] = None) -> list[dict]:
     """Where each dubbed line goes: at its original start, sped up (up to max_tempo) when it is longer than its room;
     a line that still runs over pushes the next one back (never overlapping).
     5.63.1: the room is the speaker's own time for the line (own_room), not everything up to the next line. Live, a
@@ -413,7 +425,7 @@ def place_lines(slots: list[dict], durs: list[float], total: float, max_tempo: f
         room = min(gap, own_room(s)) if gap > 0 else own_room(s)
         tempo = 1.0
         if d > room > 0:
-            tempo = min(max_tempo, d / room)
+            tempo = min(float(caps[i]) if caps else max_tempo, d / room)       # caps: each line's own limit (tempo_cap)
         length = d / tempo
         out.append({"start": round(start, 3), "tempo": round(tempo, 3), "length": round(length, 3),
                     "over": round(max(0.0, length - room), 3)})
@@ -512,14 +524,15 @@ def run_dub(client, jid: str) -> None:
     # 5.63.1: lines much longer than the speaker's own time are said again in fewer words (once)
     # (a line a quarter longer than the speaker took: speeding it up alone would still end after the mouth closes)
     shortened = 0
-    long_ = [i for i, (l, d) in enumerate(zip(lines, durs)) if d > own_room(l) * DUB_MAX_TEMPO + 0.1]
+    long_ = [i for i, (l, d) in enumerate(zip(lines, durs)) if d > own_room(l) * tempo_cap(l["dub"], d) + 0.1]
     if long_ and not (S._get(jid) or {}).get("dub_shortened"):
         _progress(jid, f"step 4 of 5: {len(long_)} line(s) run longer than the speaker did: saying them more briefly")
         items = [{"n": k + 1, "text": lines[i]["dub"], "original": lines[i]["text"],
                   # 5.63.3: never under three quarters of the line (5.63.1 asked for as little as fitted, and got
                   # "We fix an old chair" for "Today we fix a chair that has outlived three owners")
                   "max_syllables": max(3, int(syllables(lines[i]["dub"]) * SHORTEN_FLOOR),
-                                       int(syllables(lines[i]["dub"]) * own_room(lines[i]) * DUB_MAX_TEMPO / durs[i]))}
+                                       int(syllables(lines[i]["dub"]) * own_room(lines[i])
+                                           * tempo_cap(lines[i]["dub"], durs[i]) / durs[i]))}
                  for k, i in enumerate(long_)]
         short = shorten_lines(items, p["language"])
         redo = [(i, short[k + 1]) for k, i in enumerate(long_) if short.get(k + 1)]
@@ -545,7 +558,7 @@ def run_dub(client, jid: str) -> None:
         S._update(jid, dub_lines=lines, dub_shortened=True)
     # 5. lay the lines back at their times, over the background
     _progress(jid, "step 5 of 5: mixing the new voice over the background")
-    places = place_lines(lines, durs, total)
+    places = place_lines(lines, durs, total, caps=[tempo_cap(l["dub"], d) for l, d in zip(lines, durs)])
     voice_track = work / "voice.wav"
     inputs, chains, labels = [], [], []
     for i, (f, pl) in enumerate(zip(takes, places)):

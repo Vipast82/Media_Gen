@@ -114,7 +114,7 @@ import reuse as R
 _real = (S._llm_json, S._ffmpeg_ok)
 live = [{"start": 0.34, "end": 1.68}, {"start": 2.2, "end": 5.12}]
 pl = R.place_lines(live, [1.98, 4.26], 6.7)
-assert pl[1]["tempo"] > 1.15 and pl[1]["length"] <= R.own_room(live[1]) + 0.01, pl          # was tempo 1.0, length 4.26
+assert pl[1]["tempo"] == R.DUB_MAX_TEMPO and pl[1]["over"] < 0.35, pl                       # was tempo 1.0, length 4.26
 assert pl[1]["start"] + pl[1]["length"] < 5.12 + 0.75, pl                                   # ended at 6.65 before
 assert pl[0]["tempo"] > 1.0 and pl[0]["start"] == 0.34 and pl[1]["start"] >= pl[0]["start"] + pl[0]["length"]
 assert all(x["tempo"] == 1.0 and x["over"] == 0 for x in R.place_lines(live, [1.2, 2.8], 6.7))
@@ -227,3 +227,76 @@ assert A.fit_plan_length(trimesh.creation.box(extents=(0.3, 0.2, 0.5)), Q2, "bod
 whole_len = [{"id": "body", "region": reg([0, 1], [0, 1], [0.0, 1.0])}, {"id": "handle", "region": reg([0.45, 0.55], [0.3, 1.0], [0.9, 1.0])}]
 assert A.fit_plan_length(long_cart, whole_len, "body") is None
 print("5.63.3 plan length checks ok")
+
+# ---- 5.63.4: an end the plan leaves empty is the body's (live: the rear wheels' places took a bump under the floor)
+def zmid(m, q):
+    lo, hi = m.bounds
+    blo, bhi = A._box_of(q["region"], lo, hi)
+    return float((blo[2] + bhi[2]) / 2)
+
+
+def live_plan():                                      # as the planner wrote it for the 5.63.3 run: 27 % empty behind
+    return [{"id": "body", "region": reg([0.05, 0.95], [0.15, 0.7], [0.27, 0.8])},
+            {"id": "handle", "region": reg([0.45, 0.55], [0.3, 1.0], [0.8, 1.0])},
+            {"id": "wheel_fl", "region": reg([0.0, 0.3], [0.0, 0.45], [0.62, 0.76])},
+            {"id": "wheel_fr", "region": reg([0.7, 1.0], [0.0, 0.45], [0.62, 0.76])},
+            {"id": "wheel_rl", "region": reg([0.0, 0.3], [0.0, 0.45], [0.31, 0.44])},
+            {"id": "wheel_rr", "region": reg([0.7, 1.0], [0.0, 0.45], [0.31, 0.44])}]
+
+
+Q = live_plan()
+was = {q["id"]: zmid(long_cart, q) for q in Q}
+assert was["wheel_rl"] > -0.02, was                    # between the axles (the real rear wheels are at z = -0.18)
+note = A.fit_plan_length(long_cart, Q, "body")
+now = {q["id"]: zmid(long_cart, q) for q in Q}
+assert note and "empty" in note and "thin part" in note, note
+assert Q[0]["region"]["back_front"][0] == 0.0
+assert abs(now["wheel_rl"] + 0.18) < 0.06 and abs(now["wheel_fl"] - 0.18) < 0.06, now
+assert all(share(long_cart, q) > 0.01 for q in Q), {q["id"]: share(long_cart, q) for q in Q}
+assert A.fit_plan_length(long_cart, Q, "body") is None
+# a part of its own behind the body: that end is not empty, and the plan's back is left as written
+Q = live_plan() + [{"id": "tow_hook", "region": reg([0.4, 0.6], [0.2, 0.4], [0.1, 0.27])}]
+A.fit_plan_length(long_cart, Q, "body")
+assert Q[0]["region"]["back_front"][0] == 0.27, Q[0]
+# a body that already runs to both ends: nothing to do
+Q = [{"id": "body", "region": reg([0, 1], [0, 1], [0.03, 0.97])}, {"id": "door", "region": reg([0.9, 1.0], [0.3, 0.8], [0.4, 0.6])}]
+assert A.fit_plan_length(trimesh.creation.box(extents=(0.3, 0.2, 0.5)), Q, "body") is None
+print("5.63.4 empty end checks ok")
+
+# ---- 5.63.4: a hinge lies where the part meets its parent (live: the cart's handle was hinged at its far tip)
+body_m = trimesh.creation.box(extents=(0.30, 0.12, 0.50), transform=TM.translation_matrix((0, 0.16, 0)))
+body_m = body_m.subdivide().subdivide().subdivide()
+pole = trimesh.creation.box(extents=(0.03, 0.03, 0.4), transform=TM.translation_matrix((0, 0.2, 0.45))).subdivide().subdivide()
+diag = float(np.linalg.norm(trimesh.util.concatenate([body_m, pole]).extents))
+tip = np.array([0.0, 0.185, 0.65])                    # "front bottom" of the pole's own box: its free end
+at = A.hinge_at_contact(pole, body_m, tip, np.array([1.0, 0, 0]), diag)
+assert at is not None and abs(at[2] - 0.25) < 0.03 and abs(at[1] - 0.2) < 0.03, at
+assert A.hinge_at_contact(pole, body_m, np.array([0.0, 0.185, 0.25]), np.array([1.0, 0, 0]), diag) is None   # there already
+# a lid lies on the body along its whole rim: whichever edge the plan names is near a touching point
+lid = trimesh.creation.box(extents=(0.30, 0.01, 0.50), transform=TM.translation_matrix((0, 0.225, 0))).subdivide().subdivide().subdivide()
+for edge_z in (-0.25, 0.25):
+    assert A.hinge_at_contact(lid, body_m, np.array([0.0, 0.22, edge_z]), np.array([1.0, 0, 0]), diag) is None
+# a part that touches nothing keeps the plan's hinge
+far_part = pole.copy(); far_part.apply_translation((0, 0.5, 0))
+assert A.hinge_at_contact(far_part, body_m, tip + (0, 0.5, 0), np.array([1.0, 0, 0]), diag) is None
+# the pivot that was found is used, and the part turns about it
+piv, tr, pose, info = A.joint_track({"joint": {"type": "hinge", "axis": "left_right", "edge": "front bottom", "opens": "up",
+                                               "degrees": 60.0}}, *pole.bounds, pole.centroid, *body_m.bounds, pivot_at=at)
+assert np.allclose(piv, at) and np.allclose(pose[:3, :3] @ at + pose[:3, 3], at, atol=1e-9)
+print("5.63.4 hinge checks ok")
+
+# ---- 5.63.4: a slow take may be brought up to a normal pace (live: line 1 ended 0.4 s after the speaker)
+assert R.tempo_cap("Bienvenidos al taller.", 2.09) == R.DUB_SLOW_TEMPO                    # under 4 syllables a second
+assert R.tempo_cap("Hoy arreglamos una silla que ha sobrevivido a tres dueños.", 2.9) == R.DUB_MAX_TEMPO   # a normal pace
+mid = R.tempo_cap("Hoy arreglamos una silla que ha sobrevivido a tres dueños.", 4.1)
+assert R.DUB_MAX_TEMPO < mid < R.DUB_SLOW_TEMPO, mid
+heard = [{"start": 0.74, "end": 1.9}, {"start": 2.26, "end": 5.3}]                        # the live clip, as heard
+takes_s = [2.09, 4.1]                                                                       # the live takes, pauses shortened
+texts = ["Bienvenidos al taller.", "Hoy arreglamos una silla que ha sobrevivido a tres dueños."]
+old = R.place_lines(heard, takes_s, 6.734)
+new = R.place_lines(heard, takes_s, 6.734, caps=[R.tempo_cap(t, d) for t, d in zip(texts, takes_s)])
+end = lambda pl: pl["start"] + pl["length"]
+assert end(new[0]) <= 1.9 + 0.3 and new[1]["start"] <= 2.3 and end(new[1]) <= 5.3 + 0.3, new
+assert end(old[1]) > end(new[1]) + 0.2, (old, new)
+assert R.own_room({"start": 1.0, "end": 3.0}) == 2.2
+print("5.63.4 dub pace checks ok")

@@ -1,5 +1,32 @@
 # Changelog
 
+## 5.63.4 (2026-12-22)
+Deploy: `bash deploy.sh mcp`.
+
+From the live run of 5.63.3. The wooden cart came apart into body, handle and four wheels for the first time, and the
+dub kept its wording ("Bienvenidos al taller.", "Hoy arreglamos una silla que ha sobrevivido a tres dueños."); three
+things were still wrong.
+
+- **3D assemblies: the rear wheels were not the rear wheels.** The parts called Wheel_RL and Wheel_RR were two bumps
+  under the middle of the floor (the shape model had put a third half-wheel on each side); the real rear wheels stayed
+  in the body. The plan began its body at 27 % of the length with nothing behind it, while the model's body begins at
+  its end, so every place inside the body lay a quarter of the body too far forward. An end where the plan leaves
+  room beyond the body and puts no part is now the body's: the body is taken to the model's end there. On the model
+  of the live run the rear wheels' places then lie over the real rear wheels and the front ones over the front
+  wheels. The bumps stay part of the body; they are the shape model's, and are not removed.
+- **3D assemblies: a hinge lies where the part meets its parent.** The handle was hinged at "front bottom" of its own
+  box, which is its free tip, 20 cm from the cart: opened, it swung away into the air. When the plan's hinge line is
+  far from every point where the part touches its parent, the pivot moves to the middle of those points (a note says
+  so, and the joint review leaves it alone). A door, a lid or a bonnet touches its parent along its whole rim, so
+  nothing changes for them.
+- **Dubs: a slow voice may be brought up to a normal pace.** The cloned voice copies the speaker's pace: "Bienvenidos
+  al taller" took 2.1 s (under 4 syllables a second), and at the fixed limit of 1.25 it ended 0.4 s after her
+  "Welcome to the workshop", pushed the second line 0.3 s late, and that one ended 0.5 s after she stopped. A take
+  slower than a normal pace (6.5 syllables a second) may now be sped up to that pace, at most 1.5 times; a take at a
+  normal pace keeps the 1.25 limit. A line's room is the speaker's own time plus 0.2 s (was 1.15 times it plus
+  0.25 s). With the live takes: line 1 ends 0.2 s after her, line 2 starts on time and ends 0.2 s after her (worked
+  out from the measured takes, not yet run).
+
 ## 5.63.3 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
 

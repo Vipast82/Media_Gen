@@ -436,9 +436,16 @@ def fit_plan_length(whole, parts: list, root_id: str) -> Optional[str]:
     others = [q for q in parts if q["id"] != root_id and q.get("region")]
     front = b1 < 0.88 and r1 < 0.97 and r1 > b1 + 0.08 and any(q["region"]["back_front"][0] >= r1 - 0.02 for q in others)
     back = b0 > 0.12 and r0 > 0.03 and r0 < b0 - 0.08 and any(q["region"]["back_front"][1] <= r0 + 0.02 for q in others)
-    if not (front or back) or r1 - r0 < 0.2:
+    # 5.63.4: an end where the plan leaves room beyond the body and puts nothing there. The model fills its own
+    # length, so what is at that end is the body: the cart's plan began its body at 27 % with nothing behind it, the
+    # model's body began at 0, and the rear wheels' places, a quarter of the body too far forward, took a bump under
+    # the floor for the wheels (live, 5.63.3) while the real rear wheels stayed in the body.
+    free_back = not back and r0 > 0.05 and not any(q["region"]["back_front"][0] < r0 - 0.02 for q in others)
+    free_front = not front and r1 < 0.95 and not any(q["region"]["back_front"][1] > r1 + 0.02 for q in others)
+    if not (front or back or free_back or free_front) or r1 - r0 < 0.2:
         return None
-    n0, n1 = (b0 if back else r0), (b1 if front else r1)
+    n0 = b0 if back else 0.0 if free_back else r0
+    n1 = b1 if front else 1.0 if free_front else r1
 
     def f(t: float) -> float:
         t = float(t)
@@ -453,10 +460,18 @@ def fit_plan_length(whole, parts: list, root_id: str) -> Optional[str]:
         q["region"]["back_front"] = [round(f(was[0]), 4), round(f(was[1]), 4)]
         if q is not root and ((front and was[0] >= r1 - 0.02) or (back and was[1] <= r0 + 0.02)):
             q["region"]["left_right"] = [0.0, 1.0]
-    ends = " and ".join(x for x in (f"its front {1 - b1:.0%} is a thin part" if front else "",
-                                    f"its back {b0:.0%} is a thin part" if back else "") if x)
-    return (f"the plan's places were fitted to the model's length: {ends}, where the plan allowed "
-            + " and ".join(x for x in (f"{1 - r1:.0%} at the front" if front else "", f"{r0:.0%} at the back" if back else "") if x))
+    said = []
+    if front or back:
+        ends = " and ".join(x for x in (f"its front {1 - b1:.0%} is a thin part" if front else "",
+                                        f"its back {b0:.0%} is a thin part" if back else "") if x)
+        said.append(f"{ends}, where the plan allowed "
+                    + " and ".join(x for x in (f"{1 - r1:.0%} at the front" if front else "",
+                                               f"{r0:.0%} at the back" if back else "") if x))
+    if free_back or free_front:
+        said.append("the plan left " + " and ".join(x for x in (f"{r0:.0%} at the back" if free_back else "",
+                                                                 f"{1 - r1:.0%} at the front" if free_front else "") if x)
+                    + " empty, so the body was taken to the model's end there")
+    return "the plan's places were fitted to the model's length: " + "; ".join(said)
 
 
 def _axis_shares(blo, bhi, rlo, rhi) -> np.ndarray:
@@ -845,14 +860,48 @@ def _ease(t: float) -> float:
     return t * t * (3 - 2 * t)
 
 
-def joint_track(part: dict, mesh_lo, mesh_hi, centroid, obj_lo, obj_hi) -> tuple:
-    """-> (pivot, track dict for the motion with rotation/translation keys, final 4x4 pose, info) for one part."""
+HINGE_CONTACT = 0.015     # of the object's diagonal: a part's points this near its parent touch it
+HINGE_FAR = 0.25          # of the part's longest side: a hinge line farther than this from every touching point is moved
+
+
+def hinge_at_contact(part_mesh, parent_mesh, pivot, axis, diag: float) -> Optional[np.ndarray]:
+    """5.63.4: a hinge lies where the part meets what it hangs on. The planner names the hinge's edge on the part's own
+    box from the picture ("front bottom"), and for a part that sticks out that can be its free end: the wooden cart's
+    handle (live, 5.63.3) was hinged at its far tip, 20 cm from the cart, and swung away into the air when it "opened".
+    A door, a lid or a bonnet touches its parent along its whole rim, so whichever edge the plan names is near a
+    touching point and nothing changes. -> the pivot moved to the middle of the touching points, or None to keep it
+    (the hinge line is near them already, or the part touches nothing)."""
+    try:
+        from scipy.spatial import cKDTree
+        pv = np.asarray(part_mesh.vertices, float)
+        if len(pv) > 20000:
+            pv = pv[np.random.default_rng(0).choice(len(pv), 20000, replace=False)]
+        d, _ = cKDTree(np.asarray(parent_mesh.vertices, float)).query(pv)
+    except Exception:  # noqa: BLE001
+        return None
+    touch = pv[d <= max(HINGE_CONTACT * diag, float(d.min()) + 1e-9)] if len(pv) and d.min() <= 2 * HINGE_CONTACT * diag else pv[:0]
+    if len(touch) < 3:
+        return None
+    a = np.asarray(axis, float) / max(float(np.linalg.norm(axis)), 1e-12)
+    off = touch - np.asarray(pivot, float)
+    off -= np.outer(off @ a, a)                                   # distance from the hinge LINE, not from the point
+    ext = float(np.max(part_mesh.bounds[1] - part_mesh.bounds[0]))
+    if float(np.linalg.norm(off, axis=1).min()) <= HINGE_FAR * ext:
+        return None
+    return touch.mean(axis=0)
+
+
+def joint_track(part: dict, mesh_lo, mesh_hi, centroid, obj_lo, obj_hi, pivot_at=None) -> tuple:
+    """-> (pivot, track dict for the motion with rotation/translation keys, final 4x4 pose, info) for one part.
+    pivot_at: use this point as the hinge's pivot instead of the plan's edge of the part's box."""
     j = part["joint"]
     jt = j["type"]
     centre = (mesh_lo + mesh_hi) / 2
     obj_size = obj_hi - obj_lo
     info = {"type": jt}
     pivot = _pivot(mesh_lo.copy(), mesh_hi.copy(), j.get("edge") or "center", centre[0])
+    if pivot_at is not None and jt == "hinge":
+        pivot = np.asarray(pivot_at, float).copy()
     pose = np.eye(4)
     track = {}
     if jt in ("hinge", "spin"):
@@ -2736,6 +2785,7 @@ def run_assembly(client, jid: str) -> None:
     obj_lo, obj_hi = lo, hi
     pivots, finals, jinfo = {}, {}, {}
     tracks_by_part = {}
+    moved_hinges = {}
     for q in parts:
         if q["id"] not in meshes:
             continue
@@ -2745,6 +2795,14 @@ def run_assembly(client, jid: str) -> None:
             pivots[q["id"]] = ((mlo + mhi) / 2) if q["id"] != root_id else np.zeros(3)
             continue
         piv, tr, pose, info = joint_track(q, mlo, mhi, m.centroid, obj_lo, obj_hi)
+        if q["joint"]["type"] == "hinge" and meshes.get(q.get("parent") or root_id) is not None:
+            at = hinge_at_contact(m, meshes[q.get("parent") or root_id], piv, info["axis"],
+                                  float(np.linalg.norm(obj_hi - obj_lo)))
+            if at is not None:
+                piv, tr, pose, info = joint_track(q, mlo, mhi, m.centroid, obj_lo, obj_hi, pivot_at=at)
+                moved_hinges[q["id"]] = at
+                notes.append(f"{q['name']}: hinged where it meets {byid.get(q.get('parent') or root_id, {}).get('name') or 'the body'}; "
+                             f"the plan's {q['joint'].get('edge') or 'auto'} edge of the part is its free end")
         if q["joint"]["type"] == "spin":
             # 5.63.0: the hub from the circle through the rim: the box of a wheel that was cut short is off-centre,
             # and the wheel wobbled about it
@@ -2778,6 +2836,8 @@ def run_assembly(client, jid: str) -> None:
                 # a plan passed in (plan=) was written or checked by a person: the review only reports on it. On
                 # the 5.49.2 Corvette it moved the C3's rear glass from its roof hinge to the tail, and called the
                 # front-hinged doors (correct) rear-hinged
+                if q["id"] in moved_hinges:           # hinged where it meets its parent: no edge of its box is better
+                    continue
                 if (not _edge_ok(r["hinge_edge"]) or r["hinge_edge"] == (q["joint"].get("edge") or "")
                         or "plan_raw" not in p):
                     notes.append(f"joint review: {q['name']} may open the wrong way ({r['why']}); left as planned")
