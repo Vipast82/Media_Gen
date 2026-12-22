@@ -2752,8 +2752,11 @@ def separate_parts(glb: Path, min_share: float = 0.02, gap: float = 0.015) -> li
 
 def drop_loose_pieces(glb: Path, min_share: float = 0.03, away: float = 0.02) -> int:
     """Delete small pieces floating apart from the model (under min_share of the surface and more than `away` of the
-    model's size from its largest piece), the stray chunks a refiner sometimes leaves by a paw or on a post. Only the
-    triangle list of the textured mesh is rewritten. Returns how many pieces were removed."""
+    model's size from its largest piece), the stray chunks a refiner sometimes leaves by a paw or on a post. Returns
+    how many pieces were removed.
+    5.63.0: the pieces' vertices go too. Only the triangle list was rewritten, so a chunk 1.4 units out was "removed"
+    while its vertices and the POSITION min/max stayed: the file's bounds still reached it, and every reader that
+    takes bounds from the vertices or the accessor (the flat-model check, the preview's framing) was off."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
@@ -2801,6 +2804,11 @@ def drop_loose_pieces(glb: Path, min_share: float = 0.03, away: float = 0.02) ->
     keep = ~np.isin(flab, drop)
     acc = gltf["accessors"][prim["indices"]]
     new_idx = faces[keep].reshape(-1)
+    views_data = _compact_vertices(gltf, binary, prim, new_idx, len(pos))
+    if views_data is not None:
+        used = np.zeros(len(pos), bool)
+        used[new_idx] = True
+        new_idx = (np.cumsum(used) - 1)[new_idx]
     dtype = np.uint32 if int(new_idx.max()) > 65535 or acc["componentType"] == 5125 else np.uint16
     acc.update(count=int(new_idx.size), componentType=5125 if dtype == np.uint32 else 5123, byteOffset=0)
     acc.pop("max", None)
@@ -2813,8 +2821,57 @@ def drop_loose_pieces(glb: Path, min_share: float = 0.03, away: float = 0.02) ->
         acc["bufferView"] = view_i
     gltf["bufferViews"][view_i].pop("byteStride", None)
     gltf["bufferViews"][view_i]["target"] = 34963
-    _write_glb(glb, gltf, binary, {}, {view_i: new_idx.astype(dtype).tobytes()})
+    _write_glb(glb, gltf, binary, {}, {**(views_data or {}), view_i: new_idx.astype(dtype).tobytes()})
     return len(drop)
+
+
+def _compact_vertices(gltf: dict, binary: bytes, prim: dict, new_idx: np.ndarray, n_vert: int) -> Optional[dict]:
+    """5.63.0: keep only the vertices the triangles in new_idx still use, in every vertex attribute of the primitive
+    (and its morph targets); POSITION's min/max are written again. -> {bufferView index: new bytes} for _write_glb
+    (the accessors are updated in place), or None when it is left as it was: nothing to drop, or an attribute that is
+    sparse or shared with another primitive (then only the triangle list changes, as before)."""
+    used = np.zeros(n_vert, bool)
+    used[new_idx] = True
+    if used.all():
+        return None
+    mine = list(prim["attributes"].values()) + [a for t in prim.get("targets") or [] for a in t.values()]
+    others = set()
+    for mesh in gltf.get("meshes", []):
+        for q in mesh.get("primitives", []):
+            if q is not prim:
+                others.update(q.get("attributes", {}).values())
+                others.update(a for t in q.get("targets") or [] for a in t.values())
+    accs = gltf["accessors"]
+    if others & set(mine) or any(accs[a].get("sparse") or "bufferView" not in accs[a] or accs[a]["count"] != n_vert
+                                  for a in mine):
+        return None
+    raw = np.frombuffer(binary, dtype=np.uint8)
+    views = gltf["bufferViews"]
+    out: dict = {}
+    pos_acc = prim["attributes"]["POSITION"]
+    for a in dict.fromkeys(mine):
+        acc = accs[a]
+        bv = views[acc["bufferView"]]
+        dt = np.dtype(_COMP[acc["componentType"]])
+        width = dt.itemsize * _NCOMP[acc["type"]]
+        stride = bv.get("byteStride") or width
+        start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        rows = raw[start + stride * np.nonzero(used)[0][:, None] + np.arange(width)[None, :]]
+        data = np.ascontiguousarray(rows).tobytes()
+        view_i = acc["bufferView"]
+        alone = sum(1 for x in accs if x.get("bufferView") == view_i) == 1 and not any(
+            im.get("bufferView") == view_i for im in gltf.get("images", []))
+        if not alone:                                    # an interleaved or shared view: a view of its own
+            views.append({"buffer": 0, "byteLength": 0, "target": 34962})
+            view_i = len(views) - 1
+            acc["bufferView"] = view_i
+        views[view_i].pop("byteStride", None)
+        acc.update(count=int(used.sum()), byteOffset=0)
+        if a == pos_acc or "min" in acc or "max" in acc:
+            vals = np.frombuffer(data, dtype=dt).reshape(int(used.sum()), -1)
+            acc["min"], acc["max"] = vals.min(axis=0).tolist(), vals.max(axis=0).tolist()
+        out[view_i] = data
+    return out
 
 
 # ------------------------------------------------------------------ ground contacts (a count that needs no vision model)

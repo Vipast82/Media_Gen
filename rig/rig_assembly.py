@@ -118,6 +118,28 @@ def _vertex_colour_material(obj) -> None:
     me.materials.append(mat)
 
 
+def _share_images() -> int:
+    """5.63.0: every part is its own GLB with the whole model's texture inside, imported on its own, so a 23-part
+    assembly carried 23 copies of the same map. Images with the same size and the same packed bytes become one
+    (every user is pointed at the first, the others removed). -> how many copies went. Never stops the assembly."""
+    import hashlib
+    first, gone = {}, 0
+    try:
+        for img in list(bpy.data.images):
+            if img.packed_file is None or not img.size[0]:
+                continue
+            key = (int(img.size[0]), int(img.size[1]), hashlib.sha1(bytes(img.packed_file.data)).hexdigest())
+            if key not in first:
+                first[key] = img
+                continue
+            img.user_remap(first[key])
+            bpy.data.images.remove(img)
+            gone += 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"assembly: the parts' textures were not merged: {exc}")
+    return gone
+
+
 def build(spec: dict, root: Path) -> dict:
     parts = spec["parts"]
     order, done = [], set()
@@ -160,6 +182,7 @@ def build(spec: dict, root: Path) -> dict:
         info[p["name"]] = {"triangles": sum(len(f.vertices) - 2 for f in geo.data.polygons),
                            "parent": p.get("parent")}
     bpy.context.view_layer.update()
+    shared = _share_images()
     base_loc = {n: o.location.copy() for n, o in pivots.items()}
     motions = []
     for m in spec.get("motions") or []:
@@ -197,7 +220,7 @@ def build(spec: dict, root: Path) -> dict:
             motions.append({"name": m["name"], "parts": used, "seconds": secs, "loop": bool(m.get("loop"))})
     bpy.context.scene.frame_start = 0
     bpy.context.scene.frame_end = int(max([mm["seconds"] for mm in motions] or [1]) * 30)
-    return {"parts": info, "motions": motions}
+    return {"parts": info, "motions": motions, "images_shared": shared}
 
 
 def export_glb(path: Path) -> None:
