@@ -487,6 +487,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         out["steps"] = len(j.get("children") or [])
         out["project"] = j.get("project")
         out["checks"] = (j.get("checks") or {}).get("summary")
+        if j["status"] in ("queued", "running"):         # 5.63.0: the lists show the estimate without a read per job
+            out["eta"], out["eta_text"] = j.get("eta"), j.get("eta_text")
         if j["status"] == "queued":
             out["position"] = S._position(j["id"])
         return out

@@ -1,5 +1,75 @@
 # Changelog
 
+## 5.63.0 (2026-12-22)
+Deploy: `bash deploy.sh mcp rig singer addons` (the MCP image gains the rtree package; the rig service, the singer
+service and the ComfyUI add-on changed; the ComfyUI image itself did not).
+
+A full audit: four code reviews (server and console API, 2D pipelines, 3D, console), the console checked in a
+browser, the untimed pipelines run, and the past research compared with the code. The fixes, by what you will notice:
+
+**Sound and picture**
+- Talking videos made with LongCat (the presenter's default at the best level) carried the 16 kHz mono copy of the
+  voice that drives the lips. The full-quality narration is now laid back over the picture.
+- Colour matching between shots had a wrong offset: matched clips could shift up to about 9 levels in brightness.
+- Clips from InfiniteTalk, Wan Animate and Wan S2V are BT.601 and were scaled into HD timelines unconverted and
+  untagged (greens darker, reds shifted). They are converted once, and every file the server writes says what its
+  colours are.
+- Timelines (films, music videos, explainers, presenters) re-encoded the picture 3 to 9 times. Work files are now
+  lossless and the delivery file is encoded once; sound stays uncompressed until the last step; a sound-only change
+  copies the picture.
+- Timelines take their frame rate from the clips (a 25 fps presenter was laid on a 24 fps timeline; 32/30/24 fps
+  shots on a 25 fps one).
+- A kept Retake repair replaces only the repaired stretch, frame-accurately, instead of the whole clip.
+- Dubs: every take is trimmed and levelled, the mix levelled in two passes. Podcasts: two-pass levelling.
+- upscale_video joins its parts without another encode when the size matches.
+
+**Picking the best take**
+- A take whose judge failed could win: a missing score counted as neutral. Takes are compared on the scores all of
+  them have, and a take whose check failed ranks lower. Clipping and dropout checks run when the judges are down.
+- At the best level, the key pictures inside films, music videos and explainers are best-of too (one take before:
+  40 s of picture decides 8-14 min of video).
+- The lettering check counts words in any order. A correct chalkboard read as "Fresh 7am bread" scored 77 % and
+  cost two more renders (found live: 210 s where 39 s was enough).
+- New warnings without a model: a flat or blank picture, clipped or oversaturated colour, an empty cut-out.
+- generate_video says that negative_prompt has no effect on the distilled LTX graphs.
+
+**3D assemblies (the cart)**
+- The model is straightened before its parts are compared with the plan (a 10 degree turn lost 2 of 4 wheels).
+- Parts are matched by how well they cover the planned place on each axis, not by volume (thin wheels, poles and
+  hubs never matched); segments are joined when they only fit together.
+- A part that was not found no longer cuts its whole box out of parts that were (this tore the front wheels).
+- Parts found by name are made whole from the P3-SAM segments they mark and grown over hidden faces.
+- Colours carry over to split parts (the image had no rtree, so it failed silently); the root is no longer a copy of
+  the whole model; box cuts, name-only parts and weak matches are said in the job's warnings.
+
+**Console**
+- Every tool can be reached: create_3d_assembly, retake_video, repaint_music, remove_object_from_video,
+  segment_image and list_recordings had no entry. "Music video of real people" could never be queued, and
+  make_graphic's template was not sent.
+- The result of Queue job shows where you are looking (it was written below the button bar, off screen).
+- Time estimates on the queue, the job lists and the job page. Settings for all seven preferences.
+- Keyboard and screen-reader access: every field labelled, rows open from the keyboard, text contrast at least
+  4.5:1 (454 accessibility faults over 32 pages, now none). Phone width: nothing wider than the screen, larger
+  buttons.
+- The font is served by the console itself (it was loaded from Google Fonts: the one outside request the page made).
+- Errors from the server are shown (21 buttons failed silently); changing the library keeps what you typed.
+
+**Server**
+- Private library: the trash listing, restore and the notification settings leaked private names and paths without
+  the PIN. The age check now covers every file a private job keeps (best-of alternates and long videos were not
+  checked); a file that cannot be checked is not kept.
+- Jobs that finish with a weaker result (a failed trim, loop, encode, audio restore, text check or finishing step)
+  say so in their notes.
+- Waiting on a busy singer or LeVo service ends after an hour; a hung scorer is stopped after 20 minutes.
+- The idle memory release re-checks that nothing is running before it unloads, and works after a restart.
+- Tools refuse unknown arguments by name (they were dropped silently on the MCP side).
+- Login: the wrong-password limit can no longer be reset with a forged header. With MCP_TOKEN set and no
+  GUI_PASSWORD, the console asks for the token (CONSOLE_OPEN=1 keeps it open).
+- The compose example warns that ports 8188 (ComfyUI) and 8196 (LeVo) are open to the LAN without a login.
+
+Not changed, by decision or because it needs runs on the GPU: see the audit report (models to A/B, the calibration
+set, rig checks that need Blender).
+
 ## 5.62.6 (2026-12-21)
 Deploy: `bash deploy.sh mcp addons`.
 
