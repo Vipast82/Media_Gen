@@ -1,13 +1,17 @@
 # Changelog
 
 ## 5.62.5 (2026-12-21)
-Deploy: `bash deploy.sh mcp`.
+Deploy: `bash deploy.sh mcp comfyui addons`.
 
 - **Character sheets draw about twice as fast.** Each view and take was its own ComfyUI prompt, so the text encoder and
   the picture model were swapped in and out of the card for every picture. All of them (up to 8) now go in one prompt:
   prompts read first, then everything drawn, then decoded. On the test sheet (4 views, 2 takes) ComfyUI time went from
-  773 to 325 s and all 8 pictures are the same to the pixel. If the combined prompt fails, the views are drawn one by
+  773 to 325 s and all 8 pictures are the same to the pixel (512 s in a run where the card stalled for a while). If the combined prompt fails, the views are drawn one by
   one as before. Applies to the Qwen engine; the Klein engine is unchanged.
+- **3D assembly part splitting works again, and stays working.** Its environment was stored inside the ComfyUI container,
+  so rebuilding that image (5.62.3) removed it: P3-SAM failed on "No module named 'spconv'", parts were cut by boxes,
+  and a test cart lost two wheels. The environments now live on the data volume (`/data/comfy-env`, `/data/pixi`), and
+  ComfyUI's start log says so when they are missing. `addons` installs them again this once.
 - **A 3D assembly waits for the prompt LLM.** It failed with "Connection refused" when the LLM was briefly away at the
   planning step. It now waits up to 5 minutes (`LLM_DOWN_WAIT`) and carries on.
 - **Correction:** the host setting that stops compaction stalls is THP defrag `defer`, not `defer+madvise` (5.62.3's

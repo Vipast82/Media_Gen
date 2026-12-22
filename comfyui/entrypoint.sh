@@ -15,6 +15,21 @@ COMFY_ARGS="${COMFY_ARGS:-}"
 
 mkdir -p "$OUT" "${HF_HOME:-$DATA/hf-cache}"
 
+# 5.62.5: comfy-env (Hunyuan3D-Part, GeometryPack) keeps its environments in ~/.ce and pixi in ~/.pixi, inside the
+# container, so every rebuild of this image lost them: 3D assemblies then failed on "No module named 'spconv'" and cut
+# their parts by boxes. Both now live on the data volume. A folder already in the container is moved over once.
+for d in .ce:comfy-env .pixi:pixi; do
+    src="$HOME/${d%%:*}"; dst="$DATA/${d##*:}"
+    if [ -d "$src" ] && [ ! -L "$src" ]; then
+        [ -e "$dst" ] && rm -rf "$src" || mv "$src" "$dst"
+    fi
+    mkdir -p "$dst"
+    ln -sfn "$dst" "$src"
+done
+if [ -d "$APP/custom_nodes/ComfyUI-Hunyuan3D-Part" ] && [ -z "$(ls -A "$DATA/comfy-env")" ]; then
+    echo "[boot] the 3D part-splitting environment is not installed: run  bash deploy.sh addons"
+fi
+
 # 1. ComfyUI source
 if [ ! -d "$APP/.git" ]; then
     echo "[boot] cloning ComfyUI..."

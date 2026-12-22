@@ -63,6 +63,17 @@ pack() {   # pack <folder> <repo> <commit>: clone once, then reset to the tested
 [ -x "$PY" ] || { say "no ComfyUI Python at $PY"; exit 1; }
 [ -d "$NODES" ] || { say "no custom_nodes folder at $NODES"; exit 1; }
 
+# 5.62.5: comfy-env's environments (~/.ce) and pixi (~/.pixi) live on the data volume, not in the container, so they
+# survive a rebuild of the ComfyUI image (the entrypoint makes the same links at every start)
+for d in .ce:comfy-env .pixi:pixi; do
+    src="$HOME/${d%%:*}"; dst="/data/${d##*:}"
+    if [ -d "$src" ] && [ ! -L "$src" ]; then
+        [ -e "$dst" ] && rm -rf "$src" || mv "$src" "$dst"
+    fi
+    mkdir -p "$dst"
+    ln -sfn "$dst" "$src"
+done
+
 # Optional, off unless ULTRATEX=1: UltraTex (generate_3d_model texture_model="ultratex"). Its nodes are built into
 # ComfyUI 0.46 and later, so there is no node pack to install; this only checks that the running ComfyUI has them.
 # (The separate visualbruno/ComfyUI-UltraTex pack is not used: it duplicates the built-in nodes, needs Triton and
