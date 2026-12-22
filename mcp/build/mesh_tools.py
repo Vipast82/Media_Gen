@@ -741,9 +741,12 @@ def run_preview(client, jid: str) -> None:
         base = _base(job, jid)
         mp4 = folder / f"{base}_turntable.mp4"
         S._update(jid, progress="encoding the video")
-        S._ffmpeg_ok("-y", "-framerate", str(fps), "-i", str(work / "frames" / "frame%04d.png"), "-c:v", "libx264",
-                     "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "veryfast", "-movflags", "+faststart", str(mp4),
-                     what="turntable video")
+        # 5.63.0: PNG frames converted with the BT.709 matrix and tagged (ffmpeg's default is untagged BT.601)
+        import studio as st709
+        S._ffmpeg_ok("-y", "-framerate", str(fps), "-i", str(work / "frames" / "frame%04d.png"),
+                     "-vf", f"{st709.TO709},format=yuv420p", "-c:v", "libx264",
+                     "-pix_fmt", "yuv420p", *st709.TAG709, "-crf", "20", "-preset", "veryfast", "-movflags", "+faststart",
+                     str(mp4), what="turntable video")
         png = folder / f"{base}_preview.png"
         shutil.copyfile(shots[len(shots) // 12], png)          # a three-quarter view (30 degrees round)
         files = {"mp4": S._url(mp4), "preview_png": S._url(png)}

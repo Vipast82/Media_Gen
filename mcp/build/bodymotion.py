@@ -424,8 +424,17 @@ def _finish(jid: str, job: dict, src: Path, notes: list, sound: Optional[str] = 
         args += ["-ss", f"{sound_start:.3f}", "-i", sound, "-map", "0:v", "-map", "1:a", "-shortest"]
     if seconds:
         args += ["-t", f"{seconds:.3f}"]
-    S._ffmpeg_ok(*args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
-                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out), what="the finished video")
+    # 5.63.0: the picture is copied when it already is H.264 yuv420p (it was encoded again at CRF 17 only to add the
+    # sound), with its colours tagged if it did not say them; anything else is encoded as before, as BT.709
+    import studio as _studio
+    vinfo = _studio.color_info(src)
+    if vinfo["codec"] == "h264" and vinfo["pix_fmt"] == "yuv420p":
+        venc = ["-c:v", "copy", *_studio.copy_tags(src)]
+    else:
+        pre, tags = _studio.to709(src)
+        venc = [*(["-vf", pre.rstrip(",")] if pre else []), "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                "-pix_fmt", "yuv420p", *tags]
+    S._ffmpeg_ok(*args, *venc, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out), what="the finished video")
     info = S._probe(out)
     S._sidecar(out, S._get(jid), video=info)
     notes = list((job.get("params") or {}).get("notes") or []) + list(notes)
@@ -576,8 +585,10 @@ def run_dance_copy(client, jid: str) -> None:
     seq = work / "frames.txt"
     seq.write_text("".join("file '" + str(f).replace("'", "'\\''") + f"'\nduration {1 / A2_FPS:.6f}\n" for f in frames))
     raw = work / "dance16.mp4"
+    # 5.63.0: PNG frames become BT.601 video: tagged as such (see studio.TAG601)
     S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(seq), "-fps_mode", "cfr", "-r", str(A2_FPS), "-c:v", "libx264",
-                 "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", str(raw), what="joining the windows")
+                 "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", *__import__("studio").TAG601, str(raw),
+                 what="joining the windows")
     smooth = _interpolate(client, jid, raw, 2) if p.get("smooth", True) else None
     notes = [f"Wan Animate 2: {len(wins)} window(s) of up to {A2_WINDOW} frames at {A2_FPS} fps, each continuing from "
              "the last frame of the one before; the person's look comes from the photo, the motion from the clip"

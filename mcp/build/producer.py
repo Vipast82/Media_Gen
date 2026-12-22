@@ -788,6 +788,11 @@ def gen_image(client, jid: str, key: str, prompt: str, aspect: str, seed: int, d
               "seed": int(seed) + attempt * 1000}
         try:
             entry = S._comfy_exec(client, jid, f"{key}_{attempt}", lambda: S.BUILDERS["klein_t2i"](kp, f"mcp/{jid}/{key}", {}))
+            if S._outputs(entry, "images"):
+                # 5.63.0: at the best level the picture is the judge's pick of several (server.keyframe_best)
+                entry = S.keyframe_best(client, jid, f"{key}_{attempt}", entry,
+                                        lambda sd, kp=kp: S.BUILDERS["klein_t2i"](dict(kp, seed=sd), f"mcp/{jid}/{key}", {}),
+                                        kp["seed"], kp["prompt"])
             images = S._outputs(entry, "images")
             if images:
                 S._take(images[0], dest)
@@ -1086,6 +1091,7 @@ def scene_graphic(renderer, sc: dict, w: int, h: int, slot: float, work: Path, k
     if (p.get("captions") or "auto") != "none" and sc["template"] != "end_card":
         spec["safe_bottom"] = 0.3 if h > w else 0.18           # keep the slide's text clear of the captions
     out = work / f"g_{key}_{w}x{h}.mp4"
+    spec["_mezz"] = True                 # 5.63.0: a scene of a longer video: a lossless work file (was x264 CRF 16)
     renderer.animation(spec, work, out, int(p.get("fps") or 30), progress=None)
     return out
 
@@ -1116,7 +1122,7 @@ def finish_outputs(jid: str, job: dict, fmt_files: dict, words: list[dict], p: d
             (base.parent / (base.name + "_words.json")).unlink(missing_ok=True)
         else:
             out = base.with_suffix(".mp4")
-            shutil.move(str(raw), out)
+            studio.deliver(raw, out)             # 5.63.0: a lossless master is encoded here; anything else is moved
         files[key] = S._url(out)
         main = main or out
     files.update(extra_files or {})
@@ -1242,7 +1248,9 @@ def assemble_explainer(jid: str) -> None:
                 audio.append({"src": music, "role": "music", "start": 0, "volume": float(p.get("music_volume", 0.25)),
                               "loop": True, "duck": True, "fade_in": 1.0, "fade_out": 2.0})
             tl = {"size": fmt, "fps": fps, "clips": clips, "overlays": overlays, "texts": [], "audio": audio,
-                  "keep_clip_audio": True, "loudness": "youtube", "font": p.get("font"), "accent": p.get("accent")}
+                  "keep_clip_audio": True, "loudness": "youtube", "font": p.get("font"), "accent": p.get("accent"),
+                  # 5.63.0: with captions to burn in, the edit stays lossless and the burn-in is the one lossy encode
+                  "master": (p.get("captions") or "auto") != "none"}
             raw = work / f"render_{fmt}.mp4"
             studio.render_timeline(tl, raw, work, lambda m, fmt=fmt: prog(f"{fmt}: {m}"), lambda: studio._cancelled(jid))
             fmt_files[fmt] = raw
@@ -1367,7 +1375,8 @@ def tutorial_segment(step: dict, i: int, w: int, h: int, fps: int, dur: float, w
         start = float(step.get("trim_start") or 0)
         length = (float(step["trim_end"]) - start) if step.get("trim_end") is not None else dur
         inputs += ["-ss", f"{start:.3f}", "-t", f"{min(length, dur) + 0.05:.3f}", "-i", src]
-        fc.append(f"[0:v]{studio._fit_filter(fit if fit != 'contain' else 'blur', w, h, bg)},fps={fps},"
+        vpre, _vtags = studio.to709(src)       # 5.63.0: an untagged SD recording is BT.601; the step is BT.709
+        fc.append(f"[0:v]{vpre}{studio._fit_filter(fit if fit != 'contain' else 'blur', w, h, bg)},fps={fps},"
                   f"tpad=stop_mode=clone:stop_duration={dur + 1:.2f}[b0]")
     cur, n = "[b0]", 1
     if boxes:
@@ -1412,9 +1421,9 @@ def tutorial_segment(step: dict, i: int, w: int, h: int, fps: int, dur: float, w
         cur, n = "[b3]", n + 1
     fc.append(f"{cur}setsar=1,format=yuv420p[v]")
     out = work / f"step{i:02d}_{w}x{h}.mp4"
-    S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "[v]", "-t", f"{dur:.3f}", "-an", "-c:v", "libx264",
-                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *(studio.TAG709 if kind == "image" else []),
-                 "-r", str(fps), str(out), what=f"step {i + 1}")
+    # 5.63.0: a step is a work file of the tutorial's timeline: lossless (was x264 CRF 17), always tagged BT.709
+    S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "[v]", "-t", f"{dur:.3f}", "-an", *studio.MEZZ_V,
+                 *studio.TAG709, "-r", str(fps), str(out), what=f"step {i + 1}")
     return out, warn
 
 
@@ -1514,7 +1523,9 @@ def assemble_tutorial(jid: str) -> None:
                 audio.append({"src": music, "role": "music", "start": 0, "volume": float(p.get("music_volume", 0.18)),
                               "loop": True, "duck": True, "fade_in": 1.0, "fade_out": 2.0})
             tl = {"size": fmt, "fps": fps, "clips": clips, "overlays": [], "texts": [], "audio": audio,
-                  "keep_clip_audio": True, "loudness": "youtube", "font": p.get("font"), "accent": p.get("accent")}
+                  "keep_clip_audio": True, "loudness": "youtube", "font": p.get("font"), "accent": p.get("accent"),
+                  # 5.63.0: with captions to burn in, the edit stays lossless and the burn-in is the one lossy encode
+                  "master": (p.get("captions") or "auto") != "none"}
             raw = work / f"render_{fmt}.mp4"
             studio.render_timeline(tl, raw, work, lambda m, fmt=fmt: prog(f"{fmt}: {m}"), lambda: studio._cancelled(jid))
             fmt_files[fmt] = raw

@@ -337,42 +337,66 @@ def finish_presenter(client, jid: str) -> None:
         cur = src
         want, sized = PRESENTER_SIZE.get(p["resolution"]), None
         info = S._probe(src)
-        if want and (info.get("width"), info.get("height")) != want:
-            # 5.57.2: LongCat renders 832x480 and the 2x upscale makes 1664x960; fit the asked 720p frame (cover, centred)
-            prog(f"fitting {info.get('width')}x{info.get('height')} to {want[0]}x{want[1]}")
-            cur = work / "sized.mp4"
-            S._ffmpeg_ok("-y", "-i", str(src), "-vf",
-                         f"scale={want[0]}:{want[1]}:force_original_aspect_ratio=increase:flags=lanczos,"
-                         f"crop={want[0]}:{want[1]},setsar=1",
-                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "copy",
-                         str(cur), what="presenter size")
-            src = sized = cur
+        base = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}"
+        # 5.63.0: the captions' words first, so the steps before the burn-in can stay lossless (the picture was
+        # encoded at each of: sizing, music bed, captions)
+        words = []
+        if p.get("captions", "auto") != "none":
+            prog("captions: listening to the narration")
+            heard = studio.transcribe_words(prod["narration"], work)
+            words = studio.align_lyrics(p["script"], heard) if p.get("script") and heard else heard
+            if not words:
+                notes.append("no words were heard in the narration, so there are no captions")
+        mezz = bool(words)                    # a burn-in follows: what is made before it is a lossless work file
+        # 5.63.0: LongCat is driven by a 16 kHz mono copy of the narration and saves that copy as the clip's sound.
+        # The finished video takes its voice from the narration itself (48 kHz), in sync from the first frame.
+        nar = prod.get("narration") if p.get("video_engine") == "longcat" else None
+        nar = nar if nar and Path(nar).is_file() else None
         music = (p.get("inputs") or {}).get("music") or prod.get("music")
+        resize = bool(want and (info.get("width"), info.get("height")) != want)
+        pre, tags = studio.to709(src)
         if music:
             prog("adding the music bed")
-            dur = float(S._probe(src).get("duration") or 0)
-            tl = {"size": TIMELINE_SIZE[p["resolution"]],
-                  "fps": 24, "clips": [{"src": str(src), "kind": "video", "duration": dur, "fit": "cover", "volume": 1.0}],
-                  "overlays": [], "texts": [], "keep_clip_audio": True, "loudness": "youtube",
-                  "audio": [{"src": music, "role": "music", "start": 0, "volume": float(p.get("music_volume", 0.18)),
+            dur = float(info.get("duration") or 0)
+            clip = {"src": str(src), "kind": "video", "duration": dur, "fit": "cover", "volume": 0.0 if nar else 1.0}
+            # 5.63.0: the timeline runs at the clip's own rate (it was fixed at 24 fps, so LongCat's 25 fps lost a
+            # frame every second) and fits the picture to the asked size itself (no sizing encode before it)
+            tl = {"size": TIMELINE_SIZE[p["resolution"]], "fps": studio._timeline_fps([clip]), "clips": [clip],
+                  "overlays": [], "texts": [], "keep_clip_audio": True, "loudness": "youtube", "master": mezz,
+                  "audio": ([{"src": nar, "role": "voice", "start": 0, "volume": 1.0}] if nar else []) +
+                           [{"src": music, "role": "music", "start": 0, "volume": float(p.get("music_volume", 0.18)),
                              "loop": True, "duck": True, "fade_in": 1.0, "fade_out": 2.0}]}
             cur = work / "with_music.mp4"
             studio.render_timeline(tl, cur, work, prog, lambda: studio._cancelled(jid))
-        base = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}"
-        if p.get("captions", "auto") != "none":
+            sized = cur if resize else None
+        elif resize or nar:
+            # 5.57.2: LongCat renders 832x480 and the 2x upscale makes 1664x960; fit the asked 720p frame (cover, centred)
+            if resize:
+                prog(f"fitting {info.get('width')}x{info.get('height')} to {want[0]}x{want[1]}")
+            cur = work / "sized.mp4"
+            vcodec = ["-c:v", "copy"]
+            if resize:
+                vcodec = ["-vf", f"{pre}scale={want[0]}:{want[1]}:force_original_aspect_ratio=increase:flags=lanczos,"
+                                 f"crop={want[0]}:{want[1]},setsar=1",
+                          *(studio.MEZZ_V if mezz else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                                                        "-pix_fmt", "yuv420p"]), *tags]
+            S._ffmpeg_ok("-y", "-i", str(src), *(["-i", nar] if nar else []), "-map", "0:v:0",
+                         "-map", "1:a:0" if nar else "0:a?", *vcodec,
+                         *(["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-t", f"{float(info.get('duration') or 0):.3f}"]
+                           if nar else ["-c:a", "copy"]), "-movflags", "+faststart", str(cur), what="presenter size")
+            sized = cur if resize else None
+            mezz = mezz and resize
+        else:
+            mezz = False
+        if words:
             prog("captions")
-            heard = studio.transcribe_words(prod["narration"], work)
-            words = studio.align_lyrics(p["script"], heard) if p.get("script") and heard else heard
-            if words:
-                vertical = "vertical" in p["resolution"]
-                style = p["captions"] if p["captions"] != "auto" else ("pop" if vertical else "clean")
-                paths = studio.burn_captions(str(cur), words, base, style, highlight=p.get("accent") or "#f5b700",
-                                             position="bottom")
-                files.update(mp4=S._url(paths["mp4"]), srt=S._url(paths["srt"]), vtt=S._url(paths["vtt"]))
-                paths["ass"].unlink(missing_ok=True)
-                (base.parent / (base.name + "_words.json")).unlink(missing_ok=True)
-            else:
-                notes.append("no words were heard in the narration, so there are no captions")
+            vertical = "vertical" in p["resolution"]
+            style = p["captions"] if p["captions"] != "auto" else ("pop" if vertical else "clean")
+            paths = studio.burn_captions(str(cur), words, base, style, highlight=p.get("accent") or "#f5b700",
+                                         position="bottom")
+            files.update(mp4=S._url(paths["mp4"]), srt=S._url(paths["srt"]), vtt=S._url(paths["vtt"]))
+            paths["ass"].unlink(missing_ok=True)
+            (base.parent / (base.name + "_words.json")).unlink(missing_ok=True)
         if "mp4" not in files:
             out = base.with_suffix(".mp4")
             shutil.copyfile(cur, out)
@@ -380,7 +404,10 @@ def finish_presenter(client, jid: str) -> None:
         files["uncaptioned_mp4"] = video["files"]["mp4"]
         if sized is not None and files["mp4"] != S._url(base.with_suffix(".mp4")):
             clean = base.parent / (base.name + "_uncaptioned.mp4")      # the uncaptioned take at the asked size
-            shutil.copyfile(cur, clean)                                 # (with the music bed, if any)
+            if mezz:                                                    # (with the music bed, if any)
+                studio.encode_delivery(cur, clean, what="uncaptioned video")
+            else:
+                shutil.copyfile(cur, clean)
             files["uncaptioned_mp4"] = S._url(clean)
         files["narration_flac"] = S._url(Path(prod["narration"]))
         n = sum(1 for k in video["files"] if k.endswith("_keyframe"))
@@ -917,13 +944,21 @@ def run_film(client, jid: str) -> None:
                         vc.update(second_failed=True)
             # someone drawn twice in the clip itself (round 18 shot 7: a second fox stood in the background for the
             # whole shot): count the cast in a late frame, remake the clip once, keep the take with fewer
+            stamp = clip.stat().st_mtime_ns
             cnote = check_clip_cast(client, jid, i, s, chars, clip, cp, names, prod)
             if cnote:
                 prod.setdefault("frame_notes", []).append(cnote)
+            if quiet and clip.stat().st_mtime_ns != stamp:
+                # 5.63.0: the cast check kept its remake, so the sound is another take's: listen again (the old
+                # take's measurement decided whether this one's own sound is kept as ambience or muted)
+                prod.setdefault("voices", {})[str(i)] = round(_clip_voices(str(clip), studio._work(jid)), 2)
             if not steps[i].get("graded"):          # 5.59: pull the clip's colours back toward its keyframe
+                # 5.63.0: only measured here and applied when the film is edited, inside the timeline's own encode
+                # of the shot (it was a CRF 16 pass over the clip). The shot's file in _parts stays as rendered.
                 import colormatch
-                c = colormatch.match_clip(clip, Path(steps[i]["keyframe"]))
-                steps[i]["graded"] = c or "close enough"
+                c = colormatch.plan_clip(clip, Path(steps[i]["keyframe"]))
+                steps[i]["grade"] = c
+                steps[i]["graded"] = "in the film" if c else "close enough"
                 if c:
                     prod.setdefault("graded", {})[str(i + 1)] = c
             _save(jid, prod)
@@ -1189,7 +1224,8 @@ def assemble_film(jid: str) -> None:
             d = steps[i]["duration"]
             clips.append({"src": steps[i]["clip"], "kind": "video", "duration": d, "fit": "cover",
                           "volume": 0.0 if (line_of.get(i) or i in muted) else float(p.get("ambience", 0.35)),
-                          "transition": "fadeblack" if i == 0 else "cut", "transition_seconds": 0.4})
+                          "transition": "fadeblack" if i == 0 else "cut", "transition_seconds": 0.4,
+                          **({"grade": steps[i]["grade"]} if steps[i].get("grade") else {})})
             starts.append(t)
             t += d
         total = t
@@ -1209,8 +1245,22 @@ def assemble_film(jid: str) -> None:
         if music:
             audio.append({"src": music, "role": "music", "start": 0, "volume": float(p.get("music_volume", 0.3)),
                           "loop": True, "duck": True, "fade_in": 2.0, "fade_out": 3.0})
+        words = []
+        for i, s in enumerate(shots):
+            if line_of.get(i):
+                toks = s["line"].split()
+                a = starts[i] + 0.25
+                dur = line_of[i]["dur"]
+                tot = sum(studio._syl(w) for w in toks) or 1
+                for n, w in enumerate(toks):
+                    d = dur * studio._syl(w) / tot
+                    words.append({"w": w, "s": round(a, 3), "e": round(a + d, 3), "br": n == 0})
+                    a += d
+        # 5.63.0: when subtitles are burned in next, the edit stays lossless and the burn-in is the one lossy encode
+        # (it was CRF 18 twice); the mixes below that change only the sound copy the picture (studio.render_timeline)
         tl = {"size": size, "fps": 24, "clips": clips, "overlays": [], "texts": [], "audio": audio,
-              "keep_clip_audio": True, "loudness": "youtube"}
+              "keep_clip_audio": True, "loudness": "youtube",
+              "master": bool(words) and p.get("captions", "none") != "none"}
         raw = work / "film.mp4"
         studio.render_timeline(tl, raw, work, lambda m: prog(f"editing: {m}"), lambda: studio._cancelled(jid))
         # the last test, whatever the source: words heard outside the spoken lines (round 11: "I know." over shot 1)
@@ -1252,17 +1302,6 @@ def assemble_film(jid: str) -> None:
                     + ", ".join(str(k + 1) for k in sorted({k for _, k in stray})) + " (\""
                     + " ".join(w for w, _ in stray[:8]) + "\"): listen there; it may be the recogniser guessing over "
                     "music, or voice-like sound in the music")
-        words = []
-        for i, s in enumerate(shots):
-            if line_of.get(i):
-                toks = s["line"].split()
-                a = starts[i] + 0.25
-                dur = line_of[i]["dur"]
-                tot = sum(studio._syl(w) for w in toks) or 1
-                for n, w in enumerate(toks):
-                    d = dur * studio._syl(w) / tot
-                    words.append({"w": w, "s": round(a, 3), "e": round(a + d, 3), "br": n == 0})
-                    a += d
         base = S._dest(job["library"], "video") / f"{job['name']}_{jid[:8]}"
         files = {}
         if words and p.get("captions", "none") != "none":
