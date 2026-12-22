@@ -1543,6 +1543,86 @@ def eta_seconds(text: str) -> Optional[int]:
     return int(total) if total else None
 
 
+# 5.63.5: the estimate a job shows comes from the jobs like it that ran on this server. The written estimates are one
+# sentence per tool from when the tool was added, and the times have moved since (measured on 186 finished jobs:
+# create_3d_assembly said "30-120 minutes" and takes 8; generate_3d_model said "10-25 minutes" and takes 51; a dub
+# with lip sync said "2-4 minutes" and takes 17; generate_music said up to 8 minutes and takes 2).
+ETA_KEYS = ("quality_level", "quality", "lip_sync", "model", "engine", "video_engine", "resolution", "detail", "texture",
+            "texture_model", "refiner", "sampling", "complete_parts", "parts_engine", "mode", "multiplier", "scale",
+            "steps", "width", "height", "megapixels", "fps", "angles", "singer_kind", "method", "qa")
+ETA_SIZE_KEYS = ("duration", "seconds", "length")      # how much is made: time goes up with it
+ETA_RUNS = 8                                            # the most recent runs that count
+ETA_MIN_RUNS = 2
+
+
+def _eta_signature(job: dict) -> tuple:
+    """What makes two jobs take about the same time: the tool, the workflow and the settings that choose the model,
+    the quality level and the size of the picture (not the prompt, the seed or the name)."""
+    p = job.get("params") or {}
+    return (job.get("tool"), job.get("workflow"),
+            tuple((k, p[k]) for k in ETA_KEYS if isinstance(p.get(k), (bool, int, float, str))))
+
+
+def _eta_size(job: dict) -> Optional[float]:
+    p = job.get("params") or {}
+    for k in ETA_SIZE_KEYS:
+        v = p.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return float(v)
+    return None
+
+
+def _ran_seconds(job: dict) -> Optional[float]:
+    try:
+        return (datetime.fromisoformat(job["finished"]) - datetime.fromisoformat(job["started"])).total_seconds()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _dur_words(seconds: float) -> str:
+    s = float(seconds)
+    if s < 90:
+        return f"{max(5, int(round(s / 5) * 5))} seconds"
+    m = s / 60
+    if m < 10:
+        return f"{round(m * 2) / 2:g} minutes"
+    if m < 90:
+        return f"{int(round(m))} minutes"
+    return f"{round(m / 60 * 4) / 4:g} hours"
+
+
+def learned_eta(job: dict) -> Optional[tuple]:
+    """-> (seconds, text) from the last finished jobs like this one, or None when fewer than ETA_MIN_RUNS ran.
+    Jobs with the same settings and about the same size (within a quarter) count as they are; when there are none,
+    jobs with the same settings and another size count in proportion to the size. The number is the middle one of the
+    runs, so one run that also loaded the models, or waited for another job, does not move it."""
+    sig, size = _eta_signature(job), _eta_size(job)
+    if not sig[0]:
+        return None
+    try:
+        hidden = private_names()                 # a private library's jobs count for private jobs only
+    except Exception:  # noqa: BLE001
+        hidden = set()
+    mine = job.get("library") in hidden
+    with _lock:
+        past = [(j.get("finished") or "", _ran_seconds(j), _eta_size(j)) for j in _jobs.values()
+                if j.get("status") == "done" and j.get("tool") == sig[0] and j.get("started") and j.get("finished")
+                and bool(j.get("parent")) == bool(job.get("parent")) and (j.get("library") in hidden) == mine
+                and _eta_signature(j) == sig]
+    past = sorted((x for x in past if x[1] and x[1] > 0), reverse=True)
+    same = [r for _, r, z in past if (size is None and z is None) or (size and z and 0.75 <= z / size <= 1.25)]
+    scaled = [r * size / z for _, r, z in past if size and z]
+    runs, how = (same, "") if len(same) >= ETA_MIN_RUNS else (scaled, ", in proportion to the length") \
+        if len(scaled) >= ETA_MIN_RUNS else ([], "")
+    runs = runs[:ETA_RUNS]
+    if len(runs) < ETA_MIN_RUNS:
+        return None
+    mid = sorted(runs)[len(runs) // 2] if len(runs) % 2 else sum(sorted(runs)[len(runs) // 2 - 1:len(runs) // 2 + 1]) / 2
+    lo, hi = _dur_words(min(runs)), _dur_words(max(runs))
+    spread = f"took {lo}" if lo == hi else f"took {lo} to {hi}"
+    return int(round(mid)), f"about {_dur_words(mid)} (the last {len(runs)} jobs like this {spread}{how})"
+
+
 def submit(*, variations: int = 1, eta: str = "15-90 seconds per job", **job) -> str:
     """Queue one job, or several with consecutive seeds (results vary a lot by seed; pick the best)."""
     if getattr(_CAPTURE, "on", False):
@@ -1558,7 +1638,14 @@ def submit(*, variations: int = 1, eta: str = "15-90 seconds per job", **job) ->
     for i in range(variations):
         params = dict(job["params"], seed=base_seed + i)
         ids.append(_enqueue(**dict(job, params=params)))
-        _update(ids[-1], eta=eta_s, eta_text=eta)
+        try:
+            learned = learned_eta(_get(ids[-1]))               # 5.63.5: from this server's own runs, when it has them
+        except Exception:  # noqa: BLE001
+            learned = None
+        if learned:
+            _update(ids[-1], eta=learned[0], eta_text=learned[1], eta_first=eta)
+        else:
+            _update(ids[-1], eta=eta_s, eta_text=eta)
     light = job["workflow"] in LIGHT_WORKFLOWS or job["workflow"] in LONG_WORKFLOWS
     lines = [f"job_id: {j}  (" + ("" if light else f"seed {base_seed + i}, ") + f"queue position {_position(j)})"
              for i, j in enumerate(ids)]

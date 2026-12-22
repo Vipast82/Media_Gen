@@ -16,6 +16,15 @@ with her). The cart went backwards: only the two rear wheels came off.
   last three live runs (5.63.2, 5.63.3, 5.63.4): in each, every part's place then holds model surface where the
   front wheels' and the handle's held none, and the rear wheels' places lie over the real rear wheels. Not yet run
   live; the plan still decides which parts exist and what they are called.
+- **Time estimates come from this server's own runs.** Every tool had one written sentence from when it was added
+  ("about 2-4 minutes"), and the times have moved since. Measured on the 186 finished jobs on the server:
+  create_3d_assembly said 30-120 minutes and takes 8; generate_3d_model said 10-25 minutes and takes 51; a dub with
+  lip sync said 2-4 minutes and takes 17; generate_music said up to 8 minutes and takes 2; upscale_video said 1-2
+  minutes and takes 4. A new job now shows the middle run time of the last (up to 8) finished jobs like it: the same
+  tool and workflow and the same settings that choose the model, the quality level and the picture size, at about
+  the same length (or in proportion to the length when only other lengths ran), with the range those runs took. With
+  fewer than two such runs the written estimate stays. Old runs drop out as new ones come in, so the numbers follow
+  a hardware change after a few jobs. The estimate is set when the job is queued and does not move while it runs.
 
 ## 5.63.4 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
