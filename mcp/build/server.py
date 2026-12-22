@@ -39,7 +39,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Sequence
 from urllib.parse import unquote, urlparse
 
 import anyio
@@ -3112,14 +3112,37 @@ def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quali
     if p.get("restore_audio"):  # replace LTX's re-encoded copy of the input audio with the original
         info = _probe(out)
         tmp = out.with_suffix(".mux.mp4")
+        # 5.63.0: audio_source is the full-quality original when inputs.audio is only a drive copy (LongCat's 16 kHz
+        # mono cut, which its node also saved as the sound track); 48 kHz so no player has to resample an odd rate
+        a_src = p.get("audio_source") or p["inputs"]["audio"]
         res = _ffmpeg("-y", "-loglevel", "error", "-i", str(out), "-ss", str(p.get("audio_start", 0)),
-                      "-i", p["inputs"]["audio"], "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
-                      "-b:a", "256k", "-t", str(info.get("duration", p["duration"])), str(tmp))
+                      "-i", a_src, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
+                      "-b:a", "256k", *(["-ar", "48000"] if p.get("audio_source") else []),
+                      "-t", str(info.get("duration", p["duration"])), "-movflags", "+faststart", str(tmp))
         if res.returncode == 0:
             tmp.replace(out)
         else:
             tmp.unlink(missing_ok=True)
             log.warning("audio restore failed for %s: %s", jid, res.stderr[-300:])
+            if p.get("audio_source"):               # 5.63.0: say so: the clip keeps the 16 kHz drive copy as its sound
+                _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [
+                    "The original audio could not be laid back over the clip, so its sound is the 16 kHz mono copy the "
+                    "lip-sync was driven with."])
+    try:
+        # 5.63.0: a clip that does not say its colours has them written into the stream (no re-encode): what players
+        # assume for its size, so it looks the same and every later step knows what it is (studio.copy_tags)
+        import studio as _studio
+        tag = _studio.copy_tags(out)
+        if tag:
+            tmp = out.with_suffix(".tag.mp4")
+            res = _ffmpeg("-y", "-loglevel", "error", "-i", str(out), "-map", "0", "-map_metadata", "0", "-c", "copy", *tag,
+                          "-movflags", "use_metadata_tags+faststart", str(tmp))
+            if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                tmp.replace(out)
+            else:
+                tmp.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: colour tags not written: %s", jid, exc)
     info = _probe(out)
     enhanced = _enhanced_prompts(entry)
     _sidecar(out, job, video=info, enhanced_prompt=enhanced[-1:] or None)
@@ -3241,9 +3264,31 @@ def fit_picture(client: httpx.Client, jid: str, src_path: str, tw: int, th: int,
         return None
 
 
+def _unused_inputs_note(jid: str, job: dict) -> None:
+    """5.63.0: tell the caller about an input that does nothing on this path, once per job.
+    negative_prompt: every LTX graph here samples at cfg 1.0 (distilled models), where ComfyUI never evaluates the
+    negative; only a graph that raises the guidance (params ltx_cfg) reads it.
+    enhance_prompt: the Qwen-Image and LTX-2.5 graphs have no prompt writer of their own, so when the prompt LLM is
+    not ready the prompt runs as written."""
+    p = job.get("params") or {}
+    notes = list((_get(jid) or {}).get("notes") or [])
+    add = []
+    if job.get("workflow") in ("ltx", "long_video") and p.get("negative") and not p.get("ltx_cfg"):
+        add.append("negative_prompt was not used: the distilled LTX graphs sample without guidance (cfg 1.0), where a "
+                   "negative prompt has no effect. Put what you want into the prompt instead.")
+    own_writer = job.get("workflow") == "ltx" and video_engine(p) != "ltx2.5"
+    if (p.get("enhance") and not _llm_ready() and not own_writer
+            and (job.get("workflow") in PROMPT_REWRITERS or job.get("workflow") == "ltx")):
+        add.append("enhance_prompt had no effect: the prompt LLM was not ready, so the prompt was used as written.")
+    add = [a for a in add if a not in notes]
+    if add:
+        _update(jid, notes=notes + add)
+
+
 def run_comfy_job(client: httpx.Client, jid: str) -> None:
     job = _get(jid)
     params = job["params"]
+    _unused_inputs_note(jid, job)
     if job["workflow"] == "ltx" and params.get("enhance") and _llm_ready():
         text, warning = _video_prompt(jid, "main", params["prompt"], (params.get("inputs") or {}).get("image"))
         params = dict(params, prompt=text, enhance=False)       # LTX's own Gemma enhancer stays off
@@ -3391,6 +3436,73 @@ def _job_level(job: dict) -> str:
     return p.get("quality_level") or quality_for()
 
 
+def _keyframe_level(job: dict) -> str:
+    """5.63.0: the level a pipeline's keyframe pictures are made at: the pipeline's own (the top job's quality_level,
+    else the console setting), also when the pipeline runs as a step of another (a presenter's music-video step)."""
+    top = job
+    for _ in range(6):
+        par = _get(top["parent"]) if top.get("parent") else None
+        if not par:
+            break
+        top = par
+    return (top.get("params") or {}).get("quality_level") or quality_for()
+
+
+def keyframe_best(client: httpx.Client, jid: str, key: str, entry: dict, graph_for, seed: int, brief: str,
+                  refs: Sequence = (), edit: bool = False) -> dict:
+    """5.63.0: best-of for a keyframe picture made inside a longer pipeline (short film, music video, presenter
+    shots, explainer). These were always one take ("a pipeline's own pictures"), though a keyframe costs about 40 s
+    and the clip animated from it 8-14 minutes: a poor keyframe wasted the clip. At the best level the usual number
+    of candidates is rendered (as generate_image / edit_image: new seeds 7919 apart), the vision judge ranks them
+    (quality.judge_pictures, with the reference pictures when the keyframe is drawn from them) and the winner's
+    history entry is returned; the others are deleted. entry: the first candidate, already rendered.
+    graph_for(seed): the graph of one more candidate. One take, as before, at the other levels, when the vision judge
+    cannot be asked (sharpness alone is not worth three more renders), and on any problem."""
+    try:
+        import quality as _q
+        job = _get(jid) or {}
+        n = _q.candidate_count("edit_image" if edit else "generate_image", _keyframe_level(job))
+        first = _image_src(entry)
+        ask = _vision_ask()
+        if n <= 1 or ask is None or first is None or not first.is_file() or len(_outputs(entry, "images")) != 1:
+            return entry
+        cands = [(entry, first)]
+        for k in range(1, n):
+            if (_get(jid) or {}).get("status") == "cancelled":
+                raise JobCancelled()
+            sd = (int(seed) + 7919 * k) % (2 ** 63)
+            try:
+                e = _comfy_exec(client, jid, f"{key}_c{k}", lambda sd=sd: graph_for(sd))
+            except JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: keyframe %s candidate %d failed: %s", jid, key, k + 1, exc)
+                continue
+            src = _image_src(e)
+            if src is not None and src.is_file() and len(_outputs(e, "images")) == 1:
+                cands.append((e, src))
+        if len(cands) == 1:
+            return entry
+        refs = [r for r in refs if r and Path(r).is_file()][:3]
+        rep = _q.judge_pictures([c[1] for c in cands], str(brief or ""), ask=ask, refs=refs,
+                                ref_note="the character or person the picture must show" if refs else "")
+        win = rep["order"][0]
+        for i, (_, src) in enumerate(cands):
+            if i != win:
+                _drop_output(src)
+        picks = dict((_get(jid) or {}).get("keyframe_picks") or {})
+        picks[key] = {"candidates": len(cands), "kept": win + 1, "judge": rep["judge"]}
+        notes = list((_get(jid) or {}).get("notes") or [])
+        line = "Best level: each keyframe picture is the vision judge's pick of several candidates (see keyframe_picks)."
+        _update(jid, keyframe_picks=picks, **({} if line in notes else {"notes": notes + [line]}))
+        return cands[win][0]
+    except JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: keyframe best-of for %s skipped: %s", jid, key, exc)
+        return entry
+
+
 def _best_of_count(job: dict) -> int:
     import quality as _q
     return _q.candidate_count(job.get("tool", ""), _job_level(job))
@@ -3416,6 +3528,7 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
         return entry, [], ({"level": level, "candidates": 1} if job["tool"] in _q.CANDIDATES else None)
     cands = [(entry, first)]
     base_seed = int(p.get("seed") or 0)
+    seeds = [base_seed % (2 ** 63)]              # 5.63.0: kept with each candidate (see below)
     for k in range(1, n):
         if (_get(jid) or {}).get("status") == "cancelled":
             raise JobCancelled()
@@ -3437,6 +3550,7 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
         src = _image_src(e)
         if src is not None and src.is_file():
             cands.append((e, src))
+            seeds.append(cj["params"]["seed"])
     if len(cands) == 1:
         return entry, [], {"level": level, "candidates": 1, "note": "the extra candidates failed"}
     # quoted text must still read back: candidates well below the best reading drop out first
@@ -3470,7 +3584,8 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
     rep = _q.judge_pictures([cands[i][1] for i in pool], brief, ask=_vision_ask(), refs=refs,
                             ref_note="the picture(s) being edited" if refs else "")
     order = [pool[i] for i in rep["order"]] + [i for i in range(len(cands)) if i not in pool]
-    seeds = [(base_seed + 7919 * k) % (2 ** 63) for k in range(len(cands))]
+    # 5.63.0: seeds were rebuilt here as base + 7919*k over the candidates that survived, so after a failed candidate
+    # every later one was reported with its neighbour's seed and kept_seed gave another picture when run again
     report = {"level": level, "candidates": len(cands), "judge": rep["judge"], "why": rep.get("why", ""),
               "kept_seed": seeds[order[0]], "close_look": rep.get("close_look", False),
               "scores": [{"seed": seeds[i], "score": (rep["scores"][pool.index(i)] if i in pool else None),
@@ -3670,14 +3785,23 @@ def _best_of_video(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     frozen = [i for i in range(len(takes)) if motion[i] < _q.FROZEN_MOTION]
     if frozen and len(frozen) < len(takes):        # a frozen take only wins when every take is frozen
         order = [i for i in order if i not in frozen] + [i for i in order if i in frozen]
+    # 5.63.0: the model-free frame-jump scan ran only on the clip already chosen, so a take with a flash frame could
+    # beat a clean one (six frames on a strip rarely show it). Like a frozen take, it only wins when every take has one.
+    jumpy = [i for i in range(len(takes)) if i not in frozen and _q.frame_jumps(_image_src(takes[i][1]), 1)]
+    if jumpy and len(jumpy) + len(frozen) < len(takes):
+        order = [i for i in order if i not in jumpy] + [i for i in order if i in jumpy]
+        order = [i for i in order if i not in frozen] + [i for i in order if i in frozen]
     rows = [{"take": i + 1, "seed": takes[i][0], "score": rep["scores"][i], "motion": motion[i],
-             **({"frozen": True} if i in frozen else {}), **rep["details"][i]} for i in order]
+             **({"frozen": True} if i in frozen else {}), **({"frame_jump": True} if i in jumpy else {}),
+             **rep["details"][i]} for i in order]
     report = {"level": level, "candidates": len(takes), "judge": rep["judge"] + " on frame strips",
               "why": rep.get("why", ""), "kept_seed": takes[order[0]][0], "close_look": rep.get("close_look", False),
               "takes": rows}
     note = _q.summary(dict(rep, order=order), len(takes), [f"take {i + 1}" for i in range(len(takes))])
     if frozen and len(frozen) < len(takes):
         note += f" Take {', '.join(str(i + 1) for i in frozen)} barely moved and was left out."
+    if jumpy and len(jumpy) + len(frozen) < len(takes):
+        note += f" Take {', '.join(str(i + 1) for i in jumpy)} has a sudden frame jump and was ranked last."
     _update(jid, notes=list((_get(jid) or {}).get("notes") or []) + [note])
     alternates = [_outputs(takes[i][1], "images")[0] for i in order[1:2]]
     for i in order[2:]:
@@ -3722,6 +3846,7 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
     p = job["params"]
     rep = dict(report or {"level": "best", "candidates": 1})
     work = STATE_DIR / "tmp" / f"repair_{jid}"
+    dest = UPLOAD_DIR / f"{jid}_repair_src.mp4"
     try:
         _update(jid, progress="checking the clip frame by frame for a fault to repair")
         dur = float(_probe(src).get("duration") or 0)
@@ -3750,7 +3875,6 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
                      "because those frames come from the start picture."])
             return alternates, rep
         _update(jid, progress=f"repairing {start:.1f}-{end:.1f} s ({flaw['what'][:60]}) with Retake")
-        dest = UPLOAD_DIR / f"{jid}_repair_src.mp4"
         info = e29.prepare_retake(src, dest)
         rp = {"prompt": str(p.get("prompt") or ""), "negative": p.get("negative"), "start": round(start, 3),
               "end": round(min(end, info["seconds"]), 3), "mode": "video_only", "fps": info["fps"],
@@ -3774,11 +3898,24 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
         if verdict == "after":
             before = src.with_name(src.stem + "_before_repair" + src.suffix)
             shutil.copyfile(src, before)
-            shutil.copyfile(fixed, src)
+            # 5.63.0: only the repaired stretch goes into the clip (engines29.splice_retake); the whole Retake
+            # render replaced it before, a softer copy of every frame the judge never compared
+            spliced, cut = work / "spliced.mp4", None
+            try:
+                work.mkdir(parents=True, exist_ok=True)
+                cut = e29.splice_retake(src, Path(fixed), start, min(end, info["seconds"]), spliced)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: the repair could not be spliced in (%s); the whole Retake render is kept", jid, exc)
+            shutil.copyfile(spliced if cut else fixed, src)
+            rep["repair"]["spliced"] = bool(cut)
             item = dict(_outputs(entry, "images")[0], filename=before.name)
             alternates = list(alternates) + [item]          # last: alt1 stays the judge's runner-up
             notes.append(f"Repaired {start:.1f}-{end:.1f} s with Retake ({flaw['what']}); the clip before the repair "
-                         "is kept as an alternate.")
+                         "is kept as an alternate." + (
+                             " Only that stretch was replaced; the frames outside it are the original's."
+                             if cut else " The whole clip is the Retake render (it could not be spliced in frame by "
+                             "frame: another size or frame rate), so frames outside the stretch are one generation "
+                             "softer than before."))
         else:
             # 5.61.3: the attempt is kept as the last alternate, so it can be looked at (it cost a Retake render)
             tried = src.with_name(src.stem + "_repair_try" + src.suffix)
@@ -3790,7 +3927,6 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
                          "kept; the attempt is kept as an alternate.")
         rep["repair"]["verdict"] = verdict
         _update(jid, notes=notes)
-        dest.unlink(missing_ok=True)
         return alternates, rep
     except JobCancelled:
         raise
@@ -3799,6 +3935,7 @@ def _repair_video(client: httpx.Client, jid: str, job: dict, entry: dict, altern
         rep["repair"] = {"checked": False, "error": str(exc)[:200]}
         return alternates, rep
     finally:
+        dest.unlink(missing_ok=True)        # 5.63.0: a failed or cancelled repair left this copy in uploads
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -3891,22 +4028,29 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     items = [{"file": str(_audio_src(_outputs(e, "audio")[0])), "text": str(text)[:400] or None, "want": want,
               **({"lyrics": lyrics[:3000]} if lyrics else {})} for _, e in takes]
     scores = _singer_score(jid, items)
-    if scores:
-        for sc, it in zip(scores, items):        # 5.61.2: model-free clipping / dropout checks on each raw take
-            d = _q.audio_defects(it["file"], kind)
-            if d.get("defects"):
-                sc["defects"] = d["defects"]
-            if d:
-                sc["checks"] = {k: v for k, v in d.items() if k != "defects"}
-        order = _q.rank_takes(kind, scores)
+    judged = bool(scores)
+    # 5.63.0: the clipping / dropout checks need no model, so they run (and rank) when the judges are down too: a
+    # clipped take 1 was kept unjudged over a clean take 2
+    scores = scores or [{} for _ in items]
+    for sc, it in zip(scores, items):            # 5.61.2: model-free clipping / dropout checks on each raw take
+        d = _q.audio_defects(it["file"], kind)
+        if d.get("defects"):
+            sc["defects"] = d["defects"]
+        if d:
+            sc["checks"] = {k: v for k, v in d.items() if k != "defects"}
+    order = _q.rank_takes(kind, scores)
+    uneven = _q.uneven_terms(kind, scores)       # 5.63.0: a judge that failed on some takes only
+    if judged:
         judge = ("text match + production quality" if "clap" in want else
                  "song judges (SongEval, production quality, enjoyment" + (", words read back)" if lyrics else ")")
                  if kind == "music" else "production quality + enjoyment")
+    elif any(sc.get("defects") for sc in scores):
+        judge = "clipping and dropout checks only (the judges did not answer)"
     else:
-        order, judge = list(range(len(takes))), "unjudged (the judges did not answer): first take kept"
-    rows = [{"take": i + 1, "seed": takes[i][0], **((scores or [{}] * len(takes))[i]),
-             "score": _q.audio_score(kind, (scores or [{}] * len(takes))[i])} for i in order]
-    report = {"level": level, "candidates": len(takes), "judge": judge, "kept_seed": takes[order[0]][0], "takes": rows}
+        judge = "unjudged (the judges did not answer): first take kept"
+    rows = [{"take": i + 1, "seed": takes[i][0], **scores[i], "score": _q.audio_score(kind, scores[i])} for i in order]
+    report = {"level": level, "candidates": len(takes), "judge": judge, "kept_seed": takes[order[0]][0], "takes": rows,
+              **({"not_ranked_on": uneven} if uneven else {})}
     best = rows[0]
     bits = [f"best of {len(takes)} ({judge}): kept take {order[0] + 1}"]
     if best.get("aes"):
@@ -3920,6 +4064,9 @@ def _best_of_audio(client: httpx.Client, jid: str, job: dict, entry: dict) -> tu
     flagged = [f"take {r['take']} {' and '.join(r['defects'])}" for r in rows if r.get("defects")]
     if flagged:
         bits.append("checks: " + ", ".join(flagged) + (" (the kept take too)" if best.get("defects") else ""))
+    if uneven:            # 5.63.0: said, so the kept take's score is not read as if every take had been scored alike
+        bits.append("ranked without " + ", ".join(_q.TERM_NAMES.get(k, k) for k in uneven)
+                    + " (it did not answer for every take; a take it missed is ranked lower)")
     failed = sorted({e.split(":", 1)[0] for e in (best.get("errors") or []) if ":" in e})
     if failed:            # 5.61.1: a judge that errored was silent (SongEval failed on every take live)
         bits.append("not judged by " + ", ".join({"song": "SongEval", "lyrics": "the word check", "aes": "audiobox",
@@ -4251,9 +4398,17 @@ def run_add_audio(client: httpx.Client, jid: str) -> None:
 
 
 def _normalize_clip(src: str, dest: Path, w: int, h: int, fps: float, frames: Optional[int] = None,
-                    keep_audio: bool = True) -> Path:
-    """Re-encode a clip to a common size/fps (letterbox-free crop) so clips can be joined."""
-    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps:g}"
+                    keep_audio: bool = True, grade: Optional[dict] = None, lossless: bool = False) -> Path:
+    """Re-encode a clip to a common size/fps (letterbox-free crop) so clips can be joined.
+    5.63.0: the picture is brought to BT.709 and tagged (an untagged SD clip is BT.601 and was scaled into HD as it
+    was); grade is a colormatch correction applied in this same encode; lossless writes a work file (x264 qp 0, PCM
+    sound; give dest an .mkv name) for a caller that encodes the joined result once more."""
+    import studio as _studio
+    pre, tags = _studio.to709(src)
+    if grade:
+        import colormatch as _cm
+        pre += _cm.grade_step(grade)
+    vf = pre + f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps:g}"
     args = ["-i", src]
     out_opts: list[str] = []
     if frames:
@@ -4269,11 +4424,13 @@ def _normalize_clip(src: str, dest: Path, w: int, h: int, fps: float, frames: Op
             amap = ["-map", "1:a:0"]
             af = []
         length = frames / fps if frames else info.get("duration", 0)
-        audio_args = amap + af + ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-t", f"{length:.3f}"]
+        codec = _studio.MEZZ_A if lossless else ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        audio_args = amap + af + codec + ["-t", f"{length:.3f}"]
     else:
         audio_args = ["-an"]
-    _ffmpeg_ok(*args, "-map", "0:v:0", "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", "17",
-               "-pix_fmt", "yuv420p", "-r", f"{fps:g}", *out_opts, *audio_args, str(dest), what=f"normalising {Path(src).name}")
+    venc = _studio.MEZZ_V if lossless else ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p"]
+    _ffmpeg_ok(*args, "-map", "0:v:0", "-vf", vf, *venc, *tags, "-r", f"{fps:g}", *out_opts, *audio_args, str(dest),
+               what=f"normalising {Path(src).name}")
     return dest
 
 
@@ -4293,7 +4450,10 @@ def run_stitch(client: httpx.Client, jid: str) -> None:
         for i, c in enumerate(clips):
             if (_get(jid) or {}).get("status") == "cancelled":
                 raise JobCancelled()
-            seg = _normalize_clip(c, work / f"seg{i:03d}.mp4", w, h, fps, keep_audio=True)
+            # 5.63.0: with a crossfade the segments are work files (the crossfade is the one lossy encode); with
+            # cuts they are the delivered encode, joined by copying
+            xf = not (p["transition"] == "cut" or len(clips) == 1)
+            seg = _normalize_clip(c, work / f"seg{i:03d}.{'mkv' if xf else 'mp4'}", w, h, fps, keep_audio=True, lossless=xf)
             segs.append(seg)
             durs.append(_probe(seg).get("duration", 0))
             _update(jid, progress=f"prepared clip {i + 1}/{len(clips)}")
@@ -4316,8 +4476,9 @@ def run_stitch(client: httpx.Client, jid: str) -> None:
                           f"[sa{i}][sb{i}]xfade=transition=fade:duration={t:g}:offset={offset:.3f}[v{i}]")
                 fc.append(f"{a_prev}[{i}:a]acrossfade=d={t:g}[a{i}]")
                 v_prev, a_prev = f"[v{i}]", f"[a{i}]"
+            import studio as _studio
             _ffmpeg_ok(*ins, "-filter_complex", ";".join(fc), "-map", v_prev, "-map", a_prev, "-c:v", "libx264",
-                       "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                       "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *_studio.TAG709, "-c:a", "aac", "-b:a", "192k",
                        str(joined), what="crossfade")
         dest_dir = _dest(job["library"], "video")
         out = dest_dir / f"{job['name']}_{jid[:8]}.mp4"
@@ -4638,9 +4799,15 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
             try:
                 entry = _comfy_exec(client, jid, f"kf{i}_{attempt}",
                                     lambda: BUILDERS[workflow](kp, f"mcp/{jid}/kf{i:02d}", names))
-                images = _outputs(entry, "images")
-                if not images:
+                if not _outputs(entry, "images"):
                     raise RuntimeError("no image returned")
+                # 5.63.0: at the best level the keyframe is the judge's pick of several (see keyframe_best)
+                entry = keyframe_best(client, jid, f"kf{i}_{attempt}", entry,
+                                      lambda sd: BUILDERS[workflow](dict(kp, seed=sd), f"mcp/{jid}/kf{i:02d}", names),
+                                      int(kp.get("seed") or 0), str(kp.get("prompt") or ""),
+                                      refs=[(p.get("inputs") or {}).get("singer")] if workflow == "klein_edit" else (),
+                                      edit=workflow == "klein_edit")
+                images = _outputs(entry, "images")
                 _take(images[0], kf)
                 steps[i]["keyframe"] = str(kf)
                 break
@@ -4685,8 +4852,11 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
                 if attempt == 1:
                     raise RuntimeError(f"video clip for shot {i + 1} failed twice: {exc}")
         if not steps[i].get("graded"):              # 5.59: pull the clip's colours back toward its keyframe
+            # 5.63.0: only measured here; the correction is applied in the assembly's own encode of the shot (it was
+            # a CRF 16 pass over the clip, one more lossy generation). The shot's own file stays as rendered.
             import colormatch
-            steps[i]["graded"] = colormatch.match_clip(clip, Path(steps[i]["keyframe"])) or "close enough"
+            steps[i]["grade"] = colormatch.plan_clip(clip, Path(steps[i]["keyframe"]))
+            steps[i]["graded"] = "in the final video" if steps[i]["grade"] else "close enough"
         progress(f"video clips: {i + 1}/{n} done")
 
     # 3) assembly: exact frame counts per shot (cuts land on the planned times), song as the soundtrack
@@ -4699,7 +4869,8 @@ def run_music_video(client: httpx.Client, jid: str) -> None:
         segs = []
         for i, shot in enumerate(shots):
             frames = round(shot["end"] * fps) - round(shot["start"] * fps)
-            segs.append(_normalize_clip(steps[i]["clip"], work / f"seg{i:03d}.mp4", w, h, fps, frames=frames, keep_audio=False))
+            segs.append(_normalize_clip(steps[i]["clip"], work / f"seg{i:03d}.mp4", w, h, fps, frames=frames, keep_audio=False,
+                                        grade=steps[i].get("grade") or None))
         lst = work / "list.txt"
         lst.write_text("".join(f"file '{s.resolve().as_posix()}'\n" for s in segs))
         silent = work / "video.mp4"
@@ -5560,8 +5731,13 @@ def _join_chain(segs: list, fps: float, out: Path, total: float) -> None:
         fc.append(f"{cur}[a{k}]acrossfade=d={ov:.4f}:c1=tri:c2=tri[x{k}]" if ov >= 0.03 else f"{cur}[a{k}]concat=n=2:v=0:a=1[x{k}]")
         cur = f"[x{k}]"
     fc.append("".join(vlab) + f"concat=n={len(segs)}:v=1:a=0[v]")
+    import studio as _studio
+    pre, tags = _studio.to709(segs[0][0])       # 5.63.0: the clips share one source; the joined video says what it is
+    if pre:
+        fc[-1] = fc[-1][:-3] + "[vj]"
+        fc.append(f"[vj]{pre.rstrip(',')}[v]")
     _ffmpeg_ok(*args, "-filter_complex", ";".join(fc), "-map", "[v]", "-map", cur, "-c:v", "libx264", "-preset", "slow",
-               "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-t", f"{total:.3f}",
+               "-crf", "16", "-pix_fmt", "yuv420p", *tags, "-c:a", "aac", "-b:a", "256k", "-t", f"{total:.3f}",
                "-movflags", "+faststart", str(out), what="joining the clips")
 
 
@@ -5594,6 +5770,7 @@ def run_long_video(client: httpx.Client, jid: str) -> None:
     start = (p.get("inputs") or {}).get("image")
     work = STATE_DIR / "work" / jid
     work.mkdir(parents=True, exist_ok=True)
+    _unused_inputs_note(jid, dict(job, params=dict(p, enhance=False)))     # 5.63.0: an inert negative_prompt is said
     notes: list = []
     warn: list = []
     # 1. one prompt per clip, so the action carries on instead of starting over
@@ -6461,7 +6638,9 @@ fps: 24 (default) or 25.
 enhance_prompt: rewrite the prompt with the official LTX prompt guide before rendering. Done by the server's local
   LLM (seconds) when one is configured - then it is on by default. Without one it falls back to LTX's own Gemma 12B,
   which adds about 10 minutes on this card, so it is off by default. Either way, a detailed prompt helps.
-negative_prompt: optional, things to avoid.
+negative_prompt: optional. It has NO effect on the LTX engines here: the distilled LTX-2.3 / LTX-2.5 graphs (and the
+  best level's DFR graph) sample without guidance (cfg 1.0), where a negative prompt is never evaluated. Say what you
+  want in the prompt instead ("an empty street" rather than negative "people"). The job's notes say so when one is passed.
 engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 for lip-sync), ltx2.5, ltx2.3, or
   "infinitetalk" (InfiniteTalk on Wan 2.1 14B: image + audio -> a singing or speaking performance of ANY length, up to
   10 minutes in one go, e.g. a whole song; 480p; roughly 1-2 minutes of rendering per second of video. The audio is

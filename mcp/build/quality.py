@@ -101,6 +101,18 @@ def _jpeg_url(im) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+def _open_rgb(path):
+    """5.63.0: a picture for the judge. A cut-out is laid on mid-grey: convert("RGB") alone dropped the alpha and
+    showed the judge the picture before the cut, so a take with a broken cut-out could win."""
+    from PIL import Image
+    im = Image.open(path)
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        im = im.convert("RGBA")
+        bg = Image.new("RGBA", im.size, (128, 128, 128, 255))
+        return Image.alpha_composite(bg, im).convert("RGB")
+    return im.convert("RGB")
+
+
 def contact_sheet(paths: Sequence, tile: int = SHEET_TILE, labels: Optional[Sequence[str]] = None,
                   cols: Optional[int] = None):
     """The candidates side by side (2 per row from 3 up; cols=1 stacks them, for video strips), each with a big
@@ -109,7 +121,7 @@ def contact_sheet(paths: Sequence, tile: int = SHEET_TILE, labels: Optional[Sequ
     labels = list(labels or _letters(len(paths)))
     ims = []
     for p in paths:
-        im = Image.open(p).convert("RGB")
+        im = _open_rgb(p)
         im.thumbnail((tile, tile))
         ims.append(im)
     cols = cols or (len(ims) if len(ims) <= 2 else 2)
@@ -133,7 +145,7 @@ def contact_sheet(paths: Sequence, tile: int = SHEET_TILE, labels: Optional[Sequ
 
 def pair_view(a, b, side: int = PAIR_SIDE):
     from PIL import Image, ImageDraw, ImageFont
-    ia, ib = Image.open(a).convert("RGB"), Image.open(b).convert("RGB")
+    ia, ib = _open_rgb(a), _open_rgb(b)
     ia.thumbnail((side, side))
     ib.thumbnail((side, side))
     pad = 12
@@ -636,6 +648,55 @@ def audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[flo
     return None if v is None else round(v - DEFECT_PENALTY * bad, 3)
 
 
+UNJUDGED_PENALTY = 2.0      # 5.63.0: points off a take for each check that failed on it but worked on another take
+
+
+def audio_terms(kind: str, s: dict, wer: Optional[float] = None) -> dict:
+    """5.63.0: the terms of a take's score by name (see _audio_score for the weights); a judge that did not answer
+    for this take leaves its term out."""
+    s = s or {}
+    aes = s.get("aes") or {}
+    pq, ce = aes.get("PQ"), aes.get("CE")
+    out = {}
+    if kind == "speech":
+        if s.get("speaker") is not None:
+            out["speaker"] = 20.0 * float(s["speaker"])
+        if pq is not None:
+            out["pq"] = float(pq)
+        if wer is not None:
+            out["words"] = -10.0 * float(wer)
+        return out
+    if kind in ("sfx", "bgm"):
+        if s.get("clap") is not None:
+            out["clap"] = 10.0 * float(s["clap"])
+        if pq is not None:
+            out["pq"] = float(pq)
+        return out
+    if pq is not None:
+        out["pq"] = float(pq)
+    if ce is not None:
+        out["ce"] = float(ce)
+    song = (s.get("song") or {}).get("mean")
+    if song is not None:                          # 5.62: SongEval 1-5, centred on 3 (x2: a full point is worth 2)
+        out["song"] = 2.0 * (float(song) - 3.0)
+    if s.get("lyrics") is not None:               # words read back 0-1: garbled lyrics cost up to 6 points
+        out["lyrics"] = -6.0 * (1.0 - float(s["lyrics"]))
+    return out
+
+
+TERM_NAMES = {"speaker": "voice match", "pq": "production quality", "ce": "enjoyment", "clap": "text match",
+              "song": "SongEval", "lyrics": "the word check", "words": "the words check"}
+
+
+def uneven_terms(kind: str, scores: Sequence, wers: Optional[Sequence] = None) -> list:
+    """5.63.0: the score terms some takes have and others lack (left out of the ranking), by name."""
+    n = len(scores)
+    wers = list(wers) if wers is not None else [None] * n
+    terms = [audio_terms(kind, scores[i], wers[i]) for i in range(n)]
+    names = set().union(*terms) if terms else set()
+    return sorted(k for k in names if not all(k in t for t in terms))
+
+
 def _audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[float]:
     """One number per take from the judges' scores (see the singer's audio_judge.py), higher is better; None when
     nothing was scored.
@@ -646,37 +707,85 @@ def _audio_score(kind: str, s: dict, wer: Optional[float] = None) -> Optional[fl
              are sung)"""
     if not s:
         return None
-    aes = s.get("aes") or {}
-    pq, ce = aes.get("PQ"), aes.get("CE")
-    if kind == "speech":
-        parts = []
-        if s.get("speaker") is not None:
-            parts.append(20.0 * float(s["speaker"]))
-        if pq is not None:
-            parts.append(float(pq))
-        if not parts:
-            return None
-        return round(sum(parts) - 10.0 * float(wer or 0.0), 3)
-    if kind in ("sfx", "bgm"):
-        parts = ([10.0 * float(s["clap"])] if s.get("clap") is not None else []) + ([float(pq)] if pq is not None else [])
-        return round(sum(parts), 3) if parts else None
-    parts = [float(x) for x in (pq, ce) if x is not None]
-    song = (s.get("song") or {}).get("mean")
-    if song is not None:                          # 5.62: SongEval 1-5, centred on 3 (x2: a full point is worth 2)
-        parts.append(2.0 * (float(song) - 3.0))
-    if s.get("lyrics") is not None:               # words read back 0-1: garbled lyrics cost up to 6 points
-        parts.append(-6.0 * (1.0 - float(s["lyrics"])))
-    return round(sum(parts), 3) if parts else None
+    t = audio_terms(kind, s, wer)
+    if not any(k != "words" for k in t):          # the words check alone is not a judge score
+        return None
+    return round(sum(t.values()), 3)
 
 
 def rank_takes(kind: str, scores: Sequence, wers: Optional[Sequence] = None, wer_limit: float = 0.25) -> list:
     """Order of takes, best first. Speech: a take whose words check is over the limit only wins when every take is;
-    then judge scores; ties keep the first take."""
+    then judge scores; ties keep the first take.
+    5.63.0: the takes are compared on the terms every take has. The score used to be the sum of whatever came back,
+    so a song whose lyric judge failed on one take escaped the up-to-6-point lyric penalty and beat a better, fully
+    judged take, and a speech take without its speaker score lost 9 points to a worse clone. A term some takes lack
+    is left out for all; a take that lacks a term another take has loses UNJUDGED_PENALTY for it (its check failed, so
+    it is the less certain choice), and the model-free defects count whether or not any judge answered."""
     n = len(scores)
     wers = list(wers) if wers is not None else [None] * n
     ok = [w is None or w <= wer_limit for w in wers]
-    vals = [audio_score(kind, scores[i], wers[i]) for i in range(n)]
+    terms = [audio_terms(kind, scores[i], wers[i]) for i in range(n)]
+    names = set().union(*terms) if terms else set()
+    common = [k for k in names if all(k in t for t in terms)]
+    vals = []
+    for i in range(n):
+        bad = len((scores[i] or {}).get("defects") or [])
+        vals.append(sum(terms[i][k] for k in common) - DEFECT_PENALTY * bad
+                    - UNJUDGED_PENALTY * sum(1 for k in names if k not in terms[i]))
 
     def key(i):
-        return (0 if ok[i] else 1, -(vals[i] if vals[i] is not None else -1e9), i)
+        return (0 if ok[i] else 1, -vals[i], i)
     return sorted(range(n), key=key)
+
+
+# ------------------------------------------------------------------ pictures: model-free warnings (5.63.0)
+FLAT_STD = 3.0              # grey spread (0-255) below this: a blank or nearly flat picture
+BLOWN_SHARE = 0.45          # this share of the picture pure white (or pure black, CRUSHED_SHARE) and not its background
+CRUSHED_SHARE = 0.70
+NEON_SHARE = 0.35           # this share of the picture at full saturation and full brightness: oversaturated
+ALPHA_SEEN = 16             # alpha above this counts as visible
+ALPHA_EMPTY = 0.005         # less than this share of a cut-out visible: nearly all transparent
+
+
+def picture_checks(path) -> list:
+    """5.63.0: model-free warnings about one picture, never a reason to reject it: [{"check", "text"}] for a blank or
+    nearly flat picture, large blown-out or crushed areas, heavy oversaturation, and a cut-out with almost nothing
+    left in it. Conservative: a white or black background (read from the corners) is not counted as clipping. [] when
+    the picture is fine or cannot be read."""
+    try:
+        import numpy as np
+        from PIL import Image
+        im = Image.open(path)
+        has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+        im = im.convert("RGBA")
+        im.thumbnail((256, 256))
+        a = np.asarray(im, dtype=np.float32)
+        rgb, alpha = a[..., :3], a[..., 3]
+        seen = alpha > ALPHA_SEEN
+        out = []
+        if has_alpha and seen.mean() < ALPHA_EMPTY:
+            return [{"check": "cutout", "text": f"the cut-out is almost empty ({seen.mean():.1%} of it is visible): the "
+                                                "background removal may have taken the subject too"}]
+        px = rgb[seen] if has_alpha else rgb.reshape(-1, 3)
+        if len(px) < 64:
+            return out
+        grey = px @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        if float(grey.std()) < FLAT_STD and float(px.std(axis=0).max()) < FLAT_STD:
+            return [{"check": "flat", "text": f"the picture is blank or nearly one flat colour (spread {grey.std():.1f} of "
+                                              "255)"}]
+        corners = np.stack([rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1]])
+        white_bg = bool((corners.min(axis=1) >= 250).sum() >= 3)
+        black_bg = bool((corners.max(axis=1) <= 5).sum() >= 3)
+        blown = float((px.min(axis=1) >= 254).mean())
+        crushed = float((px.max(axis=1) <= 1).mean())
+        if blown > BLOWN_SHARE and not white_bg and not has_alpha:
+            out.append({"check": "clipping", "text": f"{blown:.0%} of the picture is blown out to pure white"})
+        if crushed > CRUSHED_SHARE and not black_bg and not has_alpha:
+            out.append({"check": "clipping", "text": f"{crushed:.0%} of the picture is crushed to pure black"})
+        neon = float(((px.max(axis=1) >= 254) & (px.min(axis=1) <= 2)).mean())
+        if neon > NEON_SHARE:
+            out.append({"check": "saturation", "text": f"{neon:.0%} of the picture is at full saturation (colours "
+                                                       "clipped)"})
+        return out
+    except Exception:  # noqa: BLE001
+        return []

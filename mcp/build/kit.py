@@ -2056,6 +2056,18 @@ def _draw_panel(client, jid: str, i: int, prompt: str, refs: list, chars: dict, 
             else:
                 entry = S._comfy_exec(client, jid, f"panel{i}_{dest.stem[-1]}{attempt}",
                                       lambda: S.BUILDERS["klein_t2i"](kp, f"mcp/{jid}/panel{i:02d}", {}))
+            if S._outputs(entry, "images") and (S._get(jid) or {}).get("tool") == "create_short_film":
+                # 5.63.0: a film's keyframe (a clip of 8-14 minutes is animated from it): at the best level the
+                # judge's pick of several, shown the character references (server.keyframe_best). Comic panels: as before
+                def graph_for(sd, kp=kp):
+                    kq = dict(kp, seed=sd)
+                    if not refs:
+                        return S.BUILDERS["klein_t2i"](kq, f"mcp/{jid}/panel{i:02d}", {})
+                    up = {f"image{k}": S._comfy_upload(client, chars[n]["image"], f"mcp_{jid}_ref{k}{Path(chars[n]['image']).suffix.lower()}")
+                          for k, n in enumerate(refs)}
+                    return S.BUILDERS["klein_edit"](kq, f"mcp/{jid}/panel{i:02d}", up)
+                entry = S.keyframe_best(client, jid, f"panel{i}_{dest.stem[-1]}{attempt}", entry, graph_for, sd, prompt,
+                                        refs=[chars[n]["image"] for n in refs], edit=bool(refs))
             images = S._outputs(entry, "images")
             if images:
                 S._take(images[0], dest)
@@ -2587,8 +2599,9 @@ def assemble_comic(jid: str) -> None:
                 last = i == len(plan) - 1
                 length = pl["length"] + (0 if last else xf)
                 prog(f"motion comic: panel {i + 1} of {len(plan)}")
+                # 5.63.0: _mezz: each panel's animation is a lossless work file of the motion comic's timeline
                 spec = {"template": "comic", "w": fw, "h": fh, "single": True, "zoom": True, "duration": round(length, 3),
-                        "accent": p.get("accent") or "#e8402a", "page": "#111",
+                        "accent": p.get("accent") or "#e8402a", "page": "#111", "_mezz": True,
                         "panels": [_panel_spec(p, i, local.get(i), pl, looks.get(str(i)), ars.get(i), fw / fh)]}
                 out = work / f"m{i:02d}.mp4"
                 renderer.animation(spec, work, out, fps, progress=lambda m, i=i: prog(f"motion comic: panel {i + 1}, {m}"))

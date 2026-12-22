@@ -307,8 +307,11 @@ def run_clone_video(client, jid: str) -> None:
                 log.warning("job %s: %s not sharpened (%s)", jid, key, exc)
         clips.append({"src": clip, "duration": ln})
     # 4. the edit: back to back under the song
+    # 5.63.0: no fps: the edit runs at the rate most of the footage has (it was fixed at 25, so 32 fps body shots lost
+    # 7 of every 32 interpolated frames and 30 / 24 fps shots were dropped and repeated too); shots at another rate
+    # are named in the edit's notes
     ed = _child(client, jid, prod, "edit", "edit_video", "cutting the video to the song", clips=clips, library=lib,
-                audio=[{"src": ref(song, "song"), "role": "music", "duck": False}], size=p["size"], fps=25,
+                audio=[{"src": ref(song, "song"), "role": "music", "duck": False}], size=p["size"],
                 keep_clip_audio=False, loudness="none", name=nm)
     mp4 = _file(ed, "mp4")
     if not mp4:
@@ -322,6 +325,7 @@ def run_clone_video(client, jid: str) -> None:
              + (f", {counts['broll']} scenery (LTX)" if counts["broll"] else "")
              + ("; each performance shot upscaled 2x" if p.get("sharpen", True) else ""),
              "who sings when: " + "; ".join(f"{x['start']:.1f}-{x['end']:.1f} s {x['who']}" for x in parts)] + fallbacks
+    notes += [n for n in (ed.get("notes") or []) if "fps" in str(n) and "fitted" in str(n)]     # 5.63.0
     info = S._probe(mp4)
     S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(mp4), "shots_json": S._url(plan)},
               video=info, duration=info.get("duration"), notes=notes, progress=None, prod=prod)

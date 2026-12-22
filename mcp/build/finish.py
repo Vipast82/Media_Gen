@@ -38,6 +38,7 @@ LEVELLED_TOOLS = {"create_explainer_video", "create_tutorial_video", "create_sho
 MOTION_TOOLS = {"generate_video", "create_short_film", "create_music_video", "create_presenter_video",
                 "create_parody_music_video", "animate_image"}
 NO_CHECK_TOOLS = {"analyze_song", "transcribe", "separate_stems", "register_voice"}
+PICTURE_CHECK_TOOLS = {"generate_image", "edit_image", "remove_background", "upscale_image"}      # 5.63.0
 FONTS = ["modern", "bold", "condensed", "elegant", "tech", "comic"]
 CAPTION_FONTS = ["bold", "modern", "condensed", "comic"]
 CAPTION_STYLES = ["pop", "clean", "boxed", "karaoke"]
@@ -383,11 +384,23 @@ def run(client, jid: str) -> None:
     if brand and job["tool"] in BRAND_VIDEO_TOOLS and _path(files.get("mp4")):
         try:
             S._update(jid, progress="finishing: adding the brand kit (logo, intro, outro)")
-            target = {"youtube": -14.0, "broadcast": -23.0}.get(((job.get("params") or {}).get("loudness") or "youtube"))
+            # 5.63.0: only videos that are levelled get their loudness target back after an intro or outro. Music,
+            # parody and presenter videos are deliberately not levelled (the song sets the level), and branding pulled
+            # them to -14 LUFS anyway: a song at -9 came down 5 dB, a quiet one was pushed into the limiter. They
+            # get the loudness they had before the branding instead.
+            import studio as _studio
+            jp = job.get("params") or {}
+            levelled = job["tool"] in LEVELLED_TOOLS or bool(jp.get("loudness"))
+
+            def target_for(path):
+                if levelled:
+                    return {"youtube": -14.0, "broadcast": -23.0}.get(jp.get("loudness") or "youtube")
+                return _studio._integrated(path)
+            target = target_for(_path(files["mp4"]))
             shift = apply_brand_video(_path(files["mp4"]), brand, files, target, "unbranded_mp4", ("srt", "vtt"))
             if _path(files.get("vertical_mp4")):       # the 9:16 copy of a "both formats" job gets the same treatment
-                apply_brand_video(_path(files["vertical_mp4"]), brand, files, target, "unbranded_vertical_mp4",
-                                  ("vertical_srt", "vertical_vtt"))
+                apply_brand_video(_path(files["vertical_mp4"]), brand, files, target_for(_path(files["vertical_mp4"])),
+                                  "unbranded_vertical_mp4", ("vertical_srt", "vertical_vtt"))
             notes.append(f"brand kit {brand['name']} applied" + (f" (intro adds {shift:.1f} s)" if shift else "")
                          + "; the original is unbranded_mp4")
         except Exception as exc:  # noqa: BLE001
@@ -465,7 +478,9 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
     std = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,"
            f"setsar=1,fps={fps},format=yuv420p")
     afmt = "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
-    chains.append(f"[0:v]setsar=1,fps={fps},format=yuv420p[m0]")
+    import studio
+    cpre, tags = studio.to709(src)               # 5.63.0: an untagged SD video is BT.601; the branded one is BT.709
+    chains.append(f"[0:v]{cpre}setsar=1,fps={fps},format=yuv420p[m0]")
     if logo:
         args += ["-i", str(logo)]
         lw = max(16, int(W * float(wm.get("size") or 0.12)) // 2 * 2)
@@ -510,8 +525,6 @@ def apply_brand_video(video: Path, brand: dict, files: dict, lufs: Optional[floa
     chains.append(f"{''.join(segs)}concat=n={len(segs)}:v=1:a=1[vc][ac]")
     chains.append(f"[ac]{afmt}[aout]")
     tmp = video.with_name(video.stem + "_branding.mp4")
-    import studio
-    tags = studio.TAG709 if studio.color_matrix(video) == "bt709" else []       # keep the video's colour tags
     S._ffmpeg_ok(*args, "-filter_complex", ";".join(chains), "-map", "[vc]", "-map", "[aout]",
                  "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *tags,
                  "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(tmp),
@@ -548,8 +561,8 @@ def _relevel(path: Path, target: float) -> None:
     S._ffmpeg_ok("-y", "-i", str(path), "-map", "0:v", "-map", "0:a", "-c:v", "copy",
                  "-af", f"volume={gain:.2f}dB,alimiter=limit=0.84:level=false,"
                  "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out),
-                 what="loudness after branding")
+                 "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out),
+                 what="loudness after branding")        # 5.63.0: 256k as the branding pass wrote it (was 192k)
     os.replace(out, path)
 
 
@@ -839,6 +852,17 @@ def run_checks(job: dict, files: dict) -> dict:
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: vocal check skipped: %s", job.get("id"), exc)
     if image:
+        try:
+            # 5.63.0: model-free warnings (flat picture, clipping, empty cut-out), never a rejection. Only for the
+            # tools that make or change a photo-like picture: a texture or a graphic may be flat on purpose. Any
+            # cut-out is checked for being empty.
+            import quality as _q
+            photo = tool in PICTURE_CHECK_TOOLS
+            for c in _q.picture_checks(image):
+                if photo or c["check"] == "cutout":
+                    items.append(_item(c["check"], "warn", c["text"]))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: picture checks skipped: %s", job.get("id"), exc)
         want = _expected_text(job)
         if want:
             lines = studio.ocr_lines(str(image))

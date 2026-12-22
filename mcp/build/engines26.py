@@ -685,7 +685,10 @@ def run_it_long(client, jid: str) -> None:
                  f"{sound_start:.3f}", "-t", f"{len(frames) / IT_FPS:.3f}",
                  "-i", sound, "-map", "0:v", "-map", "1:a", "-fps_mode", "cfr", "-r", str(IT_FPS),
                  "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", str(out),
+                 # 5.63.0: PNG frames become BT.601 video; it now says so (it was untagged, and scaled into HD
+                 # timelines as if it were BT.709)
+                 "-crf", "18", "-pix_fmt", "yuv420p", *__import__("studio").TAG601,
+                 "-c:a", "aac", "-b:a", "192k", "-shortest", str(out),
                  what="joining the windows")
     info = S._probe(out)
     notes = [f"InfiniteTalk: {len(wins)} window(s) at 25 fps, each continuing from the last {IT_MOTION} frames of the "

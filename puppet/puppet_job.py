@@ -607,12 +607,15 @@ def do_animate(spec: dict) -> dict:
     # Puppeteer reads square frames at the render size, 10 per second
     vf = f"fps=10,scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"
     trim = ["-t", f"{float(spec['seconds']):.3f}"] if spec.get("seconds") else []
+    # 5.63.0: the frames are cut from the guide video itself. They were cut from input.mp4, a default (CRF 23) encode
+    # of it, so the tracker followed compression noise too; input.mp4 is still written (CRF 10) for anything that reads it
     step("cutting the guide video into frames", ["ffmpeg", "-y", "-v", "error", "-i", str(video), *trim, "-vf", vf, "-an",
-                                                 "-c:v", "libx264", "-pix_fmt", "yuv420p", str(seq / "input.mp4")],
+                                                 "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p",
+                                                 str(seq / "input.mp4")],
          cwd=WORK, timeout=600)
     (seq / "imgs").mkdir(exist_ok=True)
-    step("cutting the guide video into frames", ["ffmpeg", "-y", "-v", "error", "-i", str(seq / "input.mp4"), "-vf",
-                                                 "fps=10", str(seq / "imgs" / "frame_%04d.png")], cwd=WORK, timeout=600)
+    step("cutting the guide video into frames", ["ffmpeg", "-y", "-v", "error", "-i", str(video), *trim, "-vf", vf,
+                                                 str(seq / "imgs" / "frame_%04d.png")], cwd=WORK, timeout=600)
     n = len(list((seq / "imgs").glob("frame_*.png")))
     if n < 4:
         raise RuntimeError(f"the guide video gave only {n} frames; it needs at least 0.4 s")

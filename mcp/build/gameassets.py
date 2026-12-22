@@ -968,10 +968,17 @@ def run_upscale_video(client, jid: str) -> None:
     label = f"RelayVSR {ckpt}x" if engine == "relayvsr" else "SeedVR2 3B"
     out_w, out_h = int(info["width"] * m) // 2 * 2, int(info["height"] * m) // 2 * 2
     pre = ""
+    plan_w, plan_h = out_w, out_h
     if engine == "relayvsr" and abs(m - ckpt) > 0.01:
-        # the checkpoint's factor is fixed: size each part so factor x part = the asked size
-        pre = f"scale={max(2, round(out_w / ckpt / 2) * 2)}:{max(2, round(out_h / ckpt / 2) * 2)}:flags=lanczos,"
-    segs = plan_segments(dur, fps, out_w, out_h)
+        if ckpt == 2:
+            # 5.63.0: the 2x model reads the source at its full size and the join resizes its result to the asked
+            # size (down for a factor under 2, up by at most 1.25 for 2-2.5). The source used to be shrunk first so
+            # that 2 x part = the asked size, which threw detail away for the model to invent again.
+            plan_w, plan_h = max(out_w, info["width"] * 2), max(out_h, info["height"] * 2)
+        else:
+            # the checkpoint's factor is fixed: size each part so factor x part = the asked size
+            pre = f"scale={max(2, round(out_w / ckpt / 2) * 2)}:{max(2, round(out_h / ckpt / 2) * 2)}:flags=lanczos,"
+    segs = plan_segments(dur, fps, plan_w, plan_h)
     work = _studio()._work(jid)
     outs = []
     for i, (start, length) in enumerate(segs):
@@ -979,9 +986,11 @@ def run_upscale_video(client, jid: str) -> None:
         piece = work / f"in{i}.mp4"
         if not (_steps(jid).get(key) and Path(_steps(jid)[key]).is_file()):
             # exact frames, near-lossless, no sound (the original sound is laid back over the joined result)
+            # 5.63.0: the part carries the source's colour tags (ffmpeg 5.1 drops them; ComfyUI reads an untagged
+            # copy of a BT.709 clip as BT.601). CRF 10 stays: a lossless part can pass ComfyUI's upload size limit.
             S._ffmpeg_ok("-ss", f"{start:.3f}", "-i", str(src), "-t", f"{length:.3f}", "-an", "-vf", pre + "setsar=1",
-                         "-c:v", "libx264", "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p", str(piece),
-                         what="cutting a segment")
+                         "-c:v", "libx264", "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                         *_studio().keep_tags(src), str(piece), what="cutting a segment")
         _progress(jid, f"upscaling part {i + 1} of {len(segs)} ({start:.0f}-{start + length:.0f} s) with {label}")
         if engine == "relayvsr":
             outs.append(_comfy_step(client, jid, key, build_relayvsr_video, {"scale": ckpt, "seed": p["seed"]},
@@ -997,10 +1006,32 @@ def run_upscale_video(client, jid: str) -> None:
     dest = folder / f"{base}.mp4"
     args = ["-f", "concat", "-safe", "0", "-i", str(lst)]
     if info.get("has_audio"):
-        args += ["-i", str(src), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
-    args += ["-t", f"{dur:.3f}", "-vf", f"scale={out_w}:{out_h}:flags=lanczos,setsar=1", "-c:v", "libx264", "-crf", "16",
-             "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)]
-    S._ffmpeg_ok(*args, what="joining the upscaled video")
+        # 5.63.0: the original sound is copied when it already is AAC (it was encoded again at 192k)
+        import subprocess
+        acodec = subprocess.run([S.FFPROBE, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+                                 "-of", "csv=p=0", str(src)], capture_output=True, text=True).stdout.strip()
+        args += ["-i", str(src), "-map", "0:v:0", "-map", "1:a:0",
+                 *(["-c:a", "copy"] if acodec == "aac" else ["-c:a", "aac", "-b:a", "256k"])]
+    args += ["-t", f"{dur:.3f}"]
+    st = _studio()
+    first = S._probe(outs[0])
+    ci = st.color_info(outs[0])
+    joined = False
+    if ((first.get("width"), first.get("height")) == (out_w, out_h) and ci["codec"] == "h264"
+            and ci["pix_fmt"] == "yuv420p"):
+        # 5.63.0: the parts already are the asked size, so they are joined as they are (the join encoded them again
+        # at CRF 16 through a scale that changed nothing); colours tagged if the parts do not say them
+        try:
+            S._ffmpeg_ok(*args, "-c:v", "copy", *st.copy_tags(outs[0]), "-movflags", "+faststart", str(dest),
+                         what="joining the upscaled video")
+            joined = True
+        except RuntimeError as exc:
+            log.warning("job %s: the parts could not be joined by copying (%s); encoding the join", jid, str(exc)[-200:])
+    if not joined:
+        cpre, tags = st.to709(outs[0])
+        S._ffmpeg_ok(*args, "-vf", f"{cpre}scale={out_w}:{out_h}:flags=lanczos,setsar=1", "-c:v", "libx264", "-crf", "16",
+                     "-preset", "veryfast", "-pix_fmt", "yuv420p", *tags, "-movflags", "+faststart", str(dest),
+                     what="joining the upscaled video")
     notes = [f"{info['width']}x{info['height']} -> {out_w}x{out_h} ({m:g}x) with {label}, {dur:.1f} s at {fps:g} fps"
              + (f", in {len(segs)} parts" if len(segs) > 1 else "") + ("; original sound kept" if info.get("has_audio") else "")]
     files = {"mp4": S._url(dest)}
@@ -1197,7 +1228,9 @@ def register(server) -> None:
         if long_out > 3840:
             raise ValueError(f"video: {info['width']}x{info['height']} x{m:.2f} would be {long_out:.0f} px wide; the "
                              "limit is 3840. Use a smaller scale or target. Nothing was queued.")
-        ckpt = 2 if m <= 2.0 + 1e-6 else 4
+        # 5.63.0: up to 2.5x the 2x model runs on the full-size source and the result is resized (480p to 1080p,
+        # 2.25x, took the 4x model on a source shrunk to 56 % first)
+        ckpt = 2 if m <= 2.5 + 1e-6 else 4
         if engine not in ("auto", "seedvr2", "relayvsr"):
             raise ValueError('engine must be "auto", "seedvr2" or "relayvsr"')
         if engine == "relayvsr" and not S.install_check_off():

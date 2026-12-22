@@ -324,8 +324,11 @@ def join_parts(parts: list[Path], wins: list[tuple[float, float]], out: Path) ->
     fit = []
     for k, part in enumerate(parts):
         f = out.with_name(f"fit{k}.wav")
+        # 5.63.0: float work files. They were 16-bit, before a gain of up to +32 dB (passes come out near -48 LUFS),
+        # which lifted the quantisation floor with the sound
         S._ffmpeg_ok("-i", str(part), "-af", f"aresample=48000,aformat=channel_layouts=stereo,apad,"
-                     f"atrim=0:{wins[k][1]:.3f}", "-ar", "48000", "-ac", "2", str(f), what="fitting a foley pass")
+                     f"atrim=0:{wins[k][1]:.3f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", str(f),
+                     what="fitting a foley pass")
         fit.append(f)
     if len(fit) == 1:
         shutil.move(str(fit[0]), str(out))
@@ -336,7 +339,7 @@ def join_parts(parts: list[Path], wins: list[tuple[float, float]], out: Path) ->
         nxt = out.with_name(f"join{k}.wav")
         S._ffmpeg_ok("-i", str(cur), "-i", str(fit[k]), "-filter_complex",
                      f"[0:a][1:a]acrossfade=d={max(0.05, ov):.3f}:c1=qsin:c2=qsin[o]",
-                     "-map", "[o]", str(nxt), what="joining the foley passes")
+                     "-map", "[o]", "-c:a", "pcm_f32le", str(nxt), what="joining the foley passes")
         cur = nxt
     shutil.move(str(cur), str(out))
     return out
@@ -427,7 +430,9 @@ def run_foley(client, jid: str) -> None:
         how = "mixed under the video's own sound"
     else:
         fv = float(p.get("volume", 1.0))
-        S._ffmpeg_ok("-i", src, "-i", str(level), "-filter_complex", f"[1:a]volume={fv:g}[b]", "-map", "0:v:0",
+        # 5.63.0: a volume above 1 on sound levelled to -1 dBTP clipped (the mix path has had the limiter)
+        S._ffmpeg_ok("-i", src, "-i", str(level), "-filter_complex",
+                     f"[1:a]volume={fv:g}" + (f",{S.TP_LIMIT}" if fv > 1.0 else "") + "[b]", "-map", "0:v:0",
                      "-map", "[b]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.3f}",
                      "-movflags", "+faststart", str(out), what="putting the sound on the video")
         how = "as the video's soundtrack"

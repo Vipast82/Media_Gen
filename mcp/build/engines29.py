@@ -284,8 +284,12 @@ def longcat_submit(prompt: str, library: str, image: Optional[str], audio: Optio
     if unet is None and not S.install_check_off():
         raise ValueError("LongCat's model is not installed: download the W6A8 build (longcat_video_avatar_1.6_w6a8) "
                          "from the Models page. Nothing was queued.")
+    # 5.63.0: the 16 kHz mono cut is only the lip-sync drive. LongCat's node also writes it as the clip's sound track,
+    # so every talking video shipped band-limited to 8 kHz in mono; finish_video now lays the original (audio_source,
+    # from audio_start, for the clip's length) back over the picture, as it does for LTX image+audio clips.
     params = {"prompt": prompt, "duration": dur, "audio_start": start, "resolution": resolution,
               "seed": S._seed(seed), "engine": "longcat", "longcat_unet": unet,
+              "restore_audio": True, "audio_source": src,
               "inputs": {"image": img, "audio": str(cut)}}
     lo, hi = longcat_minutes(dur)
     build = next((k for k, v in LONGCAT_VARIANTS.items() if v == unet), "int8").upper()
@@ -315,11 +319,61 @@ def prepare_retake(src: Path, dest: Path, max_s: float = RETAKE_MAX_SECONDS) -> 
         args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
     args += ["-map", "0:v:0", "-map", "0:a:0" if had_audio else "1:a:0", "-t", f"{secs:.4f}", "-frames:v", str(frames),
              "-vf", f"fps={fps:g},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p",
+             # 5.63.0: a work copy for the model: visually lossless (it was CRF 12 veryfast), and it carries the
+             # clip's colour tags, which ffmpeg 5.1 drops and ComfyUI needs to read a BT.709 clip as one
+             "-c:v", "libx264", "-preset", "fast", "-crf", "8", "-pix_fmt", "yuv420p",
+             *__import__("studio").keep_tags(src),
              "-c:a", "aac", "-b:a", "256k", "-ar", "48000", str(dest)]
     S._ffmpeg_ok(*args, what="retake source")
     return {"fps": fps, "frames": frames, "seconds": round(frames / fps, 3), "width": tw, "height": th,
             "had_audio": had_audio}
+
+
+SPLICE_FADE = 3            # frames of crossfade at each edge of a spliced repair
+SPLICE_GUARD = 8           # frames kept from the Retake render beyond the window on each side (one latent step)
+
+
+def splice_retake(orig: Path, fixed: Path, start: float, end: float, out: Path) -> Optional[dict]:
+    """5.63.0: a kept repair changes only the repaired stretch. The Retake render passes the whole clip through the
+    LTX VAE and two more encodes, so replacing the clip with it softened every frame, and at the best level swapped
+    a three-pass 48 fps clip for a single-pass one, for a judge that had only looked inside the window. Here the
+    frames of `fixed` from one latent step before the window to one after it (LTX works in steps of 8 frames; in
+    that margin the render shows the frozen original, so the joins are seamless) are laid over `orig` with a
+    3-frame crossfade at each edge, and the result is encoded once from the original; its sound is copied.
+    Only when both clips have the same size and frame rate (frame-accurate); otherwise None and nothing is written.
+    Returns {"frames": [first, last + 1], "fps"}."""
+    import studio
+    a, b = S._probe(orig), S._probe(fixed)
+    fps = float(a.get("fps") or 0)
+    if (not fps or abs(fps - float(b.get("fps") or 0)) > 0.01
+            or (a.get("width"), a.get("height")) != (b.get("width"), b.get("height"))):
+        return None
+
+    def count(path) -> int:
+        r = S._ffmpeg("-v", "error", "-i", str(path), "-map", "0:v:0", "-c", "copy", "-f", "null", "-stats", "-")
+        import re
+        m = re.findall(r"frame=\s*(\d+)", r.stderr or "")
+        return int(m[-1]) if m else int(round(float(S._probe(path).get("duration") or 0) * fps))
+    n_fixed, n_orig = count(fixed), count(orig)
+    x = SPLICE_FADE
+    f0 = max(0, int(start * fps) // 8 * 8 - SPLICE_GUARD)
+    f1 = min(n_fixed, -(-math.ceil(end * fps) // 8) * 8 + SPLICE_GUARD + 1)
+    if f1 + x > n_fixed and n_fixed < n_orig:      # the render is shorter than the clip: leave room to fade back
+        f1 = n_fixed - x
+    if f1 - f0 < 2 * x:
+        return None
+    pre0, tags = studio.to709(orig)
+    pre1, _ = studio.to709(fixed)
+    grid = f"fps={fps:g},setpts=N/({fps:g}*TB)"
+    fades = ((f"fade=t=in:s={f0 - x}:n={x}:alpha=1," if f0 - x > 0 else "")
+             + (f"fade=t=out:s={f1}:n={x}:alpha=1," if f1 + x <= n_orig else ""))
+    fc = (f"[0:v]{pre0}{grid},format=yuv420p[o];"
+          f"[1:v]{pre1}{grid},format=yuva420p,{fades}trim=start_frame={max(0, f0 - x)}:end_frame={min(n_fixed, f1 + x)}[f];"
+          f"[o][f]overlay=eof_action=pass:format=yuv420,format=yuv420p[v]")
+    S._ffmpeg_ok("-y", "-i", str(orig), "-i", str(fixed), "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
+                 "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", *(tags or studio.TAG709),
+                 "-c:a", "copy", "-movflags", "+faststart", str(out), what="splicing the repair")
+    return {"frames": [f0, f1], "fps": fps}
 
 
 def build_retake(p: dict, prefix: str, names: dict) -> dict:

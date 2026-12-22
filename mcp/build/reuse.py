@@ -100,6 +100,61 @@ def _as_upload(src: Path, name: str) -> str:
     return f"upload:{dest.name}"
 
 
+def _level_two_pass(src: Path, dest: Path, target: float, what: str) -> Optional[float]:
+    """5.63.0: sound levelled to `target` LUFS in two passes, as studio.level_final does: measured first, then one
+    gain for the whole programme (linear) and a true-peak limit. The one-pass loudnorm used before rides the volume
+    as it goes: music into speech pumps, and its LRA target of 11 squeezes an episode. src -> dest (48 kHz WAV).
+    Returns the loudness measured before, or None when it could not be measured (dest is then a plain copy)."""
+    import studio
+    probe = S._ffmpeg("-hide_banner", "-i", str(src), "-map", "0:a:0", "-af",
+                      f"loudnorm=I={target}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", probe.stderr or "")
+    try:
+        st = json.loads(m.group(0)) if m else {}
+        measured = float(st["input_i"])
+        if not (math.isfinite(measured) and measured > -70):
+            raise ValueError("silent")
+        lra = min(20.0, max(11.0, math.ceil(float(st["input_lra"]))))          # keep the mix's own dynamics
+        ln = (f"loudnorm=I={target}:TP=0:LRA={lra:g}:measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
+              f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:offset={st['target_offset']}:"
+              f"linear=true,{studio.TP_CHAIN}")
+        S._ffmpeg_ok("-y", "-i", str(src), "-af", ln, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s24le", str(dest), what=what)
+        return measured
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s: two-pass levelling skipped (%s); the sound is kept as mixed", what, exc)
+        S._ffmpeg_ok("-y", "-i", str(src), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s24le", str(dest), what=what)
+        return None
+
+
+def _ready_take(raw: Path, dest: Path) -> Path:
+    """5.63.0: a dubbed line ready to place: silence cut off both ends (0.05 s kept before the first sound) and
+    brought to the level every voice line gets (producer.level_filter), as producer.take_line does for the other
+    pipelines. The raw master was used before: its leading and trailing silence counted as the line's length, so
+    lines were sped up or started late without need, and each line was as loud as the voice engine made it.
+    On any problem the raw take is used."""
+    try:
+        import producer
+        span = S._sound_span(raw, -50.0, 0.05, 0.12)
+        cut = f"atrim=start={span[0]:.3f}:end={span[1]:.3f},asetpts=PTS-STARTPTS," if span else ""
+        trimmed = dest.with_name(dest.stem + "_trim.flac")
+        S._ffmpeg_ok("-y", "-i", str(raw), "-af", cut + "afade=t=in:d=0.01,aresample=48000,"
+                     "aformat=sample_fmts=s32:channel_layouts=mono", "-c:a", "flac", str(trimmed), what="trimming a dubbed line")
+        lufs, tp = producer._lufs_peak(trimmed)
+        mean = mpk = None
+        if lufs is None:
+            mean, mpk = producer._mean_peak_db(trimmed)
+        flt, _gain, _how = producer.level_filter(lufs, tp, mean, mpk)
+        if flt:
+            S._ffmpeg_ok("-y", "-i", str(trimmed), "-af", flt, "-c:a", "flac", str(dest), what="levelling a dubbed line")
+            trimmed.unlink(missing_ok=True)
+        else:
+            trimmed.replace(dest)
+        return dest
+    except Exception as exc:  # noqa: BLE001
+        log.warning("dubbed line %s used as rendered (%s)", raw, exc)
+        return raw
+
+
 def _dur(path) -> float:
     return float(S._probe(path).get("duration") or 0)
 
@@ -279,6 +334,7 @@ def run_dub(client, jid: str) -> None:
             f = _file(dj, "flac" if len(chunk) == 1 else f"line{k + 1:02d}_flac")
             if not f or not f.is_file():
                 raise RuntimeError(f"line {ci * 60 + k + 1} was not spoken")
+            f = _ready_take(f, work / f"dub{ci * 60 + k + 1:03d}.flac")      # 5.63.0: trimmed and levelled
             takes.append(f)
             durs.append(_dur(f))
     # 5. lay the lines back at their times, over the background
@@ -314,6 +370,17 @@ def run_dub(client, jid: str) -> None:
                      "-map", "[out]", str(mixed), what="the dub mix")
     else:
         shutil.copyfile(voice_track, mixed)
+    # 5.63.0: the mix is levelled in two passes to the original's own loudness (it only had a 0.95 limiter, so the dub
+    # came out as loud as the voice engine's takes happened to be)
+    try:
+        import studio
+        target = studio._integrated(audio)
+        target = max(-24.0, min(-9.0, target)) if target is not None else -16.0
+        levelled = work / "mix_lev.wav"
+        if _level_two_pass(mixed, levelled, target, "the dub mix") is not None:
+            mixed = levelled
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: the dub mix was not levelled: %s", jid, exc)
     folder = S._dest(job["library"], "video")
     base = _base(job, jid)
     dest = folder / f"{base}.mp4"
@@ -592,7 +659,7 @@ def run_podcast(client, jid: str) -> None:
     raw = work / "episode.wav"
     S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-c", "pcm_s16le", str(raw), what="joining the episode")
     level = work / "episode_lev.wav"
-    S._ffmpeg_ok("-i", str(raw), "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000", str(level), what="levelling")
+    _level_two_pass(raw, level, -16.0, "levelling")       # 5.63.0: two passes (one-pass loudnorm pumps)
     total = _dur(level)
     meta = work / "chapters.txt"
     title = p.get("title") or plan["title"]

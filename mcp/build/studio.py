@@ -56,7 +56,18 @@ PLATFORMS = {   # size, fps, loudness target (LUFS), longest length the platform
 # video as BT.709: greens come out darker and reds drift orange. Every picture and rendered graphic is therefore
 # converted with BT.709 explicitly, and what is made from them is tagged as such.
 TO709 = "scale=out_color_matrix=bt709:out_range=tv"
-TAG709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+# 5.63.0: the range is tagged too (everything written here is limited-range yuv420p)
+TAG709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+# 5.63.0: work files between the steps of a pipeline are lossless (x264 at qp 0, PCM sound in .mkv), so the picture is
+# compressed once, in the delivered file, instead of once per step (a film shot went through 6-7 lossy encodes and its
+# sound through up to 6 AAC encodes).
+# 5.63.0: a clip made from PNG frames for or by a video model keeps ffmpeg's BT.601 matrix (ComfyUI reads an untagged
+# or BT.601 clip that way with any PyAV; older ones ignore a BT.709 tag) and now says so, at any size. to709() converts
+# it when it enters a timeline or is re-encoded for delivery.
+TAG601 = ["-colorspace", "smpte170m", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+MEZZ_V = ["-c:v", "libx264", "-preset", "fast", "-qp", "0", "-pix_fmt", "yuv420p"]
+MEZZ_A = ["-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2"]
+MASTERS: set = set()     # 5.63.0: lossless masters written by render_timeline(master=True), see deliver()
 
 
 def color_matrix(src) -> str:
@@ -68,6 +79,99 @@ def color_matrix(src) -> str:
         return "" if val in ("", "unknown", "unspecified", "n/a") else val
     except Exception:  # noqa: BLE001
         return ""
+
+
+def color_info(src) -> dict:
+    """5.63.0: {"matrix", "range", "height", "tagged", "codec", "pix_fmt"} of a video file's picture, read in one
+    ffprobe call. tagged: the file says its matrix itself. matrix is what the
+    file says ("bt709", "bt601" for smpte170m/bt470bg, ...); a file that does not say is taken as "bt601" below 720
+    lines (what ffmpeg and older ComfyUI builds write from RGB frames when not told otherwise) and as "bt709" from 720
+    lines up (what players assume)."""
+    out = {"matrix": "bt709", "range": "tv", "height": 0, "tagged": True, "codec": "", "pix_fmt": ""}
+    try:
+        res = subprocess.run([S.FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=codec_name,height,color_space,color_range,pix_fmt", "-of", "json", str(src)],
+                             capture_output=True, text=True, timeout=30)
+        st = ((json.loads(res.stdout or "{}").get("streams") or [{}])[0])
+        out["height"] = int(st.get("height") or 0)
+        out["codec"] = str(st.get("codec_name") or "")
+        out["pix_fmt"] = str(st.get("pix_fmt") or "")
+        m = str(st.get("color_space") or "").lower()
+        if m in ("smpte170m", "bt470bg"):
+            out["matrix"] = "bt601"
+        elif m in ("", "unknown", "unspecified", "n/a"):
+            out["matrix"] = "bt601" if 0 < out["height"] < 720 else "bt709"
+            out["tagged"] = False
+        else:
+            out["matrix"] = m
+        if str(st.get("color_range") or "").lower() in ("pc", "jpeg") or str(st.get("pix_fmt") or "").startswith("yuvj"):
+            out["range"] = "pc"
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def to709(src) -> tuple:
+    """5.63.0: (filter step ending in a comma, or "", and the output colour tags) for re-encoding a video file's
+    picture. A BT.601 clip (every SD clip made here from PNG frames before 5.63.0, and untagged SD video in general)
+    was scaled into HD timelines as it was and then shown with the BT.709 matrix: green (40,180,60) came out as
+    (28,158,56). It is converted to BT.709 here and the result is always tagged. Wide-gamut files are left alone."""
+    ci = color_info(src)
+    if ci["matrix"] == "bt601":
+        return "scale=in_color_matrix=bt601:out_color_matrix=bt709:out_range=tv,format=yuv420p,", list(TAG709)
+    if ci["matrix"] == "bt709":
+        return ("scale=in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                if ci["range"] == "pc" else ""), list(TAG709)
+    return "", []
+
+
+def copy_tags(src) -> list:
+    """5.63.0: for a stream copy (-c:v copy) of an H.264 file that does not say its colours: the bitstream filter
+    arguments that write the tags without re-encoding (what color_info takes the file as, which is also what players
+    assume: BT.601 below 720 lines, BT.709 from there up). [] when the file already says, or is not H.264."""
+    ci = color_info(src)
+    if ci["tagged"] or ci["codec"] != "h264" or ci["matrix"] not in ("bt601", "bt709"):
+        return []
+    return ["-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients="
+            f"{6 if ci['matrix'] == 'bt601' else 1}:video_full_range_flag={1 if ci['range'] == 'pc' else 0}"]
+
+
+def keep_tags(src) -> list:
+    """5.63.0: the colour tags a video file carries, as encoder arguments, for a work copy whose picture is not
+    converted (a part cut for a ComfyUI step): ffmpeg 5.1 does not carry them over by itself, and ComfyUI reads an
+    untagged copy of a BT.709 clip as BT.601."""
+    ci = color_info(src)
+    if not ci["tagged"]:
+        return []
+    rng = ["-color_range", "pc" if ci["range"] == "pc" else "tv"]
+    if ci["matrix"] == "bt601":
+        return ["-colorspace", "smpte170m", *rng]
+    if ci["matrix"] == "bt709":
+        return ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", *rng]
+    return []
+
+
+def encode_delivery(src: Path, out: Path, what: str = "final encode") -> Path:
+    """5.63.0: a lossless work file (picture) with its finished AAC sound -> the delivered .mp4: the one lossy picture
+    encode, at the timeline's usual settings; the sound is copied."""
+    pre, tags = to709(src)
+    S._ffmpeg_ok("-i", str(src), "-map", "0:v:0", "-map", "0:a?", *(["-vf", pre.rstrip(",")] if pre else []),
+                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", *(tags or TAG709),
+                 "-c:a", "copy", "-movflags", "+faststart", str(out), what=what)
+    return Path(out)
+
+
+def deliver(raw: Path, out: Path, what: str = "final encode") -> Path:
+    """5.63.0: a lossless master from render_timeline(master=True) becomes the delivered .mp4 (encode_delivery); any
+    other file is only moved, as before."""
+    raw, out = Path(raw), Path(out)
+    if str(raw) not in MASTERS:
+        shutil.move(str(raw), out)
+        return out
+    encode_delivery(raw, out, what)
+    MASTERS.discard(str(raw))
+    raw.unlink(missing_ok=True)
+    return out
 
 
 
@@ -199,6 +303,8 @@ class Renderer:
         if transparent:
             enc = ["-vf", f"{TO709},format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444",
                    "-pix_fmt", "yuva444p10le", "-vendor", "apl0", *TAG709]
+        elif spec.get("_mezz"):                  # 5.63.0: a scene inside a longer video: a lossless work file
+            enc = ["-vf", f"{TO709},format=yuv420p", *MEZZ_V, *TAG709]
         else:
             enc = ["-vf", f"{TO709},format=yuv420p", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
                    "-pix_fmt", "yuv420p", *TAG709, "-movflags", "+faststart"]
@@ -752,9 +858,10 @@ def burn_captions(video: str, words: list[dict], base: Path, style: str, font: s
     srt, vtt = subtitle_files(words, base, end)
     (base.parent / (base.name + "_words.json")).write_text(json.dumps(words, indent=0))
     out = base.with_suffix(".mp4")
-    S._ffmpeg_ok("-i", video, "-vf", f"ass='{_filter_path(ass_path)}':fontsdir='{_filter_path(FONT_DIR)}'",
+    pre, tags = to709(video)                # 5.63.0: an untagged SD clip is converted; the result is always tagged
+    S._ffmpeg_ok("-i", video, "-vf", f"{pre}ass='{_filter_path(ass_path)}':fontsdir='{_filter_path(FONT_DIR)}'",
                  "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                 "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(out), what="caption burn-in")
+                 "-pix_fmt", "yuv420p", *tags, "-c:a", "copy", "-movflags", "+faststart", str(out), what="caption burn-in")
     return {"mp4": out, "srt": srt, "vtt": vtt, "ass": ass_path}
 
 
@@ -849,6 +956,7 @@ def level_final(tmp: Path, out: Path, lufs: Optional[float], what: str = "final 
     plans.append(([], None if not plans else f"{what}: the loudness levelling couldn't run, so the sound is kept as mixed"))
     err = None
     for af, note in plans:
+        used = af[1] if af else ""           # 5.63.0: the filter chain the kept encode was made with
         try:
             S._ffmpeg_ok("-i", str(tmp), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", *af, "-c:a", "aac", "-b:a", "256k",
                          "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out), what=what)
@@ -873,13 +981,14 @@ def level_final(tmp: Path, out: Path, lufs: Optional[float], what: str = "final 
                     got2 = _integrated(again)
                     if got2 is not None and abs(lufs - got2) < abs(lufs - got):
                         again.replace(out)
+                        used = f"{ln_for(round(lufs + lift, 2), 0)},{TP_CHAIN}"
                     else:
                         again.unlink(missing_ok=True)
                 except RuntimeError as exc:
                     again.unlink(missing_ok=True)
                     S.log.warning("%s: the second levelling pass failed: %s", what, str(exc)[-200:])
         if af:
-            _peak_guard(out, what)
+            _peak_guard(out, what, tmp, used)
         return measured
     raise err
 
@@ -895,17 +1004,22 @@ def _true_peak(media: Path) -> Optional[float]:
         return None
 
 
-def _peak_guard(out: Path, what: str) -> None:
+def _peak_guard(out: Path, what: str, mix: Optional[Path] = None, af: str = "") -> None:
     """The AAC encode can still overshoot the limiter by a dB or more (5.45.3 test: edit_video at -0.7 dBTP). When the
-    delivered file peaks above -1 dBTP, encode it once more with the overshoot taken off the gain."""
+    delivered file peaks above -1 dBTP, encode it once more with the overshoot taken off the gain.
+    5.63.0: from the uncompressed mix (mix, with the filter chain af the first encode used) when the caller still has
+    it, so the delivered sound is one AAC generation; decoding the AAC and encoding it again made two."""
     tp = _true_peak(out)
     if tp is None or tp <= -1.0:
         return
     cut = round(tp + 1.3, 2)
     again = out.with_name(out.stem + "_tp" + out.suffix)
+    from_mix = mix is not None and Path(mix).is_file()
+    chain = (f"{af},volume=-{cut}dB,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo" if from_mix and af
+             else f"volume=-{cut}dB")
     try:
-        S._ffmpeg_ok("-i", str(out), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af",
-                     f"volume=-{cut}dB", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+        S._ffmpeg_ok("-i", str(mix if from_mix else out), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af",
+                     chain, "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
                      "-movflags", "+faststart", str(again), what=what)
         tp2 = _true_peak(again)
         if tp2 is not None and tp2 < tp:
@@ -975,11 +1089,15 @@ def _atempo(speed: float) -> str:
 
 
 def _segment(c: dict, i: int, work: Path, w: int, h: int, fps: int, bg: str) -> tuple[Path, float]:
-    """Render one timeline clip to a uniform segment (size, fps, 48 kHz stereo, exact length)."""
-    out = work / f"seg{i:03d}.mp4"
+    """Render one timeline clip to a uniform segment (size, fps, 48 kHz stereo, exact length).
+    5.63.0: a lossless work file (it was x264 CRF 17 + AAC, the first of three lossy encodes of every timeline); a
+    video clip's picture is brought to BT.709 (see to709) and may carry a colour grade (c["grade"], from colormatch);
+    its sound is kept at its own level, and the clip's volume is applied when the segments are joined, so a change
+    of volume alone does not render the picture again."""
+    out = work / f"seg{i:03d}.mkv"
     src, kind = c["src"], c["kind"]
     fit = c.get("fit") or "cover"
-    vol = float(c.get("volume", 1.0))
+    tags = TAG709
     if kind == "image":
         dur = float(c.get("duration") or 4.0)
         motion = c.get("motion") or "zoom_in"
@@ -1000,18 +1118,36 @@ def _segment(c: dict, i: int, work: Path, w: int, h: int, fps: int, bg: str) -> 
         src_len = max(0.1, min(end, full or end) - start)
         dur = float(c["duration"]) if c.get("duration") else src_len / speed
         args = ["-ss", f"{start:.3f}", "-t", f"{dur * speed + 0.05:.3f}", "-i", src]
-        fc = f"[0:v]setpts=PTS/{speed:.4f},{_fit_filter(fit, w, h, bg)},fps={fps},tpad=stop_mode=clone:stop_duration=30,format=yuv420p[v]"
-        if info.get("has_audio") and vol > 0:
-            fc += f";[0:a]aresample=48000,aformat=channel_layouts=stereo,{_atempo(speed)},volume={vol:.3f},apad[a]"
+        pre, tags = to709(src)
+        grade = ""
+        if c.get("grade"):
+            import colormatch
+            grade = colormatch.grade_step(c["grade"])
+        fc = (f"[0:v]setpts=PTS/{speed:.4f},{pre}{grade}{_fit_filter(fit, w, h, bg)},fps={fps},"
+              f"tpad=stop_mode=clone:stop_duration=30,format=yuv420p[v]")
+        if info.get("has_audio"):
+            fc += f";[0:a]aresample=48000,aformat=channel_layouts=stereo,{_atempo(speed)},apad[a]"
             amap = "[a]"
         else:
             args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
             amap = "1:a"
-    S._ffmpeg_ok(*args, "-filter_complex", fc, "-map", "[v]", "-map", amap, "-t", f"{dur:.3f}", "-c:v", "libx264",
-                 "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", *(TAG709 if kind == "image" else []),
-                 "-r", str(fps), "-c:a", "aac", "-b:a", "192k",
-                 "-ar", "48000", "-ac", "2", str(out), what=f"clip {i + 1}")
+    S._ffmpeg_ok(*args, "-filter_complex", fc, "-map", "[v]", "-map", amap, "-t", f"{dur:.3f}", *MEZZ_V, *tags,
+                 "-r", str(fps), *MEZZ_A, str(out), what=f"clip {i + 1}")
     return out, dur
+
+
+def _file_key(path) -> list:
+    try:
+        st = os.stat(path)
+        return [str(path), st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [str(path), 0, 0]
+
+
+def _clip_key(c: dict, w: int, h: int, fps: int, bg: str) -> str:
+    """5.63.0: what a segment's picture and unscaled sound depend on (not the clip's volume or its transition)."""
+    d = {k: v for k, v in c.items() if k not in ("volume", "transition", "transition_seconds")}
+    return json.dumps([d, _file_key(c.get("src")), w, h, fps, bg], sort_keys=True, default=str)
 
 
 def _place(position: str, ow: str = "overlay_w", oh: str = "overlay_h") -> tuple[str, str]:
@@ -1026,33 +1162,64 @@ def _place(position: str, ow: str = "overlay_w", oh: str = "overlay_h") -> tuple
 
 
 def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, cancelled=lambda: False) -> dict:
-    """Render an edit_video timeline (validated params) to out. Returns {"seconds", "layers"}."""
+    """Render an edit_video timeline (validated params) to out. Returns {"seconds", "layers", ...}.
+    5.63.0: the segments and the join are lossless work files and the picture is compressed once (it was encoded
+    three times: CRF 17, 17, 18). What is rendered is remembered in the work folder, so calling again with only the
+    sound changed (clip volumes, audio tracks) mixes the sound again and copies the picture (a film was rendered up
+    to four times for sound-only changes). p["master"]: the picture stays lossless in out, for a caller that burns
+    captions next (burn_captions is then the one lossy encode; deliver() when it turns out there are none)."""
     w, h = SIZES[p["size"]]
     fps = int(p["fps"])
     bg = p.get("background") or "#000000"
+    master = bool(p.get("master"))
     renderer = None
+    memo_file = work / "timeline_memo.json"
+    try:
+        memo = json.loads(memo_file.read_text()) if memo_file.is_file() else {}
+    except (OSError, ValueError):
+        memo = {}
     try:
         # 1) every clip to a uniform segment
-        segs, durs = [], []
+        segs, durs, keys, refit = [], [], [], []
         for i, c in enumerate(p["clips"]):
             if cancelled():
                 raise S.JobCancelled()
-            progress(f"preparing clip {i + 1} of {len(p['clips'])}")
-            seg, d = _segment(c, i, work, w, h, fps, bg)
+            key = _clip_key(c, w, h, fps, bg)
+            seg = work / f"seg{i:03d}.mkv"
+            if memo.get(f"seg{i}") == key and seg.is_file() and memo.get(f"dur{i}"):
+                d = float(memo[f"dur{i}"])
+            else:
+                progress(f"preparing clip {i + 1} of {len(p['clips'])}")
+                memo.pop(f"seg{i}", None)
+                seg, d = _segment(c, i, work, w, h, fps, bg)
+                memo[f"seg{i}"], memo[f"dur{i}"] = key, d
+                memo_file.write_text(json.dumps(memo))
             segs.append(seg)
             durs.append(d)
-        # 2) join with per-cut transitions (xfade overlaps the clips by the transition length)
-        progress("joining")
+            keys.append(key)
+            if c["kind"] == "video" and float(c.get("speed") or 1.0) == 1.0:
+                cf = float(S._probe(c["src"]).get("fps") or 0)
+                if cf and abs(cf - fps) > 0.05:
+                    refit.append((i + 1, cf))
+        # 2) join with per-cut transitions (xfade overlaps the clips by the transition length); the clips' volumes
+        # are applied here, and the picture is only joined again when a segment or a transition changed
+        vols = [float(c.get("volume", 1.0)) if c["kind"] == "video" else 1.0 for c in p["clips"]]
+        join_key = json.dumps([keys, [[c.get("transition") or "cut", c.get("transition_seconds")] for c in p["clips"]]])
+        joined = segs[0] if len(segs) == 1 else work / "joined.mkv"
+        joined_a = work / "joined_a.mkv"
+        have_join = len(segs) == 1 or (memo.get("join") == join_key and joined.is_file())
+        progress("joining" if not have_join else "joining the sound")
         ins, fc = [], []
-        for s_ in segs:
+        for i, s_ in enumerate(segs):
             ins += ["-i", str(s_)]
-        v_prev, a_prev, total = "[0:v]", "[0:a]", durs[0]
+            fc.append(f"[{i}:a]volume={vols[i]:.3f}[ja{i}]")
+        v_prev, a_prev, total = "[0:v]", "[ja0]", durs[0]
         for i in range(1, len(segs)):
             c = p["clips"][i]
             tr = c.get("transition") or "cut"
             t = min(float(c.get("transition_seconds") or 0.5), durs[i - 1] / 2, durs[i] / 2)
             if tr == "cut" or t < 0.05:
-                fc.append(f"{v_prev}{a_prev}[{i}:v][{i}:a]concat=n=2:v=1:a=1[v{i}][a{i}]")
+                fc.append(f"{v_prev}{a_prev}[{i}:v][ja{i}]concat=n=2:v=1:a=1[v{i}][a{i}]")
                 total += durs[i]
             else:
                 off = total - t
@@ -1060,22 +1227,47 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
                 # it: "First input link main timebase (1/1000000) do not match ... (1/12800)")
                 fc.append(f"{v_prev}settb=AVTB,fps={fps}[xa{i}];[{i}:v]settb=AVTB,fps={fps}[xb{i}];"
                           f"[xa{i}][xb{i}]xfade=transition={tr}:duration={t:.3f}:offset={off:.3f}[v{i}]")
-                fc.append(f"{a_prev}[{i}:a]acrossfade=d={t:.3f}[a{i}]")
+                fc.append(f"{a_prev}[ja{i}]acrossfade=d={t:.3f}[a{i}]")
                 total += durs[i] - t
             v_prev, a_prev = f"[v{i}]", f"[a{i}]"
-        joined = work / "joined.mp4"
         if len(segs) == 1:
-            shutil.copyfile(segs[0], joined)
+            S._ffmpeg_ok(*ins, "-filter_complex", ";".join(fc), "-map", a_prev, *MEZZ_A, str(joined_a), what="clip sound")
+        elif have_join:
+            # the picture is decoded for the join's timing only (a cut pads each segment's sound to its picture)
+            S._ffmpeg_ok(*ins, "-filter_complex", ";".join(fc) + f";{v_prev}nullsink", "-map", a_prev, *MEZZ_A,
+                         str(joined_a), what="joining the sound")
         else:
-            S._ffmpeg_ok(*ins, "-filter_complex", ";".join(fc), "-map", v_prev, "-map", a_prev, "-c:v", "libx264",
-                         "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-                         str(joined), what="joining clips")
-        total = float(S._probe(joined).get("duration") or total)
-        # 3) overlays, text layers and audio tracks in one pass
+            memo.pop("join", None)
+            memo.pop("picture", None)
+            S._ffmpeg_ok(*ins, "-filter_complex", ";".join(fc), "-map", v_prev, *MEZZ_V, *TAG709, "-r", str(fps), "-an",
+                         str(joined), "-map", a_prev, *MEZZ_A, str(joined_a), what="joining clips")
+            memo["join"] = join_key
+            memo_file.write_text(json.dumps(memo))
+        vtotal = S._probe(joined).get("duration")
+        if not vtotal:                       # an .mkv video stream may not say its length; its container does
+            vtotal = S._probe(joined_a).get("duration")
+        total = float(vtotal or total)
+        # 3) overlays and text layers: the one lossy picture encode (or lossless, for a master)
+        picture = work / "picture.mkv"
+        pic_key = json.dumps([join_key, [[o, _file_key(o.get("src"))] for o in (p.get("overlays") or [])],
+                              p.get("texts") or [], p.get("font"), p.get("accent"), master, w, h, fps],
+                             sort_keys=True, default=str)
+        # 5.63.0: the first clip's transition is a fade-in from black (or white). Transitions were read for clips
+        # 2..n only, so the opening fade a film asks for ("fadeblack" on its first shot) never happened.
+        c0 = p["clips"][0]
+        fade_in = ""
+        if (c0.get("transition") or "cut") in ("fade", "fadeblack", "fadewhite"):
+            t0 = min(float(c0.get("transition_seconds") or 0.5), durs[0] / 2)
+            if t0 >= 0.05:
+                fade_in = f"fade=t=in:st=0:d={t0:.3f}" + (":color=white" if c0["transition"] == "fadewhite" else "")
+        plain_master = master and not (p.get("overlays") or p.get("texts") or fade_in)
+        if plain_master:
+            picture = joined                 # nothing to draw on a lossless join: it is the master's picture as it is
+        have_picture = plain_master or (memo.get("picture") == pic_key and picture.is_file())
         layers = []                                  # (path, start, end, position, width_frac, fade, opacity, is_video)
         for o in p.get("overlays") or []:
             layers.append(dict(o))
-        if p.get("texts"):
+        if p.get("texts") and not have_picture:
             renderer = Renderer()
             for k, t in enumerate(p["texts"]):
                 progress(f"drawing text {k + 1} of {len(p['texts'])}")
@@ -1089,58 +1281,74 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
                 renderer.still(spec, work, png)
                 layers.append({"src": str(png), "kind": "image", "start": t.get("start", 0), "end": t.get("end"),
                                "position": "full", "width": 1.0, "fade": t.get("fade", 0.25)})
-        inputs = ["-i", str(joined)]
-        fc, v_cur, n_in = [], "[0:v]", 1
-        for k, o in enumerate(layers):
-            st = float(o.get("start") or 0)
-            en = float(o["end"]) if o.get("end") is not None else total
-            en = min(en, total)
-            if en - st < 0.05:
-                continue
-            fade = min(float(o.get("fade", 0.3) or 0), (en - st) / 2)
-            if o["kind"] == "image":
-                inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{en:.3f}", "-i", o["src"]]
-            else:
-                inputs += ["-i", o["src"]]
-            if (o.get("position") or "auto") == "auto":
-                oi = S._probe(o["src"])
-                ow, oh = oi.get("width") or 0, oi.get("height") or 0
-                same = ow and oh and abs(ow / oh - w / h) < 0.02 and ow >= 0.9 * w
-                o["position"] = "full" if same else "center"
-            full = o["position"] == "full"
-            width = 1.0 if full else float(o.get("width") or 0.35)
-            chain = f"[{n_in}:v]format=rgba,"
-            chain += (f"scale={w}:{h}:force_original_aspect_ratio=decrease," if full
-                      else f"scale={_even(w * width)}:-2,")
-            if o["kind"] != "image":
-                chain += f"setpts=PTS-STARTPTS+{st:.3f}/TB,"
-            if float(o.get("opacity", 1.0)) < 1:
-                chain += f"colorchannelmixer=aa={float(o['opacity']):.3f},"
-            if fade > 0:
-                chain += f"fade=t=in:st={st:.3f}:d={fade:.3f}:alpha=1,fade=t=out:st={en - fade:.3f}:d={fade:.3f}:alpha=1,"
-            if o["kind"] == "image" or color_matrix(o["src"]) == "bt709":
-                chain += f"{TO709},format=yuva420p,"          # a picture, or a graphic rendered here: keep its colours
-            chain = chain.rstrip(",") + f"[ov{k}]"
-            fc.append(chain)
-            if o.get("x") is not None and o.get("y") is not None:
-                x, y = f"main_w*{float(o['x']):.4f}", f"main_h*{float(o['y']):.4f}"
-            else:
-                x, y = _place("center" if full else (o.get("position") or "center"))
-            fc.append(f"{v_cur}[ov{k}]overlay=x={x}:y={y}:enable='between(t,{st:.3f},{en:.3f})':eof_action=pass[vo{k}]")
-            v_cur = f"[vo{k}]"
-            n_in += 1
-        # audio: clip sound + extra tracks; music marked duck=true dips under speech (voice tracks and the clips' sound)
+        n_layers = len(p.get("overlays") or []) + len(p.get("texts") or [])
+        if not have_picture:
+            memo.pop("picture", None)
+            inputs = ["-i", str(joined)]
+            fc, v_cur, n_in = [], "[0:v]", 1
+            if fade_in:
+                fc.append(f"[0:v]{fade_in}[vfi]")
+                v_cur = "[vfi]"
+            for k, o in enumerate(layers):
+                st = float(o.get("start") or 0)
+                en = float(o["end"]) if o.get("end") is not None else total
+                en = min(en, total)
+                if en - st < 0.05:
+                    continue
+                fade = min(float(o.get("fade", 0.3) or 0), (en - st) / 2)
+                if o["kind"] == "image":
+                    inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{en:.3f}", "-i", o["src"]]
+                else:
+                    inputs += ["-i", o["src"]]
+                if (o.get("position") or "auto") == "auto":
+                    oi = S._probe(o["src"])
+                    ow, oh = oi.get("width") or 0, oi.get("height") or 0
+                    same = ow and oh and abs(ow / oh - w / h) < 0.02 and ow >= 0.9 * w
+                    o["position"] = "full" if same else "center"
+                full = o["position"] == "full"
+                width = 1.0 if full else float(o.get("width") or 0.35)
+                # 5.63.0: an overlay video's own matrix is read (untagged SD: BT.601), so it lands in BT.709 too
+                om = "" if o["kind"] == "image" else color_info(o["src"])["matrix"]
+                chain = f"[{n_in}:v]" + (f"scale=in_color_matrix={om}," if om in ("bt601", "bt709") else "") + "format=rgba,"
+                chain += (f"scale={w}:{h}:force_original_aspect_ratio=decrease," if full
+                          else f"scale={_even(w * width)}:-2,")
+                if o["kind"] != "image":
+                    chain += f"setpts=PTS-STARTPTS+{st:.3f}/TB,"
+                if float(o.get("opacity", 1.0)) < 1:
+                    chain += f"colorchannelmixer=aa={float(o['opacity']):.3f},"
+                if fade > 0:
+                    chain += f"fade=t=in:st={st:.3f}:d={fade:.3f}:alpha=1,fade=t=out:st={en - fade:.3f}:d={fade:.3f}:alpha=1,"
+                if o["kind"] == "image" or om in ("bt601", "bt709"):
+                    chain += f"{TO709},format=yuva420p,"          # a picture, or a graphic rendered here: keep its colours
+                chain = chain.rstrip(",") + f"[ov{k}]"
+                fc.append(chain)
+                if o.get("x") is not None and o.get("y") is not None:
+                    x, y = f"main_w*{float(o['x']):.4f}", f"main_h*{float(o['y']):.4f}"
+                else:
+                    x, y = _place("center" if full else (o.get("position") or "center"))
+                fc.append(f"{v_cur}[ov{k}]overlay=x={x}:y={y}:enable='between(t,{st:.3f},{en:.3f})':eof_action=pass[vo{k}]")
+                v_cur = f"[vo{k}]"
+                n_in += 1
+            progress("rendering the final video")
+            enc = MEZZ_V if master else ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"]
+            S._ffmpeg_ok(*inputs, *(["-filter_complex", ";".join(fc)] if fc else []), "-map", "0:v:0" if v_cur == "[0:v]" else v_cur,
+                         "-t", f"{total:.3f}", *enc, *TAG709, "-r", str(fps), "-an", str(picture), what="final render")
+            memo["picture"] = pic_key
+            memo_file.write_text(json.dumps(memo))
+        # 4) audio: clip sound + extra tracks; music marked duck=true dips under speech (voice tracks and the clips' sound)
+        inputs = ["-i", str(picture), "-i", str(joined_a)]
+        fc, n_in = [], 2
         tracks = [t for t in (p.get("audio") or []) if float(t.get("start") or 0) < total]
         ducking = any((t.get("role") or "music") == "music" and t.get("duck", True) for t in tracks)
         keep = p.get("keep_clip_audio", True)
         mix_in, sidechain, music = [], [], []
         if keep:
             if ducking:
-                fc.append("[0:a]asplit=2[clipmix][clipsc]")
+                fc.append("[1:a]asplit=2[clipmix][clipsc]")
                 mix_in.append("[clipmix]")
                 sidechain.append("[clipsc]")
             else:
-                mix_in.append("[0:a]")
+                mix_in.append("[1:a]")
         for k, t in enumerate(tracks):
             st = float(t.get("start") or 0)
             inputs += (["-stream_loop", "-1"] if t.get("loop") else []) + \
@@ -1205,21 +1413,27 @@ def render_timeline(p: dict, out: Path, work: Path, progress=lambda m: None, can
         # (mono WAV) and then fails to match the already-open AAC encoder unless the last link is pinned
         fc.append(f"{mix}apad,atrim=0:{total:.3f}"
                   + ",aresample=48000,aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo[aout]")
-        # tag the colours unless a clip is old-style SD video that does not say what it is (players read that as BT.601)
-        sd601 = any(c["kind"] == "video" and not color_matrix(c["src"]) and int(S._probe(c["src"]).get("height") or 0) < 720
-                    for c in p["clips"])
-        progress("rendering the final video")
+        progress("mixing the sound")
         mixed = out.with_name(out.stem + "_mix.mkv")          # picture + uncompressed sound; the sound is levelled next
         try:
-            S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "0:v" if v_cur == "[0:v]" else v_cur, "-map", "[aout]",
-                         "-t", f"{total:.3f}",
-                         "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", *([] if sd601 else TAG709),
-                         "-r", str(fps), "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", str(mixed), what="final render")
+            S._ffmpeg_ok(*inputs, "-filter_complex", ";".join(fc), "-map", "0:v:0", "-map", "[aout]",
+                         "-t", f"{total:.3f}", "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", str(mixed),
+                         what="final mix")
             progress("levelling the sound")
             level_final(mixed, out, lufs)
         finally:
             mixed.unlink(missing_ok=True)
-        return {"seconds": total, "layers": len(layers), "lufs": lufs, "size": [w, h], "fps": fps}
+        if master:
+            MASTERS.add(str(out))
+        else:
+            MASTERS.discard(str(out))
+        notes = []
+        if refit:
+            # 5.63.0: said, not silent: these clips had frames repeated or dropped to fit the timeline's rate
+            notes.append("clip(s) " + ", ".join(f"{i} ({cf:g} fps)" for i, cf in refit[:8])
+                         + f" do not run at the timeline's {fps} fps and were fitted to it by repeating or dropping "
+                         "frames; leave fps out (edit_video then takes it from the clips) or pass the clips' own rate")
+        return {"seconds": total, "layers": n_layers, "lufs": lufs, "size": [w, h], "fps": fps, "notes": notes}
     finally:
         if renderer:
             renderer.close()
@@ -1236,6 +1450,7 @@ def run_edit(client, jid: str) -> None:
         w, h = r["size"]
         notes = [f"{len(p['clips'])} clip(s), {r['layers']} overlay/text layer(s), {len(p.get('audio') or [])} audio track(s); "
                  f"{w}x{h} {r['fps']} fps, {r['seconds']:.1f} s" + (f", loudness {r['lufs']} LUFS" if r["lufs"] else "")]
+        notes += r.get("notes") or []          # 5.63.0: e.g. clips fitted to another frame rate
         _done(jid, job, {"mp4": S._url(out)}, out, notes=notes)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1365,20 +1580,23 @@ def run_reformat(client, jid: str) -> None:
         limit = p.get("max_seconds")
         dest = S._dest(job["library"], "video")
         out = dest / f"{job['name']}_{jid[:8]}.mp4"
+        pre, tags = to709(video)             # 5.63.0: an untagged SD source is BT.601; the result is BT.709 and says so
+        vf = pre + vf
         S._update(jid, progress="rendering")
         if lufs and info.get("has_audio"):                    # levelled in two passes (see level_final)
             mixed = out.with_name(out.stem + "_mix.mkv")
             try:
                 S._ffmpeg_ok("-i", video, *(["-t", f"{float(limit):.3f}"] if limit else []), "-filter_complex", f"[0:v]{vf}[v]",
                              "-map", "[v]", "-map", "0:a:0", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                             "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", str(mixed), what="reformat")
+                             "-pix_fmt", "yuv420p", *tags, "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", str(mixed),
+                             what="reformat")
                 level_final(mixed, out, lufs, what="reformat sound")
             finally:
                 mixed.unlink(missing_ok=True)
         else:
             S._ffmpeg_ok("-i", video, *(["-t", f"{float(limit):.3f}"] if limit else []), "-filter_complex", f"[0:v]{vf}[v]",
                          "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(out),
+                         "-pix_fmt", "yuv420p", *tags, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(out),
                          what="reformat")
         plat = p.get("platform") or "none"
         longest = PLATFORMS[plat][3]
@@ -1450,7 +1668,9 @@ transparent: no background (for overlays on video). meme_style: classic (outline
 
 def _timeline_fps(clips: list) -> int:
     """edit_video without fps (5.45.2): the frame rate most of its video clips have (24 / 25 / 30), so generated 24 fps
-    clips aren't pulled onto a 30 fps timeline and judder; 30 for stills only."""
+    clips aren't pulled onto a 30 fps timeline and judder; 30 for stills only.
+    5.63.0: a whole-number rate from 12 to 60 is kept as it is (32 fps FILM-smoothed body shots and 48 fps DFR clips
+    were snapped to 30, which drops frames unevenly); only other rates snap to 24 / 25 / 30."""
     from collections import Counter
     seen = Counter()
     for c in clips:
@@ -1460,7 +1680,9 @@ def _timeline_fps(clips: list) -> int:
             info = {}
         f = info.get("fps")
         if f:
-            seen[min((24, 25, 30), key=lambda x: abs(x - float(f)))] += float(info.get("duration") or 1)
+            f = float(f)
+            rate = round(f) if 12 <= round(f) <= 60 and abs(f - round(f)) < 0.05 else min((24, 25, 30), key=lambda x: abs(x - f))
+            seen[rate] += float(info.get("duration") or 1)
     return seen.most_common(1)[0][0] if seen else 30
 
 
@@ -1595,7 +1817,9 @@ audio: extra tracks. Each: {"src", "start": where on the timeline (s), "trim_sta
   "role": "music" (default; dips automatically under speech when "duck" is true, the default), "voice" (narration:
   music ducks under it) or "sfx", "fade_in", "fade_out" (music default 1.5), "loop": repeat to fill}.
 keep_clip_audio: keep the clips' own sound (music ducks under it).
-fps: 24, 25 or 30 (default: the frame rate most of the video clips have, 30 for stills only).
+fps: 24, 25 or 30 (default: the frame rate most of the video clips have, kept as it is when it is a whole number
+  such as 24, 25, 30, 32 or 48; 30 for stills only). A clip at another rate has frames repeated or dropped to fit, and
+  the job's notes name it.
 loudness: youtube = -14 LUFS (also Shorts/Reels/TikTok), broadcast = -23.
 font, accent: style for texts (as make_graphic). background: bar/pad colour (default black).
 """ + S.LIBRARY_NOTE + "\nname: optional.\n\n" + S.MEDIA_NOTE)
