@@ -26,6 +26,13 @@ services:
       NVIDIA_VISIBLE_DEVICES: all
       TORCH_INDEX: https://download.pytorch.org/whl/cu130
     image: foundry/comfyui:local
+    # WARNING (5.63.0): this publishes ComfyUI on every address of the host. ComfyUI has no login, and GUI_PASSWORD,
+    # MCP_TOKEN and the private PIN do not apply to it: any device on the LAN can queue its own workflows, call
+    # /interrupt or /free while a job runs, and read a running job's prompt (/queue) and its pictures (/view),
+    # a private library's too. media-mcp does not need this port (it reaches ComfyUI as http://comfyui:8188 inside
+    # the compose network). If you only use ComfyUI's page through a reverse proxy, bind the port to the proxy's
+    # side: '127.0.0.1:8188:8188' (proxy on this host) or '<proxy address>:8188:8188', or remove the mapping.
+    # See "Ports the compose file publishes" in the README.
     ports:
       - '8188:8188'
     pull_policy: never
@@ -105,6 +112,9 @@ services:
       NVIDIA_VISIBLE_DEVICES: all
       LEVO_DIR: /levo
       PORT: '8191'
+    # WARNING (5.63.0): the LeVo service has no login either; anyone on the LAN who reaches this port can start,
+    # cancel and download songs. media-mcp uses http://levo:8191 inside the compose network and does not need the
+    # host port: bind it to '127.0.0.1:8196:8191' or remove the mapping unless you call the service yourself.
     ports:
       - '8196:8191'
     volumes:

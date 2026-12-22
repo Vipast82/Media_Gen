@@ -37,6 +37,14 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, R
 
 UI_DIR = Path(os.environ.get("UI_DIR", Path(__file__).parent / "ui"))
 GUI_PASSWORD = os.environ.get("GUI_PASSWORD", "")
+# 5.63.0: MCP_TOKEN guards /mcp only. With a token and no console password, POST /api/tools/<tool> still ran every
+# tool for anyone who could reach the port, so the token kept nobody out. In that setup the console now asks for the
+# MCP token as its password (set GUI_PASSWORD to give the console a password of its own), and a script may send it as
+# "Authorization: Bearer <token>". CONSOLE_OPEN=1 keeps the console open on purpose, as it was.
+TOKEN_AS_PASSWORD = (not GUI_PASSWORD and bool(os.environ.get("MCP_TOKEN", "").strip())
+                     and os.environ.get("CONSOLE_OPEN", "").strip().lower() not in ("1", "true", "yes", "on"))
+if TOKEN_AS_PASSWORD:
+    GUI_PASSWORD = os.environ.get("MCP_TOKEN", "").strip()
 COMFY_INPUT_DIR = Path(os.environ.get("COMFY_INPUT_DIR", "/comfy-input"))
 DOCKER_SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 LOG_CONTAINERS = [c.strip() for c in os.environ.get("LOG_CONTAINERS", "media-mcp,media-comfyui,media-levo").split(",") if c.strip()]
@@ -170,6 +178,11 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     def _authed(request: Request) -> bool:
         if not GUI_PASSWORD:
             return True
+        if TOKEN_AS_PASSWORD:          # 5.63.0: a script sends the MCP token as it does to /mcp (no login, no cookie)
+            auth = request.headers.get("authorization", "")
+            given = auth[7:].strip() if auth[:7].lower() == "bearer " else request.headers.get("x-api-key", "")
+            if given and hmac.compare_digest(given.encode(), GUI_PASSWORD.encode()):
+                return True
         tok = request.cookies.get(COOKIE, "")
         exp, _, sig = tok.partition(".")
         if not (exp.isascii() and exp.isdigit()) or int(exp) < time.time():
@@ -229,6 +242,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             return True
         except ValueError:
             return False
+
+    S.HOST_GATE["fn"] = _host_ok          # 5.63.0: /files and /upload ask it too when ALLOWED_HOSTS is a list
+    if TOKEN_AS_PASSWORD:
+        S.log.info("MCP_TOKEN is set and GUI_PASSWORD is not: the console asks for the MCP token as its password")
 
     def api(path: str, methods=("GET",), auth: bool = True):
         """Register a JSON API route. Mutating calls need the X-MG header (a cross-site page can't send it)."""
@@ -306,18 +323,37 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 # where ComfyUI's folder is on the host, only so the console's setup hints can show real paths
                 "host_comfy_dir": COMFY_HOST_DIR if ok else ""}
 
+    # 5.63.0: TRUSTED_PROXY = the reverse proxy's address(es) or network(s), comma-separated. When set, X-Real-IP is
+    # believed only from there. Unset keeps the old rule (believed from any private address), which a LAN client can
+    # use to pose as a new client for every try; the overall limit on wrong passwords below is what holds then.
+    _trusted_proxy: list = []
+    for _net in os.environ.get("TRUSTED_PROXY", "").split(","):
+        if _net.strip():
+            try:
+                _trusted_proxy.append(ipaddress.ip_network(_net.strip(), strict=False))
+            except ValueError:
+                S.log.warning("TRUSTED_PROXY: %r is not an address or network; ignored", _net.strip())
+    LOGIN_MAX_HOUR = int(os.environ.get("LOGIN_MAX_HOUR", "60") or 0)     # wrong passwords an hour, all clients; 0 = no limit
+
     def _client_key(request: Request) -> str:
         """Who is asking, for the wrong-password limits: behind the reverse proxy every request comes from the proxy's
-        address, so the proxy's X-Real-IP (which it sets itself) is used when the direct peer is a private address."""
+        address, so the proxy's X-Real-IP (which it sets itself) is used when the direct peer is the proxy
+        (TRUSTED_PROXY) or, with no TRUSTED_PROXY set, a private address."""
         peer = request.client.host if request.client else "?"
         real = (request.headers.get("x-real-ip") or "").strip()
         try:
-            import ipaddress
-            if real and not ipaddress.ip_address(peer).is_global:
-                return real
+            addr = ipaddress.ip_address(peer)
+            if real and (any(addr in n for n in _trusted_proxy) if _trusted_proxy else not addr.is_global):
+                return str(ipaddress.ip_address(real))      # 5.63.0: an address only, never free text as a table key
         except ValueError:
             pass
         return peer
+
+    def _prune_fails() -> None:
+        """5.63.0: forget clients whose last wrong try is older than the longest window (the table grew for ever)."""
+        cut = time.time() - 3600
+        for k in [k for k, v in _login_fail.items() if not v or v[-1] < cut]:
+            _login_fail.pop(k, None)
 
     def _pin_guard(request: Request) -> str:
         """PIN tries: 8 per 5 minutes per client and 40 per hour in all (a 4-digit PIN otherwise falls in minutes)."""
@@ -332,6 +368,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         now_ = time.time()
         _login_fail[key] = [t for t in _login_fail.get(key, []) if t > now_ - 300] + [now_]
         _login_fail["p:*"] = [t for t in _login_fail.get("p:*", []) if t > now_ - 3600] + [now_]
+        _prune_fails()
 
     @api("/api/login", methods=("POST",), auth=False)
     async def login(request: Request):
@@ -339,11 +376,18 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         recent = [t for t in _login_fail.get(ip, []) if t > time.time() - 300]
         if len(recent) >= 8:
             raise ApiError("too many wrong passwords; wait 5 minutes", 429)
+        everyone = [t for t in _login_fail.get("l:*", []) if t > time.time() - 3600]
+        if LOGIN_MAX_HOUR > 0 and len(everyone) >= LOGIN_MAX_HOUR:
+            # 5.63.0: an overall limit, as the PIN has: a new X-Real-IP per try got past the per-client one
+            raise ApiError("too many wrong passwords from all clients in the last hour; wait, or restart media-mcp "
+                           "to clear the count", 429)
         body = await _json(request)
         if not GUI_PASSWORD:
             return {"ok": True}
         if not hmac.compare_digest(str(body.get("password", "")).encode(), GUI_PASSWORD.encode()):
             _login_fail[ip] = recent + [time.time()]
+            _login_fail["l:*"] = everyone + [time.time()]
+            _prune_fails()
             await asyncio.sleep(1)
             raise ApiError("wrong password", 401)
         _login_fail.pop(ip, None)
@@ -434,17 +478,29 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             out["position"] = S._position(j["id"])
         return out
 
-    def _jobs_snapshot() -> list[dict]:
+    def _deep(jobs: list[dict]) -> list[dict]:
+        """Copies of job records that are safe to read while the workers go on changing the originals."""
+        try:
+            return json.loads(json.dumps(jobs))
+        except (RuntimeError, ValueError):         # a job changed mid-copy: take the slow, consistent path
+            with S._lock:      # (a private job's placeholder stays the placeholder: never the record behind it)
+                return [json.loads(json.dumps(j if j.get("hidden") else S._jobs.get(j["id"], j))) for j in jobs]
+
+    def _jobs_snapshot(deep: bool = True) -> list[dict]:
         """Every job this request may list. Jobs of a private library that isn't the selected one are left out; while
-        they wait or run they show as a nameless placeholder, so the queue and the GPU's state still add up."""
+        they wait or run they show as a nameless placeholder, so the queue and the GPU's state still add up.
+        deep=False (5.63.0): the records' own fields only (status, tool, library, dates), for filtering and counting;
+        what they hold (params, files, notes) is still the live job's, so pass the few that are shown through _deep().
+        The full copy of every record on each poll took 0.35 s with 8,000 stored jobs."""
         priv = S.private_names()
         with S._lock:                          # only a shallow copy under the lock; the deep copy runs outside it
             jobs = [dict(j) for j in S._jobs.values()]
-        try:
-            jobs = json.loads(json.dumps(jobs))
-        except (RuntimeError, ValueError):         # a job changed mid-copy: take the slow, consistent path
-            with S._lock:
-                jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()]
+        if deep:
+            try:
+                jobs = json.loads(json.dumps(jobs))
+            except (RuntimeError, ValueError):         # a job changed mid-copy: take the slow, consistent path
+                with S._lock:
+                    jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()]
         if not priv:
             return jobs
         listed = _vw()["listed"]
@@ -509,9 +565,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             _health_cache.update(t=time.time(), data={"healthy": healthy, **info})
         return _health_cache["data"]
 
-    @api("/api/overview")
-    async def overview(request: Request):
-        jobs = _jobs_snapshot()
+    def _overview_jobs() -> dict:
+        # 5.63.0: off the event loop (it ran in the handler and held up MCP calls, file serving and /health for as
+        # long as the copy took), and only the jobs that are shown are copied in full
+        jobs = _jobs_snapshot(deep=False)
         counts = {s: 0 for s in ("queued", "running", "done", "failed", "cancelled")}
         for j in jobs:
             counts[j["status"]] = counts.get(j["status"], 0) + 1
@@ -521,15 +578,21 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         last24 = [j for j in jobs if (_epoch(j.get("created")) or 0) > day_ago]
         recent = sorted((j for j in jobs if j["status"] == "done" and not j.get("parent")),
                         key=lambda j: j.get("finished") or "", reverse=True)[:12]
+        return {"counts": counts, "last24": {s: sum(1 for j in last24 if j["status"] == s) for s in counts},
+                "active": [_summary(j) for j in _deep(active)], "recent": [_summary(j) for j in _deep(recent)]}
+
+    @api("/api/overview")
+    async def overview(request: Request):
+        part = await _thread(_overview_jobs)
         try:
             hs = await asyncio.wait_for(_health_summary(), timeout=6)
         except Exception as exc:  # noqa: BLE001
             hs = {"healthy": False, "error": str(exc)}
         return {
-            "version": S.SERVER_VERSION, "paused": S.QUEUE_PAUSED.is_set(), "counts": counts,
+            "version": S.SERVER_VERSION, "paused": S.QUEUE_PAUSED.is_set(), "counts": part["counts"],
             "quality": S.quality_for(),
-            "last24": {s: sum(1 for j in last24 if j["status"] == s) for s in counts},
-            "active": [_summary(j) for j in active], "recent": [_summary(j) for j in recent],
+            "last24": part["last24"],
+            "active": part["active"], "recent": part["recent"],
             "health": {k: hs.get(k) for k in ("healthy", "comfyui", "levo", "voice_nodes", "3d_models", "prompt_llm", "error")},
             "max_queue": S.MAX_QUEUE, "worker_alive": any(t.name == "job-worker" and t.is_alive() for t in threading.enumerate()),
         }
@@ -544,23 +607,31 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             offset = max(0, int(q.get("offset", 0)))
         except ValueError:
             raise ApiError("limit and offset must be numbers")
-        jobs = _jobs_snapshot()
-        if status:
-            wanted = set(status.split(","))
-            jobs = [j for j in jobs if j["status"] in wanted]
-        if tool:
-            jobs = [j for j in jobs if j["tool"] == tool]
-        if lib:
-            jobs = [j for j in jobs if j.get("library") == lib]
-        if q.get("project"):
-            jobs = [j for j in jobs if j.get("project") == q.get("project")]
-        if text:
-            jobs = [j for j in jobs if text in json.dumps({k: j.get(k) for k in ("id", "name", "model", "tool", "params", "error")}).lower()]
-        if q.get("steps", "") not in ("1", "true"):        # steps of a pipeline job are shown on its own page
-            jobs = [j for j in jobs if not j.get("parent")]
-        jobs.sort(key=lambda j: j["created"], reverse=True)
-        tools = sorted({j["tool"] for j in _jobs_snapshot()})
-        return {"total": len(jobs), "offset": offset, "jobs": [_summary(j) for j in jobs[offset:offset + limit]], "tools": tools}
+        project, steps = q.get("project"), q.get("steps", "") in ("1", "true")
+
+        def listing() -> dict:
+            # 5.63.0: in a thread, one snapshot instead of two (the second was only for the tool names), and a full
+            # copy only of the page that is shown (and of everything when a text search reads the params)
+            jobs = _jobs_snapshot(deep=bool(text))
+            tools = sorted({j["tool"] for j in jobs})
+            if status:
+                wanted = set(status.split(","))
+                jobs = [j for j in jobs if j["status"] in wanted]
+            if tool:
+                jobs = [j for j in jobs if j["tool"] == tool]
+            if lib:
+                jobs = [j for j in jobs if j.get("library") == lib]
+            if project:
+                jobs = [j for j in jobs if j.get("project") == project]
+            if text:
+                jobs = [j for j in jobs if text in json.dumps({k: j.get(k) for k in ("id", "name", "model", "tool", "params", "error")}).lower()]
+            if not steps:                                  # steps of a pipeline job are shown on its own page
+                jobs = [j for j in jobs if not j.get("parent")]
+            jobs.sort(key=lambda j: j["created"], reverse=True)
+            page = jobs[offset:offset + limit]
+            return {"total": len(jobs), "offset": offset,
+                    "jobs": [_summary(j) for j in (page if text else _deep(page))], "tools": tools}
+        return await _thread(listing)
 
     @api("/api/jobs/{jid}")
     async def job_detail(request: Request):
@@ -578,7 +649,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         kids = [S._get(c) for c in j.get("children") or []]
         par = S._get(j["parent"]) if j.get("parent") else None
         return {"job": clean, "summary": _summary(j), "files": files,
-                "retries": [x["id"] for x in _jobs_snapshot() if x.get("retry_of") == j["id"]],
+                "retries": [x["id"] for x in _jobs_snapshot(deep=False) if x.get("retry_of") == j["id"]],
                 "steps": [_summary(k) for k in kids if k],
                 "parent": {"id": par["id"], "name": par["name"], "tool": par["tool"], "status": par["status"]} if par else None}
 
@@ -786,7 +857,19 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             own = getattr(sys.modules.get("private"), "CONSOLE_DOC", {})     # the private tools' listing for chat is shorter
             _tools_cache["tools"] = [{"name": t.name, "description": own.get(t.name) or t.description or "",
                                       "schema": full[1].get(t.name, t.inputSchema)} for t in tools]
-        return {"tools": _tools_cache["tools"], "libraries": _libs_for_view(), "public_base_url": S.PUBLIC_BASE_URL}
+        tools = _tools_cache["tools"]
+        if not _unlocked(request):
+            # 5.63.0: the private tools' forms list the saved presets by name; not for a browser without the PIN
+            ptools = getattr(sys.modules.get("private"), "PRIVATE_TOOLS", ())
+            tools = [_no_presets(t) if t["name"] in ptools else t for t in tools]
+        return {"tools": tools, "libraries": _libs_for_view(), "public_base_url": S.PUBLIC_BASE_URL}
+
+    def _no_presets(tool: dict) -> dict:
+        t = json.loads(json.dumps(tool))
+        for prop in ((t.get("schema") or {}).get("properties") or {}).values():
+            if isinstance(prop, dict) and "x-presets" in prop:
+                prop["x-presets"] = []
+        return t
 
     def _libs_for_view() -> list[dict]:
         """All libraries; a locked private one shows only its name."""
@@ -1050,10 +1133,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         g = tg.commit()
         return {"ok": not errors, "removed": removed, "errors": errors, "trash": g["id"] if g else None}
 
+    # 5.63.0: the trash follows the PIN like the job list does. A browser that has not entered it sees no group of a
+    # private library (the label is the deleted job's name, the files are its paths) and cannot restore or empty one.
     @api("/api/library/trash")
     async def library_trash(request: Request):
         import libtrash
-        return await _thread(libtrash.list_groups)
+        return await _thread(libtrash.list_groups, set(_vw()["locked"]))
 
     @api("/api/library/trash/restore", methods=("POST",))
     async def library_trash_restore(request: Request):
@@ -1062,7 +1147,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         ids = body.get("ids") or []
         if not isinstance(ids, list) or not ids:
             raise ApiError("ids must be a list of trash groups")
-        return await _thread(lambda: libtrash.restore([str(x) for x in ids][:500]))
+        locked = set(_vw()["locked"])
+        return await _thread(lambda: libtrash.restore([str(x) for x in ids][:500], locked))
 
     @api("/api/library/trash/empty", methods=("POST",))
     async def library_trash_empty(request: Request):
@@ -1071,7 +1157,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         ids = body.get("ids")
         if ids is not None and not isinstance(ids, list):
             raise ApiError("ids must be a list, or left out to empty the whole trash")
-        return await _thread(lambda: libtrash.empty([str(x) for x in ids] if ids else None))
+        locked = set(_vw()["locked"])
+        return await _thread(lambda: libtrash.empty([str(x) for x in ids] if ids else None, locked))
 
     # ---------------------------------------------------------------- 5.60: golden-set bench and compare page
     @api("/api/bench/cases")
@@ -2018,6 +2105,17 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     @api("/api/notify", methods=("POST",))
     async def notify_save(request: Request):
         body = await _json(request)
+        # 5.63.0: what private jobs say in a notice, and where notices go while they say it, needs the PIN: without
+        # it a console session could switch private_details on (or point the address elsewhere while it is on) and
+        # read every private job's name, error text and file links from its own webhook.
+        cur = _insight().notify_settings()
+        if not _unlocked(request):
+            if "private_details" in body and bool(body["private_details"]) != bool(cur.get("private_details")):
+                raise ApiError("enter the PIN for private libraries first (details of private jobs in notices)", 403)
+            moved = [k for k in ("ntfy_url", "webhook_url") if k in body and str(body[k] or "").strip() != str(cur.get(k) or "")]
+            if cur.get("private_details") and moved:
+                raise ApiError("enter the PIN for private libraries first: notices carry the details of private jobs, "
+                               "so their address can only be changed with the PIN", 403)
         try:
             return _insight().save_notify(body)
         except ValueError as exc:
@@ -2292,7 +2390,13 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         rq = _req()
         tool = str(body.get("tool") or "")
         args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        if _req_shut(rq, request, tool):
+            return {"known": False}
         return await _thread(lambda: rq.status(tool, args))
+
+    def _req_shut(rq, request: Request, tool: str) -> bool:
+        """5.63.0: a private tool's model list is its preset's files; a browser without the PIN gets none of it."""
+        return tool in getattr(rq, "PRIVATE_TOOLS", ()) and not _unlocked(request)
 
     @api("/api/requirements/download", methods=("POST",))
     async def requirements_download(request: Request):
@@ -2301,7 +2405,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         rq = _req()
         tool = str(body.get("tool") or "")
         args = body.get("args") if isinstance(body.get("args"), dict) else {}
-        st = await _thread(lambda: rq.status(tool, args))
+        st = {"known": False} if _req_shut(rq, request, tool) else await _thread(lambda: rq.status(tool, args))
         if not st.get("known"):
             raise ApiError("this tool needs no model files")
         want = [e for e in st["files"] + (st["optional"] if body.get("optional") else [])
@@ -2329,7 +2433,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def models_usage(request: Request):
         rq = _req()
         try:
-            return await _thread(rq.usage_report)
+            # 5.63.0: a browser without the PIN is told that a private preset uses a file, not the preset's name
+            return await _thread(rq.usage_report, not _unlocked(request))
         except Exception as exc:  # noqa: BLE001
             raise ApiError(str(exc))
 

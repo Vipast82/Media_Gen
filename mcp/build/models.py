@@ -518,11 +518,14 @@ def _dl_file() -> Path:
 
 
 def _persist():
+    # 5.63.0: the write and the rename are under the lock too. The download thread (every 5 s) and the console's
+    # actions wrote the same downloads.tmp at once; the loser's rename raised FileNotFoundError, which marked a
+    # running download failed ("couldn't write the file") or answered the console with HTTP 500.
     with _lock:
         data = json.dumps(_items[-200:], indent=1)
-    tmp = _dl_file().with_suffix(".tmp")
-    tmp.write_text(data)
-    tmp.replace(_dl_file())
+        tmp = _dl_file().with_suffix(".tmp")
+        tmp.write_text(data)
+        tmp.replace(_dl_file())
 
 
 def list_downloads() -> list:

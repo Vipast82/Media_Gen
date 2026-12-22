@@ -159,8 +159,22 @@ def _queue_room() -> int:
         return 0
 
 
+_feed_lock = threading.Lock()
+
+
 def feed_once() -> int:
     """Submit waiting calls while the queue has room. Returns how many were submitted."""
+    # 5.63.0: one feeder at a time. The 30 s feeder thread and POST /api/bench/run both call this; each read the run
+    # file and called the tool outside the lock, so the same waiting case could be submitted twice.
+    if not _feed_lock.acquire(blocking=False):
+        return 0
+    try:
+        return _feed_waiting()
+    finally:
+        _feed_lock.release()
+
+
+def _feed_waiting() -> int:
     sent = 0
     for f in sorted((_root() / "runs").glob("*.json")):
         rec = _read(f, None) or {}

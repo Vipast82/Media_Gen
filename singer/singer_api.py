@@ -60,6 +60,9 @@ def write_status(jid: str, **fields):
 
 
 SCORE_KEEP_SECONDS = int(os.environ.get("SCORE_KEEP_SECONDS", "900"))
+# 5.63.0: the longest one score job may take (media-mcp stops waiting after 900 s). A judge model that hung kept the
+# service busy with that job for ever, so every later job was answered "busy". 0 = no limit, as before.
+SCORE_JOB_SECONDS = int(os.environ.get("SCORE_JOB_SECONDS", "1200") or 0)
 _scorer: dict = {"proc": None, "last": 0.0, "log": None}
 
 
@@ -100,9 +103,17 @@ def run_score(jid: str):
             return
         p.stdin.write(str(WORK / jid) + "\n")
         p.stdin.flush()
+        t0 = time.time()
         while True:
             st = read_status(jid) or {}
             if st.get("state") in ("done", "failed", "cancelled"):
+                break
+            if SCORE_JOB_SECONDS > 0 and time.time() - t0 > SCORE_JOB_SECONDS and p.poll() is None:
+                with _lock:               # the scorer is stuck in this job: stop it; the next job starts a new one
+                    p.terminate()
+                    _scorer["proc"] = None
+                write_status(jid, state="failed", error=f"the audio judges did not finish within {SCORE_JOB_SECONDS} s; "
+                                                        "the scoring process was stopped")
                 break
             if p.poll() is not None:
                 if st.get("cancel_requested"):

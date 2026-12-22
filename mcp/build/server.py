@@ -138,9 +138,16 @@ def _redact(text: str) -> str:
         for lib in priv:
             text = re.sub(rf"(/files/{re.escape(lib)}/|/api/private/refs/{re.escape(lib)}/)[^\s\"']+", r"\1...", text)
             text = re.sub(rf"(%2Ffiles%2F{re.escape(lib)}%2F)[^\s\"'&]+", r"\1...", text, flags=re.I)
+            # 5.63.0: and from paths on disk (ffmpeg and encode warnings name the file, not the job)
+            text = re.sub(rf"({re.escape(str(OUTPUT_ROOT))}/{re.escape(lib)}/)[^\s\"']+", r"\1...", text)
         for jid in set(re.findall(r"\b[0-9a-f]{12}\b", text)):
             job = _jobs.get(jid)
             if job and job.get("library") in priv and "/api/" not in text:
+                return f"job {jid} (private library): details not logged"
+        # 5.63.0: a line that names a file as <name>_<first 8 of the job id> carried the name (the prompt's words)
+        for short in set(re.findall(r"_([0-9a-f]{8})(?![0-9a-f])", text)):
+            jid = next((j for j in list(_jobs) if j.startswith(short)), None)
+            if jid and (_jobs.get(jid) or {}).get("library") in priv and "/api/" not in text:
                 return f"job {jid} (private library): details not logged"
     except Exception:  # noqa: BLE001      (also covers lines logged before the job store exists)
         pass
@@ -882,11 +889,142 @@ def _wants_finish(job: dict) -> bool:
 JOB_END_HOOKS: list = []          # functions(job) called once when a top-level job ends (done / failed / cancelled)
 
 
+# 5.63.0: a private library keeps a picture or clip only when it passed the age check, whatever made it. Until now
+# only the main file of a single picture or clip job was checked (5.61): the best level's alternates, the 2x copy,
+# the steps of a pipeline and every long (joined) video went into the library unseen. The check is made in one place,
+# when a job of a private library is recorded as done, on every picture and clip the job lists. It fails closed: a
+# file that fails, or that cannot be checked (no vision model, the check itself failing), is deleted.
+AGE_PICTURES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif", ".tif", ".tiff"}
+AGE_CLIPS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".gif"}
+AGE_REFUSED = ("the result was not kept: the age check said someone in it may look under 18, or it could not tell "
+               "(or could not run). Describe everyone clearly as an adult.")
+_age_passed: dict = {}            # SHA-1 of files that passed, so an unchanged file or a copy is not asked about twice
+
+
+def _age_digest(path: Path) -> Optional[str]:
+    try:
+        import hashlib
+        h = hashlib.sha1()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def age_mark_ok(path) -> None:
+    """Record a file as passed without asking again: only for a file put together from pictures that passed (the
+    private pipeline's sheet of its candidates)."""
+    key = _age_digest(Path(path))
+    if key:
+        _age_passed[key] = True
+
+
+def age_check_file(path: Path) -> bool:
+    """May this file stay in a private library? True for anything that is not a picture or a clip, and for a picture
+    or clip the vision model passed. A clip is looked at on 3 frames, and on more the longer it is (12 at most)."""
+    path = Path(path)
+    ext = path.suffix.lower()
+    if ext not in AGE_PICTURES and ext not in AGE_CLIPS:
+        return True
+    key = _age_digest(path)
+    if key and key in _age_passed:
+        return True
+    mod = sys.modules.get("private")
+    try:
+        if mod is None or key is None:
+            bad = True
+        elif ext in AGE_CLIPS:
+            seconds = float(_probe(path).get("duration") or 0)
+            bad = bool(mod.video_minor(path, frames=max(3, min(12, int(seconds // 5) + 1))))
+        else:
+            bad = bool(mod.picture_minor(path))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("age check of a private library's file failed (%s); the file is not kept", exc)
+        bad = True
+    if not bad:
+        _age_passed[key] = True
+        if len(_age_passed) > 4000:
+            _age_passed.pop(next(iter(_age_passed)))
+    return not bad
+
+
+def _private_gate(jid: str, fields: dict) -> dict:
+    """The fields for _update(status="done") after the age check of a private library's job (see above). A picture
+    or clip that does not pass is deleted and left out of the job's files, with a note on the job. When that is the
+    job's main picture or clip (files "png" or "mp4"), or nothing is left, the job fails instead and everything it
+    saved is deleted. Runs outside the job lock: it asks the vision model."""
+    with _lock:
+        job = _jobs.get(jid)
+        if job is None:
+            return fields
+        library = job.get("library")
+        files = json.loads(json.dumps(fields.get("files", job.get("files")) or {}))
+        notes = list(fields.get("notes", job.get("notes")) or [])
+    if not files or not is_private(library):
+        return fields
+    paths: list = []                   # every local file of the job, for the case that it fails
+    dropped: list = []
+    main_gone = False
+
+    def keep(obj, top_key=None):
+        nonlocal main_gone
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                got = keep(v, k if top_key is None and obj is files else None)
+                if got is not None:
+                    out[k] = got
+            return out
+        if isinstance(obj, list):
+            return [g for g in (keep(v) for v in obj) if g is not None]
+        if isinstance(obj, str) and "/files/" in obj and len(obj) < 1000:
+            path = _url_to_path(obj)
+            if path is None or not path.is_file() or not is_private(_path_library(path)):
+                return obj
+            paths.append(path)
+            if age_check_file(path):
+                return obj
+            path.unlink(missing_ok=True)
+            dropped.append(path.name)
+            main_gone = main_gone or top_key in ("png", "mp4")
+            return None
+        return obj
+
+    kept = keep(files)
+    if not dropped:
+        return fields
+    log.warning("job %s: %d file(s) not kept after the age check", jid, len(dropped))
+    names = ", ".join(dropped[:8]) + (f" and {len(dropped) - 8} more" if len(dropped) > 8 else "")
+    if main_gone or not kept:
+        for path in paths:             # nothing of a refused job stays: its other files, sidecars, unmoved takes
+            path.unlink(missing_ok=True)
+            path.with_suffix(".json").unlink(missing_ok=True)
+        shutil.rmtree(OUTPUT_ROOT / COMFY_OUTPUT_SUBDIR / "mcp" / jid, ignore_errors=True)
+        out = {k: v for k, v in fields.items() if k not in ("status", "files", "progress", "error", "notes")}
+        out.update(status="failed", finished=fields.get("finished") or now(), files={}, progress=None,
+                   error=AGE_REFUSED, age_gate="failed",
+                   notes=notes + [f"Not kept after the age check: {names}. The job's other files were deleted too."])
+        return out
+    return dict(fields, files=kept, age_gate="dropped", notes=notes + [
+        f"Not kept: {names}. The age check said someone in it may look under 18, or it could not tell (or could not "
+        "run); the job's other files passed."])
+
+
 def _update(jid: str, **fields) -> dict:
     hand_off = False
     ended = False
+    if fields.get("status") == "done":
+        fields = _private_gate(jid, fields)        # 5.63.0: outside the lock (it asks the vision model)
     with _lock:
-        job = _jobs[jid]
+        job = _jobs.get(jid)
+        if job is None:
+            # 5.63.0: the record was deleted under a thread that is still in a step (a cancelled job whose library
+            # was deleted with its files). It was a KeyError, recorded as the failure of a job that no longer
+            # exists; now the thread stops at this step like a cancelled job, and writes nothing more.
+            log.info("job %s: its record is gone (deleted while a step was still running); stopping", jid)
+            raise JobCancelled()
         before = job.get("status")
         if fields.get("status") in ("running", "done", "failed") and SERVER_VERSION not in str(job.get("version") or ""):
             # the Media_Gen version a job ran on, for every result (brief MG-13); a job queued before an update and
@@ -937,6 +1075,14 @@ def _get(jid: str) -> Optional[dict]:
     with _lock:
         job = _jobs.get(jid)
         return json.loads(json.dumps(job)) if job else None
+
+
+def _note(jid: str, text: str) -> None:
+    """5.63.0: a plain line on the job (the console and media_check_job show a job's notes), for a step that failed
+    and left a weaker result while the job went on. These were log lines only, and the job looked fine."""
+    notes = list((_get(jid) or {}).get("notes") or [])
+    if text not in notes:
+        _update(jid, notes=notes + [text])
 
 
 def load_state() -> None:
@@ -1191,9 +1337,15 @@ def delete_library(name: str, delete_files: bool = False) -> dict:
             raise ValueError(f"no library named '{name}'")
         if rec["protected"]:
             raise ValueError(f"the built-in '{name}' library can't be deleted")
-        busy = [j["id"] for j in _jobs.values() if j.get("library") == name and j["status"] in ("queued", "running")]
+        # 5.63.0: also the jobs a worker is still inside. A cancelled job is no longer "running", but its thread
+        # finishes the step it is in; deleting the library then removed the record under it and the step's late
+        # files brought the deleted folder back.
+        at_work = {CURRENT_JOB.get("id"), CURRENT_JOB.get("light"), CURRENT_JOB.get("long")}
+        busy = [j["id"] for j in _jobs.values() if j.get("library") == name
+                and (j["status"] in ("queued", "running") or j["id"] in at_work)]
         if busy:
-            raise ValueError(f"{len(busy)} job(s) in '{name}' are queued or running; cancel them or let them finish first")
+            raise ValueError(f"{len(busy)} job(s) in '{name}' are queued or running (a cancelled job stops at its "
+                             "next step); cancel them or let them finish first")
         _write_libs([l for l in libs if l["name"] != name])
     removed = {"files": 0, "jobs": 0, "voices": 0, "projects": 0}
     if finisher is not None:                      # projects live in one library: they go with it
@@ -1296,7 +1448,13 @@ def _enqueue(*, tool: str, workflow: str, kind: str, library: str, name: str, pa
         job["licence_note"] = nc_note(library, nc)
     with _lock:
         _jobs[jid] = job
-        _save(job)
+        try:
+            _save(job)
+        except Exception:
+            # 5.63.0: a record that could not be written (state disk full) stayed in memory as "queued" without
+            # being in any queue, and counted against the queue limit until the restart
+            _jobs.pop(jid, None)
+            raise
     _lane_queue(workflow).put(jid)
     return jid
 
@@ -1992,6 +2150,30 @@ def _fetch_host_ok(url: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _fetch_peer_inside(resp, url: str) -> bool:
+    """5.63.0: True when the connection behind this answer went to an inside address although the link's name passed
+    _fetch_host_ok. The name is looked up once for the check and again for the connection, and a hostile name can
+    answer the two differently (a public address, then 192.168.x.x). Nothing is concluded when the address cannot be
+    read, or when a proxy makes the connection (HTTP_PROXY and the like)."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        if (urlsplit(url).hostname or "").lower().rstrip(".") in FETCH_ALLOW_HOSTS:
+            return False
+        if any(os.environ.get(k) or os.environ.get(k.lower()) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")):
+            return False
+        stream = (getattr(resp, "extensions", None) or {}).get("network_stream")
+        addr = stream.get_extra_info("server_addr") if stream is not None else None
+        if not addr:
+            return False
+        ip = ipaddress.ip_address(str(addr[0]).split("%")[0])
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return not ip.is_global or ip.is_multicast
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def safe_fetch(url: str, label: str = "link", max_bytes: Optional[int] = None) -> tuple[bytes, str]:
     """Download a public link into memory (at most MAX_UPLOAD_MB): redirects followed by hand (3 at most) and
     checked again at every hop, a total time limit, generic errors."""
@@ -2005,6 +2187,9 @@ def safe_fetch(url: str, label: str = "link", max_bytes: Optional[int] = None) -
             raise ValueError(f"{label}: {why}. Nothing was queued.")
         try:
             with httpx.stream("GET", cur, follow_redirects=False, timeout=httpx.Timeout(15, read=30)) as r:
+                if _fetch_peer_inside(r, cur):
+                    raise ValueError(f"{label}: links to inside addresses are not fetched (FETCH_ALLOW_HOSTS allows "
+                                     "chosen hosts). Nothing was queued.")
                 if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
                     cur = urljoin(cur, r.headers["location"])
                     continue
@@ -2542,6 +2727,8 @@ def _polish_graph(client: httpx.Client, jid: str, graph: dict) -> None:
                               lambda c, i: comfy_node_options(client, c, i))
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: quality settings not applied: %s", jid, exc)
+        _note(jid, "The per-model quality settings (video decode precision, upscaler colour correction) could not be "
+                   f"applied to a step ({type(exc).__name__}: {str(exc)[:100]}); it ran on the model's defaults.")
         return
     if notes:
         log.info("job %s: %s", jid, "; ".join(notes))
@@ -2580,19 +2767,41 @@ def _comfy_forget(client: httpx.Client, jid: str, pid: str) -> None:
 # ComfyUI keeps every model it loaded in system RAM after a job (fast restarts, but 15-25 GB held while idle).
 # After this many idle seconds with nothing queued on the GPU lane, ask it to unload models and drop its caches.
 COMFY_IDLE_FREE_SECONDS = int(os.environ.get("COMFY_IDLE_FREE_SECONDS", "600") or 0)
-_gpu_last_used: dict = {"t": None}
+# 5.63.0: counted from the start of this process, not only from the first GPU job. Most updates restart media-mcp
+# alone, and ComfyUI then kept the 15-25 GB it had cached until somebody queued a GPU job.
+_gpu_last_used: dict = {"t": time.time()}
+# 5.63.0: held while the idle release runs and taken by the GPU worker before it starts a job, so a job never submits
+# its first prompt in the middle of a release (the release then unloaded the models 20 s into that job).
+_idle_free_lock = threading.Lock()
+
+
+def idle_free_once(client: httpx.Client) -> bool:
+    """One look by the idle timer; True when it asked ComfyUI to release."""
+    with _idle_free_lock:
+        t = _gpu_last_used["t"]
+        if not (COMFY_IDLE_FREE_SECONDS > 0 and t and not CURRENT_JOB.get("id") and _queue.empty()
+                and time.time() - t >= COMFY_IDLE_FREE_SECONDS):
+            return False
+        _gpu_last_used["t"] = None
+        if _comfy_free(client, release_ram=True) is False:
+            # 5.63.0: ComfyUI was running a prompt of its own (its page, or a CPU-lane step): look again after
+            # another idle period instead of never (the timer was only set again by the next GPU job)
+            _gpu_last_used["t"] = time.time()
+            log.info("GPU lane idle %d s, but ComfyUI is running a prompt: its RAM is released later",
+                     COMFY_IDLE_FREE_SECONDS)
+            return False
+        log.info("GPU lane idle %d s: asked ComfyUI to release its models and RAM", COMFY_IDLE_FREE_SECONDS)
+        return True
 
 
 def idle_free_loop() -> None:
     client = httpx.Client(base_url=COMFY_URL, timeout=30)
     while True:
         time.sleep(30)
-        t = _gpu_last_used["t"]
-        if (COMFY_IDLE_FREE_SECONDS > 0 and t and not CURRENT_JOB.get("id") and _queue.empty()
-                and time.time() - t >= COMFY_IDLE_FREE_SECONDS):
-            _gpu_last_used["t"] = None
-            _comfy_free(client, release_ram=True)
-            log.info("GPU lane idle %d s: asked ComfyUI to release its models and RAM", COMFY_IDLE_FREE_SECONDS)
+        try:
+            idle_free_once(client)
+        except Exception as exc:  # noqa: BLE001        the timer's thread must not end
+            log.warning("idle release failed: %s", exc)
 
 
 WORK_KEEP_DAYS = float(os.environ.get("WORK_KEEP_DAYS", "3"))
@@ -2652,10 +2861,11 @@ def work_sweep_loop() -> None:
         time.sleep(6 * 3600)
 
 
-def _comfy_free(client: httpx.Client, release_ram: bool = False) -> None:
+def _comfy_free(client: httpx.Client, release_ram: bool = False) -> Optional[bool]:
     """Ask ComfyUI to unload every model and release cached VRAM (/free). release_ram (5.62.2, the idle timer): hand
     system RAM back too through ComfyUI-MediaGen's /mediagen/release_ram (its pinned-host cache and heap, which /free
-    leaves), falling back to /free on an older image. Between a job's stages the plain /free is enough."""
+    leaves), falling back to /free on an older image. Between a job's stages the plain /free is enough.
+    5.63.0: False when ComfyUI refused because a prompt is running (nothing was released), else None."""
     if not release_ram:
         try:
             client.post("/free", json={"unload_models": True, "free_memory": True}, timeout=30)
@@ -2670,7 +2880,10 @@ def _comfy_free(client: httpx.Client, release_ram: bool = False) -> None:
                      rep.get("rss_after_gb", -1))
             return
         if r.status_code == 409:
-            return                                  # a prompt started in the meantime: nothing to free now
+            return False                            # a prompt started in the meantime: nothing to free now
+        if r.status_code >= 500:                    # 5.63.0: the add-on's own error (a CUDA error), said as it is
+            log.warning("ComfyUI /mediagen/release_ram answered HTTP %s: %s", r.status_code,
+                        str(getattr(r, "text", ""))[:200])
     except Exception as exc:  # noqa: BLE001
         log.warning("ComfyUI /mediagen/release_ram failed: %s", exc)
     try:
@@ -2781,11 +2994,13 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
     base = f"{job['name']}_{jid[:8]}"
     master = _take(audio[0], dest_dir / f"{base}.flac")
     alt_files = {}
+    weak: list = []                                  # 5.63.0: failed steps that left a weaker result, said on the job
     for k, item in enumerate(alternates or [], 1):   # 5.53: the best level's runners-up (as rendered), best first
         try:
             alt_files[f"alt{k}_flac"] = _url(_take(item, dest_dir / f"{base}_alt{k}.flac"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+            _note(jid, f"Alternate {k} could not be saved ({str(exc)[:100]}); the main file is complete.")
     if quality_report:
         _update(jid, quality=quality_report)
     sp = (job["params"].get("post") or {}).get("splice")
@@ -2816,6 +3031,8 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: loop not made: %s", jid, exc)
             loop_master = None
+            weak.append(f"the seamless loop that was asked for could not be made ({str(exc)[:120]}); the other "
+                        "files are complete")
     if pad and wanted:  # drop the generation padding: back to the requested length, 0.1 s fade to avoid a click
         fade = min(0.1, wanted / 10)
         tmp = master.with_suffix(".trim.flac")
@@ -2826,6 +3043,8 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
         else:
             tmp.unlink(missing_ok=True)
             log.warning("trim failed for %s: %s", jid, res.stderr[-300:])
+            weak.append(f"the end could not be trimmed: the audio runs up to {float(pad):g} s past the "
+                        f"{float(wanted):g} s asked for and has no fade-out")
 
     _master_peak_safe(jid, master)
     levels = _levels(master)
@@ -2841,6 +3060,7 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
             files[ext] = _url(out)
         else:
             log.warning("%s conversion failed for %s", ext, jid)
+            weak.append(f"the {ext.upper()} copy could not be encoded and is missing; the FLAC is complete")
     for tmp in (master.with_suffix(".work.wav"), master.with_suffix(".norm.wav")):
         tmp.unlink(missing_ok=True)
     if loop_master is not None and loop_master.is_file():
@@ -2850,10 +3070,15 @@ def finish_audio(jid: str, entry: dict, alternates: Optional[list] = None, quali
         lout = dest_dir / f"{base}_loop.ogg"
         if _game_copy(lsrc, lout, "ogg", loop_master):
             files["loop_ogg"] = _url(lout)
+        else:
+            weak.append("the OGG copy of the loop could not be encoded and is missing; the loop's FLAC is complete")
         for tmp in (loop_master.with_suffix(".work.wav"), loop_master.with_suffix(".norm.wav")):
             tmp.unlink(missing_ok=True)
         steps = steps + [f"seamless loop: {loop_len:g} s (whole bars at {loop_cfg['bpm']} BPM, equal-power crossfade at the seam), OGG"]
     files.update(alt_files)
+    for w in weak:                                # 5.63.0: as notes and in the warning (it was a log line only)
+        _note(jid, w[0].upper() + w[1:] + ".")
+    warning = "; ".join(x for x in [warning] + weak if x) or None
 
     _sidecar(master, job, levels=levels, game_copy_processing=steps, warning=warning)
     _update(jid, status="done", finished=now(), files=files, levels=levels, warning=warning, processing=steps)
@@ -3044,6 +3269,8 @@ def _hires_image(client: httpx.Client, jid: str, job: dict, entry: dict) -> Opti
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: high-resolution copy skipped (%s)", jid, exc)
+        _note(jid, f"The 2x high-resolution copy could not be made ({str(exc)[:120]}); the picture itself is "
+                   "complete.")                   # 5.63.0: said on the job
         return None
 
 
@@ -3059,13 +3286,14 @@ def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quali
     for i, item in enumerate(images):
         out = _take(item, dest_dir / (f"{base}.png" if i == 0 else f"{base}_{i + 1}.png"))
         files["png" if i == 0 else f"png{i + 1}"] = _url(out)
-        if is_private(job.get("library")) and "private" in sys.modules:     # 5.61: block first
-            sys.modules["private"].gate_output(job, out, "image")
+    # 5.63.0: a private library's age check (5.61) is made on every file below when the job is recorded as done
+    # (_private_gate), not here on the main picture alone
     for k, item in enumerate(alternates or [], 1):     # 5.52: the best level's runners-up, best first
         try:
             files[f"alt{k}"] = _url(_take(item, dest_dir / f"{base}_alt{k}.png"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+            _note(jid, f"Alternate {k} could not be saved ({str(exc)[:100]}); the main picture is complete.")
     for key, local in (extras or {}).items():           # 5.59: e.g. hires, the SeedVR2 x2 copy
         try:
             dest = dest_dir / f"{base}_{key}.png"
@@ -3073,6 +3301,7 @@ def finish_image(jid: str, entry: dict, alternates: Optional[list] = None, quali
             files[key] = _url(dest)
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: %s not kept: %s", jid, key, exc)
+            _note(jid, f"The {key} copy could not be saved ({str(exc)[:100]}); the main picture is complete.")
     if quality_report:
         _update(jid, quality=quality_report)
     if job.get("tool") == "upscale_image":
@@ -3098,17 +3327,19 @@ def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quali
     dest_dir = _dest(job["library"], "video")
     base = f"{job['name']}_{jid[:8]}"
     out = _take(videos[0], dest_dir / f"{base}.mp4")
-    if is_private(job.get("library")) and "private" in sys.modules:         # 5.61: block first
-        sys.modules["private"].gate_output(job, out, "video")
+    # 5.63.0: a private library's age check (5.61) is made on the clip and its alternates when the job is recorded
+    # as done (_private_gate), on the file as it is kept
     alt_files = {}
     for k, item in enumerate(alternates or [], 1):   # 5.54: the best level's runner-up clip(s)
         try:
             alt_files[f"alt{k}_mp4"] = _url(_take(item, dest_dir / f"{base}_alt{k}.mp4"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: alternate %d not kept: %s", jid, k, exc)
+            _note(jid, f"Alternate {k} could not be saved ({str(exc)[:100]}); the main clip is complete.")
     if quality_report:
         _update(jid, quality=quality_report)
     p = job["params"]
+    warning = job.get("warning")
     if p.get("restore_audio"):  # replace LTX's re-encoded copy of the input audio with the original
         info = _probe(out)
         tmp = out.with_suffix(".mux.mp4")
@@ -3120,11 +3351,15 @@ def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quali
         else:
             tmp.unlink(missing_ok=True)
             log.warning("audio restore failed for %s: %s", jid, res.stderr[-300:])
+            weak = ("the original audio could not be put back into the video, so it carries the video model's "
+                    "re-encoded copy of it (lower quality)")       # 5.63.0: said on the job
+            _note(jid, weak[0].upper() + weak[1:] + ".")
+            warning = "; ".join(x for x in (warning, weak) if x)
     info = _probe(out)
     enhanced = _enhanced_prompts(entry)
     _sidecar(out, job, video=info, enhanced_prompt=enhanced[-1:] or None)
     _update(jid, status="done", finished=now(), files={"mp4": _url(out), **alt_files}, video=info,
-            enhanced_prompt=(enhanced[-1][:600] if enhanced else None), warning=job.get("warning"))
+            enhanced_prompt=(enhanced[-1][:600] if enhanced else None), warning=warning)
     log.info("job %s done: %s", jid, out.name)
 
 
@@ -3238,6 +3473,8 @@ def fit_picture(client: httpx.Client, jid: str, src_path: str, tw: int, th: int,
         raise
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: picture not extended (%s); the graph crops it", jid, exc)
+        _note(jid, "The start picture could not be extended to the video's shape "
+                   f"({type(exc).__name__}: {str(exc)[:100]}), so it was cropped to fit instead.")     # 5.63.0
         return None
 
 
@@ -3337,6 +3574,8 @@ def _retry_for_text(client: httpx.Client, jid: str, job: dict, entry: dict, make
             found = " ".join(l["text"] for l in studio.ocr_lines(str(src)))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: text read-back failed: %s", jid, exc)
+            _note(jid, "Text check skipped: the lettering in the picture could not be read back "
+                       f"({type(exc).__name__}: {str(exc)[:100]}), so its words were not checked.")    # 5.63.0
             return 1.0, src                       # can't check: don't burn GPU time on retries
         return min(studio.text_match(w, found) for w in want), src
 
@@ -3569,6 +3808,10 @@ def _singer_score(jid: str, items: list, tag: str = "score") -> Optional[list]:
         return None
     finally:
         try:
+            # 5.63.0: stop it first. After a timeout, a cancel or an HTTP error the score job was left running (the
+            # DELETE is refused for a running job), and the singer service stayed busy with it for every job after.
+            # For a job that has ended, or that the service never took, the cancel does nothing.
+            httpx.post(f"{SINGER_URL}/cancel/{sid}", timeout=10)
             httpx.delete(f"{SINGER_URL}/job/{sid}", timeout=10)
         except Exception:  # noqa: BLE001
             pass
@@ -4817,6 +5060,7 @@ def run_levo(client: httpx.Client, jid: str) -> None:
     try:
         st = lc.get(f"/status/{jid}")
         if st.status_code == 404:
+            busy_since = time.time()
             while True:  # the LeVo service runs one song at a time
                 _comfy_free(client)  # LeVo shares the 4060 Ti: unload ComfyUI's models first
                 r = lc.post("/generate", json={"id": jid, "lyrics": p["levo_lyrics"], "prompt": p["prompt"],
@@ -4826,6 +5070,7 @@ def run_levo(client: httpx.Client, jid: str) -> None:
                     break
                 if (_get(jid) or {}).get("status") == "cancelled":
                     raise JobCancelled()
+                _busy_too_long("LeVo", busy_since, r)
                 _update(jid, progress="waiting for the LeVo service to finish another song")
                 time.sleep(10)
             if r.status_code not in (200, 202):
@@ -4835,7 +5080,11 @@ def run_levo(client: httpx.Client, jid: str) -> None:
             if (_get(jid) or {}).get("status") == "cancelled":
                 lc.post(f"/cancel/{jid}")
                 raise JobCancelled()
-            st = lc.get(f"/status/{jid}")
+            try:
+                st = lc.get(f"/status/{jid}")
+            except Exception:  # noqa: BLE001
+                _remote_cancel(lc, jid)      # 5.63.0: this job fails here; the song must not go on holding the GPU
+                raise
             if st.status_code != 200:
                 raise RuntimeError("the LeVo service lost this job (was it restarted?)")
             s = st.json()
@@ -4884,6 +5133,35 @@ def run_levo(client: httpx.Client, jid: str) -> None:
 # ---------------------------------------------------------------- singer (SoulX-Singer: stems, analysis, parody, cover)
 
 
+# 5.63.0: how long a job waits for the singer or LeVo service while it answers "busy" with another job. There was no
+# limit: a judge model hanging in the singer's scorer kept the service busy, and the next parody, cover or stems job
+# waited in the GPU lane for ever, with every job behind it.
+SERVICE_BUSY_WAIT = int(os.environ.get("SERVICE_BUSY_WAIT_SECONDS", "3600") or 0)
+
+
+def _busy_too_long(service: str, since: float, resp) -> None:
+    """Raise when a service has answered "busy" for SERVICE_BUSY_WAIT seconds (0 = wait for ever, as before)."""
+    waited = time.time() - since
+    if SERVICE_BUSY_WAIT <= 0 or waited < SERVICE_BUSY_WAIT:
+        return
+    try:
+        other = str((resp.json() or {}).get("busy") or "")[:64]
+    except Exception:  # noqa: BLE001
+        other = ""
+    raise RuntimeError(f"the {service} service has been busy for {int(waited // 60)} minutes"
+                       + (f" with job {other}" if other else "") + ", so this job was not started. If that job is "
+                       f"not running any more, restart the {service} container and run this job again "
+                       "(SERVICE_BUSY_WAIT_SECONDS sets how long to wait)")
+
+
+def _remote_cancel(sc: httpx.Client, rid: str) -> None:
+    """Ask the singer or LeVo service to stop a job; never raises."""
+    try:
+        sc.post(f"/cancel/{rid}", timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not cancel %s on its service: %s", rid, exc)
+
+
 def _singer_run(client: httpx.Client, jid: str, spec: dict) -> dict:
     """Submit a job to the singer service (one at a time; it shares the 4060 Ti) and wait for its result."""
     if not SINGER_URL:
@@ -4893,6 +5171,7 @@ def _singer_run(client: httpx.Client, jid: str, spec: dict) -> dict:
         st = sc.get(f"/status/{jid}")
         known = st.status_code == 200 and st.json().get("state") not in ("failed", "cancelled")
         if not known:
+            busy_since = time.time()
             while True:
                 _comfy_free(client)  # unload ComfyUI's models first: the singer needs most of the card
                 r = sc.post("/jobs", json={"id": jid, **spec})
@@ -4900,6 +5179,7 @@ def _singer_run(client: httpx.Client, jid: str, spec: dict) -> dict:
                     break
                 if (_get(jid) or {}).get("status") == "cancelled":
                     raise JobCancelled()
+                _busy_too_long("singer", busy_since, r)
                 _update(jid, progress="waiting for the singer service to finish another job")
                 time.sleep(10)
             if r.status_code not in (200, 202):
@@ -4909,7 +5189,11 @@ def _singer_run(client: httpx.Client, jid: str, spec: dict) -> dict:
             if (_get(jid) or {}).get("status") == "cancelled":
                 sc.post(f"/cancel/{jid}")
                 raise JobCancelled()
-            st = sc.get(f"/status/{jid}")
+            try:
+                st = sc.get(f"/status/{jid}")
+            except Exception:  # noqa: BLE001
+                _remote_cancel(sc, jid)      # 5.63.0: this job fails here; its singer job must not keep the GPU
+                raise
             if st.status_code != 200:
                 raise RuntimeError("the singer service lost this job (was it restarted?)")
             s = st.json()
@@ -5710,9 +5994,16 @@ def _run_job(client: httpx.Client, jid: str, job: dict) -> None:
     if job.get("phase") == "finish" and finisher is not None:
         try:
             return finisher.run(client, jid)
-        except Exception:  # noqa: BLE001      the result itself is fine: never fail a job in its finishing step
+        except Exception as exc:  # noqa: BLE001      the result itself is fine: never fail a job in its finishing step
             log.exception("job %s: finishing step failed", jid)
-            _update(jid, status="done", phase=None, finish="done", progress=None, finished=now())
+            # 5.63.0: said on the job. It was marked done with nothing on it: a branded project video came out
+            # unbranded and unchecked, and looked finished.
+            weak = (f"the finishing step failed ({type(exc).__name__}: {str(exc)[:120]}), so the result is as it was "
+                    "rendered: the project's brand kit (logo, intro, outro) and the quality checks were not applied")
+            cur = _get(jid) or {}
+            _update(jid, status="done", phase=None, finish="done", progress=None, finished=now(),
+                    notes=list(cur.get("notes") or []) + [weak[0].upper() + weak[1:] + "."],
+                    warning="; ".join(x for x in (cur.get("warning"), weak) if x))
             return None
     _RUN_BRAND.brand = finisher.brand_for_job(job) if finisher is not None else None
     try:
@@ -5744,6 +6035,8 @@ def _finish_quietly(client, jid: str, status: str, error: Optional[str]) -> None
     disk used to make this update raise again and end the lane's worker thread for good."""
     try:
         job = _get(jid) or {}
+        if not job:                       # 5.63.0: its record was deleted while it ran: there is nothing to mark
+            return
         _comfy_cancel_prompt(client, (job.get("pending") or {}).get("prompt_id"))
         if status == "cancelled" and job.get("status") != "cancelled":
             _update(jid, status="cancelled", finished=now())
@@ -5767,7 +6060,11 @@ def worker(q: "queue.Queue[str]" = _queue, slot: str = "id") -> None:
         # started; a job already under way (its assembly or finishing step) still runs to the end.
         while QUEUE_PAUSED.is_set() and (_get(jid) or {}).get("status") == "queued":
             time.sleep(1)
-        CURRENT_JOB[slot] = jid
+        if slot == "id":
+            with _idle_free_lock:                  # 5.63.0: an idle release in flight finishes first (see the lock)
+                CURRENT_JOB[slot] = jid
+        else:
+            CURRENT_JOB[slot] = jid
         try:
             if slot == "id" and not _disk_ok():
                 raise RuntimeError(f"less than {MIN_FREE_GB:g} GB free on the output or state disk: free some space "
@@ -7807,6 +8104,18 @@ def media_cancel_job(job_id: str) -> str:
 
 
 PRIVATE_FILE_GATE: dict = {"fn": None}      # set by the console: may this request read a private library's files?
+HOST_GATE: dict = {"fn": None}              # set by the console: is this Host header one of this server's names?
+
+
+def _host_refused(request: Request) -> bool:
+    """5.63.0: /files and /upload had no Host check, so the console's guard against DNS rebinding (a hostile page that
+    points its own name at this server) did not cover them. When ALLOWED_HOSTS is a list they now answer only on
+    those names, the console's names (UI_HOSTS, PUBLIC_BASE_URL) and plain IP addresses. With ALLOWED_HOSTS unset
+    or '*' nothing changes: chat clients fetch file links on whatever name they reach the server by."""
+    gate = HOST_GATE.get("fn")
+    if gate is None or os.environ.get("ALLOWED_HOSTS", "*").strip() in ("", "*", "off"):
+        return False
+    return not gate(request.headers.get("host", ""))
 
 # The types of the files this server makes. A slim container has no /etc/mime.types, so .ogg, .flac and
 # others were sent as application/octet-stream: a browser then downloads the file instead of playing it,
@@ -7841,6 +8150,8 @@ def safe_file_headers(path: Path, extra: Optional[dict] = None) -> dict:
 
 @mcp.custom_route("/files/{path:path}", methods=["GET", "HEAD"])
 async def files(request: Request):
+    if _host_refused(request):
+        return PlainTextResponse("unknown host name; add it to ALLOWED_HOSTS or UI_HOSTS", status_code=403)
     target = _url_to_path("/files/" + request.path_params["path"])
     if not target or not target.is_file():
         return PlainTextResponse("not found", status_code=404)
@@ -7897,6 +8208,9 @@ def _cross_site(request: Request) -> bool:
 @mcp.custom_route("/upload", methods=["GET", "POST"])
 async def upload(request: Request):
     wants_html = "text/html" in request.headers.get("accept", "")
+    if _host_refused(request):
+        return JSONResponse({"uploads": [], "errors": ["unknown host name; add it to ALLOWED_HOSTS or UI_HOSTS"]},
+                            status_code=403)
     if request.method == "GET":
         return HTMLResponse(UPLOAD_PAGE.format(result=""))
     if _cross_site(request):
@@ -7996,9 +8310,18 @@ async def _upload_json(request: Request):
     return JSONResponse({"uploads": refs, "errors": errors}, status_code=200 if refs else 400)
 
 
+_HEALTH_ANSWER: dict = {"t": 0.0, "res": None}
+HEALTH_CACHE_SECONDS = float(os.environ.get("HEALTH_CACHE_SECONDS", "10"))
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request):
-    info, healthy = await health_info()
+    # 5.63.0: one probe answers for HEALTH_CACHE_SECONDS. Every call ran the whole probe (about ten calls to ComfyUI,
+    # twelve workflow files read and checked) on the event loop, with no login: a monitor polling every few seconds,
+    # or anyone on the network, repeated all of it each time.
+    if _HEALTH_ANSWER["res"] is None or time.time() - _HEALTH_ANSWER["t"] > HEALTH_CACHE_SECONDS:
+        _HEALTH_ANSWER.update(res=await health_info(), t=time.time())
+    info, healthy = _HEALTH_ANSWER["res"]
     return JSONResponse(info, status_code=200 if healthy else 503)
 
 

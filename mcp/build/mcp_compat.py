@@ -238,6 +238,12 @@ def loosen(name: str, args: Any) -> Any:
         hint = close[0] if close else alias
         if hint:
             raise ToolError(f"{name}: there is no argument '{k}'. Did you mean '{hint}'? Nothing was queued.")
+    if unknown:
+        # 5.63.0: a name with no near match was kept, ignored by the tool, and the job ran on its defaults while
+        # the reply said "queued" (generate_video(steps=40, upscale=true)). Refused by name, like the near misses.
+        raise ToolError(f"{name}: there is no argument " + ", ".join(f"'{k}'" for k in unknown[:6])
+                        + f". Its arguments are: {', '.join(props)}."
+                        + ("" if name in NO_JOB else " Nothing was queued."))
     for k, v in args.items():
         p = _base(props.get(k) or {})
         if k not in props:
@@ -356,6 +362,12 @@ def install_call_layer(S) -> None:
         if isinstance(args, dict) and "project" in args and "project" not in own:    # search_library has its own
             proj = args.pop("project")
             fin = sys.modules.get("finish")
+            if proj not in (None, "", "none") and (fin is None or real not in fin.PROJECT_TOOLS):
+                # 5.63.0: it was dropped without a word and the job was not filed in the project
+                raise ToolError(f"{real}: this tool's results can't be filed in a project"
+                                + (f" (project works with: {', '.join(fin.PROJECT_TOOLS)})" if fin is not None else "")
+                                + ". Call it again without project."
+                                + ("" if real in NO_JOB else " Nothing was queued."))
             if proj not in (None, "", "none") and fin is not None and real in fin.PROJECT_TOOLS:
                 pr = fin.project(str(proj).strip().lower())
                 if not pr:

@@ -35,10 +35,12 @@ def upload(server: str, path: Path, name: str) -> str:
     return out["uploads"][0]["ref"]
 
 
-def queue(server: str, ref: str, library: str, name: str) -> str:
+def queue(server: str, ref: str, library: str, name: str, token: str = "") -> str:
     body = json.dumps({"args": {"sheet": ref, "library": library, "name": name}}).encode()
-    req = urllib.request.Request(f"{server}/api/tools/generate_3d_model", data=body,
-                                 headers={"Content-Type": "application/json", "X-MG": "1"})
+    headers = {"Content-Type": "application/json", "X-MG": "1"}
+    if token:                 # 5.63.0: with MCP_TOKEN set on the server (and no GUI_PASSWORD) the console API asks for it
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(f"{server}/api/tools/generate_3d_model", data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=120) as r:
         out = json.loads(r.read())
     return out.get("text") or out.get("error") or ""
@@ -51,6 +53,7 @@ def main() -> None:
     ap.add_argument("--only", default=",".join(TYPES), help="folders to include, comma separated")
     ap.add_argument("--queue", action="store_true", help="also queue generate_3d_model for each sheet")
     ap.add_argument("--library", default="game")
+    ap.add_argument("--token", default="", help="the server's MCP_TOKEN, if it has one (needed for --queue)")
     a = ap.parse_args()
     src = Path(a.source)
     rows = []
@@ -65,7 +68,7 @@ def main() -> None:
                 continue
             row = {"folder": kind, "asset": asset, "file": str(f), "ref": ref}
             if a.queue:
-                reply = queue(a.server, ref, a.library, f"{asset}_{f.stem}")
+                reply = queue(a.server, ref, a.library, f"{asset}_{f.stem}", a.token)
                 ids = [w for w in reply.replace("\n", " ").split() if len(w) == 12 and all(c in "0123456789abcdef" for c in w)]
                 row["job_id"] = " ".join(ids) or reply.splitlines()[0][:200]
             rows.append(row)

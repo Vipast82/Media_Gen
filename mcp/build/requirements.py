@@ -1005,9 +1005,10 @@ def _strings(obj, out: set) -> None:
             _strings(v, out)
 
 
-def usage_report() -> dict:
+def usage_report(hide_private: bool = False) -> dict:
     """Every installed model file with what uses it: a built-in tool, a private preset, a private engine, a job
-    (newest date), a node pack's own folder, or nothing. Unused files can be cleaned up."""
+    (newest date), a node pack's own folder, or nothing. Unused files can be cleaned up. hide_private (5.63.0, a
+    browser without the PIN): private presets are counted as a use but not named."""
     import sys as _sys
     inst = M.installed()
     tools_of: dict[str, set] = {}
@@ -1067,7 +1068,7 @@ def usage_report() -> dict:
                 if name in tools_of:
                     uses.append("built-in: " + ", ".join(sorted(tools_of[name])))
                 if name in presets_of:
-                    uses.append("private preset: " + ", ".join(sorted(presets_of[name])))
+                    uses.append("private preset" + ("" if hide_private else ": " + ", ".join(sorted(presets_of[name]))))
                 sup = next((label for key, label in PRIVATE_SUPPORT
                             if (low == key[1:] if key.startswith("=") else key in low)), None)
                 if sup:

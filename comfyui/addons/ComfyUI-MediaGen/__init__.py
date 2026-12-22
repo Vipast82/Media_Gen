@@ -52,9 +52,14 @@ def _cgroup_gb() -> float:
     return -1.0
 
 
+class Busy(RuntimeError):
+    """5.63.0: a prompt is running (HTTP 409). Its own class, so that another RuntimeError (a CUDA error) is no
+    longer reported as 'a prompt is running'."""
+
+
 def release_ram(wait_s: float = 20.0) -> dict:
     """Unload, clear the cache (through the prompt worker's own flags, as /free does), then empty the pinned-host
-    cache and trim the heap. -> the report (see the module text). Raises RuntimeError while a prompt runs."""
+    cache and trim the heap. -> the report (see the module text). Raises Busy (a RuntimeError) while a prompt runs."""
     import ctypes
     import gc
     import time
@@ -64,7 +69,7 @@ def release_ram(wait_s: float = 20.0) -> dict:
     q = PromptServer.instance.prompt_queue
     running, _pending = q.get_current_queue()
     if running:
-        raise RuntimeError("a prompt is running")
+        raise Busy("a prompt is running")
     before = _rss_gb()
     steps = []
     q.set_flag("unload_models", True)
@@ -72,6 +77,12 @@ def release_ram(wait_s: float = 20.0) -> dict:
     t0 = time.time()
     while getattr(q, "flags", {}) and time.time() - t0 < wait_s:     # the worker takes the flags within a second idle
         time.sleep(0.25)
+    # 5.63.0: asked again. A prompt that started during the wait keeps the worker busy, so the flags are still set,
+    # and unloading here (from this thread) would pull the models out from under it. The flags stay: the worker
+    # frees when that prompt ends. Nothing else below is done either while a prompt runs.
+    running, _pending = q.get_current_queue()
+    if running:
+        raise Busy("a prompt started while waiting; the prompt worker frees the models when it ends")
     steps.append("models unloaded and node cache cleared" if not getattr(q, "flags", {}) else
                  "the prompt worker did not take the free flags in time (unloaded here instead)")
     if getattr(q, "flags", {}):
@@ -112,8 +123,11 @@ def _add_routes() -> None:
         import asyncio
         try:
             rep = await asyncio.get_running_loop().run_in_executor(None, release_ram)
-        except RuntimeError as exc:
+        except Busy as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=409)
+        except Exception as exc:  # noqa: BLE001      5.63.0: any other error is said as it is, not as "busy"
+            log.exception("MediaGen release_ram failed")
+            return web.json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}, status=500)
         return web.json_response(rep)
 
 

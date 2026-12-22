@@ -92,7 +92,11 @@ To update: unpack the release (or pull) and run `bash deploy.sh` from its folder
 | `LEVO_URL`, `SINGER_URL`, `RIG_URL` | empty | The helper services (their tools are off when empty); `SINGER_DIR` and `RIG_DIR` are the folders shared with them |
 | `PROMPT_LLM_URL`, `PROMPT_LLM_MODEL`, `PROMPT_LLM_KEY` | empty | OpenAI-compatible LLM for scripts, plans and prompt rewriting |
 | `GUI_PASSWORD` | empty | Console password. Empty means anyone who can reach the port can use the console |
+| `MCP_TOKEN` | empty | Bearer token for `/mcp`. With a token and no `GUI_PASSWORD`, the console asks for the token as its password, and scripts send it to `/api/*` as `Authorization: Bearer` (otherwise the console API would run the same tools without it). `CONSOLE_OPEN=1` leaves the console open anyway |
 | `UI_HOSTS` | empty | Extra host names the console answers on (for a reverse proxy) |
+| `TRUSTED_PROXY` | empty | Address(es) or network(s) of your reverse proxy, comma-separated. When set, the wrong-password limits take the client's address from `X-Real-IP` only when the request comes from there |
+| `LOGIN_MAX_HOUR` | 60 | Wrong console passwords accepted per hour from all clients together (0 = no limit) |
+| `SERVICE_BUSY_WAIT_SECONDS` | 3600 | How long a job waits while the singer or LeVo service is busy with another job before it fails (0 = for ever) |
 | `VIDEO_ENGINE` | `auto` | `auto`, `ltx2.5` or `ltx2.3` for shots without lip-sync |
 | `QUALITY_CHECKS`, `QUALITY_VOICE_CHECK` | `on` | Turn the checks off |
 | `IMAGE_TEXT_RETRIES` | `2` | Extra takes when text in an AI image reads back wrong |
@@ -112,8 +116,31 @@ This is built for a trusted home or lab network.
 - Set `GUI_PASSWORD` if other people share the network: the console can delete files and models and holds your Hugging Face token.
 - The console never needs the Docker socket. Mounting it (for the log viewer and restart buttons) gives the container root-equivalent access to the host; leave it out unless you want that.
 - Saved tokens live in `state/secrets/` (mode 600) and are never shown again or logged.
-- ComfyUI itself has no login. Keep it on the LAN.
+- ComfyUI itself has no login. Keep it on the LAN, and see "Ports the compose file publishes" below.
+- `MCP_TOKEN` guards `/mcp` only. Links to files in the ordinary (non-private) libraries are open by design: whoever has a link can fetch the file, with or without the token or the console password, so that chat clients can show results.
+- When `ALLOWED_HOSTS` is a list, `/files` and `/upload` answer only on those names, the console's names (`UI_HOSTS`, the `PUBLIC_BASE_URL` host) and plain IP addresses, like the console API does.
+- A private library keeps a picture or clip only after the age check by the prompt LLM's vision model has passed it: every picture and clip of every job (alternates, steps of a pipeline and long videos included). A file that fails, or that cannot be checked because no vision model is set up or the check fails, is deleted and the job says so.
 - A private library's PIN is an access lock in this server, not encryption. Its files are ordinary files in the output folder, and without a PIN (and without `GUI_PASSWORD`) anyone who can reach the port and knows a file's address can fetch it.
+
+### Ports the compose file publishes
+
+The example compose file publishes three ports on every address of the host:
+
+| Port | Service | Who can use it |
+|---|---|---|
+| 8190 | media-mcp (console, `/mcp`, `/files`, `/upload`) | Guarded by `GUI_PASSWORD`, `MCP_TOKEN` and the private PIN as described above |
+| 8188 | ComfyUI | Anyone who can reach it. No login; none of media-mcp's passwords apply |
+| 8196 | LeVo song service | Anyone who can reach it. No login |
+
+Through port 8188 a device on the network can queue its own workflows on the graphics card, stop or unload a running job (`/interrupt`, `/free`), install node packs when the manager is enabled, and, while a job runs, read its prompt (`/queue`) and its input and output pictures (`/view`). That includes jobs of a private library: media-mcp clears them from ComfyUI only after each step. Through port 8196 it can start, cancel and download songs.
+
+media-mcp does not use these host ports. It reaches both services inside the compose network (`COMFY_URL: http://comfyui:8188`, `LEVO_URL: http://levo:8191`). To restrict them, change the mapping in your compose file:
+
+- `'127.0.0.1:8188:8188'` if a reverse proxy on the same host serves ComfyUI's page (put the proxy's login in front of it);
+- `'<address>:8188:8188'` to publish it only on one address of the host, for example the one your proxy connects to;
+- or remove the `ports:` entry if you never open ComfyUI's own page. `COMFY_UI_URL` is only the link the console shows.
+
+The same goes for `'8196:8191'`.
 
 ## Using it responsibly
 

@@ -1194,7 +1194,9 @@ def public_figure(path) -> Optional[str]:
 def gate_output(job: dict, path, kind: str) -> None:
     """5.61: the last check on a private library's own picture or clip made by the one-shot tools (private_image,
     private_video), which skip the pipeline's checks: block first. Pipeline steps (children) are checked by their
-    pipeline. Raises RuntimeError and removes the file when it fails."""
+    pipeline. Raises RuntimeError and removes the file when it fails.
+    5.63.0: the server no longer calls this. It checks every picture and clip of every job of a private library
+    (steps, alternates and long videos too) when the job is recorded as done: server._private_gate."""
     if job.get("parent") or not S.is_private(job.get("library")):
         return
     bad = video_minor(path) if kind == "video" else picture_minor(path)
@@ -1384,7 +1386,19 @@ def run_picture(client, jid: str) -> None:
             if cid not in rd["jobs"]:
                 rd["jobs"].append(cid)
             prog(f"candidate {rnd * n + i + 1} of {(rnd + 1) * n}")
-            S.run_child(client, cid, f"candidate {rnd * n + i + 1}")
+            try:
+                S.run_child(client, cid, f"candidate {rnd * n + i + 1}")
+            except S.JobCancelled:
+                raise
+            except RuntimeError:
+                # 5.63.0: every candidate is age-checked when it is saved (server._private_gate) and one that does
+                # not pass is deleted there. That sets this candidate aside, as the grader's flag does below; the
+                # others go on.
+                if (S._get(cid) or {}).get("age_gate") != "failed":
+                    raise
+                scores[cid] = {"tech": 0.0, "score": 0.0, "blank": False, "minor": True,
+                               "problems": ["set aside by the age check"]}
+                S._update(jid, prod=prod)
         for i, cid in enumerate(rd["jobs"]):
             if cid not in scores:
                 _cancelled(jid)
@@ -1453,6 +1467,7 @@ def run_picture(client, jid: str) -> None:
         flt = "".join(f"[{i}:v]scale=-2:512[v{i}];" for i in range(len(takes))) + "".join(f"[v{i}]" for i in range(len(takes))) + f"hstack=inputs={len(takes)}"
         if S._ffmpeg("-y", *args, "-filter_complex", flt, "-frames:v", "1", "-q:v", "4", str(sheet), timeout=120).returncode == 0 and sheet.is_file():
             files["candidates_jpg"] = S._url(sheet)
+            S.age_mark_ok(sheet)          # 5.63.0: made only of takes that each passed the age check when saved
     used = (S._get(final_job) or {}).get("params", {}).get("prompt") or prod["prompt"]
     txt = dest_dir / f"{base}_prompt.txt"
     txt.write_text(f"Idea: {p['idea']}\n\nPrompt: {used}\n\nNegative: {(S._get(final_job) or {}).get('params', {}).get('negative') or ''}\n")

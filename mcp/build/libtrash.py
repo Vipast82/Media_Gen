@@ -110,9 +110,26 @@ class Group:
         return g
 
 
-def list_groups() -> dict:
+def group_libraries(g: dict) -> set:
+    """5.63.0: every library a trash group touches: the one recorded on it and the first folder of each of its files
+    (a delete from the Files page records no library)."""
+    libs = {str(g["library"])} if g.get("library") else set()
+    for rel in g.get("files") or []:
+        parts = Path(str(rel)).parts
+        if parts:
+            libs.add(parts[0])
+    return libs
+
+
+def _shut(g: dict, hidden) -> bool:
+    return bool(hidden) and bool(group_libraries(g) & set(hidden))
+
+
+def list_groups(hidden=()) -> dict:
+    """hidden (5.63.0): libraries the caller may not see (private ones without the PIN); their groups are left out:
+    a group's label is the deleted job's name (its prompt) and its files are the library's paths."""
     with _lock:
-        groups = _load()
+        groups = [g for g in _load() if not _shut(g, hidden)]
     for g in groups:
         g["expires"] = _expires(g)
     groups.sort(key=lambda g: g["deleted"], reverse=True)
@@ -129,15 +146,15 @@ def _expires(g: dict) -> Optional[str]:
         return None
 
 
-def restore(ids: list) -> dict:
+def restore(ids: list, hidden=()) -> dict:
     """Put groups back: files to their old place (a name that is taken again gets _restored), job records into the
-    job list."""
+    job list. 5.63.0: groups of a hidden library (a private one without the PIN) are left alone, as if unknown."""
     out = {"restored": [], "errors": []}
     with _lock:
         groups = _load()
         keep = []
         for g in groups:
-            if g["id"] not in ids:
+            if g["id"] not in ids or _shut(g, hidden):
                 keep.append(g)
                 continue
             gdir = root() / g["id"]
@@ -167,14 +184,15 @@ def restore(ids: list) -> dict:
     return out
 
 
-def empty(ids: Optional[list] = None) -> dict:
-    """Delete groups for good (all when ids is None). Returns the space freed."""
+def empty(ids: Optional[list] = None, hidden=()) -> dict:
+    """Delete groups for good (all when ids is None). Returns the space freed. 5.63.0: groups of a hidden library (a
+    private one without the PIN) stay, also when the whole trash is emptied."""
     freed, gone = 0, []
     with _lock:
         groups = _load()
         keep = []
         for g in groups:
-            if ids is not None and g["id"] not in ids:
+            if (ids is not None and g["id"] not in ids) or _shut(g, hidden):
                 keep.append(g)
                 continue
             gdir = root() / g["id"]
