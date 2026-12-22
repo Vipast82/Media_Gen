@@ -18,6 +18,9 @@ POST /mediagen/release_ram (5.62.2): what /free does (unload every model, clear 
 RAM back: the CUDA pinned-host cache PyTorch keeps for weight transfers is emptied and glibc trims its heap, which
 /free leaves in place (media-comfyui still held 27 GB after a /free, 2026-12-21). Refuses while a prompt runs.
 Answers {"ok", "rss_before_gb", "rss_after_gb", "cgroup_after_gb", "steps": [...]}.
+
+warm_load.py (5.62.6): before a model's weights are copied out of its memory-mapped file, the pages are read from disk
+on 4 threads (the mmap path alone reads this box's model drive at 0.84 GB/s). MEDIAGEN_WARM_LOAD=0 turns it off.
 """
 from __future__ import annotations
 
@@ -115,6 +118,26 @@ def _add_routes() -> None:
 
 
 _add_routes()
+
+
+def _warm_loads() -> None:
+    """5.62.6: model weights are read from disk on several threads before ComfyUI copies them (warm_load.py)."""
+    try:
+        try:
+            from . import warm_load
+        except ImportError:                      # loaded as a plain file, not as a package
+            import importlib.util
+            import os
+            spec = importlib.util.spec_from_file_location(
+                "mediagen_warm_load", os.path.join(os.path.dirname(os.path.abspath(__file__)), "warm_load.py"))
+            warm_load = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(warm_load)
+        warm_load.install()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("MediaGen: warm model loading is off (%s)", exc)
+
+
+_warm_loads()
 
 
 def _item(mesh, index: int = 0):

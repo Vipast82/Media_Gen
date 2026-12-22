@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.62.6 (2026-12-21)
+Deploy: `bash deploy.sh mcp addons`.
+
+- **Model files load from disk about twice as fast.** ComfyUI (without dynamic VRAM) reads a model through mmap on one
+  thread, which gets 0.84 GB/s from the model drive here; a plain read of the same files gets 2.2-2.5. The add-on now
+  reads the weights a model is about to take on 4 threads first (2.0 GB/s measured), and ComfyUI's copy then runs
+  from memory (about 7 GB/s). Together that is about 1.6 GB/s where it was 0.84: an estimated 20 s less on a video
+  whose models are not in memory yet. Weights already in memory are left alone, nothing is changed in what is loaded,
+  and a failure falls back to the old path. `MEDIAGEN_WARM_LOAD=0` turns it off, `MEDIAGEN_WARM_THREADS` sets the
+  threads (8 and 16 were slower than 4 on this drive). ComfyUI's log says what was read and how fast.
+- `--disable-mmap` does not help here: in this mode ComfyUI 0.49 still reads through the mmap and only copies each
+  tensor out. With dynamic VRAM on, ComfyUI reads the file itself (not tested on driver 580.173; it crashed 590.44).
+
 ## 5.62.5 (2026-12-21)
 Deploy: `bash deploy.sh mcp comfyui addons`.
 
