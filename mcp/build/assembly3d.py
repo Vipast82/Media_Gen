@@ -339,6 +339,55 @@ def _box_of(region: dict, lo: np.ndarray, hi: np.ndarray) -> tuple:
     return np.array([x0, y0, z0]), np.array([x1, y1, z1])
 
 
+PROFILE_BINS = 10
+PROFILE_MARGIN = 0.4     # difference between the two ways round in how well the height profiles agree (correlation)
+
+
+def _plan_profile(parts: list) -> np.ndarray:
+    """The plan's height along the length: per slice from back to front, the top of the highest part there (0-1)."""
+    h = np.zeros(PROFILE_BINS)
+    for q in parts:
+        r = q.get("region")
+        if not r:
+            continue
+        b0, b1 = r["back_front"]
+        for i in range(PROFILE_BINS):
+            if b0 < (i + 1) / PROFILE_BINS and b1 > i / PROFILE_BINS:
+                h[i] = max(h[i], float(r["bottom_top"][1]))
+    return h
+
+
+def _model_profile(whole) -> np.ndarray:
+    """The model's height along its length (+Z = front): per slice, how high its surface reaches (0-1)."""
+    lo, hi = whole.bounds
+    c = np.asarray(whole.triangles_center, float)
+    z = np.clip(((c[:, 2] - lo[2]) / max(hi[2] - lo[2], 1e-9) * PROFILE_BINS).astype(int), 0, PROFILE_BINS - 1)
+    y = (c[:, 1] - lo[1]) / max(hi[1] - lo[1], 1e-9)
+    return np.array([float(np.quantile(y[z == i], 0.98)) if np.any(z == i) else 0.0 for i in range(PROFILE_BINS)])
+
+
+def profile_says_turn(whole, parts: list) -> Optional[bool]:
+    """5.63.1: does the model stand the way round the plan describes? Compares where the model is tall with where the
+    plan's parts are tall, along the length. The vision check turned the wooden cart round, which put its handle at
+    the plan's back: every part's place was then wrong (rear wheels' boxes empty, the handle's box cut the body, the
+    name finder's masks rejected by place). A tall end is a plain fact of the mesh, and it does not depend on how long
+    the planner guessed the handle to be. True: turn it round. False: it stands right. None: the plan is as tall at
+    both ends (a car), or the two ways round agree about equally with it."""
+    hp = _plan_profile(parts)
+    hm = _model_profile(whole)
+    if np.std(hp) < 1e-6 or np.std(hm) < 1e-6:
+        return None
+
+    def agree(a, b):
+        return float(np.corrcoef(a, b)[0, 1])
+    if agree(hp, hp[::-1]) > 0.9:                       # the plan itself reads the same from both ends
+        return None
+    stay, turn = agree(hm, hp), agree(hm[::-1], hp)
+    if abs(stay - turn) < PROFILE_MARGIN:
+        return None
+    return turn > stay
+
+
 def _axis_shares(blo, bhi, rlo, rhi) -> np.ndarray:
     """Per axis: the share of box b's side that lies inside box r. 5.63.0: a flat box (the face centres of a wheel's
     outer disc, a panel) has no volume, so the volume share called it 0 inside whatever box held it; a flat side counts
@@ -1265,14 +1314,19 @@ def _wheel_fit(m, axis: Optional[int] = None) -> tuple:
     return c, r, ax
 
 
-def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: Optional[dict] = None) -> list:
+def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: Optional[dict] = None,
+                    skipped: Optional[list] = None) -> list:
     """Repeated spinning parts (the wheels of a car, the gears of a set) cut from the model come out with different
     detail. The most complete one is copied to the others, mirrored to the other side and fitted to where each one
     really is. -> [(copied part id, source part id)].
     5.63.0: a copy keeps its shape. It was fitted into the other wheel's own cut bounds with up to 1.5 times stretch
     per axis, so a wheel that was cut short got a smaller, off-centre, oval copy. Now it is scaled evenly to the
     circle through the other wheel's rim and centred on it; along the axle it sits where the other wheel does, by
-    that wheel's outer side when the cut left it thin."""
+    that wheel's outer side when the cut left it thin.
+    5.63.1: a copy goes only where the other cut is a wheel too. Live, a wheel's place was wrong (the model stood the
+    wrong way round), its box cut out a piece of something else, and the good wheel's copy was hung on that piece: a
+    wheel in mid-air beside the cart. A cut whose circle is another size (outside 0.8-1.25) or, for wheels on a
+    cross axle, sits at another height (more than 0.35 radius) is left as it is and named in `skipped`."""
     groups: dict = {}
     for q in parts:
         if (q["id"] in meshes and q["id"] != root_id and q.get("group") and q.get("source") == "whole"
@@ -1295,7 +1349,10 @@ def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: O
                 mc[0] = -mc[0]
             tc, tr, _ = _wheel_fit(meshes[q["id"]], ax)
             k = tr / max(sr, 1e-9)
-            k = k if 0.8 <= k <= 1.25 else 1.0
+            if not 0.8 <= k <= 1.25 or (ax == 0 and abs(float(tc[1]) - float(sc[1])) > 0.35 * sr):
+                if skipped is not None:
+                    skipped.append(q["name"])
+                continue
             lo, hi = meshes[q["id"]].bounds
             thick = float(src.extents[ax]) * k
             dest = tc.copy()
@@ -2120,14 +2177,26 @@ def run_assembly(client, jid: str) -> None:
                 side = MT.render(MT._as_glb(_export_tmp(whole, work / "orient.glb"), work), work / "side", 0, 640,
                                  "#c0c2c6", orbits=[(90, 88)])
                 flip = front_flip(side[0], plan.get("object") or "the object", plan.get("front") or "")
+                try:                                    # 5.63.1: the shape decides when it can (profile_says_turn)
+                    says = profile_says_turn(whole, parts)
+                    if says is not None and says != bool(flip):
+                        prod["front_shape"] = "could not tell" if flip is None else "said the opposite"
+                        flip = says
+                except Exception as exc:  # noqa: BLE001
+                    log.info("job %s: height profile not compared: %s", jid, exc)
                 prod["front_flip"] = flip
                 S._update(jid, prod=prod)
+            shape = prod.get("front_shape")
             if flip:
                 R = np.eye(4)
                 R[:3, :3] = _rot(np.array([0, 1.0, 0]), 180)
                 whole.apply_transform(R)
                 T = R @ T
-                notes.append("turned round: the vision check put its front at the other end")
+                notes.append(f"turned round: its tall end is where the plan's is (the vision check {shape})" if shape
+                             else "turned round: the vision check put its front at the other end")
+            elif shape:
+                notes.append("not turned round: its tall end is where the plan's is (the vision check put its front "
+                             "at the other end)")
             elif flip is None:
                 notes.append("the vision check could not tell the front from the back: check the motions' directions")
         except Exception as exc:  # noqa: BLE001
@@ -2502,8 +2571,31 @@ def run_assembly(client, jid: str) -> None:
 
     # 5.49: repeated spinning parts share the best copy; box-cut parts get an inner panel behind them
     if p.get("reuse_instances", True):
-        for qid, src in reuse_instances(parts, meshes, boxes, root_id, how):
+        odd: list = []
+        for qid, src in reuse_instances(parts, meshes, boxes, root_id, how, odd):
             how[qid] = f"a copy of {byid[src]['name']} (repeated part, the most complete cut)"
+        if odd:
+            warns.append("not the repeated part they should be (another size or height than the best one, so no "
+                         "copy was put there; their place in the plan is probably wrong): " + ", ".join(odd))
+    # 5.63.1: a part the plan puts in the middle (a handle, a mast, a spine) that the 3D model has off to one side.
+    # The shape model builds what one three-quarter picture seems to show; nothing said so, and the owner saw a cart
+    # with its handle on a corner. Only for parts cut by their own outline (a box cut sits where the plan says).
+    off_centre = []
+    width = max(float(hi[0] - lo[0]), 1e-9)
+    for q in parts:
+        m = meshes.get(q["id"])
+        r = q.get("region")
+        if m is None or not r or q["id"] == root_id or "by its box" in how.get(q["id"], "") or len(m.faces) < 8:
+            continue
+        lr = r["left_right"]
+        if abs((lr[0] + lr[1]) / 2 - 0.5) <= 0.08 and lr[1] - lr[0] <= 0.5:
+            cx = float((m.bounds[0][0] + m.bounds[1][0]) / 2 - (lo[0] + hi[0]) / 2)
+            if abs(cx) > 0.15 * width:
+                off_centre.append(f"{q['name']} ({abs(cx) / width:.0%} of the width to one side)")
+    if off_centre:
+        warns.append("in the middle in the plan, but off to one side on the 3D model: " + ", ".join(off_centre)
+                     + ". The model was built that way from the picture; a picture that shows the object from the "
+                     "front or straight from the side (or several views) gives the shape model less to guess")
     if p.get("backing", True):
         depth = 0.012 * float(np.max(hi - lo))
         built = [boxes[x["id"]] for x in parts if how.get(x["id"]) == "built from its own picture"]

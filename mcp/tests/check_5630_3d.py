@@ -573,6 +573,16 @@ e = ms["wheel_rl"].extents
 check(abs(e[1] - e[2]) < 1e-6 and abs(e[1] - 2 * R_W) < 0.01 and np.allclose(ctr(ms["wheel_rl"]), c_true, atol=0.01),
       f"the copy stays round, full size and on the hub ({e.round(3)}, {ctr(ms['wheel_rl']).round(3)}; oval and "
       "off-centre before)")
+# 5.63.1: a copy is not hung on a cut that is no wheel (live: a piece of something else in a wrong place's box)
+junk = trimesh.creation.box((0.05, 0.03, 0.04)).apply_translation(np.asarray(c_true) + np.array([0.0, 0.3, 0.5]))
+for bad, why in ((junk, "a small piece of something else"),
+                 (full.copy().apply_translation((0, 0.6 * R_W, 0)), "a wheel-sized cut at another height")):
+    ms = {"wheel_fl": full.copy(), "wheel_rl": bad.copy()}
+    before = {k: m.vertices.copy() for k, m in ms.items()}
+    odd = []
+    done = A.reuse_instances(qs, ms, bxs, "body", {}, odd)
+    check(done == [] and len(odd) == 1 and all(np.array_equal(ms[k].vertices, before[k]) for k in ms),
+          f"no copy is put on {why}, and the part is named ({odd})")
 print(f"check_5630_3d (cuts, copies): {ok} checks passed")
 
 # ------------------------------------------------------------------ TEX-01: loose pieces leave the file

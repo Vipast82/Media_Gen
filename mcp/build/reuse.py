@@ -177,11 +177,93 @@ def _write_srt(path: Path, cues: list[tuple[float, float, str]]) -> Path:
 DUB_SYSTEM = """You translate the spoken lines of a video for a voice-over dub into {lang}.
 Rules:
 - Translate each numbered line on its own; keep its meaning, tone, names, numbers and who is addressed.
-- The new line must be speakable in about the same time as the original ("seconds"): use natural, spoken {lang},
-  shorten or simplify wording when a literal translation would run long. Never add content.
+- The new line must be speakable in the same time as the original ("seconds"): use natural, spoken {lang},
+  shorten or simplify wording when a literal translation would run long. "max_syllables" is a hard limit: count the
+  syllables of your line and rewrite it shorter (drop filler, pick shorter words, keep the point) until it fits.
+  Never add content.
 - Keep a line that is already in {lang} as it is (fix nothing).
 - Write numbers and units the way a speaker would say them. No stage directions, no brackets, no notes.
 Answer with JSON only: {{"lines": [{{"n": 1, "text": "..."}}, ...]}} with one entry for every input line, same n."""
+
+
+SYLLABLES_PER_SECOND = 5.6   # what a dubbed line may hold: VoxCPM2 spoke 4.9 a second live, and 1.15x tempo is allowed
+OWN_SLOT_STRETCH = 1.15      # a dubbed line may take this much longer than the speaker took ...
+OWN_SLOT_EXTRA = 0.25        # ... plus this many seconds into the pause after it
+DUB_MAX_TEMPO = 1.25         # faster than this sounds rushed
+
+
+def syllables(text: str) -> int:
+    """A rough count that is good enough to compare two lines in one language: groups of vowels in scripts that
+    write them, characters in scripts that do not (Chinese, Japanese, Korean)."""
+    t = str(text or "").lower()
+    cjk = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", t))
+    groups = len(re.findall(r"[aeiouyáàâäãåéèêëíìîïóòôöõúùûüýœæøıəаеёиоуыэюяіїєαεηιουω]+", t))
+    return max(1, cjk + groups)
+
+
+def _budget(seconds: float) -> int:
+    return max(3, int(round(float(seconds) * SYLLABLES_PER_SECOND)))
+
+
+def shorten_lines(items: list[dict], lang: str) -> dict:
+    """5.63.1: dubbed lines that came out longer than the speaker's own time, said again more briefly.
+    items: [{"n", "text" (the dub), "original", "max_syllables"}]. -> {n: shorter text}; a line the model did not
+    shorten is left out."""
+    if not items:
+        return {}
+    system = (f"These {lang} voice-over lines are too long for the time the speaker has. Rewrite each one in natural, "
+              f"spoken {lang} within its \"max_syllables\" (a hard limit: count them). Keep the point of \"original\", "
+              "drop filler and detail first, use shorter words; never add content. No notes, no brackets.\n"
+              'Answer with JSON only: {"lines": [{"n": 1, "text": "..."}, ...]} with one entry per input line, same n.')
+    try:
+        data = S._llm_json(system, json.dumps({"lines": items}, ensure_ascii=False),
+                           max_tokens=300 + 90 * len(items), temperature=0.2)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("dub: the long lines were not shortened: %s", exc)
+        return {}
+    out = {}
+    for x in (data or {}).get("lines") or []:
+        try:
+            n, t = int(x.get("n")), str(x.get("text") or "").strip()
+        except Exception:  # noqa: BLE001
+            continue
+        src = next((i for i in items if i["n"] == n), None)
+        if src and t and syllables(t) < syllables(src["text"]):
+            out[n] = t
+    return out
+
+
+def speech_onsets(audio: Path, lines: list[dict]) -> list[float]:
+    """5.63.1: where each line is really first heard. The transcript's start of a line can lie well before the
+    voice (live: 0.34 s for a line first heard at 0.7 s), and the dubbed line then began before the mouth opened.
+    Looks at the loudness in 20 ms steps from the transcript's start to at most 0.8 s later (never past the line's
+    middle); the transcript's own time when nothing clear is found."""
+    import numpy as np
+    try:
+        import subprocess
+        raw = subprocess.run([S.FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", str(audio), "-ac", "1",
+                              "-ar", "16000", "-f", "f32le", "-"], capture_output=True, timeout=600).stdout
+        x = np.frombuffer(raw, np.float32)
+    except Exception as exc:  # noqa: BLE001
+        log.info("dub: onsets not measured: %s", exc)
+        return [float(l["start"]) for l in lines]
+    hop = 320
+    n = len(x) // hop
+    if n < 5:
+        return [float(l["start"]) for l in lines]
+    env = np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1))
+    out = []
+    for l in lines:
+        a, b = float(l["start"]), float(l["end"])
+        i0, i1 = int(a * 50), min(n, int(b * 50))
+        if i1 - i0 < 5:
+            out.append(a)
+            continue
+        level = float(np.percentile(env[i0:i1], 90))
+        last = min(i1, int(min(a + 0.8, (a + b) / 2) * 50))
+        hit = next((i for i in range(i0, last) if env[i] > 0.2 * level and env[min(i + 1, n - 1)] > 0.2 * level), None)
+        out.append(round(hit / 50, 3) if hit is not None and level > 1e-4 else a)
+    return out
 
 
 def _utterances(words: list[dict], max_secs: float = 12.0) -> list[dict]:
@@ -202,7 +284,8 @@ def translate_lines(lines: list[dict], lang: str) -> list[str]:
     out: list[str] = []
     for i in range(0, len(lines), 30):
         part = lines[i:i + 30]
-        payload = [{"n": k + 1, "seconds": round(l["end"] - l["start"], 1), "text": l["text"]} for k, l in enumerate(part)]
+        payload = [{"n": k + 1, "seconds": round(l["end"] - l["start"], 1), "max_syllables": _budget(l["end"] - l["start"]),
+                    "text": l["text"]} for k, l in enumerate(part)]
         data = None
         for attempt in range(2):
             try:
@@ -247,18 +330,28 @@ def _voice_reference(src_audio: Path, lines: list[dict], work: Path) -> tuple[Pa
     return ref, " ".join(l["text"] for l in picks)
 
 
-def place_lines(slots: list[dict], durs: list[float], total: float, max_tempo: float = 1.3) -> list[dict]:
-    """Where each dubbed line goes: at its original start, sped up (up to max_tempo) when it is longer than the room
-    before the next line; a line that still runs over pushes the next one back (never overlapping)."""
+def own_room(slot: dict) -> float:
+    """How long a dubbed line may be: the speaker's own time for it, a little stretched, plus a little of the pause."""
+    return (float(slot["end"]) - float(slot["start"])) * OWN_SLOT_STRETCH + OWN_SLOT_EXTRA
+
+
+def place_lines(slots: list[dict], durs: list[float], total: float, max_tempo: float = DUB_MAX_TEMPO) -> list[dict]:
+    """Where each dubbed line goes: at its original start, sped up (up to max_tempo) when it is longer than its room;
+    a line that still runs over pushes the next one back (never overlapping).
+    5.63.1: the room is the speaker's own time for the line (own_room), not everything up to the next line. Live, a
+    4.3 s line stood in for 2.9 s of speech at the end of a clip: it had the clip's last 4.5 s as its room, was not
+    sped up, and went on 1.2 s after the speaker's mouth had closed. "over": seconds it still runs past its room."""
     out, cursor = [], 0.0
     for i, (s, d) in enumerate(zip(slots, durs)):
         start = max(s["start"], cursor)
-        room = (slots[i + 1]["start"] if i + 1 < len(slots) else total) - start - 0.08
+        gap = (slots[i + 1]["start"] if i + 1 < len(slots) else total) - start - 0.08
+        room = min(gap, own_room(s)) if gap > 0 else own_room(s)
         tempo = 1.0
         if d > room > 0:
             tempo = min(max_tempo, d / room)
         length = d / tempo
-        out.append({"start": round(start, 3), "tempo": round(tempo, 3), "length": round(length, 3)})
+        out.append({"start": round(start, 3), "tempo": round(tempo, 3), "length": round(length, 3),
+                    "over": round(max(0.0, length - room), 3)})
         cursor = start + length + 0.08
     return out
 
@@ -287,6 +380,9 @@ def run_dub(client, jid: str) -> None:
         if not lines:
             raise RuntimeError("no speech was found in the video")
         _progress(jid, f"step 2 of 5: translating {len(lines)} lines into {p['language']} (prompt LLM)")
+        for l, on in zip(lines, speech_onsets(audio, lines)):      # 5.63.1: where the voice is first heard
+            if l["end"] - on > 0.3:
+                l["start"] = on
         for l, t in zip(lines, translate_lines(lines, p["language"])):
             l["dub"] = t
         S._update(jid, dub_lines=lines)
@@ -337,6 +433,37 @@ def run_dub(client, jid: str) -> None:
             f = _ready_take(f, work / f"dub{ci * 60 + k + 1:03d}.flac")      # 5.63.0: trimmed and levelled
             takes.append(f)
             durs.append(_dur(f))
+    # 5.63.1: lines much longer than the speaker's own time are said again in fewer words (once)
+    # (a line a quarter longer than the speaker took: speeding it up alone would still end after the mouth closes)
+    shortened = 0
+    long_ = [i for i, (l, d) in enumerate(zip(lines, durs)) if d > (l["end"] - l["start"]) * 1.25 + 0.1]
+    if long_ and not (S._get(jid) or {}).get("dub_shortened"):
+        _progress(jid, f"step 4 of 5: {len(long_)} line(s) run longer than the speaker did: saying them more briefly")
+        items = [{"n": k + 1, "text": lines[i]["dub"], "original": lines[i]["text"],
+                  "max_syllables": max(3, int(syllables(lines[i]["dub"]) * (lines[i]["end"] - lines[i]["start"])
+                                              * 1.05 / durs[i]))}
+                 for k, i in enumerate(long_)]
+        short = shorten_lines(items, p["language"])
+        redo = [(i, short[k + 1]) for k, i in enumerate(long_) if short.get(k + 1)]
+        if redo:
+            try:
+                script = "\n".join(f"Voice: {t}" for _, t in redo)
+                cid = _child(jid, "speech_short", "generate_dialogue", script=script, cast={"Voice": cast},
+                             library=job["library"], pause_seconds=0.2, seed=p["seed"], name=f"{job['name']}_lines_short")
+                dj = _run(client, jid, cid, "the shortened lines")
+                for k, (i, t) in enumerate(redo):
+                    f = _file(dj, "flac" if len(redo) == 1 else f"line{k + 1:02d}_flac")
+                    if f and f.is_file():
+                        f = _ready_take(f, work / f"dub{i + 1:03d}_short.flac")
+                        if _dur(f) < durs[i] - 0.05:                 # only a take that really is shorter
+                            takes[i], durs[i] = f, _dur(f)
+                            lines[i]["dub_long"], lines[i]["dub"] = lines[i]["dub"], t
+                            shortened += 1
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: the shortened lines were not spoken: %s", jid, exc)
+        S._update(jid, dub_lines=lines, dub_shortened=True)
     # 5. lay the lines back at their times, over the background
     _progress(jid, "step 5 of 5: mixing the new voice over the background")
     places = place_lines(lines, durs, total)
@@ -403,12 +530,16 @@ def run_dub(client, jid: str) -> None:
     S._ffmpeg_ok("-i", str(voice_track), str(vo), what="voice track")
     files = {"mp4": S._url(dest), "srt": S._url(srt), "original_srt": S._url(src_srt), "voice_flac": S._url(vo)}
     sped = sum(1 for pl in places if pl["tempo"] > 1.01)
+    over = [pl["over"] for pl in places if pl.get("over", 0) > 0.3]
     late = sum(1 for l, pl in zip(lines, places) if pl["start"] > l["start"] + 0.5)
     notes = [f"{len(lines)} lines dubbed into {p['language']} with VoxCPM2 ("
              + {"original": "the speaker's own voice, cloned from the video", "voice": f"voice '{voice['value']}'",
                 "description": "a designed voice"}[voice["mode"]] + f"); background: {how}",
-             f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
-             if (sped or late) else "timing: every line fits its original slot",
+             (f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
+              if (sped or late) else "timing: every line fits the speaker's own time")
+             + (f"; {shortened} line(s) said in fewer words to fit" if shortened else "")
+             + (f"; {len(over)} line(s) still run past the moment the speaker stops (by up to {max(over):.1f} s): "
+                "the mouth is closed while the voice goes on, which lip_sync=true fixes" if over else ""),
              lip_note or lip_fail or "The lips are not re-synced (lip_sync=true does that); the translation is in srt (the "
                          "original transcript in original_srt)."]
     if p.get("from_uncaptioned"):

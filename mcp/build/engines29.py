@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import math
 from pathlib import Path
 from typing import Literal, Optional
@@ -374,6 +375,58 @@ def splice_retake(orig: Path, fixed: Path, start: float, end: float, out: Path) 
                  "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", *(tags or studio.TAG709),
                  "-c:a", "copy", "-movflags", "+faststart", str(out), what="splicing the repair")
     return {"frames": [f0, f1], "fps": fps}
+
+
+SOUND_FADE = 0.03        # seconds of crossfade where the redone sound joins the original
+
+
+def splice_retake_tool(orig: Path, fixed: Path, start: float, end: float, mode: str, out: Path) -> Optional[dict]:
+    """5.63.1: retake_video keeps everything outside the stretch exactly as it was. Live on 5.63.0 its result was
+    still the whole Retake render (frames outside the stretch 36 dB from the source: one VAE pass and two encodes
+    softer), because only the automatic repair was spliced. Picture: as splice_retake (or copied untouched when only
+    the sound was redone). Sound: the original outside the stretch, the redone sound inside, 30 ms crossfades; the
+    original's sound alone when only the picture was redone. None when it cannot be done frame-accurately."""
+    mode = mode or "video_and_audio"
+    work = out.with_name(out.stem + "_v.mp4")
+    try:
+        if mode == "audio_only":
+            cut = {"frames": None, "fps": float(S._probe(orig).get("fps") or 0)}
+            pic = orig
+        else:
+            cut = splice_retake(orig, fixed, start, end, work)
+            if not cut:
+                return None
+            pic = work
+        if mode == "video_only" or not (S._probe(orig).get("has_audio") and S._probe(fixed).get("has_audio")):
+            if pic is orig:
+                return None
+            shutil.copyfile(pic, out)
+            return dict(cut, sound="original")
+        d = SOUND_FADE
+        dur = float(S._probe(orig).get("duration") or 0)
+        t0, t1 = max(0.0, float(start)), min(float(end), dur)
+        if t1 - t0 < 4 * d:
+            return None
+        A = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        parts, chain = [], []
+        if t0 > d:                                       # the original up to the stretch (+ the fade's overlap)
+            parts.append(f"[0:a]{A}atrim=0:{t0 + d:.4f},asetpts=N/SR/TB[a0]")
+            chain.append("a0")
+        parts.append(f"[1:a]{A}atrim={(t0 if t0 > d else 0):.4f}:{min(t1 + d, dur):.4f},asetpts=N/SR/TB[a1]")
+        chain.append("a1")
+        if dur - t1 > 2 * d:                             # the original after it
+            parts.append(f"[0:a]{A}atrim={t1:.4f},asetpts=N/SR/TB[a2]")
+            chain.append("a2")
+        cur = chain[0]
+        for i, nxt in enumerate(chain[1:]):
+            parts.append(f"[{cur}][{nxt}]acrossfade=d={d}:c1=tri:c2=tri[x{i}]")
+            cur = f"x{i}"
+        S._ffmpeg_ok("-y", "-i", str(orig), "-i", str(fixed), "-i", str(pic), "-filter_complex", ";".join(parts),
+                     "-map", "2:v:0", "-map", f"[{cur}]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k",
+                     "-movflags", "+faststart", str(out), what="joining the redone sound")
+        return dict(cut, sound="redone inside the stretch")
+    finally:
+        work.unlink(missing_ok=True)
 
 
 def build_retake(p: dict, prefix: str, names: dict) -> dict:

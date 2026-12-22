@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.63.0"
+SERVER_VERSION = "5.63.1"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -119,6 +119,8 @@ def llm_extra() -> dict:
     return {k: v for k, v in extra.items() if k != "messages"} if isinstance(extra, dict) else {}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# 5.63.1: one line per status poll (up to four a second) pushed everything else out of the 400 lines the console shows
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("media-mcp")
 LOG_BUFFER: "deque[str]" = deque(maxlen=int(os.environ.get("LOG_BUFFER_LINES", "3000")))
 
@@ -3360,6 +3362,28 @@ def finish_video(jid: str, entry: dict, alternates: Optional[list] = None, quali
                        "the video model's re-encoded copy of it (lower quality)"))       # 5.63.0: said on the job
             _note(jid, weak[0].upper() + weak[1:] + ".")
             warning = "; ".join(x for x in (warning, weak) if x)
+    if job.get("workflow") == "retake":
+        # 5.63.1: the tool's own result is spliced too (engines29.splice_retake_tool): outside the stretch the clip is
+        # the original's, not the Retake render's softer copy of it
+        try:
+            import engines29 as _e29
+            spl = out.with_suffix(".splice.mp4")
+            cut = _e29.splice_retake_tool(Path(p["inputs"]["video"]), out, float(p["start"]), float(p["end"]),
+                                          str(p.get("mode") or "video_and_audio"), spl)
+            if cut and spl.is_file() and spl.stat().st_size > 0:
+                spl.replace(out)
+                _note(jid, f"Only {float(p['start']):.1f}-{float(p['end']):.1f} s was replaced: the picture"
+                           + ("" if cut.get("frames") else " (untouched)") + " and the sound outside it are the "
+                           "original's" + ("; the sound inside it is the redone one." if cut.get("sound", "").startswith("redone")
+                                           else "; the sound is the original's throughout."))
+            else:
+                spl.unlink(missing_ok=True)
+                _note(jid, "The whole clip is the Retake render (it could not be spliced in frame by frame), so the "
+                           "frames outside the stretch are one generation softer than the original.")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: the retake could not be spliced in: %s", jid, exc)
+            _note(jid, "The whole clip is the Retake render (splicing failed), so the frames outside the stretch are "
+                       "one generation softer than the original.")
     try:
         # 5.63.0: a clip that does not say its colours has them written into the stream (no re-encode): what players
         # assume for its size, so it looks the same and every later step knows what it is (studio.copy_tags)

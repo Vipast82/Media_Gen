@@ -1,5 +1,33 @@
 # Changelog
 
+## 5.63.1 (2026-12-22)
+Deploy: `bash deploy.sh mcp`.
+
+From the live checks of 5.63.0 and what the owner saw in them:
+- **Dubs follow the speaker's own timing.** A dubbed line had everything up to the next line as its room, so at
+  the end of a clip a 4.3 s Spanish line stood in for 2.9 s of speech, was not sped up, and went on 1.2 s after the
+  speaker's mouth had closed; the first line began 0.4 s before she spoke (the transcript's start, not the voice's).
+  Now a line gets the speaker's own time (15 % more, plus a quarter second of the pause), starts where the voice is
+  first heard, and a line that came out a quarter too long is translated again within a syllable limit and spoken
+  again before it is sped up (1.25x at most). The translator is given the limit from the start. The job says how
+  many lines were shortened and whether any still run past the speaker.
+- **3D assemblies: the front/back decision is checked against the shape.** The vision check turned the wooden cart
+  round, which put its handle at the plan's back: both rear wheels' places were empty, the handle's box cut the body
+  and the name finder's masks were rejected by place (2 wheels and a boxed handle instead of 4 and a handle). Where
+  the model is tall along its length is now compared with where the plan's parts are tall; on the live model the two
+  ways round agree with the plan -0.74 and +0.78, so it would have stayed as it stood. A plan that is as tall at both
+  ends (a car) leaves the vision check's answer alone.
+- A good wheel's copy is no longer hung on a cut that is not a wheel (another size, or another height): live, the
+  copy ended up in mid-air beside the cart. The part is named in the warnings instead.
+- An assembly warns when a part the plan puts in the middle (the cart's handle) sits off to one side on the 3D
+  model (27 % of the width on the live cart). It does not correct it: the shape model built it that way from one
+  three-quarter picture.
+- **retake_video keeps everything outside the stretch.** Its result was still the whole Retake render (36 dB from
+  the source outside the stretch, measured live); only the automatic repair had been spliced. Picture and sound
+  outside the stretch are the original's (the sound inside is the redone one, or the original's with "video_only";
+  with "audio_only" the picture is copied untouched).
+- The log no longer fills with one line per status poll (they pushed everything else out of the console's view).
+
 ## 5.63.0 (2026-12-22)
 Deploy: `bash deploy.sh mcp rig singer addons` (the MCP image gains the rtree package; the rig service, the singer
 service and the ComfyUI add-on changed; the ComfyUI image itself did not).
