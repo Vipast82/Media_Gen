@@ -1414,6 +1414,11 @@ def ocr_lines(image_path: str) -> list[dict]:
 
 
 def text_match(expected: str, found: str) -> float:
+    """How much of the expected text is in what was read, 0-1.
+    5.63.0: also counted word by word in any order. Lettering that wraps ("Fresh bread" / "7 am" on a chalkboard) is
+    read line by line, and the lines of hand lettering do not always come back in reading order, so a correct sign read
+    as "Fresh 7am bread" scored 77 % and cost two more renders. A word counts when it was read as a word, when it is
+    part of a longer read word and has 4+ letters, or when it was read joined to its neighbour ("7 am" as "7am")."""
     def n(s):
         return re.sub(r"[^a-z0-9]+", "", s.lower())
     a, b = n(expected), n(found)
@@ -1422,7 +1427,16 @@ def text_match(expected: str, found: str) -> float:
     if a in b:
         return 1.0
     sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
-    return round(sum(m.size for m in sm.get_matching_blocks()) / len(a), 3)
+    in_order = sum(m.size for m in sm.get_matching_blocks()) / len(a)
+    want = re.findall(r"[a-z0-9]+", expected.lower())
+    read = set(re.findall(r"[a-z0-9]+", found.lower()))
+    got = 0
+    for i, w in enumerate(want):
+        joined = [want[i - 1] + w] if i else []
+        joined += [w + want[i + 1]] if i + 1 < len(want) else []
+        if w in read or (len(w) >= 4 and w in b) or any(j in read for j in joined):
+            got += len(w)
+    return round(max(in_order, got / max(1, sum(len(w) for w in want))), 3)
 
 
 # ------------------------------------------------------------------ tool definitions
