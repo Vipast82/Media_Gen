@@ -178,15 +178,16 @@ DUB_SYSTEM = """You translate the spoken lines of a video for a voice-over dub i
 Rules:
 - Translate each numbered line on its own; keep its meaning, tone, names, numbers and who is addressed.
 - The new line must be speakable in the same time as the original ("seconds"): use natural, spoken {lang},
-  shorten or simplify wording when a literal translation would run long. "max_syllables" is a hard limit: count the
-  syllables of your line and rewrite it shorter (drop filler, pick shorter words, keep the point) until it fits.
-  Never add content.
+  shorten or simplify wording when a literal translation would run long. Aim for "max_syllables" or fewer by
+  dropping filler and picking shorter words. Every fact stays (who, what, where, numbers, names): go over the
+  target sooner than drop one. Never add content.
 - Keep a line that is already in {lang} as it is (fix nothing).
 - Write numbers and units the way a speaker would say them. No stage directions, no brackets, no notes.
 Answer with JSON only: {{"lines": [{{"n": 1, "text": "..."}}, ...]}} with one entry for every input line, same n."""
 
 
-SYLLABLES_PER_SECOND = 5.6   # what a dubbed line may hold: VoxCPM2 spoke 4.9 a second live, and 1.15x tempo is allowed
+SYLLABLES_PER_SECOND = 6.5   # a target, not a limit: 5.63.1's 5.6 as a hard limit made "Welcome to the workshop" "Bienvenidos"
+SHORTEN_FLOOR = 0.75         # a line said again in fewer words keeps at least this share of its syllables
 OWN_SLOT_STRETCH = 1.15      # a dubbed line may take this much longer than the speaker took ...
 OWN_SLOT_EXTRA = 0.25        # ... plus this many seconds into the pause after it
 DUB_MAX_TEMPO = 1.25         # faster than this sounds rushed
@@ -212,8 +213,9 @@ def shorten_lines(items: list[dict], lang: str) -> dict:
     if not items:
         return {}
     system = (f"These {lang} voice-over lines are too long for the time the speaker has. Rewrite each one in natural, "
-              f"spoken {lang} within its \"max_syllables\" (a hard limit: count them). Keep the point of \"original\", "
-              "drop filler and detail first, use shorter words; never add content. No notes, no brackets.\n"
+              f"spoken {lang}, aiming for its \"max_syllables\". Every fact of \"original\" stays (who, what, where, "
+              "numbers, names): cut filler and use shorter words, and stay over the target sooner than drop a fact. "
+              "Never add content. No notes, no brackets.\n"
               'Answer with JSON only: {"lines": [{"n": 1, "text": "..."}, ...]} with one entry per input line, same n.')
     try:
         data = S._llm_json(system, json.dumps({"lines": items}, ensure_ascii=False),
@@ -264,6 +266,63 @@ def speech_onsets(audio: Path, lines: list[dict]) -> list[float]:
         hit = next((i for i in range(i0, last) if env[i] > 0.2 * level and env[min(i + 1, n - 1)] > 0.2 * level), None)
         out.append(round(hit / 50, 3) if hit is not None and level > 1e-4 else a)
     return out
+
+
+def speech_ends(audio: Path, lines: list[dict]) -> list[float]:
+    """5.63.3: where each line is last heard. The transcript ends lines early too (live: 1.68 s for a line heard until
+    1.9, 5.12 for one heard until 5.3), which took a fifth off the time a dubbed line was given. Looks from the
+    transcript's end to at most 0.6 s later, never past the next line's start; the transcript's time when the voice
+    does not carry on."""
+    import numpy as np
+    try:
+        import subprocess
+        raw = subprocess.run([S.FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", str(audio), "-ac", "1",
+                              "-ar", "16000", "-f", "f32le", "-"], capture_output=True, timeout=600).stdout
+        x = np.frombuffer(raw, np.float32)
+    except Exception as exc:  # noqa: BLE001
+        log.info("dub: line ends not measured: %s", exc)
+        return [float(l["end"]) for l in lines]
+    hop = 320
+    n = len(x) // hop
+    if n < 5:
+        return [float(l["end"]) for l in lines]
+    env = np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1))
+    out = []
+    for k, l in enumerate(lines):
+        a, b = float(l["start"]), float(l["end"])
+        i0, i1 = int(a * 50), min(n, int(b * 50))
+        if i1 - i0 < 5:
+            out.append(b)
+            continue
+        level = float(np.percentile(env[i0:i1], 90))
+        stop = min(n, int(min(b + 0.6, (lines[k + 1]["start"] - 0.05) if k + 1 < len(lines) else b + 0.6) * 50))
+        end = i1
+        quiet = 0
+        for i in range(i1, stop):                       # carry on while the voice does (a gap of 0.1 s ends it)
+            if env[i] > 0.2 * level:
+                end, quiet = i + 1, 0
+            else:
+                quiet += 1
+                if quiet >= 5:
+                    break
+        out.append(round(end / 50, 3) if level > 1e-4 else b)
+    return out
+
+
+def tighten_take(take: Path, dest: Path) -> Optional[Path]:
+    """5.63.3: a spoken line with its inner pauses shortened to 0.12 s. The voice engine pauses between phrases (live:
+    2.0 s of speech in a 3.15 s line), and those pauses, not the words, made dubbed lines overrun. Used only for a
+    line that does not fit its time. None when nothing was gained (under 0.1 s) or on any problem."""
+    try:
+        S._ffmpeg_ok("-y", "-i", str(take), "-af",
+                     "silenceremove=stop_periods=-1:stop_duration=0.2:stop_threshold=-40dB:stop_silence=0.12",
+                     "-c:a", "flac", str(dest), what="tightening a dubbed line")
+        if dest.is_file() and 0.3 < _dur(dest) < _dur(take) - 0.1:
+            return dest
+        dest.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        log.info("dub: a line's pauses were not tightened: %s", exc)
+    return None
 
 
 def _utterances(words: list[dict], max_secs: float = 12.0) -> list[dict]:
@@ -389,6 +448,9 @@ def run_dub(client, jid: str) -> None:
         for l, on in zip(lines, speech_onsets(audio, lines)):      # 5.63.1: where the voice is first heard
             if l["end"] - on > 0.3 and on > l["start"]:
                 l["said_from"], l["start"] = l["start"], on        # 5.63.2: the transcript's time is kept
+        for l, off in zip(lines, speech_ends(audio, lines)):       # 5.63.3: ... and where it is last heard
+            if off > l["end"]:
+                l["said_to"], l["end"] = l["end"], off
         for l, t in zip(lines, translate_lines(lines, p["language"])):
             l["dub"] = t
         S._update(jid, dub_lines=lines)
@@ -439,15 +501,25 @@ def run_dub(client, jid: str) -> None:
             f = _ready_take(f, work / f"dub{ci * 60 + k + 1:03d}.flac")      # 5.63.0: trimmed and levelled
             takes.append(f)
             durs.append(_dur(f))
+    # 5.63.3: a line that does not fit first loses its inner pauses (tighten_take); the words are untouched
+    tightened = 0
+    for i, (l, d) in enumerate(zip(lines, durs)):
+        if d > own_room(l):
+            t = tighten_take(takes[i], work / f"dub{i + 1:03d}_tight.flac")
+            if t:
+                takes[i], durs[i] = t, _dur(t)
+                tightened += 1
     # 5.63.1: lines much longer than the speaker's own time are said again in fewer words (once)
     # (a line a quarter longer than the speaker took: speeding it up alone would still end after the mouth closes)
     shortened = 0
-    long_ = [i for i, (l, d) in enumerate(zip(lines, durs)) if d > (l["end"] - l["start"]) * 1.25 + 0.1]
+    long_ = [i for i, (l, d) in enumerate(zip(lines, durs)) if d > own_room(l) * DUB_MAX_TEMPO + 0.1]
     if long_ and not (S._get(jid) or {}).get("dub_shortened"):
         _progress(jid, f"step 4 of 5: {len(long_)} line(s) run longer than the speaker did: saying them more briefly")
         items = [{"n": k + 1, "text": lines[i]["dub"], "original": lines[i]["text"],
-                  "max_syllables": max(3, int(syllables(lines[i]["dub"]) * (lines[i]["end"] - lines[i]["start"])
-                                              * 1.05 / durs[i]))}
+                  # 5.63.3: never under three quarters of the line (5.63.1 asked for as little as fitted, and got
+                  # "We fix an old chair" for "Today we fix a chair that has outlived three owners")
+                  "max_syllables": max(3, int(syllables(lines[i]["dub"]) * SHORTEN_FLOOR),
+                                       int(syllables(lines[i]["dub"]) * own_room(lines[i]) * DUB_MAX_TEMPO / durs[i]))}
                  for k, i in enumerate(long_)]
         short = shorten_lines(items, p["language"])
         redo = [(i, short[k + 1]) for k, i in enumerate(long_) if short.get(k + 1)]
@@ -461,6 +533,7 @@ def run_dub(client, jid: str) -> None:
                     f = _file(dj, "flac" if len(redo) == 1 else f"line{k + 1:02d}_flac")
                     if f and f.is_file():
                         f = _ready_take(f, work / f"dub{i + 1:03d}_short.flac")
+                        f = tighten_take(f, work / f"dub{i + 1:03d}_short_tight.flac") or f
                         if _dur(f) < durs[i] - 0.05:                 # only a take that really is shorter
                             takes[i], durs[i] = f, _dur(f)
                             lines[i]["dub_long"], lines[i]["dub"] = lines[i]["dub"], t
@@ -543,7 +616,9 @@ def run_dub(client, jid: str) -> None:
                 "description": "a designed voice"}[voice["mode"]] + f"); background: {how}",
              (f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
               if (sped or late) else "timing: every line fits the speaker's own time")
-             + (f"; {shortened} line(s) said in fewer words to fit" if shortened else "")
+             + (f"; {tightened} line(s) had their pauses shortened to fit" if tightened else "")
+             + (f"; {shortened} line(s) said in fewer words to fit (the fuller wording is in the job's dub_lines)"
+                if shortened else "")
              + (f"; {len(over)} line(s) still run past the moment the speaker stops (by up to {max(over):.1f} s): "
                 "the mouth is closed while the voice goes on, which lip_sync=true fixes" if over else ""),
              lip_note or lip_fail or "The lips are not re-synced (lip_sync=true does that); the translation is in srt (the "

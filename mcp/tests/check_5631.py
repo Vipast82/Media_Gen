@@ -111,6 +111,7 @@ print("5.63.1 retake splice checks ok")
 
 # ---- dub: a line gets the speaker's own time (live: a 4.3 s line for 2.9 s of speech ran on after the mouth closed)
 import reuse as R
+_real = (S._llm_json, S._ffmpeg_ok)
 live = [{"start": 0.34, "end": 1.68}, {"start": 2.2, "end": 5.12}]
 pl = R.place_lines(live, [1.98, 4.26], 6.7)
 assert pl[1]["tempo"] > 1.15 and pl[1]["length"] <= R.own_room(live[1]) + 0.01, pl          # was tempo 1.0, length 4.26
@@ -124,7 +125,7 @@ assert tight[0]["start"] + tight[0]["length"] <= 2.1 + 0.3 and tight[1]["start"]
 # syllables: enough to compare two lines of one language
 assert R.syllables("Hoy arreglamos una silla que ha sobrevivido a tres dueños") > R.syllables("Hoy reparamos una silla de tres dueños")
 assert R.syllables("今日は椅子を直します") == 10 and R.syllables("") == 1
-assert R._budget(2.92) == 16 and R._budget(0.2) == 3
+assert R._budget(2.92) == 19 and R._budget(0.2) == 3                    # 5.63.3: a target of 6.5 a second
 # the translator is given the limit; a shorter second version is asked for and only kept when it is shorter
 seen = {}
 
@@ -139,7 +140,8 @@ def fake(system, user, **k):
 
 S._llm_json = fake
 R.translate_lines([{"start": 2.2, "end": 5.12, "text": "Today we fix a chair."}], "Spanish")
-assert seen["user"]["lines"][0]["max_syllables"] == 16 and "max_syllables" in seen["system"]
+assert seen["user"]["lines"][0]["max_syllables"] == 19 and "max_syllables" in seen["system"]
+assert "Every fact stays" in seen["system"]                             # 5.63.3: fitting never drops a fact
 got = R.shorten_lines([{"n": 1, "text": "Hoy arreglamos una silla que ha sobrevivido a tres dueños", "original": "o", "max_syllables": 15},
                        {"n": 2, "text": "Bienvenidos al taller", "original": "o", "max_syllables": 5}], "Spanish")
 assert got == {1: "Hoy reparamos una silla de tres dueños"}, got                             # the longer "shortening" is dropped
@@ -170,3 +172,21 @@ try:
 except RuntimeError as exc:
     assert "under 3 s" in str(exc)
 print("5.63.2 voice sample checks ok")
+
+# ---- 5.63.3: the line's heard end, and pauses inside a take are shortened before any word is cut
+S._llm_json, S._ffmpeg_ok = _real                                       # the stubs above are gone
+ends = R.speech_ends(wav, [{"start": 0.7, "end": 1.68}, {"start": 2.2, "end": 5.0}])
+assert abs(ends[0] - 1.9) < 0.06 and abs(ends[1] - 5.2) < 0.06, ends     # the tones end at 1.9 and 5.2
+assert R.speech_ends(wav, [{"start": 0.7, "end": 1.9}, {"start": 2.2, "end": 5.2}])[0] <= 1.92     # nothing after it: unchanged
+assert R.speech_ends(tmp / "missing.wav", [{"start": 1.0, "end": 2.0}]) == [2.0]
+gappy = tmp / "gappy.flac"                                              # 0.5 s of voice, 0.7 s pause, 0.8 s of voice
+ff("-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=0.5", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.7",
+   "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=0.8", "-filter_complex", "[0][1][2]concat=n=3:v=0:a=1[a]", "-map", "[a]", str(gappy))
+tight = R.tighten_take(gappy, tmp / "tight.flac")
+assert tight and 1.3 < R._dur(tight) < 1.75, (tight, tight and R._dur(tight))    # 2.0 s -> about 1.64 s, the tones whole
+steady = tmp / "steady.flac"
+ff("-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=1.5", str(steady))
+assert R.tighten_take(steady, tmp / "steady_t.flac") is None and not (tmp / "steady_t.flac").exists()   # nothing to gain
+src_r = open(os.path.join(os.path.dirname(os.path.abspath(S.__file__)), "reuse.py")).read()
+assert src_r.index("tighten_take(takes[i]") < src_r.index("short = shorten_lines(") and "SHORTEN_FLOOR)" in src_r
+print("5.63.3 dub fitting checks ok")

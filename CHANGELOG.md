@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.63.3 (2026-12-22)
+Deploy: `bash deploy.sh mcp`.
+
+- **Dubs keep what was said.** 5.63.2's dub was on time (it starts with the speaker and ends 0.1 s after her) but
+  got there by dropping meaning: "Welcome to the workshop" became "Bienvenidos", and "Today we fix a chair that has
+  outlived three owners" became "We fix an old chair". Three causes, three changes:
+  - the time a line gets also runs to where the voice is last heard (the transcript ended lines 0.2 s early, as it
+    started them early);
+  - a spoken line that does not fit first has its inner pauses shortened (the voice engine paused 1.1 s inside a
+    3.15 s line: the pauses, not the words, made lines overrun);
+  - the syllable figure given to the translator is a target, every fact stays, and a line is said again in fewer
+    words only when it still cannot fit at the fastest tempo, never below three quarters of its length.
+
 ## 5.63.2 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
 
