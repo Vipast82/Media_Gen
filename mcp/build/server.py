@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.62.4"
+SERVER_VERSION = "5.62.5"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -5430,6 +5430,33 @@ def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float =
             return _llm_json(system + "\nAnswer with one valid JSON object only: double quotes, commas between "
                              "items, no comments.", content, max_tokens, min(temperature, 0.3), _retry=False)
         raise RuntimeError("the prompt LLM did not answer with valid JSON") from exc
+
+
+LLM_DOWN_WAIT = int(os.environ.get("LLM_DOWN_WAIT", "300"))
+
+
+def with_llm(jid: str, ask):
+    """5.62.5: ask() for a step that cannot go on without the prompt LLM (planning a 3D assembly). When the LLM is not
+    reachable (restarting, being tuned) the job waits up to LLM_DOWN_WAIT seconds for it and asks once more, instead
+    of failing on "Connection refused". Steps with a fallback do not use this: they carry on without the LLM."""
+    try:
+        return ask()
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        log.warning("job %s: the prompt LLM is not reachable (%s); waiting up to %d s", jid, exc, LLM_DOWN_WAIT)
+    prog, start = (_get(jid) or {}).get("progress"), time.time()
+    while time.time() - start < LLM_DOWN_WAIT:
+        if (_get(jid) or {}).get("status") == "cancelled":
+            raise JobCancelled()
+        _update(jid, progress=f"the prompt LLM is not reachable; waiting for it ({int(time.time() - start)} s)")
+        time.sleep(5)
+        try:
+            httpx.get(f"{PROMPT_LLM_URL}/models", timeout=5,
+                      headers={"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}).raise_for_status()
+        except Exception:  # noqa: BLE001
+            continue
+        _update(jid, progress=prog)
+        return ask()
+    raise RuntimeError(f"the prompt LLM did not come back within {LLM_DOWN_WAIT // 60} minutes; start it and Retry")
 
 
 class PlanRefused(ValueError):

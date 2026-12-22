@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 5.62.5 (2026-12-21)
+Deploy: `bash deploy.sh mcp`.
+
+- **Character sheets draw about twice as fast.** Each view and take was its own ComfyUI prompt, so the text encoder and
+  the picture model were swapped in and out of the card for every picture. All of them (up to 8) now go in one prompt:
+  prompts read first, then everything drawn, then decoded. On the test sheet (4 views, 2 takes) ComfyUI time went from
+  773 to 325 s and all 8 pictures are the same to the pixel. If the combined prompt fails, the views are drawn one by
+  one as before. Applies to the Qwen engine; the Klein engine is unchanged.
+- **A 3D assembly waits for the prompt LLM.** It failed with "Connection refused" when the LLM was briefly away at the
+  planning step. It now waits up to 5 minutes (`LLM_DOWN_WAIT`) and carries on.
 - **Correction:** the host setting that stops compaction stalls is THP defrag `defer`, not `defer+madvise` (5.62.3's
   Health text and HARDWARE_X299.md said the latter). `defer+madvise` still stalls programs that ask for huge pages.
   Health now treats it as slow too. media-mcp is not affected: NumPy's requests are off in its image.

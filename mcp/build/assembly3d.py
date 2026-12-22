@@ -1598,7 +1598,7 @@ def run_assembly(client, jid: str) -> None:
         if image is None:
             raise RuntimeError("a plan or a picture is needed")
         S._update(jid, progress="planning the parts, joints and motions (prompt LLM)")
-        plan = make_plan(p["prompt"], image, p.get("category"))
+        plan = S.with_llm(jid, lambda: make_plan(p["prompt"], image, p.get("category")))
         p["plan_raw"] = plan
     plan = normalise_plan(json.loads(json.dumps(plan)))
     p["plan"] = plan

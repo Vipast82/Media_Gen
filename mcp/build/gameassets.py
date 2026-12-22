@@ -114,6 +114,93 @@ def build_qwen_angle(p: dict, prefix: str, names: dict) -> dict:
     }
 
 
+QWEN_BATCH_MAX = 8          # pictures per ComfyUI prompt in a character sheet (4 views x 2 takes)
+
+
+def build_qwen_angles(p: dict, prefix: str, names: dict) -> dict:
+    """5.62.5: several views and takes in one prompt. p["shots"] = [(view prompt, seed), ...]; one SaveImage gives the
+    pictures in that order. One prompt per picture swapped the 7.9 GB text encoder and the 19.5 GB model in and out
+    of a 16 GB card every time (773 s for 8 pictures); this order encodes every view first, then samples everything,
+    then decodes (325 s, the same pictures to the pixel, 2026-12-21).
+
+    ComfyUI has no "run this first" link, so every positive also carries the other views' prompts limited to the
+    range 1.0-1.0, where they are never sampled: the sampler then needs all of them encoded before it starts. It must
+    be 1.0: a flow model treats 0.0 as sigma 1.0, which IS the first step, and the views bleed into each other."""
+    shots = [(str(t), int(seed)) for t, seed in p["shots"]]
+    g = build_qwen_angle({"prompt": shots[0][0], "seed": shots[0][1]}, prefix, names)
+    ref = g["13"]["inputs"]
+    sampler = g["15"]
+    for k in ("11", "13", "15", "16", "17"):
+        g.pop(k)
+    texts = list(dict.fromkeys(t for t, _ in shots))
+    for i, t in enumerate(texts):
+        g[f"e{i}"] = {"class_type": "TextEncodeQwenImageEditPlus",
+                      "inputs": dict(g["10"]["inputs"], prompt=t)}
+        g[f"r{i}"] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
+                      "inputs": dict(ref, conditioning=[f"e{i}", 0])}
+    pos = {t: [f"r{i}", 0] for i, t in enumerate(texts)}
+    if len(texts) > 1:
+        rest = None
+        for i in range(len(texts)):
+            g[f"z{i}"] = {"class_type": "ConditioningSetTimestepRange",
+                          "inputs": {"conditioning": [f"r{i}", 0], "start": 1.0, "end": 1.0}}
+            if rest is None:
+                rest = [f"z{i}", 0]
+            else:
+                g[f"c{i}"] = {"class_type": "ConditioningCombine",
+                              "inputs": {"conditioning_1": rest, "conditioning_2": [f"z{i}", 0]}}
+                rest = [f"c{i}", 0]
+        for i, t in enumerate(texts):
+            g[f"p{i}"] = {"class_type": "ConditioningCombine",
+                          "inputs": {"conditioning_1": [f"r{i}", 0], "conditioning_2": rest}}
+            pos[t] = [f"p{i}", 0]
+    latent = None
+    for i, (t, seed) in enumerate(shots):
+        g[f"s{i}"] = {"class_type": "KSampler", "inputs": dict(sampler["inputs"], seed=seed, positive=pos[t])}
+        if latent is None:
+            latent = [f"s{i}", 0]
+        else:
+            g[f"b{i}"] = {"class_type": "LatentBatch", "inputs": {"samples1": latent, "samples2": [f"s{i}", 0]}}
+            latent = [f"b{i}", 0]
+    g["16"] = {"class_type": "VAEDecode", "inputs": {"samples": latent, "vae": ["8", 0]}}
+    g["17"] = {"class_type": "SaveImage", "inputs": {"images": ["16", 0], "filename_prefix": prefix}}
+    return g
+
+
+def _draw_sheet_views(client, jid: str, shots: list, image: str) -> None:
+    """Draw the sheet's pictures that are not there yet, QWEN_BATCH_MAX per prompt, and remember each as its own step
+    (so the per-view loop finds them done). shots: [(step key, view prompt, seed)]. Raises JobCancelled only; on any
+    other failure the per-view loop draws what is missing one by one."""
+    todo = [x for x in shots if not (_steps(jid).get(x[0]) and Path(_steps(jid)[x[0]]).is_file())]
+    if len(todo) < 2:
+        return
+    work = _studio()._work(jid)
+    for n in range(0, len(todo), QWEN_BATCH_MAX):
+        part = todo[n:n + QWEN_BATCH_MAX]
+        if _studio()._cancelled(jid):
+            raise S.JobCancelled()
+        _progress(jid, f"drawing {len(part)} pictures in one go (Qwen-Image-Edit 2511 + Multiple Angles)")
+        key = f"views_{part[0][0]}"
+
+        def make(part=part, key=key):
+            name = S._comfy_upload(client, image, f"mcp_{jid}_{key}{Path(image).suffix.lower()}")
+            return build_qwen_angles({"shots": [(t, seed) for _, t, seed in part]}, f"mcp/{jid}/{key}", {"image": name})
+        try:
+            items = S._outputs(S._comfy_exec(client, jid, key, make), "images")
+            if len(items) != len(part):
+                raise RuntimeError(f"ComfyUI saved {len(items)} of {len(part)} pictures")
+            for (step, _, _), item in zip(part, items):
+                dest = work / f"{step}.png"
+                S._take(item, dest)
+                _remember(jid, step, dest)
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: drawing the views in one go failed (%s); drawing them one by one", jid, exc)
+            S._update(jid, pending=None)
+            return
+
+
 def build_seedvr2_video(p: dict, prefix: str, names: dict) -> dict:
     """SeedVR2 3B video upscale (ComfyUI's utility_seedvr2_3b_int8_upscale_video) with temporal chunking on, so a
     segment of any length fits the card; no sound (media-mcp puts the original sound back)."""
@@ -778,6 +865,10 @@ def run_char_sheet(client, jid: str) -> None:
         level = "standard"           # inside a pipeline: one take per view unless the pipeline asked for best
     n_cand = _q.candidate_count("create_character_sheet", level)
     picks, runners_up = [], {}
+    if eng == "qwen":               # 5.62.5: every view and take in one prompt; the loop below finds them drawn
+        _draw_sheet_views(client, jid, [
+            (f"view_{v}" if k == 0 else f"view_{v}_c{k}", f"<sks> {VIEWS[v][1]} eye-level shot {p['distance']}",
+             (int(p["seed"]) + 7919 * k) % (2 ** 63)) for v in views for k in range(n_cand)], src)
     for i, v in enumerate(views):
         deg, term, label = VIEWS[v]
         cands = []
