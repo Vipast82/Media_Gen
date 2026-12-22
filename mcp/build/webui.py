@@ -316,6 +316,19 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     mcp.custom_route("/ui/model-viewer.min.js", methods=["GET"])(ui_viewer)
 
+    UI_FONTS = ("archivo-latin-wdth-normal.woff2", "archivo-latin-ext-wdth-normal.woff2")
+
+    async def ui_font(request: Request):
+        """The console's typeface (Archivo variable, SIL OFL 1.1: ui/fonts/OFL.txt), served from the image so the page
+        loads nothing from outside. Only the two files the page names are served."""
+        name = request.path_params["name"]
+        f = UI_DIR / "fonts" / name
+        if name not in UI_FONTS or not f.is_file():
+            return PlainTextResponse("no such font", status_code=404)
+        return FileResponse(f, media_type="font/woff2", headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    mcp.custom_route("/ui/fonts/{name}", methods=["GET"])(ui_font)
+
     @api("/api/session", auth=False)
     async def session(request: Request):
         ok = _authed(request)
