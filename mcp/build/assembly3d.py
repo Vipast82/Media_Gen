@@ -64,6 +64,20 @@ SEG_NODES = ["GeomPackLoadMeshPath", "GeomPackSaveMesh", "LoadSonataEncoder", "C
 XPART_NODES = ["LoadXPartModels", "XPartGenerateParts"]
 MATCH_MIN = 0.45                    # a segment goes to a plan part when its match score (_match_score) reaches this
 MATCH_GROW = 0.25                   # the plan's box, grown by this share each way, for the forgiving half of the score
+# 5.63.0: the wooden cart (P3-SAM 20 parts, 0 of 5 matched). A thin part's box grown by a share of itself barely grows
+# (a 12 cm wheel: 3 cm), so the grown box also reaches at least this share of the object's largest side
+MATCH_PAD_MIN = 0.04
+MATCH_SURE = 0.6                    # under this a match is by place only: the part's name, when it is found, decides
+MERGE_INSIDE = 0.8                  # a left-over segment joins a part when this share of its area lies in its box
+MERGE_RIM = 0.6                     # ...and this share of its border runs along that part (a hub in its tyre)
+SEG_KEEP = 0.15                     # a segment's loose pieces under this share of its largest piece are not scored
+SEG_OWN = 0.005                     # ...unless they are this share of the whole model's surface
+NAME_SEG_SHARE = 0.5                # a free segment goes whole to the name-found part that marked this share of it
+CARVE_HOLD = 0.6                    # an unfound part's box is carved out of a found part that holds this share of it
+CARVE_MAX = 0.5                     # ...and never more than this share of the found part
+SHELL_OPEN = 0.25                   # a turning part whose missing side is this share of its area: an open shell
+YAW_SPAN = 45.0                     # the model is straightened by at most this many degrees either way
+YAW_MIN = 1.5                       # a turn smaller than this is left
 EASE_SAMPLES = 13
 
 PLAN_SYSTEM = """You plan a 3D model that is broken into separate parts that move like the real thing. You see a
@@ -325,22 +339,36 @@ def _box_of(region: dict, lo: np.ndarray, hi: np.ndarray) -> tuple:
     return np.array([x0, y0, z0]), np.array([x1, y1, z1])
 
 
-def _inside_share(blo, bhi, rlo, rhi) -> float:
+def _axis_shares(blo, bhi, rlo, rhi) -> np.ndarray:
+    """Per axis: the share of box b's side that lies inside box r. 5.63.0: a flat box (the face centres of a wheel's
+    outer disc, a panel) has no volume, so the volume share called it 0 inside whatever box held it; a flat side counts
+    by where it lies."""
+    blo, bhi, rlo, rhi = (np.asarray(a, float) for a in (blo, bhi, rlo, rhi))
+    thin = np.maximum(1e-3 * (rhi - rlo) + 1e-9 - (bhi - blo), 0.0) / 2
+    blo, bhi = blo - thin, bhi + thin
     inter = np.clip(np.minimum(bhi, rhi) - np.maximum(blo, rlo), 0, None)
-    vol = np.prod(np.maximum(bhi - blo, 1e-9))
-    return float(np.prod(inter) / vol)
+    return inter / np.maximum(bhi - blo, 1e-12)
 
 
-def _match_score(slo, shi, rlo, rhi, grow: float = MATCH_GROW) -> float:
+def _inside_share(blo, bhi, rlo, rhi) -> float:
+    return float(np.prod(_axis_shares(blo, bhi, rlo, rhi)))
+
+
+def _match_score(slo, shi, rlo, rhi, grow: float = MATCH_GROW, min_pad: float = 0.0) -> float:
     """How well a segment's box fits a plan part's box, 0..1. The plan's boxes are the LLM's estimate from one picture
     and sit off by a fraction of a part: on the 5.49.1 Corvette each P3-SAM wheel lay 30 cm behind and 30 cm above
     its planned box, only 35 % of it inside, so the strict inside-share test matched none of the four wheels. Half the
-    score is how much of the segment lies in the part's box grown by `grow` each way; the other half is how much of
-    the part's own box the segment covers, so a large body panel that happens to contain a small part's box does not
-    win it (the whole 151 000-face body held both door boxes). The score is the geometric mean of the two halves, so
-    both must be fair; the segment's centre must lie in the grown box and at least half of it inside that box."""
+    score is how much of the segment lies in the part's box grown by `grow` each way (at least min_pad); the other
+    half is how much of the part's own box the segment covers, so a large body panel that happens to contain a small
+    part's box does not win it (the whole 151 000-face body held both door boxes). The score is the geometric mean of
+    the two halves, so both must be fair; the segment's centre must lie in the grown box and at least half of it
+    inside that box.
+    5.63.0: the cover is the geometric mean of the three per-axis covers, not their product (the share of the box's
+    volume). A thin part fills little of a generous box: a wheel in a box 4 times as thick and 1.2 times as round
+    scored 0.42, a handle pole in a box 0.3 wide 0.33, a spoked wheel's hub 0.27, all under MATCH_MIN, and the cart's
+    wheels and handle matched nothing."""
     slo, shi, rlo, rhi = (np.asarray(a, float) for a in (slo, shi, rlo, rhi))
-    pad = (rhi - rlo) * grow
+    pad = np.maximum((rhi - rlo) * grow, float(min_pad))
     glo, ghi = rlo - pad, rhi + pad
     c = (slo + shi) / 2
     if np.any(c < glo) or np.any(c > ghi):
@@ -348,14 +376,124 @@ def _match_score(slo, shi, rlo, rhi, grow: float = MATCH_GROW) -> float:
     a = _inside_share(slo, shi, glo, ghi)
     if a < 0.5:
         return 0.0
-    return float(np.sqrt(a * _inside_share(rlo, rhi, slo, shi)))
+    cover = float(np.prod(np.maximum(_axis_shares(rlo, rhi, slo, shi), 1e-3)) ** (1.0 / 3.0))
+    return float(np.sqrt(a * cover))
 
 
-def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.ndarray:
+def _robust_box(centres: np.ndarray, area: np.ndarray, q: float = 0.02) -> tuple:
+    """5.63.0: a segment's box from the 2nd to the 98th percentile of its face centres, by area: the box of all
+    centres moves with one stray face (a perfect wheel with one face labelled far away scored 0.0)."""
+    c = np.asarray(centres, float)
+    w = np.asarray(area, float)
+    if len(c) < 8 or float(w.sum()) <= 0:
+        return c.min(0), c.max(0)
+    lo, hi = np.zeros(3), np.zeros(3)
+    for k in range(3):
+        o = np.argsort(c[:, k], kind="stable")
+        cw = np.cumsum(w[o]) / float(w.sum())
+        lo[k] = c[o[min(int(np.searchsorted(cw, q)), len(o) - 1)], k]
+        hi[k] = c[o[min(int(np.searchsorted(cw, 1.0 - q)), len(o) - 1)], k]
+    return lo, hi
+
+
+def match_segments(units: list, centres: np.ndarray, area: np.ndarray, boxes: dict, order: list,
+                   surface: Optional["Surface"] = None, min_pad: float = 0.0) -> tuple:
+    """5.63.0: P3-SAM's segments -> the plan's parts. -> ({part id: [unit indices]}, [(part id, what was done)],
+    {part id: score of its best segment, or of the segments put together}).
+    units: face index arrays (one per segment); boxes: {part id: (lo, hi)}; order: the part ids, smallest box first.
+    1. each segment goes to the part it fits best (_match_score on its robust box) at MATCH_MIN or more;
+    2. a left-over segment joins a matched part when it lies inside that part's own box and borders mostly that part
+       (the hub and spokes of a wheel whose tyre matched), in rounds, so a hub inside a disc inside a tyre follows;
+    3. a part nothing matched takes the left-over segments that lie in its grown box when together they fit it (a
+       wheel that P3-SAM cut into pieces too small to match one by one).
+    Before, a segment was scored alone, by the share of the box's volume it filled, and all that matched nothing was
+    dropped without a word."""
+    got: dict = {qid: [] for qid in order}
+    said: list = []
+    strength: dict = {}
+    if not units:
+        return got, said, strength
+    ubox = [_robust_box(centres[u], area[u]) for u in units]
+    uarea = np.array([float(area[u].sum()) for u in units])
+    free = set(range(len(units)))
+    for i in range(len(units)):
+        best, score = None, MATCH_MIN
+        for qid in order:
+            sc = _match_score(*ubox[i], *boxes[qid], min_pad=min_pad)
+            if sc > score:
+                best, score = qid, sc
+        if best is not None:
+            got[best].append(i)
+            free.discard(i)
+            strength[best] = max(strength.get(best, 0.0), score)
+
+    def union_box(ids: list) -> tuple:
+        f = np.concatenate([units[i] for i in ids])
+        return _robust_box(centres[f], area[f])
+
+    def share_in(i: int, lo, hi) -> float:
+        c = centres[units[i]]
+        inb = np.all((c >= lo) & (c <= hi), axis=1)
+        return float(area[units[i]][inb].sum()) / max(float(uarea[i]), 1e-12)
+
+    edge = 0.01 * float(np.ptp(centres, axis=0).max())
+    owner = np.full(len(centres), -1)                # unit index per face
+    for i, u in enumerate(units):
+        owner[u] = i
+    joined: dict = {}
+    for _ in range(4):
+        moved = False
+        part_of = {i: qid for qid, ids in got.items() for i in ids}
+        tight = {qid: union_box(ids) for qid, ids in got.items() if ids}
+        for i in sorted(free):
+            best, share = None, MERGE_INSIDE
+            for qid, (lo, hi) in tight.items():
+                pad = np.maximum((hi - lo) * 0.1, edge)   # (a tread's face centres stop short of its discs)
+                sh = share_in(i, lo - pad, hi + pad)
+                if sh >= share:
+                    best, share = qid, sh
+            if best is None:
+                continue
+            if surface is not None:                  # its border: mostly along that part, or it is a loose shell
+                e = surface.adj
+                oa, ob = owner[e[:, 0]], owner[e[:, 1]]
+                rim = np.r_[ob[(oa == i) & (ob != i)], oa[(ob == i) & (oa != i)]]
+                if len(rim):
+                    along = sum(1 for o in rim if o >= 0 and part_of.get(int(o)) == best)
+                    if along < MERGE_RIM * len(rim):
+                        continue
+            got[best].append(i)
+            free.discard(i)
+            joined[best] = joined.get(best, 0) + 1
+            moved = True
+        if not moved:
+            break
+    for qid, k in joined.items():
+        said.append((qid, f"{k} more segment{'s' if k != 1 else ''} joined it (inside it, along its edge)"))
+    for qid in order:
+        if got[qid] or not free:
+            continue
+        pad = np.maximum((boxes[qid][1] - boxes[qid][0]) * MATCH_GROW, float(min_pad))
+        cand = [i for i in sorted(free) if share_in(i, boxes[qid][0] - pad, boxes[qid][1] + pad) >= MERGE_INSIDE]
+        if len(cand) < 2:
+            continue
+        sc = _match_score(*union_box(cand), *boxes[qid], min_pad=min_pad)
+        if sc >= MATCH_MIN:
+            got[qid] = cand
+            free -= set(cand)
+            strength[qid] = sc
+            said.append((qid, f"put together from {len(cand)} segments that fit its place only together"))
+    return got, said, strength
+
+
+def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000, info: Optional[dict] = None) -> np.ndarray:
     """Bring points from a segmentation model's own frame into the source model's frame. P3-SAM and X-Part work on a
     normalised copy (centred, unit size, possibly with the axes swapped), so the 5.48.3 Corvette's 15 P3-SAM parts
     matched none of the 12 planned ones: their boxes were in the wrong place. Each axis order and sign is tried with
-    a box fit, and the one whose points sit closest to the source surface wins."""
+    a box fit, and the one whose points sit closest to the source surface wins.
+    5.63.0: half of the 48 fits are mirror images. On a symmetric model a mirror image ties with the turn it mirrors
+    and could win by noise, leaving X-Part's parts mirrored and inside out. A turn wins unless a mirror image is
+    clearly closer (a tenth); info["mirrored"] then says so, and the caller turns the faces back out."""
     from itertools import permutations, product
     from scipy.spatial import cKDTree
     v = np.asarray(v, float)
@@ -366,6 +504,7 @@ def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.
     s_lo, s_hi = src.min(0), src.max(0)
     size = float(np.max(s_hi - s_lo)) or 1.0
     best, best_err = None, np.inf
+    mirror, mirror_err = None, np.inf
     for perm in permutations(range(3)):
         for signs in product((1.0, -1.0), repeat=3):
             def fit(x, perm=perm, signs=signs):
@@ -376,8 +515,15 @@ def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.
                 break
             y, _ = fit(vs)
             err = float(np.mean(tree.query(y, workers=-1)[0])) / size
-            if err < best_err:
+            turn = np.linalg.det(np.eye(3)[list(perm)] * np.array(signs)[:, None]) > 0
+            if turn and err < best_err:
                 best, best_err = (perm, signs), err
+            elif not turn and err < mirror_err:
+                mirror, mirror_err = (perm, signs), err
+    if mirror is not None and (best is None or mirror_err < 0.9 * best_err):
+        best = mirror
+    if info is not None:
+        info["mirrored"] = best is not None and best is mirror
     if best is None:
         return v
     perm, signs = best
@@ -386,43 +532,104 @@ def _align_to_source(v: np.ndarray, src: np.ndarray, samples: int = 4000) -> np.
     return (y - lo) * ((s_hi - s_lo) / np.maximum(hi - lo, 1e-9)) + s_lo
 
 
-def _vertex_colours_from(part, whole) -> None:
-    """Colour a part (regenerated geometry, no texture) from the textured whole model: each vertex takes the colour of
-    the nearest point on the whole model's surface."""
+def _texture_of(vis):
+    """The picture of a textured mesh's material, or None."""
     import trimesh
+    if isinstance(vis, trimesh.visual.TextureVisuals) and vis.uv is not None and vis.material is not None:
+        return getattr(vis.material, "baseColorTexture", None) or getattr(vis.material, "image", None)
+    return None
+
+
+def _texels(img, uv: np.ndarray) -> np.ndarray:
+    a = np.asarray(img.convert("RGB"))
+    h, w = a.shape[:2]
+    px = np.clip((uv[:, 0] % 1.0) * (w - 1), 0, w - 1).astype(int)
+    py = np.clip((1 - uv[:, 1] % 1.0) * (h - 1), 0, h - 1).astype(int)
+    return a[py, px]
+
+
+def _colour_samples(whole) -> tuple:
+    """(points, colours) of the whole model at its vertices and face centres, for the transfer without rtree."""
+    vis = whole.visual
+    img = _texture_of(vis)
+    f = np.asarray(whole.faces)
+    if img is not None:
+        uv = np.asarray(vis.uv, float)
+        cols = np.concatenate([_texels(img, uv), _texels(img, uv[f].mean(1))])
+    else:
+        v2 = vis.to_color() if hasattr(vis, "to_color") else vis
+        cols = np.concatenate([np.asarray(v2.vertex_colors)[:, :3], np.asarray(v2.face_colors)[:, :3]])
+    return np.concatenate([np.asarray(whole.vertices, float), np.asarray(whole.triangles_center, float)]), cols
+
+
+def _vertex_colours_from(part, whole) -> Optional[str]:
+    """Colour a part (regenerated geometry, no texture) from the textured whole model: each vertex takes the colour of
+    the nearest point on the whole model's surface. -> how it was done: "surface", "nearest" or None (no colour).
+    5.63.0: trimesh's nearest surface point needs rtree, which the image did not install; the error was swallowed and
+    every X-Part part (and every box-cut piece that lost its UVs) came out with no colour at all, without a word.
+    Without rtree each vertex now takes the colour of the nearest vertex or face centre of the whole model (a cKDTree
+    on all cores), and the caller is told which way was used."""
+    import trimesh
+    cols, how = None, None
     try:
         pts, _, tri = trimesh.proximity.closest_point(whole, part.vertices)
-    except Exception:  # noqa: BLE001
-        return
-    cols = None
-    vis = whole.visual
-    try:
-        if isinstance(vis, trimesh.visual.TextureVisuals) and vis.uv is not None and vis.material is not None:
-            img = getattr(vis.material, "baseColorTexture", None) or getattr(vis.material, "image", None)
-            if img is not None:
-                f = whole.faces[tri]
-                bary = trimesh.triangles.points_to_barycentric(whole.triangles[tri], pts)
-                uv = (vis.uv[f] * bary[:, :, None]).sum(1)
-                a = np.asarray(img.convert("RGB"))
-                h, w = a.shape[:2]
-                px = np.clip((uv[:, 0] % 1.0) * (w - 1), 0, w - 1).astype(int)
-                py = np.clip((1 - uv[:, 1] % 1.0) * (h - 1), 0, h - 1).astype(int)
-                cols = a[py, px]
-        if cols is None:
+        img = _texture_of(whole.visual)
+        if img is not None:
+            f = whole.faces[tri]
+            bary = trimesh.triangles.points_to_barycentric(whole.triangles[tri], pts)
+            cols = _texels(img, (whole.visual.uv[f] * bary[:, :, None]).sum(1))
+        else:
             v2 = whole.visual.to_color() if hasattr(whole.visual, "to_color") else whole.visual
             cols = np.asarray(v2.face_colors)[tri][:, :3]
+        how = "surface"
     except Exception as exc:  # noqa: BLE001
-        log.info("assembly: colour transfer failed: %s", exc)
-        return
-    rgba = np.concatenate([cols.astype(np.uint8), np.full((len(cols), 1), 255, np.uint8)], 1)
+        log.info("assembly: no nearest-surface colour transfer (%s); taking the nearest vertex's colour", exc)
+        cols = None
+    if cols is None:
+        try:
+            from scipy.spatial import cKDTree
+            sp, sc = _colour_samples(whole)
+            _, i = cKDTree(sp).query(np.asarray(part.vertices, float), workers=-1)
+            cols, how = sc[i], "nearest"
+        except Exception as exc:  # noqa: BLE001
+            log.warning("assembly: colour transfer failed: %s", exc)
+            return None
+    rgba = np.concatenate([np.asarray(cols)[:, :3].astype(np.uint8), np.full((len(cols), 1), 255, np.uint8)], 1)
     part.visual = trimesh.visual.ColorVisuals(part, vertex_colors=rgba)
+    return how
 
 
-def _box_split(m, box: tuple, colour_from=None) -> tuple:
+def _weld(m):
+    """5.63.0: join the vertices a plane cut left doubled (same place, same UV): a 20k-face sphere with one box cut
+    came back as 585 loose pieces, delivered that way when under its triangle budget, with a shading break along
+    every cut line. UV seams stay seams."""
+    try:
+        if m is not None and len(m.faces):
+            m.merge_vertices(merge_norm=True)
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: cut piece not welded: %s", exc)
+    return m
+
+
+def _box_split(m, box: tuple, colour_from=None, coloured: Optional[set] = None) -> tuple:
     """Cut a mesh along the six planes of a box: -> (the part inside, the rest outside), with clean straight edges
-    (no saw teeth along the cut). Either may be None."""
+    (no saw teeth along the cut). Either may be None. coloured: collects how pieces that lost their UVs were coloured
+    (_vertex_colours_from).
+    5.63.0: only the faces that reach into the box are cut (the first plane used to slice the whole model in two,
+    far from the part), and both pieces are welded."""
     import trimesh
     inside, outs = m, []
+    try:
+        t = np.asarray(m.triangles)
+        near = np.all((t.max(axis=1) >= box[0]) & (t.min(axis=1) <= box[1]), axis=1)
+        if not near.any():
+            return None, m
+        if not near.all():
+            outs.append(m.submesh([np.nonzero(~near)[0]], append=True))
+            inside = m.submesh([np.nonzero(near)[0]], append=True)
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: box cut on the whole mesh (%s)", exc)
+        inside, outs = m, []
     for axis in range(3):
         for sign, val in ((1.0, box[0][axis]), (-1.0, box[1][axis])):
             n = np.zeros(3)
@@ -446,10 +653,13 @@ def _box_split(m, box: tuple, colour_from=None) -> tuple:
             if inside is None or not len(inside.faces):
                 return None, m
     rest = trimesh.util.concatenate(outs) if outs else None
+    inside, rest = _weld(inside), _weld(rest)
     if colour_from is not None:
         for piece in (inside, rest):
             if piece is not None and getattr(piece.visual, "kind", None) is None:
-                _vertex_colours_from(piece, colour_from)
+                how = _vertex_colours_from(piece, colour_from)
+                if coloured is not None:
+                    coloured.add(how)
     return inside, rest
 
 
@@ -761,6 +971,81 @@ def orient(whole, category: str, side_png: Optional[Path], front_words: str) -> 
     return T, note
 
 
+def straighten_yaw(whole, span: float = YAW_SPAN) -> float:
+    """5.63.0: the turn about +Y (degrees, for _rot) that brings the model's own sides onto X and Z; 0.0 when no turn
+    is clearly better. A model built from one picture stands as that picture shows it, so a cart drawn three-quarter
+    on stands at a yaw, while every plan region becomes an axis-aligned box: at 10 degrees 2 of 4 wheels matched their
+    boxes, at 35 degrees none, and the same boxes bound the name finder and the box cuts. Two measures:
+    - the mirror plane (as texproject.symmetry_yaw): the turn after which the model is closest to its own mirror image
+      in x or in z, taken when clearly better than no turn;
+    - the footprint: the turn that makes the box around the model seen from above smallest, taken when that box is
+      clearly smaller and the mirror measure does not get worse (the footprint alone would turn an aircraft, whose
+      outline from above is a diamond, by 45 degrees)."""
+    import trimesh
+    from scipy.spatial import ConvexHull, cKDTree
+    try:
+        pts, _ = trimesh.sample.sample_surface(whole, 24000, seed=0)
+    except Exception:  # noqa: BLE001
+        pts = whole.vertices
+    pts = np.asarray(pts, float)
+    if len(pts) < 16:
+        return 0.0
+    size = float(np.ptp(pts, axis=0).max()) or 1.0
+    tree = cKDTree(pts)
+    probe = pts[:: max(1, len(pts) // 4000)]
+    up = np.array([0.0, 1.0, 0.0])
+
+    def cost(deg: float) -> float:
+        r = _rot(up, deg)
+        best = np.inf
+        for ax in (0, 2):
+            n = r[ax]                                    # the turned model's x (or z) axis, in the model's frame
+            d = pts @ n
+            mid = (d.min() + d.max()) / 2
+            m = probe - 2.0 * np.outer(probe @ n - mid, n)
+            best = min(best, float(np.mean(tree.query(m, workers=-1)[0])))
+        return best / size
+
+    hull = None
+    try:
+        xz = pts[:, [0, 2]]
+        hull = xz[ConvexHull(xz).vertices]
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: footprint not measured: %s", exc)
+
+    def foot(deg: float) -> float:
+        """The area of the box around the model seen from above, after the turn."""
+        if hull is None:
+            return 1.0
+        t = math.radians(deg)
+        x = hull[:, 0] * math.cos(t) + hull[:, 1] * math.sin(t)
+        z = -hull[:, 0] * math.sin(t) + hull[:, 1] * math.cos(t)
+        return float(np.ptp(x) * np.ptp(z))
+
+    def refine(c0: float) -> tuple:
+        fine = np.clip(np.arange(c0 - 3.0, c0 + 3.0 + 1e-6, 0.5), -span, span)
+        costs = [cost(float(c)) for c in fine]
+        return float(fine[int(np.argmin(costs))]), float(min(costs))
+
+    here = cost(0.0)
+    coarse = np.arange(-span, span + 1e-6, 3.0)
+    best, cbest = refine(float(coarse[int(np.argmin([cost(float(c)) for c in coarse]))]))
+    # a square table mirrors as well across its diagonals: of two such turns 45 degrees apart, the one with the
+    # smaller box from above has the sides on the axes
+    alt, calt = refine(best - 45.0 if best > 0 else best + 45.0)
+    if calt <= 1.25 * cbest and foot(alt) < 0.9 * foot(best):
+        best, cbest = alt, calt
+    if abs(best) >= YAW_MIN and cbest < 0.6 * here:
+        return best
+    if hull is not None:
+        e = np.diff(np.r_[hull, hull[:1]], axis=0)
+        cands = (np.degrees(np.arctan2(e[:, 1], e[:, 0])) + 45.0) % 90.0 - 45.0
+        rect = float(min(cands, key=foot))
+        if abs(rect) >= YAW_MIN and foot(rect) < 0.9 * foot(0.0) and cost(rect) <= 1.05 * here:
+            return rect
+    return 0.0
+
+
 def front_flip(side_png: Path, what: str, front_words: str) -> Optional[bool]:
     """Ask the vision model which end is the front in a side view rendered from the model's left (+X), where +Z (the
     assumed front) is on the picture's left. -> True when the front is on the right (turn it round)."""
@@ -946,10 +1231,48 @@ def _completeness(m, box: tuple) -> float:
         return 0.0
 
 
+def _wheel_fit(m, axis: Optional[int] = None) -> tuple:
+    """5.63.0: (centre, radius, axle axis index) of a turning part: the axle along its thinnest side (or `axis`), and a
+    circle through its rim seen along the axle. The box of a wheel that was cut short is off-centre and too small; the
+    circle through what is left of its rim is not. The box's centre and half its larger side when no circle fits (a
+    two-blade propeller: the rim points must lie all round and on the circle)."""
+    v = np.asarray(m.vertices, float)
+    lo, hi = v.min(0), v.max(0)
+    ax = int(np.argmin(hi - lo)) if axis is None else int(axis)
+    o = [k for k in range(3) if k != ax]
+    c = (lo + hi) / 2
+    r = float(np.max((hi - lo)[o])) / 2
+    try:
+        from scipy.spatial import ConvexHull
+        pts = v[:, o]
+        h = pts[ConvexHull(pts).vertices]
+        n0 = len(h)
+        for _ in range(3):
+            sol = np.linalg.lstsq(np.c_[2 * h, np.ones(len(h))], (h ** 2).sum(1), rcond=None)[0]
+            cc = sol[:2]
+            rr = math.sqrt(max(float(sol[2] + cc @ cc), 0.0))
+            keep = np.abs(np.linalg.norm(h - cc, axis=1) - rr) <= 0.05 * rr
+            if keep.all() or keep.sum() < 8:
+                break
+            h = h[keep]
+        ang = np.sort(np.arctan2(h[:, 1] - cc[1], h[:, 0] - cc[0]))
+        gap = float(np.max(np.diff(np.r_[ang, ang[0] + 2 * math.pi])))
+        if keep.all() and len(h) >= max(8, 0.7 * n0) and gap < math.radians(150) and 0.5 * r <= rr <= 1.5 * r:
+            c[o] = cc
+            r = rr
+    except Exception as exc:  # noqa: BLE001
+        log.info("assembly: no circle through the rim (%s); the box is used", exc)
+    return c, r, ax
+
+
 def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: Optional[dict] = None) -> list:
     """Repeated spinning parts (the wheels of a car, the gears of a set) cut from the model come out with different
     detail. The most complete one is copied to the others, mirrored to the other side and fitted to where each one
-    really is. -> [(copied part id, source part id)]."""
+    really is. -> [(copied part id, source part id)].
+    5.63.0: a copy keeps its shape. It was fitted into the other wheel's own cut bounds with up to 1.5 times stretch
+    per axis, so a wheel that was cut short got a smaller, off-centre, oval copy. Now it is scaled evenly to the
+    circle through the other wheel's rim and centred on it; along the axle it sits where the other wheel does, by
+    that wheel's outer side when the cut left it thin."""
     groups: dict = {}
     for q in parts:
         if (q["id"] in meshes and q["id"] != root_id and q.get("group") and q.get("source") == "whole"
@@ -961,16 +1284,53 @@ def reuse_instances(parts: list, meshes: dict, boxes: dict, root_id: str, how: O
             continue
         best = max(qs, key=lambda q: _completeness(meshes[q["id"]], boxes[q["id"]]))
         src = meshes[best["id"]]
+        sc, sr, ax = _wheel_fit(src)
         for q in qs:
             if q is best:
                 continue
             m = src.copy()
+            mc = sc.copy()
             if np.sign(_centre(q["region"])[0] - 0.5) != np.sign(_centre(best["region"])[0] - 0.5):
                 m.apply_transform(np.diag([-1.0, 1, 1, 1]))         # (trimesh keeps the faces outward when mirroring)
+                mc[0] = -mc[0]
+            tc, tr, _ = _wheel_fit(meshes[q["id"]], ax)
+            k = tr / max(sr, 1e-9)
+            k = k if 0.8 <= k <= 1.25 else 1.0
             lo, hi = meshes[q["id"]].bounds
-            meshes[q["id"]] = _fit_into(m, (lo, hi))
+            thick = float(src.extents[ax]) * k
+            dest = tc.copy()
+            if float((hi - lo)[ax]) < 0.8 * thick and ax == 0:        # cut thin: line up the outer sides
+                dest[0] = (hi[0] - thick / 2) if tc[0] >= 0 else (lo[0] + thick / 2)
+            m.apply_translation(-mc)
+            m.apply_scale(k)
+            m.apply_translation(dest)
+            meshes[q["id"]] = m
             done.append((q["id"], best["id"]))
     return done
+
+
+def _turn_back(deg: float, meshes: dict, pivots: dict, tracks: dict, finals: dict, jinfo: dict) -> np.ndarray:
+    """5.63.0: turn the finished parts, their pivots and their motions about +Y by deg (the yaw taken out for the
+    cutting, put back). -> the 3x3 turn."""
+    r = _rot(np.array([0.0, 1.0, 0.0]), deg)
+    u = np.eye(4)
+    u[:3, :3] = r
+    for m in meshes.values():
+        m.apply_transform(u)
+    for k in pivots:
+        pivots[k] = r @ np.asarray(pivots[k], float)
+    for tr in tracks.values():
+        if "rotation" in tr:
+            tr["rotation"] = [[t, [*(r @ np.asarray(q[:3], float)).tolist(), float(q[3])]] for t, q in tr["rotation"]]
+        if "translation" in tr:
+            tr["translation"] = [[t, (r @ np.asarray(d, float)).tolist()] for t, d in tr["translation"]]
+    for k in finals:
+        finals[k] = u @ finals[k] @ u.T
+    for info in jinfo.values():
+        for key in ("axis", "direction"):
+            if key in info:
+                info[key] = (r @ np.asarray(info[key], float)).tolist()
+    return r
 
 
 def _underside(body, cell: float = 0.05):
@@ -1237,6 +1597,21 @@ class Surface:
             sel |= np.isin(lab, holes)
         return np.nonzero(sel)[0]
 
+    def grow(self, faces: np.ndarray, allowed: np.ndarray) -> np.ndarray:
+        """5.63.0: the faces plus every `allowed` face (bool per face) joined to them through allowed faces."""
+        sel = np.zeros(self.n, bool)
+        sel[np.asarray(faces, int)] = True
+        both = sel | allowed
+        lab = self._labels(both)
+        return np.nonzero(both & np.isin(lab, np.unique(lab[sel])))[0]
+
+    def open_share(self, faces: np.ndarray) -> float:
+        """5.63.0: how open a set of faces is, 0..1: the area of the cap that would close it over its own area (the
+        sum of area x normal is zero for a closed surface). A wheel without its inner side: about 0.4 to 0.6."""
+        f = np.asarray(faces, int)
+        a = self.area[f]
+        return float(np.linalg.norm((self.normals[f] * a[:, None]).sum(0)) / max(float(a.sum()), 1e-12))
+
     def report(self, faces: np.ndarray) -> dict:
         """Pieces, open edge (metres) and area of a set of faces."""
         sel = np.zeros(self.n, bool)
@@ -1258,11 +1633,13 @@ def _grown(box: tuple, grow: float) -> tuple:
 
 
 def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes: dict,
-                surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None) -> dict:
+                surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None,
+                no_carve: Optional[set] = None) -> dict:
     """{part id: face indices}. Every part's mask score (smoothed over the surface when one is given), kept inside
     its grown box, competes for each face: the face goes to the highest score at or above NAME_MIN_SCORE, two parts of
     one name (the doors) by the nearer box centre. Then a smaller part its name did not find keeps the faces inside
-    its own box for the box cut, and each part is cleaned (crumbs dropped, holes filled)."""
+    its own box for the box cut, and each part is cleaned (crumbs dropped, holes filled). no_carve: found parts that
+    never give faces up to an unfound part's box (the turning parts)."""
     ids, rows, raws, seeds = [], [], [], []
     smoothed: dict = {}
     n = len(centres)
@@ -1319,15 +1696,24 @@ def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes
             break
     # a smaller part its name did not find keeps the faces inside its own box for the box cut: on the 5.49.4 Corvette
     # the hood's mask covered the closed pop-up headlights and left them 22 and 13 triangles
+    # 5.63.0: only out of a found part that really covers the missing part's place (it holds most of the model's
+    # surface in that box, as the hood held the headlights), never most of the found part, and never out of a turning
+    # part. The test was box volume alone: the cart's unfound handle, whose box crossed the front of the cart, cut
+    # both found front wheels down to 91 % along a straight plane, and its own box cut then took the slices
     vol = {qid: float(np.prod(np.asarray(boxes[qid][1]) - np.asarray(boxes[qid][0]))) for qid in boxes}
     missing = [qid for qids in queries.values() for qid in qids if qid not in found]
     reserved = {qid: np.zeros(n, bool) for qid in found}
+    area = surface.area if surface is not None else np.ones(n)
     for m in missing:
         lo, hi = (np.asarray(v) for v in boxes[m])
         in_m = np.all((centres >= lo) & (centres <= hi), axis=1)
+        a_m = float(area[in_m].sum())
         for qid in list(found):
-            if vol[m] < vol[qid]:
+            if vol[m] < vol[qid] and qid not in (no_carve or ()):
                 fs = found[qid]
+                cut = float(area[fs[in_m[fs]]].sum())
+                if cut <= 0 or cut < CARVE_HOLD * a_m or cut > CARVE_MAX * float(area[fs].sum()):
+                    continue
                 found[qid] = fs[~in_m[fs]]
                 reserved[qid] |= in_m                  # and the hole it leaves is not filled again below
     if surface is not None:
@@ -1344,11 +1730,13 @@ def claim_faces(scores_by_query: dict, queries: dict, centres: np.ndarray, boxes
     return {qid: fs for qid, fs in found.items() if len(fs) >= NAME_MIN_FACES}
 
 
-def part_votes(id_maps: list, masks: list, n_faces: int, normals, inbox: np.ndarray) -> np.ndarray:
+def part_votes(id_maps: list, masks: list, n_faces: int, normals, inbox: np.ndarray,
+               seen: Optional[np.ndarray] = None) -> np.ndarray:
     """One part's vote: views are used only when their mask marks something inside the part's grown box (a view
     whose mask found nothing there is no evidence against it: the Corvette's pop-up headlights were marked in the two
     front three-quarter views and missed in the top and front views, and stayed at 0.45 < 0.5), and never when the
-    mask covers most of the object (the top view marked the whole car as "t-top")."""
+    mask covers most of the object (the top view marked the whole car as "t-top"). seen (5.63.0, bool per face): set
+    where a view that is used shows the face, so the caller can tell "no view shows it" from "seen and not marked"."""
     use = []
     for ids, m in zip(id_maps, masks):
         if m is None:
@@ -1360,6 +1748,8 @@ def part_votes(id_maps: list, masks: list, n_faces: int, normals, inbox: np.ndar
         f = ids[on]
         f = f[f < n_faces]
         use.append(m if (cover <= SKIP_COVER and len(f) and inbox[f].any()) else None)
+        if seen is not None and use[-1] is not None:
+            seen[ids[ok & (ids < n_faces)]] = True
     return vote_faces(id_maps, use, n_faces, normals, NAME_VIEWS)
 
 
@@ -1387,10 +1777,13 @@ def pair_boxes(queries: dict, boxes: dict) -> dict:
 
 
 def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj: str,
-               surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None) -> dict:
+               surface: Optional["Surface"] = None, taken: Optional[np.ndarray] = None,
+               info: Optional[dict] = None) -> dict:
     """Find the planned parts by their names on pictures of the model (WeVisOne-VL), and vote the masks back onto the
     model's faces through face-index pictures drawn from the same cameras (the rig service's Blender). Parts the
-    name does not find are asked for again by their look. -> {part id: face indices}."""
+    name does not find are asked for again by their look. -> {part id: face indices}. info (5.63.0): gets "seen"
+    {part id: bool per face, a view used for that part shows the face} and "scores" {part id: its votes}, for
+    completing the parts on the sides no view shows."""
     import zipfile
     import mesh_tools as MT
     import engines28
@@ -1423,6 +1816,8 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
     normals = surface.normals if surface is not None else None
     n = len(whole.faces)
     byid = {q["id"]: q for q in todo}
+    spin = {q["id"] for q in todo if (q.get("joint") or {}).get("type") == "spin"}
+    seen_by: dict = {}
 
     def masks_for(qtexts: list, tag: str) -> dict:
         def graph():
@@ -1454,7 +1849,8 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
             for qid in qids:
                 lo, hi = _grown(bx[qid], NAME_BOX_GROW)
                 inbox = np.all((centres >= lo) & (centres <= hi), axis=1)
-                sc[qid] = part_votes(id_maps, masks[qt], n, normals, inbox)
+                seen_by[qid] = np.zeros(n, bool)
+                sc[qid] = part_votes(id_maps, masks[qt], n, normals, inbox, seen_by[qid])
         return sc
 
     queries: dict = {}
@@ -1463,7 +1859,7 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
     bx = pair_boxes(queries, boxes)
     masks = masks_for(list(queries), "q")
     scores = votes(queries, masks, bx)
-    found = claim_faces(scores, queries, centres, bx, surface, taken)
+    found = claim_faces(scores, queries, centres, bx, surface, taken, spin)
     log_q = {f"q{k}": [qt, queries[qt]] for k, qt in enumerate(queries)}
     # a second wording, from the plan's look, for the parts the name missed
     missing = [byid[qid] for qid in byid if qid not in found]
@@ -1479,11 +1875,79 @@ def name_parts(client, jid: str, whole, todo: list, boxes: dict, work: Path, obj
                        for qt, qids in queries.items()}, **again}
         queries2 = {qt: qids for qt, qids in queries2.items() if qids}
         bx = pair_boxes(queries2, boxes)
-        found = claim_faces(scores, queries2, centres, bx, surface, taken)
+        found = claim_faces(scores, queries2, centres, bx, surface, taken, spin)
         log_q.update({f"l{k}": [qt, again[qt]] for k, qt in enumerate(again)})
     np.savez_compressed(dbg / "name_scores.npz", **{qid: s.astype(np.float32) for qid, s in scores.items()})
+    if info is not None:
+        info.update(seen=seen_by, scores=scores)
     (dbg / "name_queries.json").write_text(json.dumps(log_q, indent=1))
     return found
+
+
+def complete_named(found: dict, surface: "Surface", taken: np.ndarray, boxes: dict, units: Optional[list] = None,
+                   seen: Optional[dict] = None, spin: Optional[set] = None, scores: Optional[dict] = None) -> tuple:
+    """5.63.0: make the parts found by name whole. -> ({part id: faces}, {part id: {"segments", "grown"}}).
+    All nine views look down from above the horizon, so a part's far side (a wheel's inner face, its underside) is in
+    no picture, scores 0 and stayed on the body: each wheel of a cart came off as an open shell (78 % of its faces,
+    42 % of its inner side) and part of it stood still. Two steps:
+    - units (P3-SAM's segments that matched no planned part, face index arrays): a segment the part marked at least
+      NAME_SEG_SHARE of (of what the views show of it) and that lies in the part's reach goes to it whole; P3-SAM
+      segments in 3D, so the hidden side comes with it;
+    - seen ({part id: bool per face, a view used for the part shows it}): the part grows over the faces joined to it
+      that no view shows, inside its own box (a turning part: inside the cylinder in that box). Faces within two
+      faces of a hidden one count as hidden (seen edge-on in a pixel or two), and so do the faces the part's own
+      votes (scores) marked but the smoothing took away next to the hidden side: both would wall the hidden side off
+      from the part. A face that is seen and not marked is evidence against, and stops the growth."""
+    n = surface.n
+    owner = np.full(n, -1)
+    for i, fs in enumerate(found.values()):
+        owner[fs] = i
+    out, did, used = {}, {}, set()
+    for i, (qid, fs) in enumerate(found.items()):
+        sel = np.zeros(n, bool)
+        sel[fs] = True
+        k = 0
+        seen_q = np.asarray(seen[qid], bool) if seen is not None and qid in seen else None
+        reach = _grown(boxes[qid], NAME_REACH)
+        for ui, u in enumerate(units or []):
+            if ui in used or not sel[u].any():
+                continue
+            ua = surface.area[u]
+            base = float(ua.sum())
+            if seen_q is not None:                     # of what can be seen of it; a segment hardly seen: of a third
+                base = max(float(ua[seen_q[u]].sum()), 0.3 * base)
+            if float(ua[sel[u]].sum()) < NAME_SEG_SHARE * base:
+                continue
+            if _inside_share(*_robust_box(surface.centres[u], ua), *reach) < 0.5:
+                continue
+            sel[u[((owner[u] < 0) | (owner[u] == i)) & ~taken[u]]] = True
+            used.add(ui)
+            k += 1
+        grown = 0
+        if seen_q is not None and sel.any():
+            hidden = ~seen_q
+            for _ in range(2):
+                hidden = hidden | ((surface.W @ hidden.astype(float)) > 0)
+            if scores is not None and qid in scores:
+                hidden = hidden | (np.asarray(scores[qid], float) >= NAME_MIN_SCORE)
+            f0 = np.nonzero(sel)[0]
+            c = surface.centres[f0]
+            lo, hi = c.min(0), c.max(0)
+            # (the box of face centres stops half a face short of a flat side: a face's size is added)
+            pad = (hi - lo) * 0.03 + math.sqrt(2.0 * float(np.median(surface.area[f0])))
+            inb = np.all((surface.centres >= lo - pad) & (surface.centres <= hi + pad), axis=1)
+            if qid in (spin or ()):
+                ax = int(np.argmin(hi - lo))
+                o = [a for a in range(3) if a != ax]
+                r = float(np.max((hi - lo)[o])) / 2
+                inb &= np.linalg.norm(surface.centres[:, o] - ((lo + hi) / 2)[o], axis=1) <= r * 1.03
+            f1 = surface.grow(f0, inb & hidden & ~taken & (owner < 0))
+            grown = len(f1) - len(f0)
+            sel[f1] = True
+        out[qid] = np.nonzero(sel)[0]
+        owner[out[qid]] = i
+        did[qid] = {"segments": k, "grown": grown}
+    return out, did
 
 
 def can_name_parts() -> bool:
@@ -1572,6 +2036,8 @@ def run_assembly(client, jid: str) -> None:
                 (S._url_to_path(u) or Path("/nonexistent")).is_file() for u in (cj.get("files") or {}).values()))
             if (k == "whole" or k.startswith(("pic_", "model_"))) and ok:
                 prod.setdefault(k, v)
+        if "front_flip" in oprod and prod.get("whole") == oprod.get("whole"):
+            prod.setdefault("front_flip", oprod["front_flip"])      # 5.63.0: the same model: the same front
         old_work = S.STATE_DIR / "assembly" / old["id"]
         for fn in ("segments.npz", "xpart_parts.glb"):
             if (old_work / fn).is_file() and not (work / fn).is_file() and prod.get("whole") == oprod.get("whole"):
@@ -1625,15 +2091,37 @@ def run_assembly(client, jid: str) -> None:
 
     # 3. orientation, size, ground
     S._update(jid, progress="lining the model up (front, up, size)")
+    # 5.63.0: straightened first, for every kind of object: the plan's regions become axis-aligned boxes, and a model
+    # built from a three-quarter picture stands at a yaw (the wooden cart: 0 of 5 planned parts matched). The turn is
+    # put back at the end (_turn_back), so the assembly is delivered standing as the model stood
+    yaw = 0.0
+    try:
+        yaw = float(straighten_yaw(whole))
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: yaw not measured: %s", jid, exc)
+    Y0 = np.eye(4)
+    if yaw:
+        Y0[:3, :3] = _rot(np.array([0, 1.0, 0]), yaw)
+        whole.apply_transform(Y0)
+        notes.append(f"the model stood turned by {abs(yaw):.1f} degrees: it was straightened to find and cut the "
+                     "parts, and the assembly is delivered standing as the model stood")
     T, onote = orient(whole, plan["category"], None, plan.get("front") or "")
     whole.apply_transform(T)
+    T = T @ Y0
     if onote:
         notes.append(onote)
     if plan["category"] in ELONGATED and not p.get("front_checked"):
         try:
-            side = MT.render(MT._as_glb(_export_tmp(whole, work / "orient.glb"), work), work / "side", 0, 640,
-                             "#c0c2c6", orbits=[(90, 88)])
-            flip = front_flip(side[0], plan.get("object") or "the object", plan.get("front") or "")
+            # 5.63.0: asked once per whole model. front_checked was read and never set, so a reuse_from run asked
+            # again and could turn the same model the other way round
+            if "front_flip" in prod:
+                flip = prod["front_flip"]
+            else:
+                side = MT.render(MT._as_glb(_export_tmp(whole, work / "orient.glb"), work), work / "side", 0, 640,
+                                 "#c0c2c6", orbits=[(90, 88)])
+                flip = front_flip(side[0], plan.get("object") or "the object", plan.get("front") or "")
+                prod["front_flip"] = flip
+                S._update(jid, prod=prod)
             if flip:
                 R = np.eye(4)
                 R[:3, :3] = _rot(np.array([0, 1.0, 0]), 180)
@@ -1676,8 +2164,16 @@ def run_assembly(client, jid: str) -> None:
     engine = p.get("parts_engine") or "auto"
     want_whole = [q for q in parts if q["source"] == "whole" and q["id"] != root_id]
     seg = None
+    why_box: list = []                # 5.63.0: why parts fell back to the box cut, said with the warning below
+    coloured: set = set()             # how parts without UVs got their colour (_vertex_colours_from)
+    spin_ids = {q["id"] for q in parts if q["joint"]["type"] == "spin"}
+    min_pad = MATCH_PAD_MIN * float(np.max(hi - lo))
+    if engine == "region":
+        why_box.append('parts_engine is "region"')
     if want_whole and engine in ("auto", "segment"):
         have = __import__("mesh3d").nodes_ready(SEG_NODES)
+        if not have:
+            why_box.append("the Hunyuan3D-Part nodes are not installed in ComfyUI, so P3-SAM did not segment the model")
         if have:
             # 5.49.2: off by default. X-Part's rebuilt parts carry no texture (only vertex colours taken from the
             # model), so the 5.49.1 Corvette came back as flat colour blocks; P3-SAM's labels split the textured
@@ -1690,26 +2186,34 @@ def run_assembly(client, jid: str) -> None:
                 raise
             except Exception as exc:  # noqa: BLE001
                 warns.append(f"the part segmentation failed ({str(exc)[:160]}); parts were cut by their boxes")
+                why_box.append("the segmentation failed")
         elif engine == "segment":
             raise RuntimeError("parts_engine=\"segment\" needs the Hunyuan3D-Part nodes in ComfyUI")
     total_area = float(whole.area)
     assigned: dict = {q["id"]: [] for q in parts}
+    tentative: dict = {}              # 5.63.0: part id -> segments matched by place only, waiting for the name finder
+    can_name: Optional[bool] = None
     if seg is not None and seg.get("parts"):
         # X-Part: closed parts; line their union up with the model, colour them from it, match them to the plan
         xs = [g for g in seg["parts"] if isinstance(g, trimesh.Trimesh) and len(g.faces)]
         sizes = np.cumsum([0] + [len(g.vertices) for g in xs])
-        allv = _align_to_source(np.concatenate([g.vertices for g in xs]), src_v)   # X-Part's frame -> the model's
+        ainfo: dict = {}
+        allv = _align_to_source(np.concatenate([g.vertices for g in xs]), src_v, info=ainfo)   # X-Part's frame -> ours
+        if ainfo.get("mirrored"):
+            notes.append("X-Part's parts came in a mirrored frame: they were mirrored back and their faces turned out")
         for i, g in enumerate(xs):
             g.vertices = allv[sizes[i]:sizes[i + 1]]
+            if ainfo.get("mirrored"):
+                g.invert()                                        # 5.63.0: a mirror image is inside out
             g.apply_transform(M)                                  # -> the canonical frame
             gl, gh = g.bounds
             best, score = root_id, MATCH_MIN
             for q in want_whole:
-                s = _match_score(gl, gh, *boxes[q["id"]])
+                s = _match_score(gl, gh, *boxes[q["id"]], min_pad=min_pad)
                 if s > score or (abs(s - score) < 1e-6 and best != root_id and
                                  np.prod(boxes[q["id"]][1] - boxes[q["id"]][0]) < np.prod(boxes[best][1] - boxes[best][0])):
                     best, score = q["id"], s
-            _vertex_colours_from(g, whole)
+            coloured.add(_vertex_colours_from(g, whole))
             assigned[best].append(g)
         for qid, gs in assigned.items():
             if gs:
@@ -1719,8 +2223,14 @@ def run_assembly(client, jid: str) -> None:
         # what no plan part took stays the root, and the parts still missing are cut out of it by their boxes below
         # (5.49.1 left them in the body: the doors, T-tops and hatch of the Corvette never came off)
         xp_rest = meshes.pop(root_id, None)
+        n_ok = sum(1 for q in want_whole if assigned[q['id']])
         notes.append(f"P3-SAM found {len(xs)} parts; X-Part rebuilt each one closed; "
-                     f"{sum(1 for q in want_whole if assigned[q['id']])} of {len(want_whole)} planned parts matched")
+                     f"{n_ok} of {len(want_whole)} planned parts matched")
+        if n_ok < len(want_whole):
+            why_box.append("no X-Part part matched their place")
+        if 2 * n_ok < len(want_whole):
+            warns.append(f"only {n_ok} of {len(want_whole)} planned parts matched one of X-Part's parts: check the "
+                         "plan's regions against the model (plan_json), or the model's pose")
     elif seg is not None:
         # P3-SAM labels: split the textured model's faces
         sm = seg["seg_mesh"].copy()
@@ -1730,17 +2240,28 @@ def run_assembly(client, jid: str) -> None:
         tree = cKDTree(sm.triangles_center)
         _, idx = tree.query(whole.triangles_center, workers=-1)
         flab = lab[idx]
-        for L in np.unique(flab[flab >= 0]):
-            fm = flab == L
-            c = whole.triangles_center[fm]
-            gl, gh = c.min(0), c.max(0)
-            best, score = None, MATCH_MIN
-            for q in want_whole:
-                s = _match_score(gl, gh, *boxes[q["id"]])
-                if s > score:
-                    best, score = q["id"], s
-            if best:
-                assigned[best].append(np.nonzero(fm)[0])
+        # 5.63.0: the units are each segment's pieces on the joined surface (a stray face labelled far away no
+        # longer moves its box), scored per axis on robust boxes, joined when together they fit (match_segments)
+        labels = np.unique(flab[flab >= 0])
+        units = []
+        for L in labels:
+            ps = surface.pieces(flab == L)
+            big = float(surface.area[ps[0]].sum()) if ps else 0.0
+            # a loose piece is a unit of its own when it is a fair share of its segment or of the model (a handle
+            # P3-SAM left in the body's label, but which is a shell of its own); crumbs are not
+            units += [f for f in ps if float(surface.area[f].sum()) >= min(SEG_KEEP * big, SEG_OWN * total_area)]
+        order = [q["id"] for q in sorted(want_whole, key=lambda q: np.prod(boxes[q["id"]][1] - boxes[q["id"]][0]))]
+        got, said, strength = match_segments(units, whole.triangles_center, surface.area,
+                                             {k: boxes[k] for k in order}, order, surface, min_pad)
+        # a match under MATCH_SURE is by place only (a generous box that crosses other parts catches their segments
+        # at about the score of its own thin part): with the name finder at hand it waits for the names, and is used
+        # only when the part's name is not found
+        can_name = bool(p.get("name_parts", True)) and can_name_parts()
+        for qid, ids in got.items():
+            if ids and can_name and strength.get(qid, 0.0) < MATCH_SURE:
+                tentative[qid] = [units[i] for i in ids]
+            else:
+                assigned[qid] = [units[i] for i in ids]
         owner = np.full(len(whole.faces), -1)
         for i, (qid, fl) in enumerate(assigned.items()):
             if fl:
@@ -1756,32 +2277,104 @@ def run_assembly(client, jid: str) -> None:
                 meshes[qid] = whole.submesh([f], append=True)
                 part_faces[qid] = f
                 taken[f] = True
-                how[qid] = "segmented (P3-SAM labels)"
-        notes.append(f"P3-SAM found {len(np.unique(flab[flab >= 0]))} parts; "
-                     f"{sum(1 for q in want_whole if q['id'] in meshes)} of {len(want_whole)} planned parts matched")
+                how[qid] = "segmented (P3-SAM labels)" + (f", {len(fl)} segments joined" if len(fl) > 1 else "")
+        n_ok = sum(1 for q in want_whole if q['id'] in meshes)
+        notes.append(f"P3-SAM found {len(labels)} parts; {n_ok} of {len(want_whole)} planned parts matched"
+                     + (f", {len(tentative)} more by place only (their names decide)" if tentative else "")
+                     + "".join(f"; {byid[qid]['name']}: {txt}" for qid, txt in said if qid in meshes))
+        seg_free = [u for u in units if float(surface.area[u[~taken[u]]].sum()) > 0.5 * float(surface.area[u].sum())]
+        if n_ok < len(want_whole):
+            why_box.append("no P3-SAM segment matched their place")
+        # 5.63.0: a warning, not a note, when the segmentation mostly missed the plan ("0 of 5 planned parts matched"
+        # stood among the notes of the cart job)
+        if 2 * (n_ok + len(tentative)) < len(want_whole):
+            warns.append(f"P3-SAM's segments matched only {n_ok + len(tentative)} of {len(want_whole)} planned parts ("
+                         + ", ".join(q["name"] for q in want_whole
+                                     if q["id"] not in meshes and q["id"] not in tentative)[:200]
+                         + " did not match): these are looked for by name on pictures of the model, which is weaker")
     # 5.49: parts still missing are looked for by name (not after X-Part: its closed parts already cover the model)
+    seg_free = seg_free if (seg is not None and not seg.get("parts")) else []
     if (not (seg is not None and seg.get("parts")) and p.get("name_parts", True) and engine != "region"
-            and any(q["id"] not in meshes for q in want_whole) and can_name_parts()):
+            and any(q["id"] not in meshes for q in want_whole)):
         todo = [q for q in want_whole if q["id"] not in meshes]
+        if not (can_name_parts() if can_name is None else can_name):
+            why_box.append("the name finder is not available (WeVisOne-VL in ComfyUI and face pictures from the rig "
+                           "service)")
+            todo = []
         try:
-            S._update(jid, progress="finding the parts by name")
-            found = name_parts(client, jid, whole, todo, boxes, work, plan.get("object") or "", surface, taken)
-            for qid, fl in found.items():
-                fl = fl[~taken[fl]]
-                if len(fl) < NAME_MIN_FACES:
-                    continue
-                meshes[qid] = whole.submesh([fl], append=True)
-                part_faces[qid] = fl
-                taken[fl] = True
-                how[qid] = f"found by name (WeVisOne-VL on {len(NAME_VIEWS)} views)"
-            notes.append(f"parts found by name: {sum(1 for q in todo if q['id'] in meshes)} of {len(todo)} "
-                         "(the rest are cut by their place)")
+            if todo:
+                S._update(jid, progress="finding the parts by name")
+                ninfo: dict = {}
+                found = name_parts(client, jid, whole, todo, boxes, work, plan.get("object") or "", surface, taken,
+                                   ninfo)
+                found = {qid: fl[~taken[fl]] for qid, fl in found.items()}
+                found = {qid: fl for qid, fl in found.items() if len(fl) >= NAME_MIN_FACES}
+                # 5.63.0: made whole on the sides no picture shows, from the P3-SAM segments that matched no planned
+                # part (they used to be dropped) or by growing over the hidden faces joined to the part
+                found, did = complete_named(found, surface, taken, boxes, seg_free, ninfo.get("seen"), spin_ids,
+                                            ninfo.get("scores"))
+                mine = np.full(len(taken), -1)
+                for i, fl in enumerate(found.values()):
+                    mine[fl] = i
+                for i, (qid, fl) in enumerate(found.items()):
+                    fl = surface.clean(fl, taken | ((mine >= 0) & (mine != i)))
+                    if len(fl) < NAME_MIN_FACES:
+                        continue
+                    meshes[qid] = whole.submesh([fl], append=True)
+                    part_faces[qid] = fl
+                    taken[fl] = True
+                    d = did.get(qid) or {}
+                    how[qid] = (f"found by name (WeVisOne-VL on {len(NAME_VIEWS)} views)"
+                                + (f", made whole from {d['segments']} P3-SAM segment"
+                                   f"{'s' if d['segments'] != 1 else ''}" if d.get("segments") else "")
+                                + (f", grown over {d['grown']:,} hidden faces" if d.get("grown") else ""))
+                byname = [q["name"] for q in todo if q["id"] in meshes]
+                notes.append(f"parts found by name: {len(byname)} of {len(todo)} (the rest are cut by their place)")
+                if byname:
+                    # 5.63.0: said in plain words; a warning when the segmentation ran and missed them
+                    msg = ("found by name on pictures only (" + ", ".join(byname)[:300] + "): such a part is what "
+                           "nine views from above show of it, completed from P3-SAM's segments or over the hidden "
+                           "faces joined to it; look at its far side")
+                    (warns if seg is not None else notes).append(msg)
+                if len(byname) < len(todo):
+                    why_box.append("their names were not found on the pictures")
         except S.JobCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
             warns.append(f"finding the parts by name failed ({str(exc)[:160]}); they were cut by their place")
+            why_box.append("the name finder failed")
+
+    def still_free(us: list) -> list:
+        return [u for u in us if float(surface.area[u[~taken[u]]].sum()) > 0.5 * float(surface.area[u].sum())]
+
+    after_names = still_free(seg_free)
+    weak = []
+    for qid, us in tentative.items():
+        if qid in meshes:
+            continue
+        us = still_free(us)
+        f = surface.clean(np.concatenate([u[~taken[u]] for u in us]), taken) if us else np.zeros(0, int)
+        if len(f) < NAME_MIN_FACES:
+            continue
+        meshes[qid] = whole.submesh([f], append=True)
+        part_faces[qid] = f
+        taken[f] = True
+        how[qid] = "segmented (P3-SAM labels), matched by its place only"
+        weak.append(byid[qid]["name"])
+    if weak:
+        warns.append("matched to a P3-SAM segment by place only, a weak match (the segment fills little of the planned "
+                     "box, and the part's name was not found on the pictures): " + ", ".join(weak)[:300]
+                     + ". Check that these are the right pieces")
+    if seg_free:
+        # 5.63.0: P3-SAM's segments that matched nothing are not dropped in silence
+        left = still_free(after_names)
+        notes.append(f"{len(seg_free)} P3-SAM segment{'s' if len(seg_free) != 1 else ''} matched no planned part for "
+                     f"sure: {len(seg_free) - len(after_names)} went to parts found by name, "
+                     f"{len(after_names) - len(left)} to parts matched by place only, {len(left)} stayed with "
+                     f"{byid[root_id]['name']} (the root part)")
     # region cut for whole-source parts still missing (smallest boxes first, so a lens comes off before its pod)
     remaining = None
+    boxcut: list = []
     if seg is not None and seg.get("parts"):
         remaining = xp_rest
     elif root_id not in meshes:
@@ -1790,19 +2383,40 @@ def run_assembly(client, jid: str) -> None:
     for q in sorted(want_whole, key=lambda q: np.prod(boxes[q["id"]][1] - boxes[q["id"]][0])):
         if q["id"] in meshes:
             continue
-        piece, rest_m = _box_split(remaining, boxes[q["id"]], whole) if remaining is not None else (None, None)
+        piece, rest_m = (_box_split(remaining, boxes[q["id"]], whole, coloured) if remaining is not None
+                         else (None, None))
         if piece is None or len(piece.faces) < 8:
             warns.append(f"{q['name']}: nothing of the model lies in its box; left out")
             continue
         meshes[q["id"]] = piece
         remaining = rest_m
         how[q["id"]] = "cut out by its box"
+        boxcut.append(q["name"])
+    if boxcut:
+        # 5.63.0: the weakest way, said as a warning with the reason ("cut out by its box" stood only in the notes)
+        warns.append("cut out by a straight box at the place the plan gives, the weakest way ("
+                     + ("; ".join(dict.fromkeys(why_box)) or "nothing finer found them")
+                     + "): " + ", ".join(boxcut)[:300] + ". Such a cut follows the box, not the part's outline")
+    if "nearest" in coloured:
+        notes.append("parts without the texture took their colours from the nearest vertex of the textured model "
+                     "(rtree is not installed, so not from the nearest point of its surface: a little coarser)")
+    if None in coloured:
+        warns.append("the colours could not be taken from the textured model for some rebuilt or re-cut parts: they "
+                     "have no colour")
     if root_id not in meshes:
-        meshes[root_id] = remaining if remaining is not None and len(remaining.faces) else whole.copy()
-        how[root_id] = "the model minus the cut parts"
+        if remaining is not None and len(remaining.faces):
+            meshes[root_id] = remaining
+            how[root_id] = "the model minus the cut parts"
+        else:
+            # 5.63.0: no copy of the whole model as the root. With every X-Part part matched, or the parts taking
+            # every face, the root used to be the complete model again under all its parts: doubled wheels and doors,
+            # double the triangles
+            warns.append(f"{byid[root_id]['name']}: the other parts took the whole model, so the root part has no mesh "
+                         "of its own and was left out; its parts stand on their own")
     # build parts (hidden ones), once per group, placed per instance
     builds = [q for q in parts if q["source"] == "build" and q["id"] != root_id]
-    max_build = int(p.get("max_build") or 6)
+    # 5.63.0: 0 means none (`or 6` read max_build=0 as 6 and started up to six builds of 10 to 20 minutes each)
+    max_build = 6 if p.get("max_build") is None else int(p["max_build"])
     done_groups: dict = {}
     for q in builds:
         g = q.get("group") or q["id"]
@@ -1852,7 +2466,7 @@ def run_assembly(client, jid: str) -> None:
     budgets = {qid: _budget(float(m.area), total_area, qid == root_id) for qid, m in meshes.items()}
 
     # 5.50: how clean each cut is (pieces, and its open edge against a clean outline of the same area)
-    cut_notes, ragged = [], []
+    cut_notes, ragged, shells = [], [], []
     for qid, fl in part_faces.items():
         if qid not in meshes:
             continue
@@ -1862,10 +2476,19 @@ def run_assembly(client, jid: str) -> None:
                          f"edge x{ratio:.1f}")
         if ratio > RIM_RATIO_WARN or r["pieces"] > 6:
             ragged.append(byid[qid]["name"])
+        # 5.63.0: a turning part that is an open shell shows its hole as it turns; the cut check (1 piece, edge
+        # x1.1) saw nothing wrong with a wheel that had lost its inner side
+        if qid in spin_ids:
+            op = surface.open_share(fl)
+            if op > SHELL_OPEN:
+                shells.append(f"{byid[qid]['name']} (about {op:.0%} open)")
     if cut_notes:
         notes.append("cut check (pieces; open edge against a clean outline of the same area): " + "; ".join(cut_notes))
     if ragged:
         warns.append("ragged or broken cuts: " + ", ".join(ragged))
+    if shells:
+        warns.append("open shells, not whole parts (a side no picture shows is missing, or the part is fused to the "
+                     "body there; the hole shows when it turns): " + ", ".join(shells))
     try:                                            # what the cutting saw, for replaying it offline
         dbg = work / "debug"
         dbg.mkdir(exist_ok=True)
@@ -1873,6 +2496,7 @@ def run_assembly(client, jid: str) -> None:
                                                     for k, v in boxes.items()}, indent=1))
         np.savez_compressed(dbg / "part_faces.npz", **{k: np.asarray(v, np.int32) for k, v in part_faces.items()})
         np.save(dbg / "to_canonical.npy", M)
+        (dbg / "yaw.json").write_text(json.dumps({"straightened_by_degrees": yaw}))
     except Exception as exc:  # noqa: BLE001
         log.info("job %s: debug data not saved: %s", jid, exc)
 
@@ -1887,7 +2511,9 @@ def run_assembly(client, jid: str) -> None:
         for q in list(parts):
             # name-found parts too: on the 5.49.3 Corvette the doors, hood and hatch were found by name and opened
             # onto bare holes
-            if how.get(q["id"], "").startswith(("cut out by its box", "found by name")) and q["id"] in meshes:
+            # 5.63.0: not behind a turning part: a still, dark copy of a wheel behind the wheel
+            if (how.get(q["id"], "").startswith(("cut out by its box", "found by name")) and q["id"] in meshes
+                    and q["joint"]["type"] != "spin"):
                 # a built part under it (the V8 under the hood): the panel goes below it, as the bay's floor, instead
                 # of hiding it (5.49.4)
                 mlo, mhi = meshes[q["id"]].bounds
@@ -1927,6 +2553,10 @@ def run_assembly(client, jid: str) -> None:
             pivots[q["id"]] = ((mlo + mhi) / 2) if q["id"] != root_id else np.zeros(3)
             continue
         piv, tr, pose, info = joint_track(q, mlo, mhi, m.centroid, obj_lo, obj_hi)
+        if q["joint"]["type"] == "spin":
+            # 5.63.0: the hub from the circle through the rim: the box of a wheel that was cut short is off-centre,
+            # and the wheel wobbled about it
+            piv = _wheel_fit(m, int(np.argmax(np.abs(info["axis"]))))[0]
         pivots[q["id"]] = piv
         tracks_by_part[q["id"]] = tr
         finals[q["id"]] = pose
@@ -1971,6 +2601,9 @@ def run_assembly(client, jid: str) -> None:
             raise
         except Exception as exc:  # noqa: BLE001
             log.info("job %s: joint review skipped: %s", jid, exc)
+    obj_c = (obj_lo + obj_hi) / 2
+    if yaw:
+        obj_c = _turn_back(-yaw, meshes, pivots, tracks_by_part, finals, jinfo) @ obj_c
     motions, open_pose, explode_pose = [], {}, {}
     depth = {}
     for q in parts:
@@ -1986,7 +2619,7 @@ def run_assembly(client, jid: str) -> None:
                 continue
             if mo.get("explode"):
                 m = meshes[pid]
-                tr, pose = explode_track((m.bounds[0] + m.bounds[1]) / 2, (obj_lo + obj_hi) / 2, obj_hi - obj_lo,
+                tr, pose = explode_track((m.bounds[0] + m.bounds[1]) / 2, obj_c, obj_hi - obj_lo,
                                          depth.get(pid, 1))
                 explode_pose[pid] = pose
             elif pid in tracks_by_part:
@@ -2036,14 +2669,16 @@ def run_assembly(client, jid: str) -> None:
             if fpath.is_file():
                 z.write(fpath, fpath.relative_to(pack).as_posix())
     base = MT._base(job, jid)
-    res = MT.rig_run(None, jid, {"kind": "assembly", "base": base, "formats": p.get("formats") or ["glb"]}, zpath)
     folder = S._dest(lib, "3d")
     files = {}
-    for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "assembly_glb"):
-        out = folder / Path(path).name
-        shutil.copyfile(path, out)
-        files[{"assembly_glb": "glb", "assembly_fbx": "fbx"}.get(key, key)] = S._url(out)
-    MT.rig_cleanup(jid)
+    try:                                # 5.63.0: the rig job's files go even when the step or the copying fails
+        res = MT.rig_run(None, jid, {"kind": "assembly", "base": base, "formats": p.get("formats") or ["glb"]}, zpath)
+        for key, path in sorted(res["local"].items(), key=lambda kv: kv[0] != "assembly_glb"):
+            out = folder / Path(path).name
+            shutil.copyfile(path, out)
+            files[{"assembly_glb": "glb", "assembly_fbx": "fbx"}.get(key, key)] = S._url(out)
+    finally:
+        MT.rig_cleanup(jid)
     glb_out = Path(S._url_to_path(files["glb"]))
     rig_tris = {n: int(v.get("triangles") or 0) for n, v in (res.get("parts") or {}).items() if isinstance(v, dict)}
 
@@ -2167,7 +2802,9 @@ pulled apart (exploded); layered subjects (anatomy: skin, muscle, skeleton, orga
 or hide. Works for any kind of object: cars, trains, aircraft, boats, engines, furniture, anatomy.
 How: the prompt LLM looks at the picture and plans the part tree (each part's place, parent, joint and motion);
 generate_3d_model builds the whole object from the picture; the parts it shows are cut from it (with the
-Hunyuan3D-Part nodes: segmented by P3-SAM and rebuilt closed by X-Part; without them: cut by their place); parts the
+Hunyuan3D-Part nodes: P3-SAM's segments split the textured model, or with complete_parts X-Part rebuilds each part
+closed; parts the segmentation misses are looked for by name on pictures of the model; what is left is cut by its
+place, which the job warns about); parts the
 picture doesn't show (an engine under a closed hood, seats, a chassis, inner layers) are drawn on their own (FLUX
 Klein, the picture as reference) and built separately; Blender in the rig service assembles everything with the
 hinges and motions. 30-120 minutes, more with many hidden parts.

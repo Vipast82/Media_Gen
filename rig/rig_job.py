@@ -230,7 +230,8 @@ def do_assembly(spec: dict) -> dict:
     with zipfile.ZipFile(src) as z:
         for m in z.namelist():
             dest = (root / m).resolve()
-            if not str(dest).startswith(str(root.resolve())):
+            # 5.63.0: a real path test (a bare prefix let /work/assembly_x pass as inside /work/assembly)
+            if not dest.is_relative_to(root.resolve()):
                 raise RuntimeError(f"unsafe path in the parts archive: {m}")
         z.extractall(root)
     out = WORK / "out"

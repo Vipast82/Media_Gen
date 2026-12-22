@@ -222,7 +222,11 @@ def _cut_arch(body, centre: Vector, r: float, w: float, dark_uv) -> bool:
     bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=r, depth=w, location=centre,
                                         rotation=(0.0, math.pi / 2, 0.0))
     cutter = bpy.context.active_object
-    before = set(range(len(body.data.polygons)))
+    # 5.63.0: success was "the modifier applied without an exception", and a boolean on an open game mesh applies
+    # with an unchanged or an empty result, so "only N of 4 arches could be cut" was never shown. The polygon count
+    # is compared, and an emptied body is put back from a copy of its mesh
+    n0 = len(body.data.polygons)
+    keep = body.data.copy()
     mod = body.modifiers.new("arch", "BOOLEAN")
     mod.operation = "DIFFERENCE"
     mod.solver = "EXACT"
@@ -235,14 +239,28 @@ def _cut_arch(body, centre: Vector, r: float, w: float, dark_uv) -> bool:
         body.modifiers.remove(mod)
         ok = False
     bpy.data.objects.remove(cutter, do_unlink=True)
+    n1 = len(body.data.polygons)
+    if ok and n1 == 0:
+        gone, name = body.data, body.data.name
+        body.data = keep
+        bpy.data.meshes.remove(gone)
+        keep.name = name
+        return False
+    bpy.data.meshes.remove(keep)
+    if ok and n1 == n0:
+        return False                                  # applied, and cut nothing
     if ok and dark_uv is not None and body.data.uv_layers.active:
-        # faces from the cutter carry no useful UVs: paint them with the body's darkest colour
+        # faces from the cutter carry no useful UVs: paint them with the body's darkest colour. 5.63.0: the flat end
+        # faces of the cut too (only the round wall was painted, and the arch's ends showed patches of the body)
         uv = body.data.uv_layers.active.data
         c = Vector(centre)
         for p in body.data.polygons:
             pc = p.center
             dyz = math.hypot(pc.y - c.y, pc.z - c.z)
-            if abs(dyz - r) < r * 0.03 and abs(pc.x - c.x) < w * 0.5 + 1e-4:
+            dx = abs(pc.x - c.x)
+            wall = abs(dyz - r) < r * 0.03 and dx < w * 0.5 + 1e-4
+            end = dyz < r * 1.03 and abs(dx - w * 0.5) < max(1e-4, w * 0.01)
+            if wall or end:
                 for li in p.loop_indices:
                     uv[li].uv = dark_uv
     return ok

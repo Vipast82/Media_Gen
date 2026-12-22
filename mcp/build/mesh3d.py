@@ -716,6 +716,14 @@ def _free_quietly() -> None:
         log.warning("could not free ComfyUI's memory: %s", exc)
 
 
+def _skipped(said: list, what: str) -> None:
+    """5.63.0: a check or fix step that threw was only logged, and the job ended "done" as if it had run. The step is
+    named in the job's notes, once."""
+    line = f"{what} did not run (an error, see the log): the model is delivered without it"
+    if line not in said:
+        said.append(line)
+
+
 def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> list:
     """The part fixes after the paint (5.39.0), on the painted game model and its Hi3D copy: the eyes repainted from the
     front drawing (eyes.py), the eyewear rebuilt as clean geometry (glasses.py; else the 5.38.5 lens caps), and a tail
@@ -743,6 +751,7 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                 said.append(r.get("note"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: eye repaint failed on %s: %s", jid, key, exc)
+            _skipped(said, "the eye repaint")
         wear_lenses = False
         try:
             import glasses
@@ -754,6 +763,7 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                 said.append(r.get("note"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: eyewear step failed on %s: %s", jid, key, exc)
+            _skipped(said, "the eyewear step")
         if not wear_lenses:          # 5.38.5: open glasses rims get a lens where the drawing shows a solid, tinted one
             try:
                 r = texproject.cap_lenses(g, front)
@@ -763,6 +773,7 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                     lens = r.get("note")
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: lens step failed on %s: %s", jid, key, exc)
+            _skipped(said, "the lens step")
         if not side:
             log.info("job %s: tail on %s: no side drawing (%s)", jid, key, ins.get("view_left"))
         else:
@@ -775,6 +786,7 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                     said.append(r.get("note"))
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: tail step failed on %s: %s", jid, key, exc)
+            _skipped(said, "the tail step")
         if changed:
             sizes[key] = g.stat().st_size
             reviewed.pop(str(g), None)
@@ -818,6 +830,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     paint_note, outline_warn = None, None
     strays_note = None
     turn_note = None
+    skipped: list = []                # 5.63.0: the check and fix steps that threw, for the notes (_skipped)
     if p.get("shape_from") == "anchor":
         turn_note = _face_front(jid, p, files)
     if main_role == "game" and p.get("drop_strays", True):
@@ -830,6 +843,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 sizes["glb"] = Path(S._url_to_path(files["glb"])).stat().st_size
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: loose-piece removal failed: %s", jid, exc)
+            _skipped(skipped, "the removal of loose pieces")
     # the checks and the one retry come BEFORE the paint (5.38.0): 14 of 27 builds were rebuilt after UltraTex had
     # already painted the first one (4-6 GPU minutes each), and the notes described the build that was thrown away
     qa_note, qa_warn = None, None
@@ -852,6 +866,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 contacts_warn = "; ".join(chk["problems"])
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: leg and surface checks failed: %s", jid, exc)
+            _skipped(skipped, "the leg and surface checks")
     if (S._get(jid) or {}).get("status") == "cancelled":       # cancelled while it was rebuilt: no paint, no review
         log.info("job %s: cancelled before the paint", jid)
         _free_quietly()
@@ -878,6 +893,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
             sizes[key] = Path(S._url_to_path(files[key])).stat().st_size
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: matte material on %s failed: %s", jid, key, exc)
+            _skipped(skipped, "the matte material step")
     lens_note = None
     parts_notes: list = []
     # a retry build that its parent paints with UltraTex afterwards gets its lenses and parts then, not now
@@ -920,6 +936,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                         S._update(jid, qa=qa_res)
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: 10-angle sheet / check failed: %s", jid, exc)
+            _skipped(skipped, "the 10-angle sheet and its check")
         finally:
             import shutil as _sh
             _sh.rmtree(work, ignore_errors=True)
@@ -965,6 +982,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     if lens_note:
         notes.append(lens_note)
     notes.extend(n_ for n_ in parts_notes if n_)
+    notes.extend(skipped)
     if contacts_note:
         notes.append(contacts_note)
     if qa_note:
@@ -991,6 +1009,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                 sizes["glb"] = Path(S._url_to_path(files["glb"])).stat().st_size
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: map check failed: %s", jid, exc)
+            _skipped(notes, "the texture map check")
     notes.append("review_png shows the game model from 16 close views (8 turns, 4 low under-belly, top, bottom, 2 at "
                  "ground level) and angles_png from 10: look at every view before judging it") \
         if files.get("review_png") else (notes.append("angles_png shows the game model from 10 angles (8 turns every 45 "

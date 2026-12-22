@@ -829,6 +829,15 @@ def run_convert(client, jid: str) -> None:
                     if scale != 1.0:
                         mesh.apply_scale(scale)
                         notes.append(f"STL scaled by {scale:g}")
+                    # 5.63.0: a game GLB is split at its UV seams and may be several open shells; it was written as it
+                    # was, with no word on whether it can be printed. Joined at the seams, tested, and said
+                    try:
+                        mesh.merge_vertices(merge_tex=True, merge_norm=True)
+                        notes.append("the STL is one closed surface: it can be printed as it is" if mesh.is_watertight
+                                     else "the STL is not a closed surface (open edges, or several shells that pass "
+                                          "through each other): repair it in the slicer or a mesh tool before printing")
+                    except Exception as exc:  # noqa: BLE001
+                        log.info("job %s: the STL was not checked: %s", jid, exc)
                     out = folder / f"{base}.stl"
                     mesh.export(str(out))
                     files["stl"] = S._url(out)
