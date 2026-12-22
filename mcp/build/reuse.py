@@ -627,7 +627,8 @@ def run_dub(client, jid: str) -> None:
     notes = [f"{len(lines)} lines dubbed into {p['language']} with VoxCPM2 ("
              + {"original": "the speaker's own voice, cloned from the video", "voice": f"voice '{voice['value']}'",
                 "description": "a designed voice"}[voice["mode"]] + f"); background: {how}",
-             (f"timing: {sped} line(s) sped up a little to fit, {late} started later than the original"
+             (f"timing: {sped} line(s) sped up to fit (the most: {max(pl['tempo'] for pl in places):.2f} times; "
+              f"slow takes go up to a normal speaking pace), {late} started more than 0.5 s later than the original"
               if (sped or late) else "timing: every line fits the speaker's own time")
              + (f"; {tightened} line(s) had their pauses shortened to fit" if tightened else "")
              + (f"; {shortened} line(s) said in fewer words to fit (the fuller wording is in the job's dub_lines)"
