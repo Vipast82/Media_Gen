@@ -13,6 +13,14 @@ Deploy: `bash deploy.sh mcp`.
   - the syllable figure given to the translator is a target, every fact stays, and a line is said again in fewer
     words only when it still cannot fit at the fastest tempo, never below three quarters of its length.
 
+- **3D assemblies: the plan's places are fitted to the model that was built.** The cart failed three live runs
+  three different ways, and the cause under all of them is that the planner writes each part's place from the
+  picture, as shares of the whole length, before there is a model: "body 10-90 %, handle 90-100 %", while on the
+  model the body ends at 60 % and the handle is the other 40 %. The front wheels' places lay under the handle in
+  empty air. When the model has a thin end and the plan has its own part there, the plan's body is laid on the
+  model's body and the end part gets the thin end at its full width. On the model of the last live run every
+  part's place then holds that part (the handle and both front wheels held nothing before). Not yet run live.
+
 ## 5.63.2 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
 

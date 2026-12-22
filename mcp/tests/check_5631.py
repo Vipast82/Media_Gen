@@ -190,3 +190,40 @@ assert R.tighten_take(steady, tmp / "steady_t.flac") is None and not (tmp / "ste
 src_r = open(os.path.join(os.path.dirname(os.path.abspath(S.__file__)), "reuse.py")).read()
 assert src_r.index("tighten_take(takes[i]") < src_r.index("short = shorten_lines(") and "SHORTEN_FLOOR)" in src_r
 print("5.63.3 dub fitting checks ok")
+
+# ---- 5.63.3: the plan's places along the length are fitted to the model that was built (the cart, live)
+def share(m, q):
+    lo, hi = m.bounds
+    blo, bhi = A._box_of(q["region"], lo, hi)
+    c = trimesh.sample.sample_surface(m, 40000, seed=0)[0]
+    return float(np.all((c >= blo) & (c <= bhi), axis=1).mean())
+
+
+def planned():                                        # as the planner wrote it: the handle is the last tenth
+    return [{"id": "body", "region": reg([0.1, 0.9], [0.15, 0.7], [0.05, 0.9])},
+            {"id": "handle", "region": reg([0.45, 0.55], [0.3, 1.0], [0.9, 1.0])},
+            {"id": "wheel_fl", "region": reg([0.0, 0.3], [0.0, 0.45], [0.7, 0.9])},
+            {"id": "wheel_fr", "region": reg([0.7, 1.0], [0.0, 0.45], [0.7, 0.9])},
+            {"id": "wheel_rl", "region": reg([0.0, 0.3], [0.0, 0.45], [0.05, 0.25])},
+            {"id": "wheel_rr", "region": reg([0.7, 1.0], [0.0, 0.45], [0.05, 0.25])}]
+
+
+long_cart = cart(True, 0.9)                           # a handle as long as the body, and off to one side
+long_cart = trimesh.util.concatenate([g for g in [long_cart]])
+b0, b1 = A.bulk_range(long_cart)
+assert b0 == 0.0 and 0.35 < b1 < 0.75, (b0, b1)
+Q = planned()
+before = {q["id"]: share(long_cart, q) for q in Q}
+assert before["wheel_fl"] < 0.002 and before["wheel_fr"] < 0.002, before      # under the handle, in empty air
+note = A.fit_plan_length(long_cart, Q, "body")
+after = {q["id"]: share(long_cart, q) for q in Q}
+assert note and "thin part" in note and all(after[k] > 0.01 for k in after), (note, after)
+assert next(q for q in Q if q["id"] == "handle")["region"]["left_right"] == [0.0, 1.0]
+assert A.fit_plan_length(long_cart, Q, "body") is None                         # once is enough
+# nothing sticks out: the plan is left alone; so is a plan whose body runs the whole length (an aircraft, a car)
+Q2 = planned()
+keep = json.dumps(Q2)
+assert A.fit_plan_length(trimesh.creation.box(extents=(0.3, 0.2, 0.5)), Q2, "body") is None and json.dumps(Q2) == keep
+whole_len = [{"id": "body", "region": reg([0, 1], [0, 1], [0.0, 1.0])}, {"id": "handle", "region": reg([0.45, 0.55], [0.3, 1.0], [0.9, 1.0])}]
+assert A.fit_plan_length(long_cart, whole_len, "body") is None
+print("5.63.3 plan length checks ok")

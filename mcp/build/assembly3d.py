@@ -388,6 +388,77 @@ def profile_says_turn(whole, parts: list) -> Optional[bool]:
     return turn > stay
 
 
+BULK_BINS = 40
+BULK_AREA = 0.2          # a slice with less surface than this share of the fullest slice is not the body (a pole, a boom)
+BULK_WIDTH = 0.4         # ... and is narrower than this share of the model's width
+
+
+def bulk_range(whole) -> tuple:
+    """-> (b0, b1): the share of the model's length (+Z, back to front) its body takes, without a thin part that sticks
+    out at an end (a cart's handle, a crane's boom, a trailer's drawbar). By surface and width per slice."""
+    lo, hi = whole.bounds
+    try:                                      # points spread evenly over the surface: a large face has one centre
+        import trimesh
+        c = np.asarray(trimesh.sample.sample_surface(whole, 80_000, seed=0)[0], float)
+        a = np.ones(len(c))
+    except Exception:  # noqa: BLE001
+        c = np.asarray(whole.triangles_center, float)
+        a = np.asarray(whole.area_faces, float)
+    z = np.clip(((c[:, 2] - lo[2]) / max(hi[2] - lo[2], 1e-9) * BULK_BINS).astype(int), 0, BULK_BINS - 1)
+    prof = np.bincount(z, weights=a, minlength=BULK_BINS)
+    full = np.zeros(BULK_BINS, bool)
+    for i in range(BULK_BINS):
+        m = z == i
+        if not np.any(m):
+            continue
+        wide = float(c[m, 0].max() - c[m, 0].min()) / max(float(hi[0] - lo[0]), 1e-9)
+        full[i] = prof[i] >= BULK_AREA * prof.max() or wide >= BULK_WIDTH
+    idx = np.nonzero(full)[0]
+    if not len(idx):
+        return 0.0, 1.0
+    return float(idx[0]) / BULK_BINS, float(idx[-1] + 1) / BULK_BINS
+
+
+def fit_plan_length(whole, parts: list, root_id: str) -> Optional[str]:
+    """5.63.3: the plan's places along the length are fitted to the model that was built. The planner writes them from
+    the picture, before there is a model, as shares of the whole length, and guesses how much of it a part that sticks
+    out takes: for the wooden cart "body 10-90 %, handle 90-100 %", while on the model the body ends at 60 % and the
+    handle is the other 40 %. Every place was then wrong: the front wheels' boxes lay under the handle in empty air
+    (three live runs, three different failures). When the model has a thin end (bulk_range) and the plan has its own
+    part beyond the body at that end, the body's stretch of the plan is laid on the model's body and the end part's on
+    the thin end; a part that lies wholly in the thin end gets the model's whole width there (the cart's handle stood
+    27 % off centre, outside its narrow box). Changes the parts' regions; -> a note, or None when nothing was changed."""
+    root = next((q for q in parts if q["id"] == root_id and q.get("region")), None)
+    if root is None:
+        return None
+    r0, r1 = (float(v) for v in root["region"]["back_front"])
+    b0, b1 = bulk_range(whole)
+    others = [q for q in parts if q["id"] != root_id and q.get("region")]
+    front = b1 < 0.88 and r1 < 0.97 and r1 > b1 + 0.08 and any(q["region"]["back_front"][0] >= r1 - 0.02 for q in others)
+    back = b0 > 0.12 and r0 > 0.03 and r0 < b0 - 0.08 and any(q["region"]["back_front"][1] <= r0 + 0.02 for q in others)
+    if not (front or back) or r1 - r0 < 0.2:
+        return None
+    n0, n1 = (b0 if back else r0), (b1 if front else r1)
+
+    def f(t: float) -> float:
+        t = float(t)
+        if t <= r0:
+            return n0 * t / max(r0, 1e-9)
+        if t >= r1:
+            return n1 + (1 - n1) * (t - r1) / max(1 - r1, 1e-9)
+        return n0 + (n1 - n0) * (t - r0) / (r1 - r0)
+    for q in [root] + others:
+        bf = q["region"]["back_front"]
+        was = (float(bf[0]), float(bf[1]))
+        q["region"]["back_front"] = [round(f(was[0]), 4), round(f(was[1]), 4)]
+        if q is not root and ((front and was[0] >= r1 - 0.02) or (back and was[1] <= r0 + 0.02)):
+            q["region"]["left_right"] = [0.0, 1.0]
+    ends = " and ".join(x for x in (f"its front {1 - b1:.0%} is a thin part" if front else "",
+                                    f"its back {b0:.0%} is a thin part" if back else "") if x)
+    return (f"the plan's places were fitted to the model's length: {ends}, where the plan allowed "
+            + " and ".join(x for x in (f"{1 - r1:.0%} at the front" if front else "", f"{r0:.0%} at the back" if back else "") if x))
+
+
 def _axis_shares(blo, bhi, rlo, rhi) -> np.ndarray:
     """Per axis: the share of box b's side that lies inside box r. 5.63.0: a flat box (the face centres of a wheel's
     outer disc, a panel) has no volume, so the volume share called it 0 inside whatever box held it; a flat side counts
@@ -2240,6 +2311,12 @@ def run_assembly(client, jid: str) -> None:
     lo, hi = whole.bounds
     surface = Surface(whole)          # the faces joined across UV islands, for pieces, holes and smoothing
     part_faces: dict = {}             # part id -> the whole model's face indices it was cut from
+    try:                                              # 5.63.3: the plan's length is fitted to the model's (fit_plan_length)
+        fitted = fit_plan_length(whole, parts, root_id)
+        if fitted:
+            notes.append(fitted)
+    except Exception as exc:  # noqa: BLE001
+        log.info("job %s: the plan was not fitted to the model's length: %s", jid, exc)
     boxes, snapped = {}, []
     for q in parts:
         reg, moved = _snap_region(q, root_id)
