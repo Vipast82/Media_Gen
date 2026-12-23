@@ -7113,6 +7113,11 @@ engine: auto (default: LTX-2.5 for text/image to video when installed, LTX-2.3 f
   "longcat" (LongCat-Video-Avatar 1.6: image + speech -> a talking video that holds the face and lip-sync past 10
   minutes; 480p, 480p_vertical or square; duration_seconds left at its default takes the whole speech; for talking
   heads it is the better choice over infinitetalk).
+multi_shot: optional, 2 to 4 shots for ONE clip with cuts in it (LTX-2.5): the same characters, light and voices
+  across the cuts. prompt then says what stays the same (who is in it and what they wear, the place, the look), and
+  each shot is a sentence or two that starts with its framing ("Close-up of ...", "Wide shot of ..."), names the
+  characters the same way every time, and says what is heard. Keep a spoken line inside one shot. The clip is about
+  3 s per shot unless duration_seconds is given; the prompt is used as written (not rewritten).
 variations: 1-4 (default 1; more only when asked). About 3-7 minutes per 5 s clip at 720p (plus model loading the first time).
 quality_level: best | standard | fast (default: the console's setting). Best image to video (one clip, up to 10 s)
   runs LTX-2.5 DFR when its files are installed: three passes (half size, x2 detail, x2 frames), 48 fps, one take,
@@ -7121,6 +7126,28 @@ quality_level: best | standard | fast (default: the console's setting). Best ima
   faulty stretch (a melting face or hand, a morphing object) is rendered again with Retake when the judge prefers it.
   Standard and fast render one take.
 """+LIBRARY_NOTE+"\nseed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE
+
+
+# 5.64.0: several shots in one clip. LTX-2.5 cuts inside one generation when the prompt says so, and holds the
+# characters, the light and the voices across the cuts (read at the source 2026-12-23: the model card and Lightricks'
+# prompting guide; it is a way of prompting, not a mode, a node or a file). The guide's rules: one chronological
+# paragraph of prose, each cut named in words, framing and light restated at each shot, recurring characters named the
+# same way every time, the sound said at every cut, a spoken line kept inside one shot, 2 to 4 shots; shot lists and
+# numbered beats do worse. The guide's own prompt enhancer asks for "a single continuous take", so the rewriter is off.
+MULTISHOT_CUTS = (" The view cuts hard to a new shot. ", " A hard cut follows. ", " The view cuts one last time. ")
+MULTISHOT_SECONDS = 3.3
+
+
+def multishot_prompt(prompt: str, shots: list) -> str:
+    """One paragraph for LTX-2.5: what stays the same (prompt), then each shot in order with the cut said in words."""
+    if not isinstance(shots, (list, tuple)) or not 2 <= len(shots) <= 4:
+        raise ValueError("multi_shot takes 2 to 4 shots, each a sentence or two")
+    done = lambda t: t if t[-1:] in ".!?\"'" else t + "."          # noqa: E731
+    clean = [done(_check_text(f"multi_shot[{i}]", s, 900).strip()) for i, s in enumerate(shots)]
+    text = done(prompt.strip()) + " " + clean[0]
+    for i, shot in enumerate(clean[1:]):
+        text += (MULTISHOT_CUTS[-1] if i == len(clean) - 2 and len(clean) > 2 else MULTISHOT_CUTS[min(i, 1)]) + shot
+    return text
 
 
 @mcp.tool(description=DOC_GENERATE_VIDEO)
@@ -7140,8 +7167,16 @@ def generate_video(
     name: Optional[str] = None,
     engine: Literal["auto", "ltx2.5", "ltx2.3", "infinitetalk", "longcat"] = "auto",
     quality_level: Optional[Literal["best", "standard", "fast"]] = None,
+    multi_shot: Optional[list[str]] = None,
 ) -> str:
     prompt = _check_text("prompt", prompt, 4000)
+    if multi_shot:
+        if audio or engine in ("longcat", "infinitetalk", "ltx2.3"):
+            raise ValueError("multi_shot is for LTX-2.5 clips (text or image to video), not lip-sync or the talking engines")
+        prompt = _check_text("prompt", multishot_prompt(prompt, multi_shot), 6000)
+        if duration_seconds == 5.0:                      # left at its default: room for every shot
+            duration_seconds = min(float(LTX_MAX_SECONDS), round(MULTISHOT_SECONDS * len(multi_shot), 1))
+        enhance_prompt = False
     if engine == "longcat":
         if engines29 is None:
             raise ValueError("LongCat is not available in this build")
@@ -7187,7 +7222,12 @@ def generate_video(
     family = "LTX-2.5" if params["engine"] == "ltx2.5" else "LTX-2.3"
     label = {"t2v": f"{family} text to video", "i2v": f"{family} image to video", "ia2v": "LTX-2.3 image+audio to video"}[mode]
     eta = "about 3-6 minutes per clip at 720p (longer for the first clip after other models)"
-    if engines29 is not None and engines29.dfr_wanted(params, params["quality_level"], long):
+    if multi_shot:
+        params["multi_shots"] = len(multi_shot)  # no DFR: its frame-doubling pass would blend across the cuts
+        label += f", {len(multi_shot)} shots"
+        if params["engine"] != "ltx2.5":
+            raise ValueError("multi_shot needs LTX-2.5, which isn't set up on this server")
+    elif engines29 is not None and engines29.dfr_wanted(params, params["quality_level"], long):
         params["dfr"] = True                     # 5.58: best-level image to video on the three-pass DFR graph
         label = f"LTX-2.5 DFR {'image' if mode == 'i2v' else 'text'} to video (3 passes, 48 fps)"
         eta = engines29.dfr_eta(params)
