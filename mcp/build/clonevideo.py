@@ -308,7 +308,8 @@ def run_clone_video(client, jid: str) -> None:
         ref_job = _child(client, jid, prod, "dance_ref", "generate_video", "making the reference dance (LTX)",
                          prompt=B.reference_dance_prompt(p.get("dance_style") or "street",
                                                          p.get("dance_energy") or "medium", landscape),
-                         library=lib, resolution="720p" if landscape else "720p_vertical", duration_seconds=10,
+                         library=lib, resolution="480p" if landscape else "480p_vertical", duration_seconds=10,
+                         quality_level="standard",       # 5.65.2: read for its motion only (see bodymotion)
                          seed=int(p["seed"]) + 999, name=f"{nm}_moves")
         rp = _file(ref_job, "mp4")
         if rp:

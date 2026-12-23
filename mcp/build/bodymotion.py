@@ -587,7 +587,9 @@ def _make_reference(client, jid: str, p: dict) -> dict:
     if not prod.get("dance_ref"):
         spec = S.capture_job("generate_video", prompt=p.get("ref_prompt") or reference_dance_prompt(
             p.get("style") or "street", p.get("energy") or "medium", landscape), library=job["library"],
-            resolution="720p" if landscape else "720p_vertical", duration_seconds=secs,
+            # 5.65.2: the clip is only read for its motion, at 480x832 and 16 fps. At the server's best level and
+            # 720p its refine passes took 17 of a 10 s dance's minutes (LTX ran them wholly off the card).
+            resolution="480p" if landscape else "480p_vertical", duration_seconds=secs, quality_level="standard",
             seed=int(p["seed"]), name=f"{job['name']}_moves")
         prod["dance_ref"] = S.create_child(jid, spec)
         kids = list(job.get("children") or [])
