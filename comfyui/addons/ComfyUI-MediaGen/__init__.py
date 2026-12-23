@@ -21,6 +21,10 @@ Answers {"ok", "rss_before_gb", "rss_after_gb", "cgroup_after_gb", "steps": [...
 
 warm_load.py (5.62.6): before a model's weights are copied out of its memory-mapped file, the pages are read from disk
 on 4 threads (the mmap path alone reads this box's model drive at 0.84 GB/s). MEDIAGEN_WARM_LOAD=0 turns it off.
+
+keep_small.py (5.63.6): when RAM is short ComfyUI drops every cached result of the running prompt, the few-MB latents
+and conditionings too, and then runs their nodes again; the small ones are kept. MEDIAGEN_KEEP_SMALL_RESULTS=0 turns
+it off.
 """
 from __future__ import annotations
 
@@ -152,6 +156,26 @@ def _warm_loads() -> None:
 
 
 _warm_loads()
+
+
+def _keep_small_results() -> None:
+    """5.63.6: small results stay in the cache when RAM is short, so their nodes are not run again (keep_small.py)."""
+    try:
+        try:
+            from . import keep_small
+        except ImportError:                      # loaded as a plain file, not as a package
+            import importlib.util
+            import os
+            spec = importlib.util.spec_from_file_location(
+                "mediagen_keep_small", os.path.join(os.path.dirname(os.path.abspath(__file__)), "keep_small.py"))
+            keep_small = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(keep_small)
+        keep_small.install()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("MediaGen: small results are not kept under RAM pressure (%s)", exc)
+
+
+_keep_small_results()
 
 
 def _item(mesh, index: int = 0):

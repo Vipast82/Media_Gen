@@ -1,5 +1,29 @@
 # Changelog
 
+## 5.63.6 (2026-12-22)
+Deploy: `bash deploy.sh mcp addons` (the add-on restarts ComfyUI).
+
+- **A video is no longer sampled twice when RAM is short.** After the server came back with the 4060 Ti on 8 lanes, the
+  best-level LTX-2.5 video took 784-894 s in four runs out of five, against 464-503 s the same morning (552 s in the
+  fifth). In each slow run ComfyUI loaded the 13 GB text encoder a second time, read the 21.5 GB model a second time
+  and sampled the first pass a second time, in the middle of the job. The host had 6-9 GB of RAM free while the job
+  sampled (about 73 of 125 GB is the LLM server's), under ComfyUI's 14 GB headroom (`--cache-ram 14`), and ComfyUI
+  0.49 then drops every cached result of the running prompt, biggest first, until enough RAM is free. Nothing is
+  collected inside that loop and the RAM is held by the model that is sampling, so the loop runs to the end and the
+  first pass's latent (a few MB) and its conditioning go too; the third pass needs them, so their nodes run again.
+  The add-on now keeps the results that hold nothing but numbers, text and tensors of under 256 MB together out of
+  that one call. Models, text encoders, VAEs and large tensors are dropped as before, so the RAM ComfyUI could free it
+  still frees. Checked against ComfyUI 0.49.0's own `RAMPressureCache.ram_release`: as it is, all ten test results
+  are dropped; wrapped, the five small ones stay and the models and the 1.3 GB of frames go. **Not yet run on the
+  server.** `MEDIAGEN_KEEP_SMALL_RESULTS=0` turns it off, `MEDIAGEN_KEEP_SMALL_MB` sets the limit; ComfyUI's log says
+  when it kept something.
+- What this does not change: with that little RAM free ComfyUI still drops the models it has in memory between
+  steps and reads them from disk again (about 12 s for the video model), and the refine passes still stream most of
+  the model to the card. The times of the morning need the RAM of the morning.
+- Not the cause, checked and ruled out on the way: the riser (the lip-sync dub went from 1027-1048 s to 785 s and
+  the upscale from 230-233 s to 213 s on it), THP defrag (it was back on `madvise` after the reboot and is `defer`
+  again; one fast and two slow runs followed), and the ZFS ARC (capped at 15 GB, 12.7 GB used).
+
 ## 5.63.5 (2026-12-22)
 Deploy: `bash deploy.sh mcp`.
 
