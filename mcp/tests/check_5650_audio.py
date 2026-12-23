@@ -62,6 +62,21 @@ lock = open(os.path.join(here, "..", "..", "singer", "requirements.lock")).read(
 for dep in ("einops==", "rotary-embedding-torch==", "soxr==", "soundfile==", "safetensors==", "huggingface-hub==", "torchaudio=="):
     assert dep in lock, f"{dep} is not in the singer image, and the two packages are installed with --no-deps"
 
+# ---- 5.65.1: the result says how much voice the voice file holds (the first live one was silent for 9 of 10 s)
+quiet = Path(d) / "mostly_silent.wav"
+subprocess.run([S.FFMPEG, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=220:duration=10:sample_rate=48000", "-af",
+                "volume='if(between(t,9,9.75),0.5,0)':eval=frame", str(quiet)], check=True)
+spans, total = G.voice_spans(quiet)
+assert len(spans) == 1 and spans[0][0] == 9.0 and spans[0][1] in (9.75, 10.0) and total == 10.0, (spans, total)
+note, warn = G.heard_words([(9.0, 9.75)], total)
+assert "0.8 s of 10.0 s (9.0-9.8 s)" in note and warn and "silent nearly all the way through" in warn, (note, warn)
+assert G.heard_words([], 10.0) == ("the voice track is silent from start to end", "no voice was found in this recording")
+note, warn = G.heard_words([(0.0, 4.0), (4.75, 9.0)], 10.0)
+assert warn is None and "8.2 s of 10.0 s" in note
+assert {"beat_grid", "voice_isolate"} <= S.LIGHT_WORKFLOWS and S._lane("voice_isolate") == "light", \
+    "CPU work in the singer service does not wait behind the GPU queue"
+
 # ---- snapping and the click track
 assert G.snap_to([3.9, 8.2, 12.6], [0.0, 4.0, 8.0, 12.0, 16.0]) == [4.0, 8.0, 12.6]
 assert G.snap_to([3.9, 4.1], [4.0]) == [4.0, 4.1], "two cuts never land on one beat"
@@ -168,6 +183,7 @@ try:
     v = S._probe(str(S._url_to_path(j["files"]["voice_flac"])))
     assert 5.9 <= v["duration"] <= 6.1 and "everyone who speaks" in j["notes"][0] and "-18.2 dB" in j["notes"][0]
     assert j.get("started") and S._url_to_path(j["files"]["voice_flac"]).with_suffix(".json").is_file()
+    assert "holds sound for 6.0 s of 6.0 s (0.0-6.0 s)" in j["notes"][1] and "warning" not in j, j["notes"]
 
     for mode, want in (("old", "deploy.sh singer"), ("fail", "under half a second")):
         state["mode"] = mode

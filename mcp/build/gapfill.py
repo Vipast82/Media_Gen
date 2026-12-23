@@ -15,6 +15,7 @@ Not yet run on a GPU when written.
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -501,6 +502,44 @@ def run_beats(client, jid: str) -> None:
               **({} if g.get("beats") else {"warning": "no steady beat was found in this recording"}))
 
 
+VOICE_HEARD_DB = -45.0       # a quarter second of the voice track above this counts as voice
+
+
+def voice_spans(path: Path, floor_db: float = VOICE_HEARD_DB, hop: float = 0.25, join: float = 0.5) -> tuple[list, float]:
+    """Where the voice track holds sound: [(start, end), ...] in seconds (stretches closer than `join` are one), and
+    the file's length. 5.65.1: the first live result was a voice file that was silent for 9 of its 10 seconds, and
+    nothing in the result said so."""
+    import numpy as np
+    raw = subprocess.run([S.FFMPEG, "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                         capture_output=True, timeout=600).stdout
+    a = np.frombuffer(raw, np.float32)
+    n = int(hop * 16000)
+    spans: list = []
+    for i in range(0, max(0, len(a) - n + 1), n):
+        rms = float(np.sqrt(np.mean(np.square(a[i:i + n]))))
+        if 20 * math.log10(max(rms, 1e-9)) > floor_db:
+            t = i / 16000
+            if spans and t - spans[-1][1] <= join:
+                spans[-1][1] = t + hop
+            else:
+                spans.append([t, t + hop])
+    return [(round(x, 2), round(y, 2)) for x, y in spans], round(len(a) / 16000, 2)
+
+
+def heard_words(spans: list, total: float) -> tuple[str, Optional[str]]:
+    """(a note, a warning or None) on how much of the recording the voice track holds."""
+    heard = sum(y - x for x, y in spans)
+    if not spans:
+        return "the voice track is silent from start to end", "no voice was found in this recording"
+    where = ", ".join(f"{x:.1f}-{y:.1f} s" for x, y in spans[:6]) + (" ..." if len(spans) > 6 else "")
+    note = f"the voice track holds sound for {heard:.1f} s of {total:.1f} s ({where}); it is silent elsewhere"
+    warn = None
+    if heard < 1.0 or heard < 0.1 * total:
+        warn = (f"only {heard:.1f} s of voice was found in {total:.1f} s: the voice file is silent nearly all the "
+                "way through")
+    return note, warn
+
+
 def run_isolate(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -528,8 +567,11 @@ def run_isolate(client, jid: str) -> None:
                  + f". 48 kHz; the two add up to the recording. Levels: voice {got.get('voice_db')} dB, rest "
                    f"{got.get('rest_db')} dB (RMS)"]
         warn = None
-        if isinstance(got.get("voice_db"), (int, float)) and got["voice_db"] < -55:
-            warn = "almost nothing was kept as voice: the recording may hold no clear voice"
+        try:
+            note, warn = heard_words(*voice_spans(voice))
+            notes.append(note)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s: the voice track was not measured: %s", jid, exc)
         if secs > ISOLATE_MAX_SECONDS + 1:
             notes.append(f"only the first {ISOLATE_MAX_SECONDS / 60:.0f} minutes were processed")
         S._update(jid, status="done", finished=S.now(), files=files, notes=notes, progress=None,
@@ -559,6 +601,9 @@ def register(server) -> None:
     S.BUILDERS.update({"video_matte_piece": build_video_matte, "layers": build_layers})
     S.LOCAL_RUNNERS.update({"video_matte": run_video_matte, "image_layers": run_layers, "beat_grid": run_beats,
                             "voice_isolate": run_isolate})
+    # 5.65.1: both run on the CPU in the singer service, so they go in the lane beside the GPU queue (a 5-second beat
+    # job waited behind an hour of dance videos); while the singer service is busy with another job they wait for it
+    S.LIGHT_WORKFLOWS.update({"beat_grid", "voice_isolate"})
     S.RUN_TIMEOUTS["beat_grid"] = max(S.JOB_TIMEOUT, 3600)
     S.RUN_TIMEOUTS["voice_isolate"] = max(S.JOB_TIMEOUT, 6 * 3600)
     S.RUN_TIMEOUTS["video_matte"] = max(S.JOB_TIMEOUT, 4 * 3600)

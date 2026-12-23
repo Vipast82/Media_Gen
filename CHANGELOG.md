@@ -17,6 +17,13 @@ Deploy: `bash deploy.sh mcp`.
 - **Jobs of the new tools read "queued" while they ran** (find_beats, isolate_voice, split_image_layers) and had no
   run time, so they could never get a learned time estimate. Each now marks itself as started.
 
+- **`isolate_voice` did not say how much voice it found.** The first live result was a voice file that is silent
+  for 9 of its 10 seconds (the test clip holds one short spoken line), and the result read as a success. The result
+  now says where the voice track holds sound ("for 3.8 s of 10.0 s (4.8-7.8 s, 9.0-9.8 s)") and warns when that is
+  under a second or under a tenth of the recording.
+- **`find_beats` and `isolate_voice` waited behind the GPU queue** though both run on the CPU. They now run in the
+  lane beside it, as captions and edits do.
+
 **New**
 - **Cuts on the beat in `create_clone_music_video`** (`beat_cuts`, default true). When the shot plan is first made
   the song's beat grid is read, and each cut between two shots moves to the nearest downbeat within 0.6 s. A cut
