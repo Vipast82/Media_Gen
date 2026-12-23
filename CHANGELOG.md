@@ -1,5 +1,62 @@
 # Changelog
 
+## 5.64.0 (2026-12-23)
+Deploy: `bash deploy.sh mcp`. Nothing in ComfyUI changes. The console was run in Chrome before release; the four
+generation changes below are built from sources read on 2026-12-23 and **have not run on the server yet**.
+
+Verified on the server first: 5.63.6's fix. The best-level truck video took 527 s and 584 s with RAM short (13-19 GB
+free), against 784-894 s before; ComfyUI's log shows its cache being cleared and 24 small results kept, and the first
+pass is no longer sampled twice.
+
+**Console**
+- **A new look.** Work has a temperature: waiting is cold steel, running is molten, finished has cooled to patina,
+  failed is slag. Surfaces are darker cast iron with a lit top edge and a fine grain; the running job is the one hot
+  thing on the page (glow, a heat-coloured bar with a bright tip, a larger clock). Status pills, table rows, buttons,
+  fields and the menu follow. All colour tokens kept their names; motion is off when the browser asks for less.
+- **Dashboard: results first.** The four number tiles and the half-width service table became one line (counts on the
+  left, a dot per service on the right; a service with a problem is listed below with what it said). Latest results
+  fill the width as a gallery of larger pictures.
+- **Quick create.** One line on the dashboard: Picture, Video, Music or Sound, a description, the library, Make it.
+  It uses the tool's defaults at the quality set above; "All options" opens the full form. The page does not redraw
+  while you type there.
+- **A sound player** in place of the browser's own bar (which looked different in every browser and did not fit a
+  card): play and pause, a slider, the time; one sound at a time, and it stops when you leave the page. In Files,
+  Uploads and Voices. Sound cards are now the same height as picture cards.
+- **Choices say what they are.** A help text that lists its options ("klein" (...), "krea" (...)) is shown as a list,
+  one line per choice, with the chosen one lit. A bare list of the values the control already shows is dropped.
+- Checked in Chrome on 18 pages at desktop width and 4 at 390 px: axe-core reports no violations; quick create, the
+  player and the option lists were driven by script.
+
+**Generation** (not yet run on the server)
+- **Dance videos (Wan Dancer): energy now reaches the pass that decides the dance.** Three live runs on 2026-12-22
+  barely moved at any energy. Read at the source (ComfyUI's template and node code, the model's own scripts): the
+  dance is planned by the global pass, and the amplitude words went to the local pass only, which fills in between
+  the plan's keyframes and cannot add movement. Energy now also sets how hard the music drives the plan
+  (`audio_inject_scale` 0.8 / 1.0 / 1.3 / 1.6), and the local prompt uses the wording of the model's own captions.
+  New `plan`: "careful" plans the dance in 25 steps at CFG 5 without the speed-up LoRA (at CFG 1 the negative prompt
+  that says "static" was not applied); "quick" is the 6-step plan as before; "auto" is careful at the best level.
+  This is a diagnosis from reading, not a confirmed fix: it needs a run. SCAIL-2 (motion transfer, native in ComfyUI
+  0.49) is the next step if the plan still does not move.
+- **generate_video `multi_shot`**: 2 to 4 shots in one LTX-2.5 clip, with the same characters, light and voices across
+  the cuts. LTX-2.5 does this from the prompt alone (model card and Lightricks' prompting guide): one paragraph, each
+  cut said in words. The tool builds that paragraph, turns the prompt rewriter off (the guide's own enhancer asks for
+  "a single continuous take") and skips the DFR passes (frame doubling would blend the cuts).
+- **relight_image**: the same picture under another light (eleven named lights or your own words, an optional
+  direction), on the edit models already installed, worded the way Qwen-Image-Edit's relight LoRA is prompted, with
+  everything but the light told to stay. No new files.
+- **generate_texture `maps`**: "learned" uses Comfy Tatami (Apache-2.0): base colour with the baked light removed,
+  normal, height, roughness and ambient occlusion from one deterministic step per map, no text encoder. "auto"
+  (default) uses it once its files are installed (Models page, "Comfy Tatami", about 30 GB) and the derived maps
+  until then; a Tatami failure falls back to the derived maps and says so. The graph is ComfyUI's own template; the
+  node inputs were read from the running server. Tatami's normal map is DirectX and is turned to OpenGL; it predicts
+  no metalness, which stays the material's rule. VRAM on a 16 GB card is not published anywhere.
+- Time estimates tell a careful dance plan from a quick one.
+
+**Researched, not built**: SCAIL-2 as a second dance engine (files and node settings are in the research notes);
+video matting (SAM 3.1 mask, then MatAnyone 2, which is non-commercial; BEN3 as the prompt-free option); Qwen-Image-
+Layered; five small audio tools (Beat This! for downbeats, Inworld Voice Isolator for speech clean-up, Nemotron 3
+Diarization, AudioSR, Seed-VC 44.1 kHz): packages, calls and licences are in the notes, none is wired.
+
 ## 5.63.6 (2026-12-22)
 Deploy: `bash deploy.sh mcp addons` (the add-on restarts ComfyUI).
 
