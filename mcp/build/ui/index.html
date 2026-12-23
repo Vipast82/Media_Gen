@@ -666,6 +666,14 @@ tr:has(.pill.s-failed)>td:first-child{box-shadow:inset 3px 0 0 var(--slag)}
 .ingot{background:rgba(10,11,13,.55);border-color:#3b4350;border-radius:7px;padding:8px 12px;border-left:3px solid rgba(127,156,196,.7);transition:border-color .12s,background .12s}
 .ingot:hover{background:rgba(10,11,13,.8);border-color:var(--muted)}
 .ingots[aria-label="Also running"] .ingot{border-left-color:var(--molten)}
+/* quick create: one line under the pour */
+.quick{display:flex;gap:10px;align-items:stretch;margin-top:16px;flex-wrap:wrap}
+.quick .seg{flex:none}
+.quick input[type=text]{flex:1 1 280px;min-width:0;font-size:15.5px;padding:9px 12px}
+.quick select{flex:0 1 150px;width:auto}
+.quick .btn{flex:none}
+.quick .btn.ghost{align-self:center}
+@media (max-width:760px){.pour{padding:20px 18px 18px}.pour .title{font-size:27px}.pour .clock b{font-size:40px}.quick select{flex:1 1 120px}}
 /* the ledger: the day's counts and the services, one quiet line */
 .ledger{display:flex;flex-wrap:wrap;gap:6px 26px;align-items:baseline;margin:16px 2px 0;color:var(--muted);font-size:14px}
 .ledger b{color:var(--text);font-weight:700;font-variant-numeric:tabular-nums;font-size:16px;margin-right:5px}
@@ -1592,6 +1600,12 @@ async function bulkDelete(what, ids, one, after, note = "") {
   after();
 }
 
+// quick create on the dashboard: [word, tool, the argument the text goes into, a hint]
+const QUICK = [["picture", "generate_image", "prompt", "A lighthouse keeper in a yellow oilskin, storm light, 85 mm portrait"],
+               ["video", "generate_video", "prompt", "A red pickup drives along a gravel road at sunset, dust trailing, tracking shot"],
+               ["music", "generate_music", "caption", "Warm folk theme with fiddle and accordion, 100 bpm"],
+               ["sound", "generate_sfx", "prompt", "An old wooden door creaks open"]];
+const QK = {kind: "picture", text: "", lib: (() => { try { return localStorage.getItem("mg_qlib") || ""; } catch { return ""; } })()};
 async function pgDashboard(main) {
   const draw = async () => {
     const d = await api("/api/overview");
@@ -1601,6 +1615,8 @@ async function pgDashboard(main) {
     const beside = d.active.filter(j => j.status === "running" && j !== run && !j.parent);   // CPU lanes run beside the GPU
     const queued = d.active.filter(j => j.status === "queued");
     const refocus = keepFocus(main);
+    const qlibs = (state.libs || []).filter(l => !l.locked && l.type !== "private");
+    const qlib = qlibs.some(l => l.name === QK.lib) ? QK.lib : qlibs.some(l => l.name === state.lib) ? state.lib : (qlibs[0] || {}).name || "";
     const h = d.health || {};
     const svc = [["ComfyUI", h.comfyui], ["LeVo", h.levo], ["Voice nodes", h.voice_nodes], ["Prompt LLM", h.prompt_llm]];
     // 5.64.0: one quiet line when everything runs; a service with a problem is named with what it said
@@ -1622,6 +1638,13 @@ async function pgDashboard(main) {
         ${beside.length ? `<div class="ingots" aria-label="Also running">${beside.map(j => `<a class="ingot" href="#/job/${j.id}"><b>${esc(j.name)}</b><span>also running · ${esc(toolName(j.tool))} · ${fmtDur(j.run_s)}${etaSpan(j, " of ")}</span></a>`).join("")}</div>` : ""}
         ${queued.length ? `<div class="ingots" aria-label="Waiting">${queued.map(j => `<a class="ingot" href="#/job/${j.id}"><b>${esc(j.name)}</b><span>#${j.position} · ${esc(toolName(j.tool))} · waiting ${fmtDur(j.wait_s)}${etaSpan(j, " · takes ")}</span></a>`).join("")}</div>` : ""}
       </section>
+      <form class="quick" id="qk" aria-label="Quick create" autocomplete="off">
+        <div class="seg" role="radiogroup" aria-label="What to make">${QUICK.map(([k]) => `<button type="button" role="radio" aria-checked="${QK.kind === k}" data-qk="${k}" class="${QK.kind === k ? "on" : ""}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("")}</div>
+        <input type="text" id="qkp" maxlength="2000" aria-label="Describe what to make" placeholder="${esc(QUICK.find(x => x[0] === QK.kind)[3])}" value="${esc(QK.text)}">
+        ${qlibs.length > 1 ? `<select id="qkl" aria-label="Library to save it in">${qlibs.map(l => `<option ${l.name === qlib ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select>` : ""}
+        <button class="btn primary" type="submit" id="qkgo">Make it</button>
+        <a class="btn ghost sm" id="qkmore" href="#/create/${QUICK.find(x => x[0] === QK.kind)[1]}">All options</a>
+      </form>
       <div class="ledger">
         <span><b>${d.last24.done}</b>finished in 24 h</span>
         <span><b class="${d.last24.failed ? "bad" : ""}">${d.last24.failed}</b>failed in 24 h</span>
@@ -1644,6 +1667,29 @@ async function pgDashboard(main) {
       draw();
     });
     $$("[data-open]").forEach(b => b.onclick = () => location.hash = "#/job/" + b.dataset.open);
+    // 5.64.0 quick create: one line, the tool's own defaults, the quality set above
+    const qk = $("#qk", main), qp = $("#qkp", main);
+    qp.oninput = () => { QK.text = qp.value; };
+    $("#qkl", main) && ($("#qkl", main).onchange = e => { QK.lib = e.target.value; });
+    $$("[data-qk]", qk).forEach(b => b.onclick = () => {
+      QK.kind = b.dataset.qk; const q = QUICK.find(x => x[0] === QK.kind);
+      $$("[data-qk]", qk).forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); });
+      qp.placeholder = q[3]; $("#qkmore", qk).href = "#/create/" + q[1]; qp.focus();
+    });
+    qk.onsubmit = async e => {
+      e.preventDefault();
+      const text = qp.value.trim(), q = QUICK.find(x => x[0] === QK.kind);
+      if (!text) { toast("Say what to make first.", true); qp.focus(); return; }
+      if (!qlib) { toast("Make a library first (Libraries).", true); return; }
+      const lib = ($("#qkl", main) || {}).value || qlib;
+      $("#qkgo", main).disabled = true;
+      try {
+        const r = await api("/api/tools/" + q[1], {method: "POST", body: {args: {[q[2]]: text, library: lib}}});
+        QK.text = ""; QK.lib = lib; try { localStorage.setItem("mg_qlib", lib); } catch {}
+        toast(r.job_ids && r.job_ids.length ? `Queued: ${q[0]} in ${lib}` : "Done", false, r.job_ids && r.job_ids[0] ? "#/job/" + r.job_ids[0] : undefined);
+      } catch (err) { toast(`Couldn't queue it: ${err.message}`, true); }
+      await draw();
+    };
     refocus();                                            // a redraw keeps keyboard focus where it was
     fillEtas(d.active, main);
   };
@@ -1651,7 +1697,8 @@ async function pgDashboard(main) {
   let n = 0, busy = false;
   every(1000, () => {
     tickClocks(main);
-    if (++n % 4 === 0 && !busy && !$(".scrim")) { busy = true; return draw().finally(() => { busy = false; }); }
+    const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest("#qk");   // no redraw under the cursor
+    if (++n % 4 === 0 && !busy && !$(".scrim") && !typing) { busy = true; return draw().finally(() => { busy = false; }); }
   });
 }
 
