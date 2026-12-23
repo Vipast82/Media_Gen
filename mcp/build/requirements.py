@@ -110,6 +110,19 @@ SOURCES: dict[str, tuple[str, str, str]] = {
     "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors"),
     "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors": ("loras", "Comfy-Org/UltraTex", "loras/ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors"),
     "flux-2-klein-9b_empty_prompt.safetensors": ("embeddings", "Comfy-Org/UltraTex", "embeddings/flux-2-klein-9b_empty_prompt.safetensors"),
+    # Comfy Tatami (5.64.0): learned PBR maps for generate_texture. Apache-2.0; paths read from the repo's file list
+    "qwen_image_edit_2509_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/Comfy-Tatami", "diffusion_models/qwen_image_edit_2509_int8_convrot.safetensors"),
+    "comfy_tatami_ao.safetensors": ("loras", "Comfy-Org/Comfy-Tatami", "loras/comfy_tatami_ao.safetensors"),
+    "comfy_tatami_basecolor.safetensors": ("loras", "Comfy-Org/Comfy-Tatami", "loras/comfy_tatami_basecolor.safetensors"),
+    "comfy_tatami_height.safetensors": ("loras", "Comfy-Org/Comfy-Tatami", "loras/comfy_tatami_height.safetensors"),
+    "comfy_tatami_normal.safetensors": ("loras", "Comfy-Org/Comfy-Tatami", "loras/comfy_tatami_normal.safetensors"),
+    "comfy_tatami_roughness.safetensors": ("loras", "Comfy-Org/Comfy-Tatami", "loras/comfy_tatami_roughness.safetensors"),
+    "marigold_v2_albedo_conditioning.safetensors": ("embeddings", "Comfy-Org/Comfy-Tatami", "embeddings/marigold_v2_albedo_conditioning.safetensors"),
+    "marigold_v2_depth_conditioning.safetensors": ("embeddings", "Comfy-Org/Comfy-Tatami", "embeddings/marigold_v2_depth_conditioning.safetensors"),
+    "marigold_v2_normals_conditioning.safetensors": ("embeddings", "Comfy-Org/Comfy-Tatami", "embeddings/marigold_v2_normals_conditioning.safetensors"),
+    "marigold_v2_albedo_vae.safetensors": ("vae", "Comfy-Org/Comfy-Tatami", "vae/marigold_v2_albedo_vae.safetensors"),
+    "marigold_v2_depth_log_stage2_vae.safetensors": ("vae", "Comfy-Org/Comfy-Tatami", "vae/marigold_v2_depth_log_stage2_vae.safetensors"),
+    "marigold_v2_normals_vae.safetensors": ("vae", "Comfy-Org/Comfy-Tatami", "vae/marigold_v2_normals_vae.safetensors"),
     "ultratex_flux2_vae_fp32.safetensors": ("vae", "Comfy-Org/UltraTex", "vae/ultratex_flux2_vae_fp32.safetensors"),
 }
 
@@ -141,6 +154,10 @@ SETS = {
     "ultratex": ["flux-2-klein-base-9b_int8_convrot.safetensors", "flux-2-klein-9b_distill_lora_avg_rank_345_bf16.safetensors",
                  "ultratex_flux2_klein_9b_albedo_lora_bf16.safetensors",
                  "flux-2-klein-9b_empty_prompt.safetensors", "ultratex_flux2_vae_fp32.safetensors"],
+    "tatami": ["qwen_image_edit_2509_int8_convrot.safetensors"]
+              + [f"comfy_tatami_{m}.safetensors" for m in ("ao", "basecolor", "height", "normal", "roughness")]
+              + [f"marigold_v2_{m}_conditioning.safetensors" for m in ("albedo", "depth", "normals")]
+              + [f"marigold_v2_{m}_vae.safetensors" for m in ("albedo", "depth_log_stage2", "normals")],
     "qwen_angles": ["qwen_image_edit_2511_int8_convrot.safetensors", "qwen_2.5_vl_7b_fp8_scaled.safetensors",
                     "qwen_image_vae.safetensors", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
                     "qwen-image-edit-2511-multiple-angles-lora.safetensors"],
@@ -152,7 +169,8 @@ SET_LABELS = {"skintokens": "SkinTokens (rigging, 0.7 GB)", "klein": "FLUX 3 Kle
               "seedvr2_7b": "SeedVR2 7B", "seedvr2_3b": "SeedVR2 3B", "relayvsr_x2": "RelayVSR 2x", "relayvsr_x4": "RelayVSR 4x", "film": "FILM", "ace_fast": "ACE-Step 1.5 XL Turbo",
               "ace_high": "ACE-Step 1.5 XL (high quality)", "sa3_medium": "Stable Audio 3 Medium", "sa3_base": "Stable Audio 3 Medium Base (quality)",
               "sa3_small": "Stable Audio 3 Small SFX", "ltx25": "LTX-2.5", "ltx23": "LTX-2.3 (lip-sync)",
-              "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA", "ultratex": "UltraTex (FLUX.2 Klein base 9B, non-commercial)"}
+              "qwen_angles": "Qwen-Image-Edit 2511 + Multiple-Angles LoRA", "ultratex": "UltraTex (FLUX.2 Klein base 9B, non-commercial)",
+              "tatami": "Comfy Tatami (learned PBR maps, 30 GB)"}
 VOICE_NOTE = "Voice models (VoxCPM2, Breeze, Whisper) download by themselves the first time they are used."
 NO_FILES = {"make_graphic", "edit_video", "add_captions", "reformat_video", "check_text", "stitch_videos",
             "add_audio_to_video", "media_check_job", "media_list_jobs", "media_cancel_job", "list_voices"}
@@ -252,6 +270,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         opt.append("sa3_medium")
     elif tool == "generate_texture":
         req.append("klein")
+        (req if a.get("maps") == "learned" else opt).append("tatami")
     elif tool == "generate_icon_set":
         req.append("klein")
         if a.get("transparent", True) is not False and str(a.get("transparent", "true")).lower() not in ("false", "0", "no", "off"):

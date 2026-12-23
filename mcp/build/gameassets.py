@@ -392,6 +392,110 @@ TEXTURE_PROMPT = ("Seamless tileable texture: {p}. Flat top-down orthographic vi
                   "no light falloff or vignette, no perspective, no horizon, no objects, no text, no border.")
 
 
+# ------------------------------------------------------------------ learned PBR maps (Comfy Tatami, 5.64.0)
+# One LoRA per map on Qwen-Image-Edit 2509 (int8), run as ONE deterministic Euler step with no noise, no CFG and no
+# prompt: the conditioning is a precomputed tensor (Marigold V2's), loaded by ConditioningLoader, so no text encoder
+# is needed. The graph is ComfyUI's own template image_tatami_i2mat (ComfyUI 0.49.0, core nodes only); the node inputs
+# were read from the running server's /object_info. Tatami predicts no metalness: that map stays the material's rule.
+TATAMI_UNET = "qwen_image_edit_2509_int8_convrot.safetensors"
+# map: (LoRA, conditioning + VAE family, MarigoldV2PostProcess prediction or None)
+TATAMI_MAPS = {"basecolor": ("comfy_tatami_basecolor.safetensors", "albedo", "albedo"),
+               "roughness": ("comfy_tatami_roughness.safetensors", "albedo", None),
+               "ao": ("comfy_tatami_ao.safetensors", "depth", None),
+               "height": ("comfy_tatami_height.safetensors", "depth", "depth"),
+               "normal": ("comfy_tatami_normal.safetensors", "normals", "normals")}
+TATAMI_FAMILY = {"albedo": ("marigold_v2_albedo_conditioning.safetensors", "marigold_v2_albedo_vae.safetensors"),
+                 "depth": ("marigold_v2_depth_conditioning.safetensors", "marigold_v2_depth_log_stage2_vae.safetensors"),
+                 "normals": ("marigold_v2_normals_conditioning.safetensors", "marigold_v2_normals_vae.safetensors")}
+
+
+def build_tatami(p: dict, prefix: str, names: dict) -> dict:
+    """The five maps of one picture in one prompt. p: tile (bool: the picture already wraps; False for one that does
+    not, or its opposite edges are blended into each other), maps (optional subset of TATAMI_MAPS). Each map is saved
+    under <prefix>_<map>."""
+    tile = bool(p.get("tile", True))
+    maps = [m for m in TATAMI_MAPS if m in (p.get("maps") or TATAMI_MAPS)]
+    g = {"1": {"class_type": "LoadImage", "inputs": {"image": names["image"]}},
+         "2": {"class_type": "UNETLoader", "inputs": {"unet_name": TATAMI_UNET, "weight_dtype": "default"}},
+         "3": {"class_type": "SeamlessTiling", "inputs": {"model": ["2", 0], "tile_x": tile, "tile_y": tile}},
+         "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["3", 0], "shift": 1.73,
+                                                                 "sampling": "img_to_img_velocity"}},
+         "5": {"class_type": "DisableNoise", "inputs": {}},
+         "6": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+         "7": {"class_type": "ManualSigmas", "inputs": {"sigmas": "0.5, 0"}}}
+    for fam in dict.fromkeys(TATAMI_MAPS[m][1] for m in maps):
+        cond, vae = TATAMI_FAMILY[fam]
+        g[f"v_{fam}"] = {"class_type": "VAELoader", "inputs": {"vae_name": vae}}
+        g[f"t_{fam}"] = {"class_type": "SeamlessTilingVAE", "inputs": {"vae": [f"v_{fam}", 0], "tile_x": tile, "tile_y": tile}}
+        g[f"e_{fam}"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["1", 0], "vae": [f"t_{fam}", 0]}}
+        g[f"c_{fam}"] = {"class_type": "ConditioningLoader", "inputs": {"conditioning_name": cond}}
+    for m in maps:
+        lora, fam, post = TATAMI_MAPS[m]
+        g[f"l_{m}"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["4", 0], "lora_name": lora, "strength_model": 1.0}}
+        g[f"g_{m}"] = {"class_type": "BasicGuider", "inputs": {"model": [f"l_{m}", 0], "conditioning": [f"c_{fam}", 0]}}
+        g[f"s_{m}"] = {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["5", 0], "guider": [f"g_{m}", 0], "sampler": ["6", 0], "sigmas": ["7", 0], "latent_image": [f"e_{fam}", 0]}}
+        g[f"d_{m}"] = {"class_type": "VAEDecode", "inputs": {"samples": [f"s_{m}", 0], "vae": [f"t_{fam}", 0]}}
+        last = f"d_{m}"
+        if post:
+            g[f"p_{m}"] = {"class_type": "MarigoldV2PostProcess", "inputs": {"image": [last, 0], "prediction": post}}
+            last = f"p_{m}"
+        g[f"o_{m}"] = {"class_type": "SaveImage", "inputs": {"images": [last, 0], "filename_prefix": f"{prefix}_{m}"}}
+    return g
+
+
+def tatami_installed() -> bool:
+    rq = __import__("sys").modules.get("requirements")
+    if rq is None or rq.M is None:
+        return False
+    try:
+        st = rq.status("generate_texture", {"maps": "learned"})
+        return bool(st.get("ready"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def tatami_maps(client, jid: str, tile_png: Path, work: Path, tile: bool = True) -> dict:
+    """-> {"basecolor": path, "roughness": ..., "ao": ..., "height": ..., "normal": ...} for one picture. A resumed job
+    reuses what it already has."""
+    have = {m: work / f"tatami_{m}.png" for m in TATAMI_MAPS}
+    if all(f.is_file() for f in have.values()):
+        return have
+
+    def make():
+        name = S._comfy_upload(client, tile_png, f"mcp_{jid}_tatami{Path(tile_png).suffix.lower()}")
+        return build_tatami({"tile": tile}, f"mcp/{jid}/tatami", {"image": name})
+    entry = S._comfy_exec(client, jid, "tatami", make)
+    for it in S._outputs(entry, "images"):
+        for m in TATAMI_MAPS:
+            if f"tatami_{m}_" in it.get("filename", "") and not have[m].is_file():
+                S._take(it, have[m])
+    lost = [m for m, f in have.items() if not f.is_file()]
+    if lost:
+        raise RuntimeError("Comfy Tatami returned no " + ", ".join(lost) + " map")
+    return have
+
+
+def learned_maps(found: dict, derived: dict, normal_strength: float = 1.0) -> dict:
+    """Tatami's five maps as this tool's float maps. Tatami's normal map is DirectX (green points down); this tool,
+    Roblox and glTF use OpenGL, so green is turned over. Metalness is not predicted: the derived one is kept."""
+    col = T.load_rgb(found["basecolor"])
+    gray = lambda k: np.asarray(Image.open(found[k]).convert("L"), dtype=np.float64) / 255.0   # noqa: E731
+    n = T.load_rgb(found["normal"]) * 2.0 - 1.0
+    n[..., 1] *= -1.0
+    if abs(normal_strength - 1.0) > 1e-6:
+        n[..., :2] *= float(normal_strength)
+    n /= np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-6)
+    out = {"color": col, "roughness": gray("roughness"), "ao": gray("ao"), "height": gray("height"),
+           "normal": n * 0.5 + 0.5, "metalness": derived["metalness"]}
+    for k, v in out.items():                       # every map at the tile's own size
+        want = derived[k].shape[:2]
+        if v.shape[:2] != want:
+            im = Image.fromarray((np.clip(v, 0, 1) * 255 + 0.5).astype(np.uint8)).resize((want[1], want[0]), Image.LANCZOS)
+            out[k] = np.asarray(im, dtype=np.float64) / 255.0
+    return out
+
+
 def run_texture(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
@@ -442,6 +546,25 @@ def run_texture(client, jid: str) -> None:
                  f"invisible; the drawn picture was {before:.1f}x)")
     _progress(jid, "step 4 of 4: PBR maps and previews")
     maps = T.pbr_maps(tile, p["material"], float(p.get("normal_strength", 1.0)))
+    how = p.get("maps") or "derived"
+    if how == "learned" or (how == "auto" and tatami_installed()):
+        # 5.64.0: the maps from a model that learned them (Comfy Tatami), in place of the ones worked out from the
+        # picture's brightness. A failure falls back to those, and says so.
+        try:
+            _progress(jid, "step 4 of 4: PBR maps (Comfy Tatami: base colour, normal, height, roughness, occlusion)")
+            tfinal = work / "tile_final.png"
+            T.to_png(tile, tfinal, 1024)
+            maps = learned_maps(tatami_maps(client, jid, tfinal, work, tile=True), maps, float(p.get("normal_strength", 1.0)))
+            notes.append("PBR maps by Comfy Tatami (learned: base colour with the baked light removed, normal, height, "
+                         "roughness, ambient occlusion); metalness from the material")
+        except S.JobCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if how == "learned":
+                raise
+            log.warning("job %s: Comfy Tatami failed (%s); the maps are derived from the picture", jid, exc)
+            notes.append(f"Comfy Tatami did not run ({str(exc)[:160]}); the maps are derived from the picture's own "
+                         "light and dark instead")
     folder = S._dest(job["library"], "image")
     base = _base(job, jid)
     size = int(p["size"])
@@ -1050,6 +1173,9 @@ material: sets roughness and metalness: "auto" (from the prompt, default), "ston
 size: 512 or 1024 px (default 1024; Roblox uses maps at up to 1024).
 normal_strength: 0.2-3 (default 1): how deep the bumps look.
 repair: repaint the cut lines with the image model (default true); false keeps the plain cut (faster).
+maps: "auto" (default: Comfy Tatami when its files are installed, else derived), "learned" (Comfy Tatami: a model
+    predicts base colour with the baked light removed, normal, height, roughness and ambient occlusion) or "derived"
+    (worked out from the picture's light and dark, no extra model).
 For Roblox: a MaterialVariant (Material Manager) or a SurfaceAppearance takes the colour, normal, roughness and
 metalness maps. Takes about 2-3 minutes."""
 
@@ -1116,6 +1242,7 @@ def register(server) -> None:
                          material: Literal["auto", "stone", "brick", "wood", "metal", "fabric", "ground", "grass",
                                            "organic", "plastic", "tiles", "ice", "other"] = "auto",
                          size: Literal[512, 1024] = 1024, normal_strength: float = 1.0, repair: bool = True,
+                         maps: Literal["auto", "learned", "derived"] = "auto",
                          seed: Optional[int] = None, name: Optional[str] = None) -> str:
         prompt = S._check_text("prompt", prompt, 600)
         mat = T.guess_material(prompt) if material == "auto" else material
@@ -1123,9 +1250,12 @@ def register(server) -> None:
             raise ValueError("material must be one of: auto, " + ", ".join(T.MATERIALS))
         if int(size) not in (512, 1024):
             raise ValueError("size must be 512 or 1024")
+        if maps == "learned" and not tatami_installed():
+            raise ValueError('maps="learned" needs the Comfy Tatami files (Models page: "Comfy Tatami", about 30 GB). '
+                             'Use maps="derived", or "auto" to use Tatami once it is installed.')
         params = {"prompt": prompt, "material": mat, "size": int(size), "repair": bool(repair),
                   "normal_strength": round(S._check_range("normal_strength", normal_strength, 0.2, 3.0), 2),
-                  "seed": S._seed(seed)}
+                  "maps": maps, "seed": S._seed(seed)}
         return S.submit(tool="generate_texture", workflow="texture", kind="image", library=S._check_library(library),
                         name=S.slug(name or prompt, "texture"), params=params,
                         model_label="FLUX 3 Klein (+ masked repaint)" if repair else "FLUX 3 Klein",
