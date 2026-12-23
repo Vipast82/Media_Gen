@@ -62,12 +62,13 @@ try:
     assert F.add_free_before_sampling(copy.deepcopy(small)) == 1, "another model can be named in the environment"
 finally:
     del os.environ["FREE_BEFORE_SAMPLING_MODELS"]
-os.environ["FREE_BEFORE_SAMPLING"] = "0"
+# 5.65.2: off by default (it gave nothing when measured: 499 s and 467 s against 454 s for a Wan Animate 2 window)
+assert F.sampling_enabled() is False
+os.environ["FREE_BEFORE_SAMPLING"] = "1"
 try:
-    assert F.sampling_enabled() is False
+    assert F.sampling_enabled() is True
 finally:
     del os.environ["FREE_BEFORE_SAMPLING"]
-assert F.sampling_enabled() is True
 src = open(S.__file__).read()
 assert "freevram.add_free_before_sampling(graph) if freevram.sampling_enabled() else 0" in src
 print("check_5651_freevram: all passed")

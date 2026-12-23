@@ -98,7 +98,11 @@ BIG_UNETS = ("wan2.2_dancer_14b", "wan2.1_14b_scail_2", "wan_animate_2", "wan2.2
 
 
 def sampling_enabled() -> bool:
-    return os.environ.get("FREE_BEFORE_SAMPLING", "1").strip().lower() not in ("0", "false", "no", "off", "")
+    """5.65.2: off unless FREE_BEFORE_SAMPLING=1. Measured on the server with the step on: Wan Animate 2 took 499 s
+    and 467 s for a 77-frame window against 454 s without it, and SCAIL-2 335 s for an 81-frame chunk both ways.
+    After freeing 9 GB the model still got 7.6 GB of the card: ComfyUI keeps the rest for the sampling itself, so
+    how much of the model sits on the card was never what set the speed."""
+    return os.environ.get("FREE_BEFORE_SAMPLING", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def big_model(graph: dict) -> bool:
