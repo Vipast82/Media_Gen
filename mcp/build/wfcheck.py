@@ -421,6 +421,8 @@ def _check(graph: dict, oi: dict) -> dict:
     added = 0
     if fv is not None and fv.enabled() and fv.NODE in oi:
         added = fv.add_free_vram(graph)
+        if getattr(fv, "sampling_enabled", lambda: False)():
+            added += fv.add_free_before_sampling(graph)
     out = validate(graph, oi)
     if added:
         out["free_vram_steps"] = added

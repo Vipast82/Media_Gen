@@ -2831,11 +2831,14 @@ def _free_before_decode(client: httpx.Client, jid: str, graph: dict) -> None:
         return
     try:
         added = freevram.add_free_vram(graph)
+        # 5.65.1: and before sampling with a model larger than the card (it was loaded beside the text encoder and
+        # got a third of the card; see freevram.py)
+        first = freevram.add_free_before_sampling(graph) if freevram.sampling_enabled() else 0
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: could not add the free-VRAM steps: %s", jid, exc)
         return
-    if added:
-        log.info("job %s: %d free-VRAM step(s) before the decodes", jid, added)
+    if added or first:
+        log.info("job %s: %d free-VRAM step(s) before the decodes, %d before sampling", jid, added, first)
 
 
 def _comfy_forget(client: httpx.Client, jid: str, pid: str) -> None:

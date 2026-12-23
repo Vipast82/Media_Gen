@@ -1032,7 +1032,8 @@ def register(server) -> None:
                   "likeness_consent": True}
         return S.submit(tool="generate_dance_video", workflow="dance_music", kind="video", library=lib,
                         name=S.slug(name or "dance", "dance"), params=params, model_label=LABELS["wan_dancer"],
-                        eta=f"about {max(25, secs // 5 * 30)} minutes")
+                        # 5.65.1: the careful plan said 30 minutes and its first run took well over an hour
+                        eta=f"about {max(25, secs // 5 * 30) * (3 if how == 'careful' else 1)} minutes")
 
     @S.mcp.tool(description=DOC_SING + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
     def generate_singing_video(photo: str, audio: str, library: str, likeness_consent: bool = True,
