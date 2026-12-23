@@ -575,6 +575,156 @@ details.more>summary{cursor:pointer;color:var(--muted);font-weight:550;margin-bo
 }
 @media (pointer:coarse){input[type=text],input[type=number],input[type=password],input[type=search],select,textarea{font-size:16px}}
 @media (prefers-reduced-motion:reduce){.rail{transition:none}}
+
+/* ------------------------------------------------------------------ 5.64.0: the forge skin
+   One idea carries the look: work has a temperature. Waiting is cold steel, running is molten, finished has cooled to
+   patina, failed is slag. Surfaces are cast iron (dark, a fine grain, a lit top edge); the one loud thing on a page is
+   whatever is hot. Everything below overrides the rules above; nothing above was removed. */
+:root{
+  --bg:#13161a; --rail:#0e1013; --panel:#1b1f25; --panel2:#242a32; --line:#2c333d; --line2:#3a4350;
+  --hot:#ffdca6; --ember:#e8722a; --heat:linear-gradient(90deg,#b4480f 0%,#f0a43a 58%,#ffe2b0 100%);
+  --lift:0 1px 0 rgba(255,255,255,.045) inset,0 10px 26px -16px rgba(0,0,0,.75);
+  --well:inset 0 1px 2px rgba(0,0,0,.45);
+}
+html{scrollbar-color:var(--line2) transparent}
+::selection{background:#6a4612;color:#fff}
+body{background:
+  radial-gradient(1100px 520px at 8% -12%,rgba(240,164,58,.075),transparent 62%),
+  radial-gradient(900px 600px at 108% 112%,rgba(111,183,168,.04),transparent 60%),var(--bg);background-attachment:fixed}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.05;mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E")}
+.app{position:relative;z-index:1}
+/* rail */
+.rail{background:linear-gradient(180deg,#111418,var(--rail) 38%);border-right-color:#232830}
+.mark b{background:linear-gradient(180deg,#fff,#cfc7b8);-webkit-background-clip:text;background-clip:text;color:transparent}
+.nav a{transition:background .12s,color .12s}
+.nav a.on{background:linear-gradient(90deg,rgba(240,164,58,.13),rgba(240,164,58,0) 70%),var(--panel2)}
+.nav a.on::before{background:var(--heat);background-size:100% 300%;box-shadow:0 0 10px rgba(240,164,58,.7)}
+.nav a span.n{box-shadow:0 0 12px rgba(240,164,58,.45)}
+.jumpb{background:#0b0d10;box-shadow:var(--well)}
+/* surfaces */
+main{animation:enter .16s ease-out}
+@keyframes enter{from{opacity:.0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){main{animation:none}}
+h1{font-size:32px;font-weight:800;font-variation-settings:"wdth" 122}
+.panel,.card,.tile,.modal{background:linear-gradient(180deg,rgba(255,255,255,.028),rgba(255,255,255,0) 46%),var(--panel);box-shadow:var(--lift)}
+.modal{border-radius:14px;box-shadow:0 1px 0 rgba(255,255,255,.06) inset,0 30px 80px -20px #000}
+.scrim{background:rgba(6,7,9,.74);backdrop-filter:blur(3px)}
+.empty{background:repeating-linear-gradient(135deg,rgba(255,255,255,.012) 0 12px,transparent 12px 24px)}
+/* controls */
+.btn{background:linear-gradient(180deg,#2b323b,#232930);box-shadow:0 1px 0 rgba(255,255,255,.05) inset;transition:border-color .12s,background .12s,transform .06s}
+.btn:hover{border-color:var(--edge);background:linear-gradient(180deg,#313944,#272e36)}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:linear-gradient(180deg,#f7b955,#e8952a);border-color:#f3ad47;color:#1d1407;box-shadow:0 1px 0 rgba(255,255,255,.4) inset,0 8px 22px -10px rgba(240,164,58,.75)}
+.btn.primary:hover{background:linear-gradient(180deg,#fbc66d,#ee9f36)}
+.btn.ghost,.btn.ghost:hover{background:none;box-shadow:none}
+.btn.danger{background:linear-gradient(180deg,#30201e,#291b19)}
+.btn[disabled]{box-shadow:none}
+input[type=text],input[type=number],input[type=password],input[type=search],select,textarea{background-color:#0d0f12;box-shadow:var(--well);transition:border-color .12s,box-shadow .12s}
+input[type=text]:focus,input[type=number]:focus,input[type=password]:focus,input[type=search]:focus,select:focus,textarea:focus{box-shadow:var(--well),0 0 0 4px rgba(240,164,58,.16)}
+.seg{box-shadow:var(--well);background:#0d0f12}
+.seg button{background:transparent;transition:color .12s,background .12s}
+.seg button:hover{color:var(--text)}
+.seg button.on{background:linear-gradient(180deg,#2d343d,#252b33);box-shadow:inset 0 -2px 0 var(--molten),0 0 14px -4px rgba(240,164,58,.5)}
+.chip{transition:border-color .12s,color .12s}
+.chip:hover{color:var(--text);border-color:var(--muted)}
+.chip.on{background:linear-gradient(180deg,#36290f,#2a2113);box-shadow:0 0 12px -4px rgba(240,164,58,.6)}
+/* status has a temperature */
+.pill{border:1px solid transparent;padding:2px 10px 2px 8px}
+.pill.s-queued{background:rgba(127,156,196,.13);border-color:rgba(127,156,196,.28)}
+.pill.s-running{background:rgba(240,164,58,.14);border-color:rgba(240,164,58,.38)}
+.pill.s-running::before{box-shadow:0 0 8px var(--molten);animation:glow 1.6s ease-in-out infinite}
+.pill.s-done{background:rgba(111,183,168,.12);border-color:rgba(111,183,168,.26)}
+.pill.s-failed{background:rgba(214,96,77,.14);border-color:rgba(214,96,77,.34)}
+.pill.s-cancelled{background:rgba(138,147,160,.12);border-color:rgba(138,147,160,.24)}
+@keyframes glow{50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){.pill.s-running::before{animation:none}}
+/* tables: the row's edge shows its state */
+th{font-size:12.5px;letter-spacing:.01em;background:rgba(255,255,255,.015)}
+tr.click td{transition:background .1s}
+tr.click:hover td{background:#222831}
+tr:has(.pill.s-running)>td:first-child{box-shadow:inset 3px 0 0 var(--molten)}
+tr:has(.pill.s-queued)>td:first-child{box-shadow:inset 3px 0 0 rgba(127,156,196,.55)}
+tr:has(.pill.s-failed)>td:first-child{box-shadow:inset 3px 0 0 var(--slag)}
+.thumb{width:64px;height:46px;border-radius:5px;box-shadow:0 2px 8px -3px #000}
+/* the pour: the running job is the hottest thing on the page */
+.pour{padding:26px 28px 22px;border-color:#5a4220;border-radius:12px;
+  background:radial-gradient(90% 150% at 0% 100%,rgba(232,114,42,.30) 0%,rgba(232,114,42,0) 55%),
+             radial-gradient(120% 140% at 0% 0%,#40290f 0%,#25211d 48%,var(--panel) 100%);
+  box-shadow:0 1px 0 rgba(255,220,166,.10) inset,0 22px 60px -30px rgba(232,114,42,.55)}
+.pour::after{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:var(--heat);opacity:.9}
+.pour.idle{background:linear-gradient(180deg,rgba(255,255,255,.028),rgba(255,255,255,0) 46%),var(--panel);box-shadow:var(--lift)}
+.pour.idle::after{display:none}
+.pour .what{letter-spacing:.01em}
+.pour .title{font-size:40px;font-weight:820;font-variation-settings:"wdth" 125;text-shadow:0 2px 24px rgba(240,164,58,.22)}
+.pour .clock b{font-size:54px;font-weight:250;color:var(--hot);text-shadow:0 0 26px rgba(240,164,58,.45)}
+.meter{height:10px;border-radius:6px;background:#0b0c0e;box-shadow:var(--well);margin-top:20px;overflow:visible}
+.meter i.real{background:var(--heat);border-radius:6px;box-shadow:0 0 18px rgba(240,164,58,.6),0 0 2px #ffe2b0}
+.meter i.real::after{content:"";position:absolute;right:-1px;top:-3px;bottom:-3px;width:4px;border-radius:3px;background:#fff3dc;box-shadow:0 0 14px 3px rgba(255,220,166,.9)}
+.meter:has(i:not(.real)){overflow:hidden}
+.progress-line{margin-top:10px}
+.ingot{background:rgba(10,11,13,.55);border-color:#3b4350;border-radius:7px;padding:8px 12px;border-left:3px solid rgba(127,156,196,.7);transition:border-color .12s,background .12s}
+.ingot:hover{background:rgba(10,11,13,.8);border-color:var(--muted)}
+.ingots[aria-label="Also running"] .ingot{border-left-color:var(--molten)}
+/* the ledger: the day's counts and the services, one quiet line */
+.ledger{display:flex;flex-wrap:wrap;gap:6px 26px;align-items:baseline;margin:16px 2px 0;color:var(--muted);font-size:14px}
+.ledger b{color:var(--text);font-weight:700;font-variant-numeric:tabular-nums;font-size:16px;margin-right:5px}
+.ledger b.bad{color:var(--slag-text)}
+.ledger .svcs{margin-left:auto;display:flex;flex-wrap:wrap;gap:4px 16px;text-decoration:none;color:var(--muted);padding:3px 8px;border-radius:var(--r-s)}
+.ledger .svcs:hover{color:var(--text);background:var(--panel)}
+.ledger .svcs .dot{width:8px;height:8px;margin-right:6px}
+.dot.ok-c{box-shadow:0 0 8px rgba(111,183,168,.7)}
+.svcbad{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:4px;font-size:13.5px}
+.svcbad li{color:var(--slag-text)}
+.svcbad li span{color:var(--muted)}
+/* results are the product: bigger, and they answer the pointer */
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(212px,1fr));gap:14px}
+.gallery button{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:0;text-align:left;cursor:pointer;overflow:hidden;box-shadow:var(--lift);transition:transform .14s ease,border-color .14s,box-shadow .14s}
+.gallery button:hover,.gallery button:focus-visible{transform:translateY(-3px);border-color:var(--molten);box-shadow:0 1px 0 rgba(255,255,255,.05) inset,0 18px 34px -18px rgba(240,164,58,.5)}
+.gallery .pv{position:relative;aspect-ratio:4/3;background:#0b0c0e;display:grid;place-items:center;overflow:hidden}
+.gallery .pv img{width:100%;height:100%;object-fit:contain;transition:transform .25s ease}
+.gallery button:hover .pv img{transform:scale(1.035)}
+.gallery .pv .icon{color:var(--faint);transform:scale(1.5)}
+.gallery .pv:has(.is-video)::after{content:"";position:absolute;left:50%;top:50%;width:0;height:0;margin:-11px 0 0 -7px;border-style:solid;border-width:11px 0 11px 18px;border-color:transparent transparent transparent rgba(255,255,255,.92);filter:drop-shadow(0 1px 6px rgba(0,0,0,.6));pointer-events:none}
+.gallery .cap{padding:10px 12px 12px;font-size:13px;display:grid;gap:2px}
+.gallery .cap b{font-weight:650;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (prefers-reduced-motion:reduce){.gallery button,.gallery .pv img{transition:none}.gallery button:hover{transform:none}.gallery button:hover .pv img{transform:none}}
+.sechead{display:flex;justify-content:space-between;align-items:baseline;margin:30px 0 12px}
+.sechead h2{margin:0;font-size:19px;font-weight:720;font-variation-settings:"wdth" 112}
+.card{transition:border-color .14s,box-shadow .14s}
+.card:hover{border-color:var(--line2)}
+.card .pv{background:#0b0c0e}
+.pick button{transition:border-color .12s,transform .12s}
+/* the small sound player */
+.aud{display:flex;align-items:center;gap:10px;width:100%;min-width:0}
+.aud .audb{flex:none;width:36px;height:36px;border-radius:50%;border:1px solid var(--line2);background:linear-gradient(180deg,#2b323b,#20252c);display:grid;place-items:center;cursor:pointer;color:var(--text);box-shadow:0 1px 0 rgba(255,255,255,.06) inset;transition:border-color .12s,box-shadow .12s}
+.aud .audb:hover{border-color:var(--molten)}
+.aud.playing .audb{border-color:var(--molten);box-shadow:0 0 16px -2px rgba(240,164,58,.7);color:var(--hot)}
+.aud .audb svg{width:14px;height:14px;display:block}
+.aud .audb .pa{display:none}
+.aud.playing .audb .pl{display:none}
+.aud.playing .audb .pa{display:block}
+.aud .auds{flex:1;min-width:40px;appearance:none;-webkit-appearance:none;height:22px;background:transparent;cursor:pointer;margin:0;padding:0;border:0;box-shadow:none}
+.aud .auds::-webkit-slider-runnable-track{height:4px;border-radius:3px;background:linear-gradient(90deg,var(--molten) var(--p,0%),#39414c var(--p,0%))}
+.aud .auds::-moz-range-track{height:4px;border-radius:3px;background:#39414c}
+.aud .auds::-moz-range-progress{height:4px;border-radius:3px;background:var(--molten)}
+.aud .auds::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;border-radius:50%;background:#f3ead8;margin-top:-4px;box-shadow:0 0 0 1px #0006}
+.aud .auds::-moz-range-thumb{width:12px;height:12px;border:0;border-radius:50%;background:#f3ead8}
+.aud .audt{flex:none;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;min-width:38px;text-align:right}
+.card .pv.audio{aspect-ratio:4/3;padding:18px 16px;display:flex;flex-direction:column;justify-content:flex-end;gap:14px;
+  background:radial-gradient(120% 120% at 0% 100%,rgba(127,156,196,.12),transparent 60%),#0b0c0e}
+.card .pv.audio::before{content:"";flex:1;min-height:0;background:rgba(127,156,196,.42);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 100' preserveAspectRatio='none'%3E%3Crect x='6' y='43' width='5' height='14' rx='2.5'/%3E%3Crect x='16' y='35' width='5' height='30' rx='2.5'/%3E%3Crect x='26' y='24' width='5' height='52' rx='2.5'/%3E%3Crect x='36' y='38' width='5' height='24' rx='2.5'/%3E%3Crect x='46' y='17' width='5' height='66' rx='2.5'/%3E%3Crect x='56' y='30' width='5' height='40' rx='2.5'/%3E%3Crect x='66' y='41' width='5' height='18' rx='2.5'/%3E%3Crect x='76' y='21' width='5' height='58' rx='2.5'/%3E%3Crect x='86' y='8' width='5' height='84' rx='2.5'/%3E%3Crect x='96' y='27' width='5' height='46' rx='2.5'/%3E%3Crect x='106' y='36' width='5' height='28' rx='2.5'/%3E%3Crect x='116' y='15' width='5' height='70' rx='2.5'/%3E%3Crect x='126' y='32' width='5' height='36' rx='2.5'/%3E%3Crect x='136' y='40' width='5' height='20' rx='2.5'/%3E%3Crect x='146' y='19' width='5' height='62' rx='2.5'/%3E%3Crect x='156' y='28' width='5' height='44' rx='2.5'/%3E%3Crect x='166' y='37' width='5' height='26' rx='2.5'/%3E%3Crect x='176' y='23' width='5' height='54' rx='2.5'/%3E%3Crect x='186' y='42' width='5' height='16' rx='2.5'/%3E%3Crect x='196' y='33' width='5' height='34' rx='2.5'/%3E%3Crect x='206' y='26' width='5' height='48' rx='2.5'/%3E%3Crect x='216' y='39' width='5' height='22' rx='2.5'/%3E%3Crect x='226' y='44' width='5' height='12' rx='2.5'/%3E%3C/svg%3E") center/100% 100% no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 100' preserveAspectRatio='none'%3E%3Crect x='6' y='43' width='5' height='14' rx='2.5'/%3E%3Crect x='16' y='35' width='5' height='30' rx='2.5'/%3E%3Crect x='26' y='24' width='5' height='52' rx='2.5'/%3E%3Crect x='36' y='38' width='5' height='24' rx='2.5'/%3E%3Crect x='46' y='17' width='5' height='66' rx='2.5'/%3E%3Crect x='56' y='30' width='5' height='40' rx='2.5'/%3E%3Crect x='66' y='41' width='5' height='18' rx='2.5'/%3E%3Crect x='76' y='21' width='5' height='58' rx='2.5'/%3E%3Crect x='86' y='8' width='5' height='84' rx='2.5'/%3E%3Crect x='96' y='27' width='5' height='46' rx='2.5'/%3E%3Crect x='106' y='36' width='5' height='28' rx='2.5'/%3E%3Crect x='116' y='15' width='5' height='70' rx='2.5'/%3E%3Crect x='126' y='32' width='5' height='36' rx='2.5'/%3E%3Crect x='136' y='40' width='5' height='20' rx='2.5'/%3E%3Crect x='146' y='19' width='5' height='62' rx='2.5'/%3E%3Crect x='156' y='28' width='5' height='44' rx='2.5'/%3E%3Crect x='166' y='37' width='5' height='26' rx='2.5'/%3E%3Crect x='176' y='23' width='5' height='54' rx='2.5'/%3E%3Crect x='186' y='42' width='5' height='16' rx='2.5'/%3E%3Crect x='196' y='33' width='5' height='34' rx='2.5'/%3E%3Crect x='206' y='26' width='5' height='48' rx='2.5'/%3E%3Crect x='216' y='39' width='5' height='22' rx='2.5'/%3E%3Crect x='226' y='44' width='5' height='12' rx='2.5'/%3E%3C/svg%3E") center/100% 100% no-repeat;transition:background .2s}
+.card:has(.aud.playing) .pv.audio::before{background:var(--molten)}
+/* a choice says what it is */
+.opts{margin:8px 0 0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 12px;font-size:13px;max-width:78ch}
+.opts dt{color:var(--muted);font-weight:600;font-family:var(--mono);font-size:12.5px;padding:1px 0}
+.opts dd{margin:0;color:var(--faint);padding:1px 0}
+.opts dt.on{color:var(--molten)}
+.opts dt.on+dd{color:var(--text)}
+@container main (max-width:520px){.opts{grid-template-columns:1fr}.opts dd{margin-bottom:4px}}
+.toolnav a{transition:background .1s,color .1s}
+.toolnav a.on{background:linear-gradient(90deg,rgba(240,164,58,.14),rgba(240,164,58,0) 75%),var(--panel2);box-shadow:inset 2px 0 0 var(--molten)}
+.toast{box-shadow:0 14px 34px -12px #000;backdrop-filter:blur(6px)}
 </style>
 </head>
 <body>
@@ -855,6 +1005,47 @@ const ICON = {
 // previews are small server-made thumbnails: full-size PNGs and <video> elements would tie up the browser's
 // six connections to the server and stall every API call behind them
 const thumbUrl = u => "/api/thumb?u=" + encodeURIComponent(u.startsWith("/api/uploads/file/") ? "upload:" + u.split("/").pop() : u);
+/* 5.64.0: a small sound player in place of the browser's own bar (it looked different in every browser and was too
+   wide for a card). One sound plays at a time; the button and the slider are ordinary controls with names. */
+const AUD = {el: null, src: ""};
+const audTime = t => isFinite(t) ? `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}` : "0:00";
+function audio(url, label, id = "") {
+  return `<div class="aud" data-aud="${esc(url)}"${id ? ` id="${esc(id)}"` : ""}><button type="button" class="audb" aria-label="Play ${esc(label)}" data-audl="${esc(label)}"><svg class="pl" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 1.5v11l9-5.5z" fill="currentColor"/></svg><svg class="pa" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 2h3v10H3zM8 2h3v10H8z" fill="currentColor"/></svg></button><input type="range" class="auds" min="0" max="1000" value="0" step="1" aria-label="Position in ${esc(label)}" aria-valuetext="0:00"><span class="audt" aria-hidden="true">0:00</span></div>`;
+}
+function audBoxes() { return AUD.src ? $$(".aud").filter(b => b.dataset.aud === AUD.src) : []; }
+function audPaint() {
+  const a = AUD.el;
+  $$(".aud.playing").forEach(b => { if (!a || a.paused || b.dataset.aud !== AUD.src) { b.classList.remove("playing"); const k = $(".audb", b); k.setAttribute("aria-label", "Play " + k.dataset.audl); } });
+  if (!a) return;
+  for (const b of audBoxes()) {
+    const on = !a.paused, k = $(".audb", b), r = $(".auds", b), d = a.duration;
+    b.classList.toggle("playing", on);
+    k.setAttribute("aria-label", (on ? "Pause " : "Play ") + k.dataset.audl);
+    if (document.activeElement !== r || !r.matches(":active")) { r.value = isFinite(d) && d > 0 ? Math.round(a.currentTime / d * 1000) : 0; }
+    r.style.setProperty("--p", (r.value / 10) + "%");
+    r.setAttribute("aria-valuetext", `${audTime(a.currentTime)} of ${audTime(d)}`);
+    $(".audt", b).textContent = on || a.currentTime > 0 ? audTime(a.currentTime) : audTime(d);
+  }
+}
+function audStop() { if (AUD.el) { AUD.el.pause(); audPaint(); } }
+document.addEventListener("click", e => {
+  const k = e.target.closest && e.target.closest(".audb");
+  if (!k) return;
+  const box = k.closest(".aud"), src = box.dataset.aud;
+  if (!AUD.el) {
+    AUD.el = new Audio(); AUD.el.preload = "metadata";
+    for (const ev of ["timeupdate", "play", "pause", "ended", "loadedmetadata"]) AUD.el.addEventListener(ev, audPaint);
+    AUD.el.addEventListener("error", () => { if (AUD.src) toast("That sound couldn't be played.", true); audPaint(); });
+  }
+  if (AUD.src !== src) { AUD.el.pause(); AUD.src = src; AUD.el.src = src; }
+  AUD.el.paused ? AUD.el.play().catch(() => {}) : AUD.el.pause();
+});
+document.addEventListener("input", e => {
+  const r = e.target; if (!r.classList || !r.classList.contains("auds")) return;
+  const box = r.closest(".aud"); r.style.setProperty("--p", (r.value / 10) + "%");
+  if (AUD.el && AUD.src === box.dataset.aud && isFinite(AUD.el.duration)) AUD.el.currentTime = r.value / 1000 * AUD.el.duration;
+});
+window.addEventListener("hashchange", audStop);          // a sound does not follow you to another page
 function preview(th, cls = "thumb") {
   if (!th) return `<div class="${cls} icon">${ICON.file}</div>`;
   if (th.kind === "image" || th.kind === "video") return `<span class="tw-wrap ${th.kind === "video" ? "is-video" : ""}"><img class="${cls}" loading="lazy" src="${esc(thumbUrl(th.url))}" alt=""></span>`;
@@ -1412,6 +1603,9 @@ async function pgDashboard(main) {
     const refocus = keepFocus(main);
     const h = d.health || {};
     const svc = [["ComfyUI", h.comfyui], ["LeVo", h.levo], ["Voice nodes", h.voice_nodes], ["Prompt LLM", h.prompt_llm]];
+    // 5.64.0: one quiet line when everything runs; a service with a problem is named with what it said
+    const svcAll = [...svc.map(([n, v]) => [n, v, !v || v === "not configured" ? "off" : String(v).startsWith("ok") || String(v).includes(" at ") ? "ok" : "bad"]),
+                    ["Job worker", d.worker_alive ? "running" : "stopped: restart media-mcp", d.worker_alive ? "ok" : "bad"]];
     main.innerHTML = `
       <div class="head"><div><h1>Dashboard</h1><p class="sub">${d.paused ? '<span style="color:var(--molten)">The queue is paused: the running job finishes, nothing new starts.</span>' : "GPU jobs run one at a time; quick CPU jobs run beside them. New work waits in the queue."}</p></div>
         <div class="row"><div class="seg" role="radiogroup" aria-label="Quality for new jobs. Best: several takes, the judge keeps the best. Standard: one careful take. Fast: one quick draft." title="How hard new jobs work. Best: several takes, the vision judge keeps the best, the rest are kept as alternates. Standard: one careful take. Fast: one quick draft. More defaults are on the Health page.">${["fast", "standard", "best"].map(q => `<button type="button" role="radio" aria-checked="${d.quality === q}" class="${d.quality === q ? "on" : ""}" data-quality="${q}">${q[0].toUpperCase() + q.slice(1)}</button>`).join("")}</div>
@@ -1428,21 +1622,16 @@ async function pgDashboard(main) {
         ${beside.length ? `<div class="ingots" aria-label="Also running">${beside.map(j => `<a class="ingot" href="#/job/${j.id}"><b>${esc(j.name)}</b><span>also running · ${esc(toolName(j.tool))} · ${fmtDur(j.run_s)}${etaSpan(j, " of ")}</span></a>`).join("")}</div>` : ""}
         ${queued.length ? `<div class="ingots" aria-label="Waiting">${queued.map(j => `<a class="ingot" href="#/job/${j.id}"><b>${esc(j.name)}</b><span>#${j.position} · ${esc(toolName(j.tool))} · waiting ${fmtDur(j.wait_s)}${etaSpan(j, " · takes ")}</span></a>`).join("")}</div>` : ""}
       </section>
-      <div class="tiles" style="margin-top:18px">
-        <div class="tile"><b>${d.last24.done}</b><span>finished in 24 h</span></div>
-        <div class="tile"><b style="color:${d.last24.failed ? "var(--slag)" : "inherit"}">${d.last24.failed}</b><span>failed in 24 h</span></div>
-        <div class="tile"><b>${d.counts.queued}</b><span>waiting (max ${d.max_queue})</span></div>
-        <div class="tile"><b>${d.counts.done}</b><span>finished, all time</span></div>
+      <div class="ledger">
+        <span><b>${d.last24.done}</b>finished in 24 h</span>
+        <span><b class="${d.last24.failed ? "bad" : ""}">${d.last24.failed}</b>failed in 24 h</span>
+        <span><b>${d.counts.queued}</b>waiting (max ${d.max_queue})</span>
+        <span><b>${d.counts.done}</b>finished, all time</span>
+        <a class="svcs" href="#/health" title="Open the Health page">${svcAll.map(([n, v, st]) => `<span><span class="dot ${st}-c"></span>${n}<span class="vh">: ${esc(st === "ok" ? "running" : v || "unknown")}</span></span>`).join("")}</a>
       </div>
-      <div class="grid2" style="margin-top:18px">
-        <section class="panel"><div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Latest results</h2><a class="btn ghost sm" href="#/files">All files</a></div>
-          ${d.recent.length ? `<div class="pick">${d.recent.map(j => `<button type="button" data-open="${j.id}"><div class="pv">${preview(j.thumb, "")}</div><div class="cap"><b>${esc(j.name)}</b>${checkPill(j.checks)}<span class="muted">${esc(toolName(j.tool))} · ${ago(j.finished)}</span></div></button>`).join("")}</div>` : '<div class="empty">Finished jobs show up here.</div>'}
-        </section>
-        <section class="panel"><div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="margin:0">Services</h2><a class="btn ghost sm" href="#/health">Details</a></div>
-          <table><tbody>${svc.map(([n, v]) => `<tr><td style="white-space:nowrap"><span class="dot ${!v || v === "not configured" ? "off-c" : String(v).startsWith("ok") || String(v).includes(" at ") ? "ok-c" : "bad-c"}"></span>${n}</td><td class="muted" style="word-break:break-word">${esc(v || "unknown")}</td></tr>`).join("")}
-          <tr><td style="white-space:nowrap"><span class="dot ${d.worker_alive ? "ok-c" : "bad-c"}"></span>Job worker</td><td class="muted">${d.worker_alive ? "running" : "stopped: restart media-mcp"}</td></tr></tbody></table>
-        </section>
-      </div>`;
+      ${svcAll.some(x => x[2] === "bad") ? `<ul class="svcbad" aria-label="Services with a problem">${svcAll.filter(x => x[2] === "bad").map(([n, v]) => `<li>${n} <span>${esc(v || "unknown")}</span></li>`).join("")}</ul>` : ""}
+      <div class="sechead"><h2>Latest results</h2><a class="btn ghost sm" href="#/files">All files</a></div>
+      ${d.recent.length ? `<div class="gallery">${d.recent.map(j => `<button type="button" data-open="${j.id}"><div class="pv">${preview(j.thumb, "")}</div><div class="cap"><b>${esc(j.name)}</b>${checkPill(j.checks)}<span class="muted">${esc(toolName(j.tool))} · ${ago(j.finished)}</span></div></button>`).join("")}</div>` : '<div class="empty">Finished jobs show up here.</div>'}`;
     $("#pz").onclick = async () => {
       try { await api("/api/queue/pause", {method: "POST", body: {paused: !d.paused}}); toast(d.paused ? "Queue resumed" : "Queue paused"); }
       catch (err) { toast(`Couldn't ${d.paused ? "resume" : "pause"} the queue: ${err.message}`, true); }
@@ -1477,6 +1666,33 @@ const SHORT_TEXT = new Set(["style"]);
 const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle", "animate_3d_model", "repaint_3d_model", "create_3d_assembly"]);
 let uidN = 0;
 const uid = p => p + (++uidN);
+/* '"klein" (default; best prompt following), "krea" (stronger illustrative looks) or "qwen".' -> the words about each
+   choice, and the text that is left. -> null when the text does not describe at least two of the choices. */
+function optionHints(text, choices) {
+  if (!text || !Array.isArray(choices) || choices.length < 2) return null;
+  const items = [], spans = [];
+  for (const o of choices) {
+    const q = `"${String(o)}"`; let at = text.indexOf(q);
+    if (at < 0) continue;
+    let end = at + q.length, hint = "";
+    const m = text.slice(end).match(/^\s*\(/);
+    if (m) {
+      let depth = 0, k = end + m[0].length - 1;
+      for (; k < text.length; k++) { if (text[k] === "(") depth++; else if (text[k] === ")" && --depth === 0) break; }
+      if (k < text.length) { hint = text.slice(end + m[0].length, k).trim(); end = k + 1; }
+    }
+    spans.push([at, end]);
+    if (hint && !/^default$/i.test(hint)) items.push([String(o), hint.replace(/^default[;,]\s*/i, "").replace(/^./, ch => ch.toUpperCase())]);
+  }
+  if (spans.length < 2 || (items.length < 2 && spans.length < choices.length)) return null;
+  spans.sort((a, b) => a[0] - b[0]);
+  let rest = "", pos = 0;
+  for (const [a, b] of spans) { rest += text.slice(pos, a); pos = b; }
+  rest = (rest + text.slice(pos)).replace(/\s*(,|\bor\b|\band\b)\s*(?=(,|\bor\b|\band\b|[.;:]|$))/g, " ").replace(/\s*,\s*(?=[.;]|$)/g, "")
+    .replace(/(^|[.;]\s*)[\s,;:]*(?:or|and)?[\s,;:]*([.;]|$)/g, "$1").replace(/\s{2,}/g, " ").replace(/\s+([.;,])/g, "$1").replace(/^[\s.;,:]+|[\s,;:]+$/g, "").trim();
+  if (rest && !/[a-z]{3,}/i.test(rest)) rest = "";
+  return {items, rest};
+}
 function parseHelp(desc) {
   const help = {}; const intro = [];
   let cur = null;
@@ -1578,8 +1794,21 @@ async function pgCreate(main, [toolArg]) {
     wrap.append(c.el);
     const hl = props[k].description || help[k];
     if (hl && !["shots", "cast", "library", "characters", "project"].includes(k)) {
-      const hp = document.createElement("div"); hp.className = "help"; hp.id = "h-" + k; hp.textContent = hl; wrap.append(hp);
-      named.setAttribute("aria-describedby", hp.id);
+      // 5.64.0: a help text that lists the choices ('"klein" (default; ...), "krea" (...)') is shown as the list it
+      // is, one line per choice, with the chosen one lit; a bare list of the same values the control shows is dropped
+      const oh = optionHints(hl, props[k].enum || (props[k].items || {}).enum
+        || (c.input && c.input.tagName === "SELECT" ? [...c.input.options].map(o => o.value).filter(Boolean) : null));
+      const hp = document.createElement("div"); hp.className = "help"; hp.id = "h-" + k; hp.textContent = oh ? oh.rest : hl;
+      if (hp.textContent) { wrap.append(hp); named.setAttribute("aria-describedby", hp.id); }
+      if (oh && oh.items.length) {
+        const dl = document.createElement("dl"); dl.className = "opts"; dl.id = "o-" + k;
+        for (const [v, t] of oh.items) { const dt = document.createElement("dt"); dt.textContent = v; dt.dataset.v = v; const dd = document.createElement("dd"); dd.textContent = t; dl.append(dt, dd); }
+        wrap.append(dl);
+        named.setAttribute("aria-describedby", [hp.textContent ? hp.id : "", dl.id].filter(Boolean).join(" "));
+        const lit = () => { let v; try { v = c.get(); } catch {} if (v === undefined) v = props[k].default; $$("dt", dl).forEach(dt => dt.classList.toggle("on", String(v) === dt.dataset.v)); };
+        lit();
+        c.el.addEventListener("click", () => setTimeout(lit, 0)); c.el.addEventListener("change", lit);
+      }
     }
     ctl[k] = c;
     return wrap;
@@ -3043,7 +3272,7 @@ function fileCard(f, selectable = true) {
   const formats = f.formats && f.formats.length > 1 ? f.formats : null;
   const pv = f.kind === "image" ? `<div class="pv" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "video" ? `<div class="pv is-video" data-lb tabindex="0" role="button" aria-label="Play ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
-    : f.kind === "audio" ? `<div class="pv audio"><audio aria-label="${esc(f.name)}" controls preload="none" src="${esc(f.url)}"></audio></div>`
+    : f.kind === "audio" ? `<div class="pv audio">${audio(f.url, f.name)}</div>`
     : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)} in 3D" title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
     : f.kind === "model" ? `<div class="pv model" title="Open it in Blender, Roblox Studio or a slicer">${ICON.cube}<span>${esc((f.url.match(/\.(\w+)$/) || ["", "3D"])[1].toUpperCase())} file</span></div>`
     : `<div class="pv audio">${ICON.file}</div>`;
@@ -3184,7 +3413,7 @@ async function pgUploads(main) {
       + (d.uploads.length > 6 ? `<div class="listtools"><input type="search" id="uq" aria-label="Search uploads by name, folder or the words on a picture" placeholder="Search names, folders, words on pictures" value="${esc(upState.q)}">
           <div class="chips" id="uk" role="group" aria-label="Show uploads by type">${[["", "all"], ["image", "pictures"], ["video", "video"], ["audio", "audio"], ["unused", "not in use"]].map(([v, l]) => `<button type="button" class="chip ${upState.kind === v ? "on" : ""}" aria-pressed="${upState.kind === v}" data-k="${v}">${l}</button>`).join("")}</div></div>` : "")
       + (d.uploads.length ? `<div class="vlist ulist">${d.uploads.map(u => `<div class="urow" data-n="${esc(u.name)}" data-h="${esc(hay(u))}" data-ref="${esc(u.ref)}" data-kind="${esc(u.kind)}" data-use="${u.in_use ? 1 : 0}">
-        <div class="pvw">${u.kind === "audio" ? `<audio aria-label="${esc(u.label || u.name)}" controls preload="none" src="${esc(u.url)}"></audio>` : preview({kind: u.kind, url: u.url})}</div>
+        <div class="pvw">${u.kind === "audio" ? audio(u.url, u.label || u.name) : preview({kind: u.kind, url: u.url})}</div>
         <div class="who"><b>${esc(u.label || u.name.replace(/^[0-9a-f]{8}_/, ""))}</b>${u.in_use ? ' <span class="pill s-running">in use</span>' : ""}<code title="The reference tools take for this file">${esc(u.ref)}</code>${u.text ? `<span class="muted clamp" tabindex="0" role="button" aria-label="Words read on the picture: ${esc(u.text.slice(0, 140))}. Show all or less." title="Words read on the picture">${esc(u.text.slice(0, 140))}</span>` : ""}</div>
         <div class="muted nowrap meta" title="${esc(fullTime(u.mtime))}">${fmtBytes(u.size)} · ${ago(u.mtime)}</div>
         <div class="act"><button type="button" class="btn sm" data-copy="${esc(u.ref)}" title="Copy ${esc(u.ref)}" aria-label="Copy the reference of ${esc(u.label || u.name)}">Copy reference</button><button type="button" class="btn ghost sm" data-del="${esc(u.name)}" aria-label="Delete ${esc(u.label || u.name)}" ${u.in_use ? "disabled" : ""}>Delete</button></div></div>`).join("")}</div>`
@@ -3293,7 +3522,7 @@ async function pgVoices(main) {
     <a class="btn primary" href="#/create/register_voice">Register a voice</a></div>
     <div class="panel" style="padding:0">${vs.length ? `<div class="vlist">
       ${vs.map(v => `<div class="vrow"><div class="who"><b>${esc(v.name)}</b>${libTag(v.library)}${v.description ? ` <span class="muted clamp" tabindex="0" role="button" title="Show all or less">${esc(v.description)}</span>` : ""}</div>
-        <div class="clipc"><audio aria-label="Sample of ${esc(v.name)}" controls preload="none" src="${esc(v.audio_url)}"></audio><span class="muted nowrap">${esc(v.seconds)} s</span></div>
+        <div class="clipc">${audio(v.audio_url, "sample of " + v.name)}<span class="muted nowrap">${esc(v.seconds)} s</span></div>
         <div class="said">${v.transcript ? `<span class="clamp" tabindex="0" role="button" title="Show all or less">${esc(v.transcript)}</span>` : '<span class="muted">being transcribed</span>'}</div>
         <div class="act"><a class="btn sm" href="#/create/generate_speech" data-use="${esc(v.name)}" data-lib="${esc(v.library)}" aria-label="Speak a line with ${esc(v.name)}">Speak</a><button type="button" class="btn ghost sm" data-del="${esc(v.library)}/${esc(v.key)}" aria-label="Delete the voice ${esc(v.name)}">Delete</button></div></div>`).join("")}</div>`
       : `<div class="empty" style="margin:16px">No voices yet. Register one from a clean 3–30 s clip or a good speech take.</div>`}</div>`;
