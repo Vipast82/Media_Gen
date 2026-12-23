@@ -179,7 +179,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
                    "ideogram46" if m == "ideogram" else "klein")
         if _b(a, "transparent_background"):
             req.append("birefnet")
-    elif tool == "edit_image":
+    elif tool in ("edit_image", "relight_image"):
         m = a.get("model")
         req.append("qwen21_turbo" if m == "qwen" else "qwen21" if m == "qwen_hq" else
                    "ideogram46" if m == "ideogram" else "klein")
@@ -1229,6 +1229,8 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
     if tool == "edit_image":
         model = {"qwen21_edit": qwen, "ideogram": "ideogram"}.get(workflow, "klein")
         return {"model": model, "transparent_background": bool(p.get("cutout"))}
+    if tool == "relight_image":
+        return {"model": "qwen" if workflow == "qwen21_edit" else "klein"}
     if tool in ("generate_speech", "generate_dialogue"):
         return {"engine": p.get("engine"), "quality": p.get("quality")}
     if tool == "generate_foley":

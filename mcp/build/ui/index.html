@@ -949,7 +949,7 @@ const libTag = l => l ? `<span class="lib ${(libInfo(l) || {}).type === "commerc
 const TOOL_LABEL = {
   generate_music:"Song or track", generate_bgm:"Background music", generate_sfx:"Sound effect",
   generate_song_personal:"Personal song (LeVo 2)", generate_speech:"Speech line", generate_dialogue:"Dialogue scene",
-  register_voice:"Register a voice", list_voices:"List voices", generate_image:"Image", edit_image:"Edit image",
+  register_voice:"Register a voice", list_voices:"List voices", generate_image:"Image", edit_image:"Edit image", relight_image:"Relight a picture",
   remove_background:"Remove background", upscale_image:"Upscale image", upscale_video:"Upscale video (SeedVR2 / RelayVSR)",
   dub_video:"Dub a video (translate)", create_podcast:"Podcast episode", image_to_svg:"Picture to SVG",
   paint_image:"Inpaint / outpaint",
@@ -978,7 +978,7 @@ const TOOL_LABEL = {
 const toolName = t => TOOL_LABEL[t] || t.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 const GROUPS = [
   ["Finished videos", ["create_explainer_video","create_tutorial_video","create_presenter_video","create_short_film","create_parody_music_video","create_music_video","create_clone_music_video","create_comic"]],
-  ["Pictures and graphics", ["generate_image","edit_image","paint_image","make_graphic","remove_background","segment_image","upscale_image","image_to_svg","check_text"]],
+  ["Pictures and graphics", ["generate_image","edit_image","relight_image","paint_image","make_graphic","remove_background","segment_image","upscale_image","image_to_svg","check_text"]],
   ["Video clips and editing", ["generate_video","generate_singing_video","generate_dance_video","edit_video","retake_video","remove_object_from_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
   ["Voice", ["generate_speech","generate_dialogue","create_podcast","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","repaint_music","generate_bgm","generate_sfx","generate_foley"]],

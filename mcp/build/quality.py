@@ -24,7 +24,7 @@ log = logging.getLogger("media-mcp.quality")
 LEVELS = ("best", "standard", "fast")
 DEFAULT_LEVEL = "best"
 # candidates per tool at the best level (standard and fast: one)
-CANDIDATES = {"generate_image": 4, "edit_image": 3, "create_character_sheet": 2,
+CANDIDATES = {"generate_image": 4, "edit_image": 3, "relight_image": 2, "create_character_sheet": 2,
               # 5.53: audio, judged by the singer service's CPU judges (speaker match, Audiobox Aesthetics, CLAP)
               "generate_speech": 3, "generate_dialogue": 3, "generate_sfx": 4, "generate_bgm": 2, "generate_music": 2,
               # 5.54: short video clips, judged as frame strips

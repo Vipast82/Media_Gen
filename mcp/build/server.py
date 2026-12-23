@@ -3922,9 +3922,9 @@ def _best_of_images(client: httpx.Client, jid: str, job: dict, entry: dict) -> t
             pool = [i for i in pool if text_scores[i] >= TEXT_REJECT]
     _update(jid, progress=f"best of {len(cands)}: judging")
     refs = []
-    if job["tool"] == "edit_image":
+    if job["tool"] in ("edit_image", "relight_image"):
         refs = [v for k, v in sorted((p.get("inputs") or {}).items()) if Path(v).is_file()][:3]
-    brief = (f"Edit instruction for the reference picture(s): {p.get('prompt', '')}" if job["tool"] == "edit_image"
+    brief = (f"Edit instruction for the reference picture(s): {p.get('prompt', '')}" if job["tool"] in ("edit_image", "relight_image")
              else p.get("prompt", ""))
     if want:
         brief += " | The picture must show this text spelled exactly: " + "; ".join(f'"{w}"' for w in want[:4])
@@ -6971,6 +6971,66 @@ def edit_image(
     return submit(tool="edit_image", workflow=workflow, kind="image", library=_check_library(library),
                   name=slug(name or prompt, "edit"), params=params, model_label=label, variations=variations,
                   eta="about 40-90 seconds per image")
+
+
+# 5.64.0: relighting. The gap research (2026-12-22) listed it as missing; the edit models already installed take a
+# lighting instruction, so the tool is a set of worded lights on the edit path, not a new model. Qwen-Image-Edit's
+# own relight LoRA is prompted "relight the image using <light> (<colour temperature, hardness, shadows>)"; the same
+# wording is used here, with a sentence that holds everything else still.
+RELIGHT = {
+    "studio": "soft studio light from a large softbox (neutral white colour temperature, soft light, gentle shadows)",
+    "golden_hour": "golden hour sunlight (warm colour temperature, low sun, long soft shadows)",
+    "blue_hour": "twilight light (cool blue colour temperature, soft light, blurred shadows)",
+    "overcast": "overcast daylight (neutral colour temperature, very soft even light, almost no shadows)",
+    "hard_sun": "direct midday sunlight (neutral warm colour temperature, hard light, sharp dark shadows)",
+    "moonlight": "moonlight (cold blue colour temperature, dim light, deep soft shadows)",
+    "candle": "candlelight (very warm orange colour temperature, dim flickering light, soft dark shadows)",
+    "neon": "neon signs (magenta and cyan coloured light, glowing highlights, dark surroundings)",
+    "rim": "a strong rim light from behind (bright edge on the subject, the front in soft shadow)",
+    "dramatic": "a single hard key light (neutral colour temperature, strong contrast, deep shadows)",
+    "fire": "firelight (warm orange colour temperature, light flickering from below, dancing shadows)",
+}
+RELIGHT_FROM = {"left": "coming from the left", "right": "coming from the right", "above": "coming from above",
+                "below": "coming from below", "behind": "coming from behind the subject",
+                "front": "coming from the camera's side"}
+
+
+def relight_prompt(light: str, direction: Optional[str] = None) -> str:
+    """The instruction for the edit model: the named light (or the caller's own words), where it comes from, and what
+    must not change."""
+    words = RELIGHT.get(light) or _check_text("light", light, 400)
+    where = f", {RELIGHT_FROM[direction]}" if direction in RELIGHT_FROM else ""
+    return (f"Relight the image using {words}{where}. Change only the lighting, the shadows and the colour of the "
+            "light. Keep the subject, the face, the pose, the clothes, the objects, the background and the framing "
+            "exactly as they are.")
+
+
+@mcp.tool(description="""Relight a picture: the same subject and scene under another light (a product shot, a
+character, a room). image: one image reference.
+light: one of studio, golden_hour, blue_hour, overcast, hard_sun, moonlight, candle, neon, rim, dramatic, fire, or
+    your own description of the light ("green light from a computer screen").
+direction: optional: left, right, above, below, behind or front.
+model: "qwen" (default, Qwen-Image 2.1 Edit: holds the subject best) or "klein" (FLUX 3 Klein Edit, faster).
+It changes light and shadow only; to change what is in the picture use edit_image.
+"""+LIBRARY_NOTE+"\nvariations (1-4), seed, name: optional.\n\n"+MEDIA_NOTE+"\n\n"+REMOTE_NOTE)
+def relight_image(image: str, library: str, light: str = "studio",
+                  direction: Optional[Literal["left", "right", "above", "below", "behind", "front"]] = None,
+                  model: Literal["qwen", "klein"] = "qwen", variations: int = 1,
+                  quality_level: Optional[Literal["best", "standard", "fast"]] = None,
+                  seed: Optional[int] = None, name: Optional[str] = None) -> str:
+    local = _media(image, "image", "image")
+    prompt = relight_prompt(str(light or "studio").strip(), direction)
+    # enhance off: the prompt rewriter is for descriptions of a picture, and would rewrite "keep everything" away
+    params = {"prompt": prompt, "aspect": None, "megapixels": 1.0, "enhance": False, "cutout": False,
+              "seed": _seed(seed), "inputs": {"image0": local}, "light": str(light)[:80], "direction": direction,
+              "quality_level": quality_for(quality_level), "quality_asked": quality_level}
+    workflow, label = "klein_edit", "FLUX 3 Klein Edit (relight)"
+    if model == "qwen":
+        params["variant"] = "turbo"
+        workflow, label = "qwen21_edit", "Qwen-Image 2.1 Edit (relight)"
+    return submit(tool="relight_image", workflow=workflow, kind="image", library=_check_library(library),
+                  name=slug(name or f"{Path(local).stem}_{str(light)[:24]}", "relit"), params=params, model_label=label,
+                  variations=variations, eta="about 40-90 seconds per image")
 
 
 @mcp.tool(description="""Remove the background of an image and save it as a PNG with transparency.
