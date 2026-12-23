@@ -973,16 +973,16 @@ const TOOL_LABEL = {
   search_library:"Search the library", list_assets:"List library files", media_status:"Server status",
   generate_foley:"Sound effects for a video", repaint_3d_model:"Repaint a 3D model",
   create_3d_assembly:"3D model in parts (assembly)", retake_video:"Redo part of a clip", repaint_music:"Redo part of a song",
-  remove_object_from_video:"Remove an object from a video", segment_image:"Cut out an object (mask)", list_recordings:"List recordings",
+  remove_object_from_video:"Remove an object from a video", segment_image:"Cut out an object (mask)", remove_video_background:"Remove a video's background", split_image_layers:"Split a picture into layers", find_beats:"Find the beat of a song", isolate_voice:"Separate a voice from the rest", list_recordings:"List recordings",
 };
 const toolName = t => TOOL_LABEL[t] || t.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 const GROUPS = [
   ["Finished videos", ["create_explainer_video","create_tutorial_video","create_presenter_video","create_short_film","create_parody_music_video","create_music_video","create_clone_music_video","create_comic"]],
-  ["Pictures and graphics", ["generate_image","edit_image","relight_image","paint_image","make_graphic","remove_background","segment_image","upscale_image","image_to_svg","check_text"]],
-  ["Video clips and editing", ["generate_video","generate_singing_video","generate_dance_video","edit_video","retake_video","remove_object_from_video","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
+  ["Pictures and graphics", ["generate_image","edit_image","relight_image","paint_image","make_graphic","remove_background","segment_image","split_image_layers","upscale_image","image_to_svg","check_text"]],
+  ["Video clips and editing", ["generate_video","generate_singing_video","generate_dance_video","edit_video","retake_video","remove_object_from_video","remove_video_background","add_captions","reformat_video","stitch_videos","add_audio_to_video","interpolate_video","upscale_video","dub_video"]],
   ["Voice", ["generate_speech","generate_dialogue","create_podcast","convert_voice","register_voice"]],
   ["Music and sound", ["generate_music","generate_song_personal","repaint_music","generate_bgm","generate_sfx","generate_foley"]],
-  ["Songs and parody", ["separate_stems","analyze_song","generate_parody_song","make_duet_song"]],
+  ["Songs and parody", ["separate_stems","isolate_voice","find_beats","analyze_song","generate_parody_song","make_duet_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
   ["3D", ["generate_3d_model","create_3d_assembly","repaint_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model","build_vehicle","animate_3d_model"]],
   ["Read and find", ["transcribe_media","media_info","review_playthrough","list_recordings","search_library","list_assets","media_status"]],

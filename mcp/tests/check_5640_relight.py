@@ -10,6 +10,7 @@ from PIL import Image  # noqa: E402
 t = S.relight_prompt("golden_hour", "left")
 assert t.startswith("Relight the image using golden hour sunlight") and "coming from the left" in t
 assert "Change only the lighting" in t and "Keep the subject, the face, the pose" in t
+assert "outside the picture: add no lamp, candle, flame" in t, "5.65.0: the light's source is not drawn in"
 assert "green light from a screen" in S.relight_prompt("green light from a screen") and "coming from" not in S.relight_prompt("studio")
 assert all(S.relight_prompt(k) for k in S.RELIGHT) and len(S.RELIGHT) >= 10
 S.load_state()

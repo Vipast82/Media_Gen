@@ -35,6 +35,16 @@ RUN git clone https://github.com/ASLP-lab/SongEval.git /opt/songeval \
     && pip install --no-deps muq==0.1.0 easydict==1.15 \
     && python -c "import easydict, safetensors; print('song judge ok')"
 
+# 5.65.0: Beat This! (beat and downbeat times; MIT, code and weights) and Inworld Voice Isolator (voice / the rest at
+# 48 kHz; Apache-2.0, code and weights). Everything they need (torch, torchaudio, einops, rotary-embedding-torch, soxr,
+# soundfile, safetensors, huggingface-hub) is in requirements.lock already; --no-deps keeps torch 2.8 as it is.
+# Beat This! keeps its checkpoint (78 MB) on a university share, so it is fetched here and not at the first request;
+# the isolator's 524 MB come from Hugging Face at first use, into HF_HOME.
+RUN pip install --no-deps beat-this==1.1.0 inworld-voice-isolation==1.5.0 \
+    && python -c "import beat_this.inference, inworld.voice_isolation as v; print('beats and isolator ok', v.__version__)" \
+    && (python -c "from beat_this.inference import load_checkpoint; load_checkpoint('final0'); print('beat checkpoint cached')" \
+        || echo "beat checkpoint not fetched now; it downloads at the first request")
+
 COPY singer_api.py singer_job.py parody_map.py soulx_compat.py word_check.py vocal_shape.py audio_judge.py /app/
 EXPOSE 8197
 CMD ["python", "/app/singer_api.py"]

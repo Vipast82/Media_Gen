@@ -10,6 +10,12 @@ judge never fights ComfyUI or SoulX for the 4060 Ti. Each model is loaded only w
   clap     laion/larger_clap_general (Apache-2.0): how well a sound matches its text (cosine of the embeddings).
 
 score(items) -> one dict per item: {"speaker": 0.83, "aes": {"PQ": 7.2, ...}, "clap": 0.41} (only what was asked).
+
+5.65.0: two tools that are not judges ride the same worker (it is the one process here with torch that never takes
+the GPU from ComfyUI):
+  beats    Beat This! 1.1.0 (CPJKU, MIT): beat and downbeat times of a song, from its first second.
+  isolate  Inworld Voice Isolator 1.5 (Apache-2.0): a recording split into the voice and the rest, 48 kHz. The item
+           names where the two files go ("out", "out_rest") and the policy ("foreground", "both" or "vocals").
 """
 from __future__ import annotations
 
@@ -56,6 +62,37 @@ def _xclip_stand_in() -> None:
     sys.modules["x_clip"], sys.modules["x_clip.tokenizer"] = m, t
 
 
+BEATS_MODEL = os.environ.get("JUDGE_BEATS_MODEL", "final0")       # "small0" is 8 MB and nearly as good
+BEATS_MAX_SECONDS = 1200.0
+ISOLATOR_MODEL = os.environ.get("JUDGE_ISOLATOR_MODEL", "inworld/voice-isolator-v1.5")
+ISOLATE_MAX_SECONDS = 900.0
+ISOLATE_POLICIES = ("foreground", "both", "vocals")
+
+
+def load_start(path: str, rate: int, max_s: float, channels: int = 1) -> np.ndarray:
+    """Float32 at rate from the first second on (ffmpeg, so any format): [n] mono, or [channels, n]."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-t", f"{max_s:.3f}", "-ac", str(channels), "-ar",
+                          str(rate), "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    a = np.frombuffer(raw, np.float32).copy()
+    return a if channels == 1 else np.ascontiguousarray(a[:len(a) // channels * channels].reshape(-1, channels).T)
+
+
+def beat_summary(beats, downbeats) -> dict:
+    """What a caller needs of a beat grid: the times (3 decimals), the tempo (from the median gap between beats) and
+    the beats in a bar (the commonest count of beats from one downbeat to the next)."""
+    b = [round(float(t), 3) for t in beats]
+    d = [round(float(t), 3) for t in downbeats]
+    out: dict = {"beats": b, "downbeats": d, "bpm": None, "beats_per_bar": None}
+    gaps = [y - x for x, y in zip(b, b[1:]) if y - x > 0.05]
+    if gaps:
+        out["bpm"] = round(60.0 / float(np.median(gaps)), 1)
+    counts = [sum(1 for t in b if x - 0.02 <= t < y - 0.02) for x, y in zip(d, d[1:])]
+    counts = [c for c in counts if c > 0]
+    if counts:
+        out["beats_per_bar"] = int(max(set(counts), key=counts.count))
+    return out
+
+
 def load(path: str, rate: int, max_s: float = MAX_SECONDS) -> np.ndarray:
     """Mono float32 at rate (ffmpeg, so any format), the middle max_s seconds."""
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"],
@@ -73,6 +110,45 @@ class Judges:
         self.device = device
         self._spk = self._aes = self._clap = self._song = self._ears = None
         self._ref_cache: dict = {}
+        self._beats = None
+        self._iso: dict = {}
+
+    # ---- 5.65.0: beat grid (Beat This!)
+    def beat_grid(self, path: str) -> dict:
+        if self._beats is None:
+            from beat_this.inference import Audio2Beats
+            self._beats = Audio2Beats(checkpoint_path=BEATS_MODEL, device=self.device, float16=False, dbn=False)
+        wav = load_start(path, 22050, BEATS_MAX_SECONDS)
+        if len(wav) < 22050:
+            raise ValueError("under one second of sound")
+        beats, downbeats = self._beats(wav, 22050)
+        out = beat_summary(beats, downbeats)
+        out["seconds"] = round(len(wav) / 22050, 2)
+        return out
+
+    # ---- 5.65.0: voice and the rest (Inworld Voice Isolator)
+    def isolate(self, path: str, out: str, out_rest: Optional[str] = None, policy: str = "foreground") -> dict:
+        from inworld import voice_isolation as vi
+        if policy not in ISOLATE_POLICIES:
+            raise ValueError(f"policy must be one of {ISOLATE_POLICIES}")
+        iso = self._iso.get("model")
+        if iso is None:
+            iso = self._iso["model"] = vi.VoiceIsolator(ISOLATOR_MODEL, device=self.device)
+        if iso.policies:                               # v1.5 has the knob; v1 has one policy in its weights
+            iso.policy = policy
+        elif policy != "foreground":
+            raise ValueError(f"{ISOLATOR_MODEL} only keeps the main speaker")
+        stereo = policy == "vocals"                    # sung voices keep their two channels
+        wav = load_start(path, vi.SR, ISOLATE_MAX_SECONDS, 2 if stereo else 1)
+        if wav.shape[-1] < vi.SR // 2:
+            raise ValueError("under half a second of sound")
+        voice, rest = iso.separate(wav, vi.SR)
+        vi.save_audio(out, voice, vi.SR, subtype="PCM_24")
+        if out_rest:
+            vi.save_audio(out_rest, rest, vi.SR, subtype="PCM_24")
+        level = lambda x: round(float(20 * np.log10(max(1e-9, float(np.sqrt(np.mean(np.square(np.asarray(x, np.float32)))))))), 1)  # noqa: E731
+        return {"voice": out, "rest": out_rest, "rate": int(vi.SR), "seconds": round(wav.shape[-1] / vi.SR, 2),
+                "policy": policy, "voice_db": level(voice), "rest_db": level(rest)}
 
     # ---- speaker similarity
     def _speaker(self):
@@ -193,6 +269,16 @@ def score(items: list, device: str = "cpu", judges: Optional[Judges] = None) -> 
                 r["lyrics"] = j.lyrics_clarity(it["file"], it["lyrics"])
             except Exception as exc:  # noqa: BLE001
                 errs.append(f"lyrics: {str(exc)[:120]}")
+        if "beats" in want:
+            try:
+                r["beats"] = j.beat_grid(it["file"])
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"beats: {str(exc)[:200]}")
+        if "isolate" in want and it.get("out"):
+            try:
+                r["isolate"] = j.isolate(it["file"], it["out"], it.get("out_rest"), it.get("policy") or "foreground")
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"isolate: {str(exc)[:200]}")
         if "clap" in want and it.get("text"):
             try:
                 r["clap"] = round(j.clap_sim(it["file"], it["text"]), 4)

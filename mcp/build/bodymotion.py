@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -39,6 +40,15 @@ S2V_UNET = "wan2.2_s2v_14B_fp8_scaled.safetensors"
 S2V_LORA = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
 S2V_AUDIO = "wav2vec2_large_english_fp16.safetensors"
 
+# 5.65.0: SCAIL-2 as a second copier (ComfyUI 0.49 core nodes). fp8_scaled is the build reported faster than int8
+# on a 16 GB 4060 Ti; MEDIAGEN_SCAIL_UNET names another build already in models/diffusion_models.
+SCAIL_UNET = os.environ.get("MEDIAGEN_SCAIL_UNET", "").strip() or "wan2.1_14B_SCAIL_2_fp8_scaled.safetensors"
+SCAIL_DPO = "wan2.1_SCAIL_2_DPO_lora_bf16.safetensors"
+SAM31 = "sam3.1_multiplex_fp16.safetensors"
+SCAIL_WINDOW = 81                          # the model's chunk; each next chunk re-reads the last 5 frames
+SCAIL_OVERLAP = 5
+SCAIL_PLAN = {"quick": {"lora": 0.8, "steps": 6, "cfg": 1.0}, "careful": {"lora": 0.0, "steps": 40, "cfg": 5.0}}
+
 SOURCES = {
     A2_UNET: ("diffusion_models", "Comfy-Org/Wan-Animate-2", f"diffusion_models/{A2_UNET}"),
     CLIP_VISION: ("clip_vision", "Comfy-Org/Wan-Animate-2", f"clip_vision/{CLIP_VISION}"),
@@ -48,15 +58,22 @@ SOURCES = {
     S2V_UNET: ("diffusion_models", "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", f"split_files/diffusion_models/{S2V_UNET}"),
     S2V_LORA: ("loras", "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", f"split_files/loras/{S2V_LORA}"),
     S2V_AUDIO: ("audio_encoders", "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", f"split_files/audio_encoders/{S2V_AUDIO}"),
+    "wan2.1_14B_SCAIL_2_fp8_scaled.safetensors": ("diffusion_models", "Comfy-Org/SCAIL-2",
+                                                  "diffusion_models/wan2.1_14B_SCAIL_2_fp8_scaled.safetensors"),
+    "wan2.1_14B_SCAIL_2_int8_convrot.safetensors": ("diffusion_models", "Comfy-Org/SCAIL-2",
+                                                    "diffusion_models/wan2.1_14B_SCAIL_2_int8_convrot.safetensors"),
+    SCAIL_DPO: ("loras", "Comfy-Org/SCAIL-2", f"loras/{SCAIL_DPO}"),
 }
 SETS = {
     "wan_animate2": [A2_UNET, WAN_CLIP, CLIP_VISION, WAN_VAE_BF16],
     "wan_dancer": [DANCER_GLOBAL, DANCER_LOCAL, I2V_LORA, WAN_CLIP, CLIP_VISION, WAN_VAE_BF16],
     "wan_s2v": [S2V_UNET, S2V_LORA, S2V_AUDIO, WAN_CLIP, WAN_VAE],
+    "scail2": [SCAIL_UNET, SCAIL_DPO, I2V_LORA, WAN_CLIP, CLIP_VISION, WAN_VAE, SAM31],
 }
 LABELS = {"wan_animate2": "Wan Animate 2 (distilled, int8)", "wan_dancer": "Wan Dancer (global + local)",
-          "wan_s2v": "Wan 2.2 S2V (sound to video)"}
-LICENSES = {"Wan Animate 2": "Apache-2.0", "Wan Dancer": "Apache-2.0", "Wan 2.2 S2V": "Apache-2.0"}
+          "wan_s2v": "Wan 2.2 S2V (sound to video)", "scail2": "SCAIL-2 (copies a dance, 21 GB)"}
+LICENSES = {"Wan Animate 2": "Apache-2.0", "Wan Dancer": "Apache-2.0", "Wan 2.2 S2V": "Apache-2.0",
+            "SCAIL-2": "Apache-2.0 (zai-org/SCAIL-2)"}
 
 NEGATIVE = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，"
             "残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，"
@@ -117,14 +134,20 @@ CONSENT_TEXT = ("likeness_consent must be true: the photo shows you, or an adult
 # ------------------------------------------------------------------ checks
 def likeness_check(path: str) -> Optional[str]:
     """A refusal reason when the vision model reads the photo as someone under 18 or a well-known public figure it can
-    name; None otherwise (also when no vision model is set up: the consent statement stands)."""
+    name, or when the photo could not be checked at all (5.61: block first; 5.65.0 says which); None otherwise."""
     try:
         import private
     except Exception:  # noqa: BLE001
         return None
     try:
-        if private.picture_minor(path):
-            return "the photo looks like it shows someone under 18"
+        age = private.picture_age(path) if hasattr(private, "picture_age") else (
+            "minor" if private.picture_minor(path) else "adult")
+        if age == "unchecked":
+            # 5.65.0: the check blocks when it cannot look (5.61), and it said "looks under 18" for that too
+            return ("the photo could not be checked (the vision model is not answering), and a photo of a person is "
+                    "only used after the check passes: start the prompt LLM and try again")
+        if age == "minor":
+            return "the photo looks like it shows someone under 18, or the check could not tell"
         if not (S._llm_ready() and getattr(S, "PROMPT_LLM_VISION", "")):
             return None
         mime, b64 = private._jpeg_b64(Path(path))
@@ -476,6 +499,72 @@ def _finish(jid: str, job: dict, src: Path, notes: list, sound: Optional[str] = 
 
 
 # ------------------------------------------------------------------ dance like a clip (Wan Animate 2)
+def build_scail2(p: dict, prefix: str, names: dict) -> dict:
+    """One chunk of SCAIL-2 in Animation mode: the person of the photo does what the person of names["pose"] does
+    (the clip holds exactly this chunk's frames). SAM 3.1 tracks the person in the clip and in the photo; the model
+    needs both masks even for one dancer. names["prev0".."prev4"] are the last frames of the chunk before: the model
+    keeps them, and their copies at the start of this chunk's output are dropped."""
+    g = _G()
+    w, h = int(p["width"]), int(p["height"])
+    plan = SCAIL_PLAN[p.get("plan") if p.get("plan") in SCAIL_PLAN else "quick"]
+    model = g.n("1", "UNETLoader", unet_name=SCAIL_UNET, weight_dtype="default")
+    model = g.n("2", "LoraLoaderModelOnly", model=model, lora_name=SCAIL_DPO, strength_model=1.0)
+    if plan["lora"]:
+        model = g.n("2b", "LoraLoaderModelOnly", model=model, lora_name=I2V_LORA, strength_model=plan["lora"])
+    model = g.n("3", "ModelSamplingSD3", model=model, shift=5.0)
+    clip, pos, neg = _wan_text(g, WAN_CLIP, p["prompt"])
+    vae = g.n("4", "VAELoader", vae_name=WAN_VAE)
+    cv = g.n("5", "CLIPVisionLoader", clip_name=CLIP_VISION)
+    ref = g.n("6", "LoadImage", image=names["image"])
+    g.n("7", "LoadVideo", file=names["pose"])
+    frames = g.n("8", "GetVideoComponents", video=["7", 0])
+    cv_ref = g.n("10", "CLIPVisionEncode", clip_vision=cv, image=ref, crop="none")
+    g.n("s1", "CheckpointLoaderSimple", ckpt_name=SAM31)
+    who = g.n("s2", "CLIPTextEncode", clip=["s1", 1], text=p.get("subject") or "human")
+    track = dict(model=["s1", 0], detection_threshold=0.5, max_objects=1, detect_interval=1, conditioning=who)
+    g.n("s3", "SAM3_VideoTrack", images=frames, **track)
+    g.n("s4", "SAM3_VideoTrack", images=ref, **track)
+    g.n("s5", "SCAIL2ColoredMask", driving_track_data=["s3", 0], ref_track_data=["s4", 0], object_indices="",
+        sort_by="left_to_right", replacement_mode=False)
+    prev = [names[f"prev{i}"] for i in range(SCAIL_OVERLAP) if names.get(f"prev{i}")]
+    extra = {}
+    if len(prev) == SCAIL_OVERLAP:
+        batch = g.n("p0", "LoadImage", image=prev[0])
+        for i, name in enumerate(prev[1:], 1):
+            one = g.n(f"p{i}", "LoadImage", image=name)
+            batch = g.n(f"pb{i}", "ImageBatch", image1=batch, image2=one)
+        extra["previous_frames"] = batch
+    # the clip holds this chunk's own frames, so with frames to continue from the node's offset is the overlap
+    # (it takes the overlap off again and reads the clip from its first frame)
+    g.n("20", "WanSCAILToVideo", positive=pos, negative=neg, vae=vae, width=w, height=h, length=int(p["length"]),
+        batch_size=1, pose_strength=float(p.get("pose_strength") or 1.0), pose_start=0.0, pose_end=1.0,
+        video_frame_offset=SCAIL_OVERLAP if extra else 0, previous_frame_count=SCAIL_OVERLAP, pose_video=frames,
+        pose_video_mask=["s5", 0], replacement_mode=False, reference_image=ref, reference_image_mask=["s5", 1],
+        clip_vision_output=cv_ref, **extra)
+    g.n("21", "KSamplerSelect", sampler_name="euler")
+    g.n("22", "BasicScheduler", model=model, scheduler="simple", steps=int(plan["steps"]), denoise=1.0)
+    g.n("23", "SamplerCustom", model=model, add_noise=True, noise_seed=int(p["seed"]), cfg=float(plan["cfg"]),
+        positive=["20", 0], negative=["20", 1], sampler=["21", 0], sigmas=["22", 0], latent_image=["20", 2])
+    img = g.n("25", "VAEDecode", samples=["23", 0], vae=vae)
+    if extra:
+        img = g.n("26", "ImageFromBatch", image=img, batch_index=SCAIL_OVERLAP, length=4096)
+    g.n("30", "SaveImage", images=img, filename_prefix=prefix)
+    return dict(g)
+
+
+def scail_windows(frames: int) -> list[int]:
+    """Chunk lengths (4k+1, at most 81) covering `frames`: the first gives all its frames, each next one starts
+    SCAIL_OVERLAP frames back and gives the rest. A chunk is never shorter than 2 latent frames of new picture."""
+    out = [min(SCAIL_WINDOW, max(5, 4 * ((frames - 1 + 3) // 4) + 1))]
+    made = out[0]
+    while made < frames:
+        need = frames - made + SCAIL_OVERLAP
+        ln = min(SCAIL_WINDOW, max(SCAIL_OVERLAP + 8, 4 * ((need - 1 + 3) // 4) + 1))
+        out.append(ln)
+        made += ln - SCAIL_OVERLAP
+    return out
+
+
 def a2_windows(frames: int) -> list[int]:
     """Window lengths (4k+1) covering `frames`: the first gives all its frames, each next one repeats 1 frame."""
     out = [min(A2_WINDOW, max(5, 4 * ((frames - 1) // 4) + 1))]
@@ -542,7 +631,9 @@ def run_dance_copy(client, jid: str) -> None:
     if len(pose) < 5:
         raise RuntimeError("the dance clip gave fewer than 5 frames")
     total = len(pose)
-    wins = a2_windows(total)
+    scail = p.get("copier") == "scail2"
+    lap = SCAIL_OVERLAP if scail else 1                # frames a window shares with the one before
+    wins = scail_windows(total) if scail else a2_windows(total)
     prod = dict((S._get(jid) or {}).get("prod") or {})
     frames: list[str] = []
     target = None
@@ -554,23 +645,32 @@ def run_dance_copy(client, jid: str) -> None:
         if (S._get(jid) or {}).get("status") == "cancelled":
             raise S.JobCancelled()
         key = f"win{k}"
-        start = 0 if k == 0 else len(frames) - 1          # the overlap frame: this window starts on it
+        start = 0 if k == 0 else len(frames) - lap        # the overlap: this window starts on it
         if not prod.get(key):
             clip = work / f"pose{k:03d}.mp4"
             lst = work / f"pose{k:03d}.txt"
-            lst.write_text("".join(f"file '{f}'\nduration {1 / A2_FPS:.6f}\n" for f in pose[start:start + ln]))
+            cut = pose[start:start + ln]
+            if scail:                                     # a full chunk: the clip's last frame is held to the end
+                cut = cut + [pose[-1]] * (ln - len(cut))
+            lst.write_text("".join(f"file '{f}'\nduration {1 / A2_FPS:.6f}\n" for f in cut))
             S._ffmpeg_ok("-f", "concat", "-safe", "0", "-i", str(lst), "-fps_mode", "cfr", "-r", str(A2_FPS),
                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", str(clip),
                          what="a window of the dance clip")
             inputs = {"image": photo, "pose": str(clip)}
-            if k:
+            if k and scail:
+                inputs.update({f"prev{i}": f for i, f in enumerate(frames[-SCAIL_OVERLAP:])})
+            elif k:
                 inputs["prev"] = frames[-1]
             params = {"prompt": p["prompt"], "motion_prompt": p.get("motion_prompt"), "length": ln, "width": w,
                       "height": h, "seed": (int(p["seed"]) + k * 7919) % (2 ** 63),
                       "identity_strength": p.get("identity_strength") or 1.0, "inputs": inputs}
-            prod[key] = S.create_child(jid, {"tool": job["tool"], "workflow": "animate2", "kind": "it_frames",
-                                             "library": job["library"], "name": f"{job['name']}_w{k + 1}",
-                                             "model_label": LABELS["wan_animate2"], "params": params})
+            if scail:
+                params["plan"] = p.get("plan") or "quick"
+            prod[key] = S.create_child(jid, {"tool": job["tool"], "workflow": "scail2" if scail else "animate2",
+                                             "kind": "it_frames", "library": job["library"],
+                                             "name": f"{job['name']}_w{k + 1}",
+                                             "model_label": LABELS["scail2" if scail else "wan_animate2"],
+                                             "params": params})
             kids = list((S._get(jid) or {}).get("children") or [])
             S._update(jid, prod=prod, children=kids + [prod[key]])
         S._update(jid, progress=f"dancing window {k + 1} of {len(wins)} ({len(frames) / A2_FPS:.0f} s of "
@@ -607,8 +707,11 @@ def run_dance_copy(client, jid: str) -> None:
                  "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", *__import__("studio").TAG601, str(raw),
                  what="joining the windows")
     smooth = _interpolate(client, jid, raw, 2) if p.get("smooth", True) else None
-    notes = [f"Wan Animate 2: {len(wins)} window(s) of up to {A2_WINDOW} frames at {A2_FPS} fps, each continuing from "
-             "the last frame of the one before; the person's look comes from the photo, the motion from the clip"
+    notes = [(f"SCAIL-2 ({p.get('plan') or 'quick'}): {len(wins)} chunk(s) of up to {SCAIL_WINDOW} frames at {A2_FPS} "
+              f"fps, each continuing from the last {SCAIL_OVERLAP} frames of the one before; SAM 3.1 tracked the dancer"
+              if scail else
+              f"Wan Animate 2: {len(wins)} window(s) of up to {A2_WINDOW} frames at {A2_FPS} fps, each continuing from "
+              "the last frame of the one before") + "; the person's look comes from the photo, the motion from the clip"
              + ("; smoothed to 32 fps (FILM)" if smooth else "")]
     sound = p["inputs"].get("music") or (p["inputs"]["dance"] if p.get("keep_clip_audio", True) else None)
     sstart = float(p.get("music_start") or 0) if p["inputs"].get("music") else float(p.get("dance_start") or 0)
@@ -805,6 +908,10 @@ Two ways:
     in the song.
 plan: Wan Dancer only. "careful" plans the dance in 25 full steps (more movement expected, several minutes longer),
     "quick" in 6 distilled steps; "auto" (default) is careful at the best quality level, quick otherwise.
+copier: which model copies the clip. "auto" and "animate2": Wan Animate 2. "scail2": SCAIL-2 (new in 5.65, not yet
+    compared on this server): it follows the clip frame by frame with a mask of the dancer, in chunks of 81 frames;
+    with music only it always copies an LTX reference dance. plan "careful" runs it in 40 full steps (about 6 times
+    longer), otherwise 6 distilled steps. One dancer in the clip.
 prompt: optional, who and where ("a man in a black cowboy hat and jacket in a snowy barn yard at night").
 size: vertical (480x832, default), landscape, square, small_vertical / small_landscape (quicker).
 smooth: frame-interpolate the 16 fps copy mode to 32 fps (default true).
@@ -826,10 +933,10 @@ About 3 minutes per 5 s."""
 def register(server) -> None:
     global S
     S = server
-    S.BUILDERS.update({"animate2": build_animate2, "dancer": build_dancer, "s2v": build_s2v})
+    S.BUILDERS.update({"animate2": build_animate2, "dancer": build_dancer, "s2v": build_s2v, "scail2": build_scail2})
     S.LOCAL_RUNNERS.update({"dance_copy": run_dance_copy, "dance_music": run_dance_music, "s2v_long": run_s2v})
     for wf, secs in (("dance_copy", 12 * 3600), ("dance_music", 6 * 3600), ("s2v_long", 3 * 3600),
-                     ("animate2", 3600), ("dance", 4 * 3600), ("s2v", 3 * 3600)):
+                     ("animate2", 3600), ("scail2", 3 * 3600), ("dance", 4 * 3600), ("s2v", 3 * 3600)):
         S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, secs)
     S.MODEL_LICENSES.update(LICENSES)
     try:
@@ -852,7 +959,24 @@ def register(server) -> None:
                              prompt: Optional[str] = None, keep_clip_audio: bool = True, smooth: bool = True,
                              identity_strength: float = 1.0, engine: Literal["auto", "copy", "dancer"] = "auto",
                              plan: Literal["auto", "quick", "careful"] = "auto",
+                             copier: Literal["auto", "animate2", "scail2"] = "auto",
                              seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        if copier not in ("auto", "animate2", "scail2"):
+            raise ValueError("copier is auto, animate2 or scail2")
+        # 5.65.0: SCAIL-2 copies a dance too. auto stays Wan Animate 2 until the two have been compared on this card.
+        scail = copier == "scail2"
+        if scail:
+            S.engines28._need_comfy("copier='scail2'") if getattr(S, "engines28", None) else None
+
+        def copy_job(params: dict, label: str, minutes: int) -> str:
+            if scail:
+                params.update(copier="scail2", plan="careful" if plan == "careful" else "quick",
+                              width=params["width"] // 32 * 32, height=params["height"] // 32 * 32)
+                label = label.replace(LABELS["wan_animate2"], LABELS["scail2"])
+                minutes = round(minutes * (6 if plan == "careful" else 1.5))
+            return S.submit(tool="generate_dance_video", workflow="dance_copy", kind="video", library=lib,
+                            name=S.slug(name or "dance", "dance"), params=params, model_label=label,
+                            eta=f"about {minutes} minutes")
         if not dance_video and not music:
             raise ValueError("give dance_video (a clip whose moves to copy) or music (to dance to)")
         img = _photo(photo, "photo", likeness_consent)
@@ -877,16 +1001,15 @@ def register(server) -> None:
                       "keep_clip_audio": bool(keep_clip_audio), "smooth": bool(smooth),
                       "identity_strength": float(S._check_range("identity_strength", identity_strength, 0.5, 2.0)),
                       "seed": S._seed(seed), "inputs": inputs, "likeness_consent": True}
-            mins = max(5, round(secs / 5 * 10))
-            return S.submit(tool="generate_dance_video", workflow="dance_copy", kind="video", library=lib,
-                            name=S.slug(name or "dance", "dance"), params=params, model_label=LABELS["wan_animate2"],
-                            eta=f"about {mins} minutes")
+            return copy_job(params, LABELS["wan_animate2"], max(5, round(secs / 5 * 10)))
         mus = S._media(music, "audio", "music")
         length = float(S._probe(mus).get("duration") or 0)
         start = float(S._check_range("music_start_seconds", music_start_seconds, 0, 36000))
+        if engine == "dancer" and scail:
+            raise ValueError("copier='scail2' copies a dance clip; with engine='dancer' nothing is copied (use engine='copy' or 'auto')")
         if engine == "dancer" and style not in DANCER_STYLES:
             raise ValueError(f"Wan Dancer knows {', '.join(DANCER_STYLES)}; for {style} use engine='copy' or 'auto'")
-        use_copy = engine == "copy" or (engine == "auto" and (style not in DANCER_STYLES or not full_body(img)))
+        use_copy = engine == "copy" or (engine == "auto" and (scail or style not in DANCER_STYLES or not full_body(img)))
         if use_copy:                             # 5.46.3: LTX makes a reference dance; Wan Animate 2 copies it
             secs = round(float(S._check_range("seconds", seconds if seconds else min(15.0, max(5.0, length - start)),
                                               2, 60)), 2)
@@ -897,10 +1020,8 @@ def register(server) -> None:
                       "energy": energy, "keep_clip_audio": False, "smooth": bool(smooth),
                       "identity_strength": float(S._check_range("identity_strength", identity_strength, 0.5, 2.0)),
                       "seed": S._seed(seed), "inputs": {"image": img, "music": mus}, "likeness_consent": True}
-            return S.submit(tool="generate_dance_video", workflow="dance_copy", kind="video", library=lib,
-                            name=S.slug(name or "dance", "dance"), params=params,
-                            model_label="LTX-2.5 reference dance + " + LABELS["wan_animate2"],
-                            eta=f"about {max(12, round(secs / 5 * 10) + 8)} minutes")
+            return copy_job(params, "LTX-2.5 reference dance + " + LABELS["wan_animate2"],
+                            max(12, round(secs / 5 * 10) + 8))
         want = float(seconds or min(15.0, max(5.0, length - start)))
         secs = int(min(DANCER_MAX_SECONDS, max(5, round(want / 5) * 5)))
         if length and start + secs > length + 0.5:

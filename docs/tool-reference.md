@@ -1232,6 +1232,43 @@ Changed in v5.51 (name finder):
 - Votes are counted per part, from views whose mask covers at most 60% of the object and touches the part's box. Mirror pairs reach the middle, and a found piece may run past a misplaced box when it starts inside it.
 - After the P3-SAM / X-Part cut the pack's worker releases its models (it kept 7.1 GB on the card).
 
+### New in v5.64 and v5.65
+
+**relight_image**(image, library, light="studio", direction?, model="qwen"|"klein", seed?, name?)
+The same subject and scene under another light: studio, golden_hour, blue_hour, overcast, hard_sun, moonlight, candle,
+neon, rim, dramatic, fire, or your own words; direction left, right, above, below, behind or front. The light's source
+stays outside the picture.
+
+**generate_video**(..., multi_shot=["shot one", "shot two", ...])
+Several shots in one LTX-2.5 clip: the model cuts inside one generation and keeps the people and the place. `prompt`
+says who and where; each entry says what one shot shows. About 3.3 s per shot.
+
+**generate_texture**(..., maps="auto"|"learned"|"derived")
+"learned" reads base colour, normal, height, roughness and occlusion from the picture with Comfy Tatami (30 GB);
+"derived" computes them from the picture as before; "auto" uses Tatami when it is installed.
+
+**remove_video_background**(video, library, output="webm"|"prores"|"green"|"matte", colour="00B140", smooth=true,
+seconds?, keep_audio=true, name?)
+The subject of a clip on a transparent background (WebM with alpha or ProRes 4444), on a plain colour, or as the matte
+alone. Up to 2 minutes. The matte is always delivered too (`matte_mp4`).
+
+**split_image_layers**(image, library, layers=4, prompt?, size=640|1024, quality="standard"|"best", seed?, name?)
+One picture into 2-8 transparent PNG layers that stack back into it (Qwen-Image-Layered). Files: `png` (layer 1),
+`layer2_png`, ...
+
+**find_beats**(audio, library, click_preview=true, name?)
+Beat and downbeat times, tempo and beats in a bar (Beat This!). Files: `json`, and `mp3` (the song with a click on
+every beat). Needs the singer service.
+
+**isolate_voice**(audio, library, keep="main"|"everyone"|"singing", name?)
+A recording or a video's sound split into `voice` and `rest` (flac + mp3 each) at 48 kHz. Up to 15 minutes; runs on
+the CPU. Needs the singer service.
+
+**generate_dance_video**(..., copier="auto"|"animate2"|"scail2", plan="auto"|"quick"|"careful")
+`copier="scail2"` copies the dance clip with SCAIL-2 instead of Wan Animate 2 (one dancer; 19 GB). For music-only
+dances with Wan Dancer, `plan="careful"` plans the dance in 25 full steps and `energy` drives how hard the music
+moves the dancer.
+
 ### New in v5.51
 
 - `generate_bgm(quality="high")`: Stable Audio 3 Medium Base, the undistilled model, at 50 steps and cfg 7. Several

@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.64.0"
+SERVER_VERSION = "5.65.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -1549,7 +1549,8 @@ def eta_seconds(text: str) -> Optional[int]:
 # with lip sync said "2-4 minutes" and takes 17; generate_music said up to 8 minutes and takes 2).
 ETA_KEYS = ("quality_level", "quality", "lip_sync", "model", "engine", "video_engine", "resolution", "detail", "texture",
             "texture_model", "refiner", "sampling", "complete_parts", "parts_engine", "mode", "multiplier", "scale",
-            "steps", "width", "height", "megapixels", "fps", "angles", "singer_kind", "method", "qa", "plan")
+            "steps", "width", "height", "megapixels", "fps", "angles", "singer_kind", "method", "qa", "plan", "copier",
+            "output", "layers", "side", "keep", "click")
 ETA_SIZE_KEYS = ("duration", "seconds", "length")      # how much is made: time goes up with it
 ETA_RUNS = 8                                            # the most recent runs that count
 ETA_MIN_RUNS = 2
@@ -7000,8 +7001,10 @@ def relight_prompt(light: str, direction: Optional[str] = None) -> str:
     must not change."""
     words = RELIGHT.get(light) or _check_text("light", light, 400)
     where = f", {RELIGHT_FROM[direction]}" if direction in RELIGHT_FROM else ""
+    # 5.65.0: the first live "candle" put a lit candle into the picture; the source stays out of frame
     return (f"Relight the image using {words}{where}. Change only the lighting, the shadows and the colour of the "
-            "light. Keep the subject, the face, the pose, the clothes, the objects, the background and the framing "
+            "light. The source of the light is outside the picture: add no lamp, candle, flame, sign or any other "
+            "object. Keep the subject, the face, the pose, the clothes, the objects, the background and the framing "
             "exactly as they are.")
 
 
@@ -9198,6 +9201,14 @@ if bodymotion is not None:
     except ImportError as exc:
         clonevideo = None
         log.warning("clonevideo.py not loaded (%s); create_clone_music_video is off", exc)
+
+# ---------------------------------------------------------------- gap fills (gapfill.py, 5.65.0)
+try:
+    import gapfill  # noqa: E402
+    gapfill.register(sys.modules[__name__])
+except ImportError as exc:
+    gapfill = None
+    log.warning("gapfill.py not loaded (%s); remove_video_background and split_image_layers are off", exc)
 
 # ---------------------------------------------------------------- articulated 3D assemblies (assembly3d.py, 5.48.0)
 try:

@@ -1,5 +1,61 @@
 # Changelog
 
+## 5.65.0 (2026-12-23)
+Deploy: `bash deploy.sh mcp singer`. The singer image is rebuilt (two small packages are added; PyTorch stays as it
+is), which takes a while; `bash deploy.sh mcp` alone gives everything below except `find_beats` and `isolate_voice`,
+which then say that the singer service needs the rebuild. Nothing in ComfyUI changes.
+
+The gap fills from the research of 2026-12-23. **None of the five new paths has run on the server yet**; each is
+built from node inputs read from the running ComfyUI 0.49.0 (`/object_info`) or from the packages' own source, and
+checked without a GPU as far as that goes.
+
+**Checked on the server first (5.64.0)**
+- `relight_image`: golden hour from the left on the wooden cart: the light and the shadow moved, the cart did not
+  (Qwen, 64 s for two takes). The candle preset on FLUX 3 Klein lit the scene and also **put a lit candle into the
+  cart**. Fixed here: the instruction now says the light's source is outside the picture and nothing is added.
+- `generate_video(multi_shot=...)`: three shots in one 10 s clip, cuts at 3.8 s and 7.1 s, the same woman in the
+  same coat in all three (6 min 38 s). The first shot showed the stairs outside the tower instead of inside.
+- `generate_texture(maps="learned")` (Comfy Tatami) ran first time: oak planks, 5 min 46 s including the first load
+  of its 30 GB, against 34 s for derived maps. Learned maps read the boards as flat with grooves between them;
+  derived maps turn every dark stain into a pit (height and occlusion follow the colour). The learned normal map
+  holds the grooves and little of the fine grain, and the height map has a bright bump at each knot.
+- The dance tests were refused with "the photo looks like it shows someone under 18". The photo was never looked
+  at: the vision model was down, and the check blocks when it cannot look. Fixed here (the wording, not the block).
+
+**New tools**
+- **`remove_video_background`**: the subject of a clip on a transparent background (WebM with alpha, or ProRes
+  4444), on a plain colour for a chroma key, or as the black-and-white matte alone; the matte is always delivered
+  too. BiRefNet, the cut-out model already installed, on every frame, in pieces of 48 frames, with the matte
+  smoothed over three frames against flicker. Up to 2 minutes, worked at up to 1280 px. Nothing to download. The
+  research's first choice (SAM 3.1 + MatAnyone 2) needs a custom node pack and is not built.
+- **`split_image_layers`**: one picture into 2-8 transparent layers that stack back into it (Qwen-Image-Layered,
+  Apache-2.0; ComfyUI's own template with core nodes: 20 steps at 640 px, or 50 steps / 1024 px on request). 21 GB to
+  download (the Models page offers it). The result is checked: a layer that came back empty, or layers without
+  transparency, is said in the job's warning.
+- **`find_beats`**: every beat and downbeat of a song, the tempo and the beats in a bar (Beat This! 1.1.0, MIT), as
+  JSON, plus an mp3 of the song with a click on each beat to check the grid by ear. In the singer service, on the
+  CPU. Other pipelines can ask for the grid (`gapfill.beat_grid`, `gapfill.snap_to`); none uses it yet.
+- **`isolate_voice`**: a recording (or a video's sound) split into the voice and the rest at 48 kHz (Inworld Voice
+  Isolator 1.5, Apache-2.0): the main speaker, everyone who speaks, or sung voices in stereo. In the singer service,
+  on the CPU, so the GPU stays free; its 524 MB download at the first use.
+
+**Dance**
+- **SCAIL-2 as a second copier**: `generate_dance_video(copier="scail2")`. It follows the dance clip frame by frame
+  with a SAM 3.1 mask of the dancer (which the model needs even for one person), in chunks of 81 frames that each
+  continue from the last 5 frames of the one before; 6 distilled steps, or 40 full steps with `plan="careful"`. With
+  music only it copies an LTX reference dance, as Wan Animate 2 does. `copier="auto"` stays Wan Animate 2 until the
+  two have been compared on this card. 19 GB to download (SAM 3.1 and the shared Wan files are installed already).
+- A photo that could not be checked is refused as before, and the refusal now says so ("the photo could not be
+  checked (the vision model is not answering)") instead of claiming it looks under 18.
+
+**Smaller**
+- Time estimates keep runs apart by copier, cut-out output, layer count and what is kept of a voice.
+- The singer service lets a tool ask for a longer limit than the judges' 20 minutes (to 2 hours).
+- The console lists the four new tools under pictures, video and songs.
+
+Not built from the research: speaker diarisation, AudioSR and Seed-VC (each needs its own environment), and the
+beat grid inside the music-video cutters.
+
 ## 5.64.0 (2026-12-23)
 Deploy: `bash deploy.sh mcp`. Nothing in ComfyUI changes. The console was run in Chrome before release; the four
 generation changes below are built from sources read on 2026-12-23 and **have not run on the server yet**.

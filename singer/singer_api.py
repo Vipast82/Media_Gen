@@ -104,15 +104,21 @@ def run_score(jid: str):
         p.stdin.write(str(WORK / jid) + "\n")
         p.stdin.flush()
         t0 = time.time()
+        limit = SCORE_JOB_SECONDS
+        try:                                  # 5.65.0: a long job (splitting a whole song) may ask for more, to 2 hours
+            asked = float(json.loads((WORK / jid / "spec.json").read_text()).get("limit_seconds") or 0)
+            limit = max(limit, min(7200.0, asked)) if limit > 0 else limit
+        except (OSError, ValueError, TypeError):
+            pass
         while True:
             st = read_status(jid) or {}
             if st.get("state") in ("done", "failed", "cancelled"):
                 break
-            if SCORE_JOB_SECONDS > 0 and time.time() - t0 > SCORE_JOB_SECONDS and p.poll() is None:
+            if limit > 0 and time.time() - t0 > limit and p.poll() is None:
                 with _lock:               # the scorer is stuck in this job: stop it; the next job starts a new one
                     p.terminate()
                     _scorer["proc"] = None
-                write_status(jid, state="failed", error=f"the audio judges did not finish within {SCORE_JOB_SECONDS} s; "
+                write_status(jid, state="failed", error=f"the audio judges did not finish within {limit:.0f} s; "
                                                         "the scoring process was stopped")
                 break
             if p.poll() is not None:

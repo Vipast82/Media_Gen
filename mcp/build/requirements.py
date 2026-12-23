@@ -203,6 +203,10 @@ def needs(tool: str, args: dict) -> Optional[dict]:
                    "ideogram46" if m == "ideogram" else "klein")
     elif tool == "remove_background":
         req.append("rmbg3" if a.get("engine") == "rmbg3" else "birefnet")
+    elif tool == "remove_video_background":
+        req.append("birefnet")
+    elif tool == "split_image_layers":
+        req.append("qwen_layered")
     elif tool == "segment_image":
         eng = a.get("engine") or "auto"
         if eng == "auto":
@@ -340,7 +344,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             notes.append("Drama 3 keeps its 35B experts in system RAM (about 36 GB) and speaks slower than real time "
                          "on a 16 GB card.")
     elif tool == "generate_dance_video":
-        req.append("wan_animate2" if a.get("dance_video") else "wan_dancer")
+        req.append("scail2" if a.get("copier") == "scail2" else "wan_animate2" if a.get("dance_video") else "wan_dancer")
         req.append("klein")
         notes.append("FLUX 3 Klein extends the photo to the video's shape; FILM smooths the copied dance to 32 fps.")
     elif tool == "generate_singing_video":
@@ -1255,7 +1259,8 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
     if tool == "generate_foley":
         return {}
     if tool in ("generate_dance_video", "create_clone_music_video"):
-        return {"dance_video": workflow == "dance_copy" or bool((p.get("inputs") or {}).get("dance"))}
+        return {"dance_video": workflow == "dance_copy" or bool((p.get("inputs") or {}).get("dance")),
+                "copier": p.get("copier")}
     if tool == "dub_video":
         return {"lip_sync": p.get("lip_sync")}
     if tool in ("upscale_image", "generate_bgm", "generate_sfx"):

@@ -24,7 +24,7 @@ RUN fc-cache -f >/dev/null
 # memory compaction (with pinned memory fragmenting RAM that made the 3D clean-up 20-50x slow)
 ENV PYTHONUNBUFFERED=1 FONT_DIR=/usr/local/share/fonts/media-gen HF_HOME=/state/models/hf NUMPY_MADVISE_HUGEPAGE=0
 WORKDIR /app
-COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py mesh3d.py sheetviews.py texproject.py flatprop.py lathe.py legs.py qa3d.py partcheck.py geomcheck.py mesh_tools.py gameassets.py texture_ops.py reuse.py wfcheck.py animate3d.py requirements.py insight.py playthrough.py pt_ingest.py pt_issues.py pt_evidence.py pt_report.py freevram.py ultratex.py eyes.py glasses.py tailfix.py parts3d.py attach.py placefit.py engines26.py engines27.py polish.py duet.py bodymotion.py clonevideo.py bakecheck.py assembly3d.py engines28.py engines29.py engines30.py libtrash.py quality.py colormatch.py detail.py bench.py graphics.html /app/
+COPY server.py webui.py mcp_compat.py studio.py producer.py kit.py story.py models.py finish.py private.py mesh3d.py sheetviews.py texproject.py flatprop.py lathe.py legs.py qa3d.py partcheck.py geomcheck.py mesh_tools.py gameassets.py texture_ops.py reuse.py wfcheck.py animate3d.py requirements.py insight.py playthrough.py pt_ingest.py pt_issues.py pt_evidence.py pt_report.py freevram.py ultratex.py eyes.py glasses.py tailfix.py parts3d.py attach.py placefit.py engines26.py engines27.py polish.py duet.py bodymotion.py gapfill.py clonevideo.py bakecheck.py assembly3d.py engines28.py engines29.py engines30.py libtrash.py quality.py colormatch.py detail.py bench.py graphics.html /app/
 # model-viewer 4.0.0 (Apache-2.0, Google): draws 3D models for preview_3d_model
 COPY vendor/ /app/vendor/
 COPY ui/ /app/ui/

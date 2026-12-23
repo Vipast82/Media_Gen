@@ -1159,19 +1159,27 @@ def adult_check(idea: str) -> None:
         raise _refuse(found)
 
 
-def picture_minor(path, fail_closed: bool = True) -> bool:
-    """True when the vision LLM says someone in the picture looks under 18, or that it cannot tell. 5.61: block first:
-    without a vision LLM, or when the check fails, the answer is fail_closed (True: treated as a minor)."""
+def picture_age(path) -> str:
+    """What the vision LLM says of the people in a picture: "adult", "minor" (someone looks under 18, or it cannot
+    tell) or "unchecked" (no vision LLM, or it did not answer). 5.65.0: split out of picture_minor so a caller can
+    say which of the two it was; both still block."""
     if not (S._llm_ready() and S.PROMPT_LLM_VISION):
-        return fail_closed
+        return "unchecked"
     try:
         mime, b64 = _jpeg_b64(Path(path))
         ans = _llm(LOOK_SYSTEM, [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
                                  {"type": "text", "text": "Does anyone in this picture look under 18?"}], 150, 0.0)
-        return ans.get("minor") is not False or ans.get("unsure") is True
+        return "minor" if (ans.get("minor") is not False or ans.get("unsure") is True) else "adult"
     except Exception as exc:  # noqa: BLE001
         log.warning("picture age check failed: %s", exc)
-        return fail_closed
+        return "unchecked"
+
+
+def picture_minor(path, fail_closed: bool = True) -> bool:
+    """True when the vision LLM says someone in the picture looks under 18, or that it cannot tell. 5.61: block first:
+    without a vision LLM, or when the check fails, the answer is fail_closed (True: treated as a minor)."""
+    got = picture_age(path)
+    return fail_closed if got == "unchecked" else got == "minor"
 
 
 def public_figure(path) -> Optional[str]:
