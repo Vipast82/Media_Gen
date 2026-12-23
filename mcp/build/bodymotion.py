@@ -75,6 +75,19 @@ DANCER_PIECE = 149
 DANCER_FPS = 30
 DANCER_STYLES = {"street": "街舞", "kpop": "韩舞", "latin": "拉丁舞", "tap": "踢踏舞", "classical": "古典舞"}
 DANCER_ENERGY = {"low": "低", "medium": "中等", "high": "高", "max": "最大"}
+# 5.64.0: what "energy" sets. Three live runs (2026-12-22: medium, medium from 8 s into the song, max) came out with a
+# dancer who barely moved, whatever the setting. Read at the source (ComfyUI's template and nodes_wandancer.py, the
+# Wan-Dancer scripts): the dance is decided by the GLOBAL pass; the amplitude words go to the LOCAL pass only, which
+# fills in between the global pass's keyframes and cannot add movement. So energy now also sets how hard the music
+# drives the plan (audio_inject_scale on the global pass, the one numeric control the model has), and the local prompt
+# uses the wording of the model's own captions: an average and a largest amplitude, and the frame rate.
+DANCER_AMPLITUDE = {"low": ("低", "低"), "medium": ("中等", "中等"), "high": ("高", "高"), "max": ("高", "最大")}
+DANCER_DRIVE = {"low": 0.8, "medium": 1.0, "high": 1.3, "max": 1.6}
+# The plan itself: ComfyUI's template runs the global pass distilled (lightx2v at strength 3, 6 steps, CFG 1). At CFG 1
+# the negative prompt (the one that says "static, motionless") is not applied and the skip-layer guidance has nothing
+# to act on. "careful" is the template's other switch position: no distill LoRA, 25 steps, CFG 5 (the model's own
+# script uses 48 steps, CFG 5). The local pass is unchanged.
+DANCER_PLAN = {"quick": {"lora": True, "steps": 6, "cfg": 1.0}, "careful": {"lora": False, "steps": 25, "cfg": 5.0}}
 # 5.46.3: the moves of a reference dance clip made by LTX for the copy route (any style; Wan Dancer knows five)
 STYLE_MOVES = {
     "street": "a hip-hop street dance with grooves, bounces and quick footwork",
@@ -248,7 +261,9 @@ def build_dancer(p: dict, prefix: str, names: dict) -> dict:
     secs = int(p["seconds"])
     pieces = max(1, secs // 5)
     style = "一个人正在跳舞，舞蹈种类是" + DANCER_STYLES[p["style"]]
-    energy = ",图像清晰程度高,人物动作幅度" + DANCER_ENERGY[p["energy"]]
+    avg, top = DANCER_AMPLITUDE[p["energy"]]
+    energy = f",图像清晰程度高,人物动作平均幅度{avg},人物动作最大幅度{top}。, 帧率是{DANCER_FPS}fps。"
+    plan = DANCER_PLAN[p.get("plan") if p.get("plan") in DANCER_PLAN else "quick"]
     clip = g.n("t1", "CLIPLoader", clip_name=WAN_CLIP, type="wan", device="default")
     neg = g.n("t3", "CLIPTextEncode", clip=clip, text=NEGATIVE)
     vae = g.n("1", "VAELoader", vae_name=WAN_VAE_BF16)
@@ -261,18 +276,20 @@ def build_dancer(p: dict, prefix: str, names: dict) -> dict:
     cv_ref = g.n("7", "CLIPVisionEncode", clip_vision=cv, image=ref, crop="none")
     # global pass: the plan of the whole dance
     g.n("10", "UNETLoader", unet_name=DANCER_GLOBAL, weight_dtype="default")
-    g.n("11", "LoraLoaderModelOnly", model=["10", 0], lora_name=I2V_LORA, strength_model=3.0)
-    g.n("12", "ModelSamplingSD3", model=["11", 0], shift=5.0)
+    if plan["lora"]:
+        g.n("11", "LoraLoaderModelOnly", model=["10", 0], lora_name=I2V_LORA, strength_model=3.0)
+    g.n("12", "ModelSamplingSD3", model=["11", 0] if plan["lora"] else ["10", 0], shift=5.0)
     g.n("13", "SkipLayerGuidanceDiTSimple", model=["12", 0], double_layers="9", single_layers="", start_percent=0.0,
         end_percent=1.0)
-    g.n("14", "WanDancerEncodeAudio", audio=song, video_frames=DANCER_PIECE, audio_inject_scale=1.0)
+    g.n("14", "WanDancerEncodeAudio", audio=song, video_frames=DANCER_PIECE,
+        audio_inject_scale=float(DANCER_DRIVE[p["energy"]]))
     g.n("15", "StringConcatenate", string_a=style, string_b=["14", 1], delimiter=" ")
     gpos = g.n("16", "CLIPTextEncode", clip=clip, text=["15", 0])
     g.n("17", "WanDancerVideo", positive=gpos, negative=neg, vae=vae, width=w, height=h, length=DANCER_PIECE,
         clip_vision_output=cv_ref, clip_vision_output_ref=cv_ref, start_image=ref, audio_encoder_output=["14", 0])
-    g.n("18", "CFGGuider", model=["13", 0], positive=["17", 0], negative=["17", 1], cfg=1.0)
+    g.n("18", "CFGGuider", model=["13", 0], positive=["17", 0], negative=["17", 1], cfg=float(plan["cfg"]))
     g.n("19", "KSamplerSelect", sampler_name="euler")
-    g.n("20", "BasicScheduler", model=["13", 0], scheduler="simple", steps=6, denoise=1.0)
+    g.n("20", "BasicScheduler", model=["13", 0], scheduler="simple", steps=int(plan["steps"]), denoise=1.0)
     g.n("21", "RandomNoise", noise_seed=int(p["seed"]))
     g.n("22", "SamplerCustomAdvanced", noise=["21", 0], guider=["18", 0], sampler=["19", 0], sigmas=["20", 0],
         latent_image=["17", 2])
@@ -629,7 +646,10 @@ def run_dance_music(client, jid: str) -> None:
         if not p2:
             raise
         return run_dance_music(client, jid)
-    notes = [f"Wan Dancer: a {p['style']} dance at {p['energy']} energy planned from the song's beats (global pass) and "
+    careful = p.get("plan") == "careful"
+    notes = [f"Wan Dancer: a {p['style']} dance at {p['energy']} energy planned from the song's beats (global pass, "
+             + ("25 steps at CFG 5 without the speed-up LoRA" if careful else "the quick 6-step plan")
+             + f", music drive {DANCER_DRIVE[p['energy']]:g}) and "
              f"rendered in {max(1, int(p['seconds']) // 5)} piece(s) of {DANCER_PIECE} frames at {DANCER_FPS} fps "
              "(local pass); the song is the soundtrack"]
     _finish(jid, job, Path(got), notes, None, 0.0, float(p["seconds"]))
@@ -781,7 +801,10 @@ Two ways:
     otherwise - a close-up or waist-up photo, or a style such as country, two_step, disco, swing or ballroom - LTX
     first makes a reference dance in that style and Wan Animate 2 copies it onto the person (keeps the face; Wan
     Dancer invents a different dancer from a close-up). engine "copy" or "dancer" forces one. energy: low, medium,
-    high or max. music_start_seconds picks where in the song.
+    high or max (how hard the music drives the dance, and how large the moves are). music_start_seconds picks where
+    in the song.
+plan: Wan Dancer only. "careful" plans the dance in 25 full steps (more movement expected, several minutes longer),
+    "quick" in 6 distilled steps; "auto" (default) is careful at the best quality level, quick otherwise.
 prompt: optional, who and where ("a man in a black cowboy hat and jacket in a snowy barn yard at night").
 size: vertical (480x832, default), landscape, square, small_vertical / small_landscape (quicker).
 smooth: frame-interpolate the 16 fps copy mode to 32 fps (default true).
@@ -828,6 +851,7 @@ def register(server) -> None:
                              size: Literal["vertical", "landscape", "square", "small_vertical", "small_landscape"] = "vertical",
                              prompt: Optional[str] = None, keep_clip_audio: bool = True, smooth: bool = True,
                              identity_strength: float = 1.0, engine: Literal["auto", "copy", "dancer"] = "auto",
+                             plan: Literal["auto", "quick", "careful"] = "auto",
                              seed: Optional[int] = None, name: Optional[str] = None) -> str:
         if not dance_video and not music:
             raise ValueError("give dance_video (a clip whose moves to copy) or music (to dance to)")
@@ -881,8 +905,9 @@ def register(server) -> None:
         secs = int(min(DANCER_MAX_SECONDS, max(5, round(want / 5) * 5)))
         if length and start + secs > length + 0.5:
             secs = int(max(5, ((length - start) // 5) * 5))
+        how = plan if plan in DANCER_PLAN else ("careful" if S.quality_for() == "best" else "quick")
         params = {"prompt": text, "width": w, "height": h, "seconds": secs, "music_start": start, "style": style,
-                  "energy": energy, "seed": S._seed(seed), "inputs": {"image": img, "music": mus},
+                  "energy": energy, "plan": how, "seed": S._seed(seed), "inputs": {"image": img, "music": mus},
                   "likeness_consent": True}
         return S.submit(tool="generate_dance_video", workflow="dance_music", kind="video", library=lib,
                         name=S.slug(name or "dance", "dance"), params=params, model_label=LABELS["wan_dancer"],

@@ -1549,7 +1549,7 @@ def eta_seconds(text: str) -> Optional[int]:
 # with lip sync said "2-4 minutes" and takes 17; generate_music said up to 8 minutes and takes 2).
 ETA_KEYS = ("quality_level", "quality", "lip_sync", "model", "engine", "video_engine", "resolution", "detail", "texture",
             "texture_model", "refiner", "sampling", "complete_parts", "parts_engine", "mode", "multiplier", "scale",
-            "steps", "width", "height", "megapixels", "fps", "angles", "singer_kind", "method", "qa")
+            "steps", "width", "height", "megapixels", "fps", "angles", "singer_kind", "method", "qa", "plan")
 ETA_SIZE_KEYS = ("duration", "seconds", "length")      # how much is made: time goes up with it
 ETA_RUNS = 8                                            # the most recent runs that count
 ETA_MIN_RUNS = 2
