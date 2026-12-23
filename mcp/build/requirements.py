@@ -344,7 +344,9 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             notes.append("Drama 3 keeps its 35B experts in system RAM (about 36 GB) and speaks slower than real time "
                          "on a 16 GB card.")
     elif tool == "generate_dance_video":
-        req.append("scail2" if a.get("copier") == "scail2" else "wan_animate2" if a.get("dance_video") else "wan_dancer")
+        # 5.65.1: music alone copies an LTX reference dance too; Wan Dancer only when it is asked for
+        req.append("scail2" if a.get("copier") == "scail2" else
+                   "wan_dancer" if a.get("engine") == "dancer" and not a.get("dance_video") else "wan_animate2")
         req.append("klein")
         notes.append("FLUX 3 Klein extends the photo to the video's shape; FILM smooths the copied dance to 32 fps.")
     elif tool == "generate_singing_video":
@@ -352,7 +354,7 @@ def needs(tool: str, args: dict) -> Optional[dict]:
         req.append("klein")
     elif tool == "create_clone_music_video":
         req += ["infinitetalk", "wan_s2v", "klein"]
-        req.append("wan_animate2" if a.get("dance_video") else "wan_dancer")
+        req.append("wan_dancer" if a.get("dance_engine") == "dancer" and not a.get("dance_video") else "wan_animate2")
     elif tool == "generate_foley":
         req.append("hvfoley")
         packs += _pack_missing(["HunyuanFoleySampler"])
@@ -1260,7 +1262,7 @@ def job_args(tool: str, workflow: str, params: dict) -> dict:
         return {}
     if tool in ("generate_dance_video", "create_clone_music_video"):
         return {"dance_video": workflow == "dance_copy" or bool((p.get("inputs") or {}).get("dance")),
-                "copier": p.get("copier")}
+                "copier": p.get("copier"), "engine": "dancer" if workflow == "dance_music" else None}
     if tool == "dub_video":
         return {"lip_sync": p.get("lip_sync")}
     if tool in ("upscale_image", "generate_bgm", "generate_sfx"):

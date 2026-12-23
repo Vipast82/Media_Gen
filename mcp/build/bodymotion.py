@@ -899,19 +899,17 @@ Two ways:
     the look comes from the photo. Any dance or performance clip works (a music video, a TikTok dance, yourself).
     dance_start_seconds / seconds pick the part (up to 120 s). The clip's own sound is kept unless music is given
     (keep_clip_audio=false for silence).
-  music only -> they dance to the song. engine "auto" (default): with a FULL-BODY photo and a Wan Dancer style
-    (street, kpop, latin, tap, classical) Wan Dancer plans the dance from the beats (5-30 s, rounded to 5);
-    otherwise - a close-up or waist-up photo, or a style such as country, two_step, disco, swing or ballroom - LTX
-    first makes a reference dance in that style and Wan Animate 2 copies it onto the person (keeps the face; Wan
-    Dancer invents a different dancer from a close-up). engine "copy" or "dancer" forces one. energy: low, medium,
-    high or max (how hard the music drives the dance, and how large the moves are). music_start_seconds picks where
-    in the song.
-plan: Wan Dancer only. "careful" plans the dance in 25 full steps (more movement expected, several minutes longer),
-    "quick" in 6 distilled steps; "auto" (default) is careful at the best quality level, quick otherwise.
-copier: which model copies the clip. "auto" and "animate2": Wan Animate 2. "scail2": SCAIL-2 (new in 5.65, not yet
-    compared on this server): it follows the clip frame by frame with a mask of the dancer, in chunks of 81 frames;
-    with music only it always copies an LTX reference dance. plan "careful" runs it in 40 full steps (about 6 times
-    longer), otherwise 6 distilled steps. One dancer in the clip.
+  music only -> they dance to the song. engine "auto" (default) and "copy": LTX first makes a reference dance in
+    the asked style (street, kpop, latin, tap, classical, country, two_step, disco, swing, ballroom) and the copier
+    puts it onto the person, which keeps their face. engine "dancer": Wan Dancer plans the dance from the beats
+    (full-body photo; street, kpop, latin, tap, classical; 5-30 s, rounded to 5). On this server Wan Dancer has only
+    ever produced a sway, so it is no longer chosen by itself. energy: low, medium, high or max. music_start_seconds
+    picks where in the song.
+plan: Wan Dancer and SCAIL-2 only. "quick" (also "auto") is the distilled 6-step plan; "careful" is the full-step
+    plan: for Wan Dancer 25 steps (about four times longer, and it moved less when tried), for SCAIL-2 40 steps.
+copier: which model copies the clip. "auto" and "animate2": Wan Animate 2. "scail2": SCAIL-2: it follows the clip
+    frame by frame with a mask of the dancer, in chunks of 81 frames. In the one comparison so far (5 s, same photo
+    and clip) it followed the clip more closely and took 5.9 minutes against 8.7. One dancer in the clip.
 prompt: optional, who and where ("a man in a black cowboy hat and jacket in a snowy barn yard at night").
 size: vertical (480x832, default), landscape, square, small_vertical / small_landscape (quicker).
 smooth: frame-interpolate the 16 fps copy mode to 32 fps (default true).
@@ -1009,7 +1007,11 @@ def register(server) -> None:
             raise ValueError("copier='scail2' copies a dance clip; with engine='dancer' nothing is copied (use engine='copy' or 'auto')")
         if engine == "dancer" and style not in DANCER_STYLES:
             raise ValueError(f"Wan Dancer knows {', '.join(DANCER_STYLES)}; for {style} use engine='copy' or 'auto'")
-        use_copy = engine == "copy" or (engine == "auto" and (scail or style not in DANCER_STYLES or not full_body(img)))
+        # 5.65.1: "auto" copies a reference dance for every music-only request. Wan Dancer was run five times on this
+        # server (quick and careful plans, medium to max energy, music drive up to 1.6): each time the person swayed
+        # or lifted their arms and did not dance, and the careful plan took 65 minutes for 5 s. It stays as
+        # engine="dancer".
+        use_copy = engine in ("copy", "auto")
         if use_copy:                             # 5.46.3: LTX makes a reference dance; Wan Animate 2 copies it
             secs = round(float(S._check_range("seconds", seconds if seconds else min(15.0, max(5.0, length - start)),
                                               2, 60)), 2)
@@ -1026,7 +1028,7 @@ def register(server) -> None:
         secs = int(min(DANCER_MAX_SECONDS, max(5, round(want / 5) * 5)))
         if length and start + secs > length + 0.5:
             secs = int(max(5, ((length - start) // 5) * 5))
-        how = plan if plan in DANCER_PLAN else ("careful" if S.quality_for() == "best" else "quick")
+        how = plan if plan in DANCER_PLAN else "quick"      # 5.65.1: careful moved less and took four times as long
         params = {"prompt": text, "width": w, "height": h, "seconds": secs, "music_start": start, "style": style,
                   "energy": energy, "plan": how, "seed": S._seed(seed), "inputs": {"image": img, "music": mus},
                   "likeness_consent": True}

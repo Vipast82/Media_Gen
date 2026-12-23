@@ -1,35 +1,54 @@
 # Changelog
 
-## 5.65.1 (2026-12-23, in progress: live tests of 5.65.0 still running)
-Deploy: `bash deploy.sh mcp`.
+## 5.65.1 (2026-12-23)
+Deploy: `bash deploy.sh mcp`. Nothing in ComfyUI or the singer service changes.
 
-**Ran on the server (5.65.0)**
-- `find_beats`: 150 BPM, 4 beats in a bar, 112 beats in a 45 s song, in 5 s.
-- `isolate_voice`: 10 s of a storm scene in 53 s on the CPU; the voice track is silent (-58 to -86 dB) while only
-  wind and footsteps sound, and carries the spoken line.
-- `remove_video_background`: 168 frames at 832x480 in 66 s with hair strands kept; 151 frames at 1280x704 on green
-  in 40 s.
+**What 5.65.0 did on the server** (every new path ran)
+
+| Path | Result |
+|---|---|
+| `find_beats` | 150 BPM, 4 beats in a bar, 112 beats in a 45 s song, in 5 s. The file lost its beat list (fixed below). |
+| `isolate_voice`, speech mixed with storm noise at equal level | The voice file matches the clean speech: correlation 0.985, SI-SDR 15.0 dB (the mix: 0.706 and 0 dB). The rest file matches the noise as closely and holds no speech. 6.7 s of sound in under a minute on the CPU. |
+| `isolate_voice`, the storm scene | Looked empty: the clip holds one spoken line. Transcripts: "There you are" in the source and in the voice file, no speech in the rest file. |
+| `remove_video_background` | 168 frames at 832x480 in 66 s, hair strands kept; 151 frames at 1280x704 on green in 40 s. |
+| `split_image_layers`, 3 layers of the cart | 4 min 33 s with the first load of 20 GB. The PNGs have transparency. Layer 1 is the white background, layer 3 a clean cart body, layer 2 the handle with a smeared guess at what was behind the cart. |
+| `copier="scail2"` against Wan Animate 2, same photo and 5 s clip | SCAIL-2: 5 min 53 s, one chunk, and it follows the clip more closely (motion 1.01 against the clip's 1.22; Wan Animate 2: 0.66 in 8 min 41 s). Chunks after the first have not run yet. |
+| Wan Dancer, careful plan, high energy | 65 minutes for 5 s, and the man lifts his forearms. Motion 0.69: less than the quick plan. |
+| Wan Dancer, quick plan, max energy (music drive 1.6) | 16 minutes; a sway (motion 1.2). |
+
+**Speed**
+- **A model larger than the card now gets the card.** ComfyUI's log for Wan Dancer: "loaded partially; 5148 MB usable,
+  4946 MB loaded, 12546 MB offloaded". The 18 GB model was loaded while the text encoder (6.4 GB), CLIP vision and
+  the VAE were still on the card; a model that cannot fit whole is given what is free at that moment. The encoders
+  left afterwards and 8.6 GB sat unused through the sampling, at 135-150 s a step. Other models in the same log get
+  12.3-12.9 GB. Every model is now unloaded right before sampling for Wan Dancer, Wan Animate 2, SCAIL-2 and Wan
+  S2V (`FREE_BEFORE_SAMPLING=0` turns it off; `FREE_BEFORE_SAMPLING_MODELS` names more). **Not yet measured.**
+- `find_beats` and `isolate_voice` run in the lane beside the GPU queue, as captions and edits do: both are CPU work,
+  and a 5-second beat job waited behind an hour of dance videos.
+
+**Dance**
+- **A music-only dance copies a reference dance by default** (LTX makes the dance, the copier puts it onto the
+  person). Wan Dancer has now been run five times here, on both plans and up to the strongest music drive, and has
+  never produced more than a sway; it stays as `engine="dancer"`.
+- The careful plan is no longer chosen at the best quality level, and its estimate is three times the quick one.
+- `copier="auto"` stays Wan Animate 2 until SCAIL-2's chunk-to-chunk continuation has run.
 
 **Fixed**
 - **`find_beats` lost its beat list.** The file held the job's details and the number of beats, not the beats: the
   details file of a result is `<its name>.json`, which for a JSON result is the result itself, and it was written
   second. One file now holds both.
+- **`isolate_voice` did not say how much voice it found.** The result now says where the voice track holds sound
+  ("for 3.8 s of 10.0 s (4.8-7.8 s, 9.0-9.8 s)") and warns when that is under a second or a tenth of the recording.
 - **Jobs of the new tools read "queued" while they ran** (find_beats, isolate_voice, split_image_layers) and had no
   run time, so they could never get a learned time estimate. Each now marks itself as started.
-
-- **`isolate_voice` did not say how much voice it found.** The first live result was a voice file that is silent
-  for 9 of its 10 seconds (the test clip holds one short spoken line), and the result read as a success. The result
-  now says where the voice track holds sound ("for 3.8 s of 10.0 s (4.8-7.8 s, 9.0-9.8 s)") and warns when that is
-  under a second or under a tenth of the recording.
-- **`find_beats` and `isolate_voice` waited behind the GPU queue** though both run on the CPU. They now run in the
-  lane beside it, as captions and edits do.
+- The Models page asks for the files the dance defaults use (Wan Animate 2, not Wan Dancer).
 
 **New**
 - **Cuts on the beat in `create_clone_music_video`** (`beat_cuts`, default true). When the shot plan is first made
   the song's beat grid is read, and each cut between two shots moves to the nearest downbeat within 0.6 s. A cut
   placed by where the singing starts or stops moves at most a quarter second, to any beat. No shot becomes shorter
   than 2.4 s, the first start and the last end stay, and without the singer service the plan is as before. The
-  result says how many cuts moved.
+  result says how many cuts moved. Not yet run on the server.
 
 ## 5.65.0 (2026-12-23)
 Deploy: `bash deploy.sh mcp singer`. The singer image is rebuilt (two small packages are added; PyTorch stays as it

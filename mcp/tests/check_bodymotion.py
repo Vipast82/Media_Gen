@@ -84,7 +84,7 @@ j = S.capture_job("generate_dance_video", photo=str(tmp / "me.png"), library="pe
                   dance_video=str(tmp / "dance.mp4"))
 check(j["workflow"] == "dance_copy" and abs(j["params"]["seconds"] - 6) < 0.3, "copy mode takes the clip's length")
 j = S.capture_job("generate_dance_video", photo=str(tmp / "me.png"), library="personal", likeness_consent=True,
-                  music=str(tmp / "song.wav"), seconds=12, style="tap")
+                  music=str(tmp / "song.wav"), seconds=12, style="tap", engine="dancer")     # 5.65.1: by request only
 check(j["workflow"] == "dance_music" and j["params"]["seconds"] == 10, "music mode rounds to 5 s")
 j = S.capture_job("generate_singing_video", photo=str(tmp / "me.png"), audio=str(tmp / "song.wav"),
                   library="personal", likeness_consent=True, audio_start_seconds=30)

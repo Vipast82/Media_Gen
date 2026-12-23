@@ -1264,10 +1264,15 @@ every beat). Needs the singer service.
 A recording or a video's sound split into `voice` and `rest` (flac + mp3 each) at 48 kHz. Up to 15 minutes; runs on
 the CPU. Needs the singer service.
 
-**generate_dance_video**(..., copier="auto"|"animate2"|"scail2", plan="auto"|"quick"|"careful")
-`copier="scail2"` copies the dance clip with SCAIL-2 instead of Wan Animate 2 (one dancer; 19 GB). For music-only
-dances with Wan Dancer, `plan="careful"` plans the dance in 25 full steps and `energy` drives how hard the music
-moves the dancer.
+**generate_dance_video**(..., engine="auto"|"copy"|"dancer", copier="auto"|"animate2"|"scail2", plan="auto"|"quick"|"careful")
+Since 5.65.1 a music-only dance copies an LTX reference dance onto the person (`engine="auto"` and `"copy"`); Wan
+Dancer runs only with `engine="dancer"` (on this server it has only produced a sway). `copier="scail2"` copies with
+SCAIL-2 instead of Wan Animate 2 (one dancer; 19 GB): closer to the clip and quicker in the one comparison so far.
+`plan="careful"` is the full-step plan (Wan Dancer 25 steps, SCAIL-2 40 steps); "auto" is the quick plan.
+
+**create_clone_music_video**(..., beat_cuts=true)
+Cuts between shots are moved onto the song's beat (downbeats within 0.6 s; cuts where singing starts or stops at
+most 0.25 s). Needs the singer service; without it the plan is unchanged.
 
 ### New in v5.51
 
