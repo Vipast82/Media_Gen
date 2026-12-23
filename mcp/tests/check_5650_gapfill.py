@@ -236,7 +236,13 @@ j = store["L1"]
 assert j["status"] == "done" and list(j["files"]) == ["png", "layer2_png", "layer3_png"], j["files"]
 assert made["graph"]["1"]["inputs"]["image"] == "mcp_L1_layers.png" and made["graph"]["12"]["inputs"]["layers"] == 3
 assert "layer 1: 100% of the picture, layer 2: 25% of the picture, layer 3: 0% of the picture" in j["notes"][0], j["notes"]
-assert j["warning"] == "layer 3 is empty", "the layers are taken in the order ComfyUI numbered them"
+assert j["warning"] == "layer 3 is empty: the model found fewer parts than the layers asked for", \
+    "the layers are taken in the order ComfyUI numbered them"
+# 5.65.2: a layer under 1% is empty (a live fourth layer at 0.3% read "0% of the picture" with no warning)
+thin = Path(d) / "thin.png"
+im = Image.new("RGBA", (100, 100), (0, 0, 0, 0)); im.paste((255, 255, 255, 255), (0, 0, 30, 1)); im.save(thin)     # 0.3%
+rows, warns = G.layer_report([a, a, thin, b])
+assert warns == ["layer 3, 4 are empty: the model found fewer parts than the layers asked for"], warns
 
 # ---- what they need
 assert R.needs("remove_video_background", {})["required"] == ["birefnet"]

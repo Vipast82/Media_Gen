@@ -552,6 +552,18 @@ def build_scail2(p: dict, prefix: str, names: dict) -> dict:
     return dict(g)
 
 
+def scail_ready() -> bool:
+    """SCAIL-2's own files are on the server and ComfyUI is new enough for its nodes (the files it shares with the
+    other Wan flows are checked by the job, like any other)."""
+    try:
+        import engines26 as e26
+        import engines28 as e28
+        return (e28.ready() and e26.installed(SCAIL_UNET, "diffusion_models") and e26.installed(SCAIL_DPO, "loras")
+                and e26.installed(SAM31, "checkpoints"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def scail_windows(frames: int) -> list[int]:
     """Chunk lengths (4k+1, at most 81) covering `frames`: the first gives all its frames, each next one starts
     SCAIL_OVERLAP frames back and gives the rest. A chunk is never shorter than 2 latent frames of new picture."""
@@ -909,13 +921,14 @@ Two ways:
     picks where in the song.
 plan: Wan Dancer and SCAIL-2 only. "quick" (also "auto") is the distilled 6-step plan; "careful" is the full-step
     plan: for Wan Dancer 25 steps (about four times longer, and it moved less when tried), for SCAIL-2 40 steps.
-copier: which model copies the clip. "auto" and "animate2": Wan Animate 2. "scail2": SCAIL-2: it follows the clip
-    frame by frame with a mask of the dancer, in chunks of 81 frames. In the one comparison so far (5 s, same photo
-    and clip) it followed the clip more closely and took 5.9 minutes against 8.7. One dancer in the clip.
+copier: which model copies the clip. "scail2": SCAIL-2, which follows the clip frame by frame with a mask of the
+    dancer, in chunks of 81 frames. "animate2": Wan Animate 2. "auto" (default): SCAIL-2 where its files are
+    installed (quicker here: 11.6 minutes against 17.3 to copy 10 s), else Wan Animate 2. One dancer in the clip.
 prompt: optional, who and where ("a man in a black cowboy hat and jacket in a snowy barn yard at night").
 size: vertical (480x832, default), landscape, square, small_vertical / small_landscape (quicker).
 smooth: frame-interpolate the 16 fps copy mode to 32 fps (default true).
-About 10 minutes per 5 s copied (Wan Animate 2) or 25-40 minutes per 5 s danced to music (Wan Dancer)."""
+About 6 minutes per 5 s copied with SCAIL-2 (9 with Wan Animate 2), plus a few minutes for the reference dance when
+only music is given; Wan Dancer: 15 minutes per 5 s (quick) or an hour (careful)."""
 
 DOC_SING = """Make a real person sing with their WHOLE BODY from one photo (Wan 2.2 S2V): head, shoulders, arms and
 posture move with the voice, not just the lips. For close-ups and long takes use generate_video engine="infinitetalk".
@@ -963,9 +976,11 @@ def register(server) -> None:
                              seed: Optional[int] = None, name: Optional[str] = None) -> str:
         if copier not in ("auto", "animate2", "scail2"):
             raise ValueError("copier is auto, animate2 or scail2")
-        # 5.65.0: SCAIL-2 copies a dance too. auto stays Wan Animate 2 until the two have been compared on this card.
-        scail = copier == "scail2"
-        if scail:
+        # 5.65.2: "auto" is SCAIL-2 where its files are installed. Compared twice on this card with the same photo
+        # and clip: 5 s in 5.9 min against 8.7, and 10 s (three chunks, clean joins) in 11.6 min against 17.3 for
+        # the copy itself; it followed the clip's poses throughout.
+        scail = copier == "scail2" or (copier == "auto" and scail_ready())
+        if copier == "scail2":
             S.engines28._need_comfy("copier='scail2'") if getattr(S, "engines28", None) else None
 
         def copy_job(params: dict, label: str, minutes: int) -> str:
@@ -1005,7 +1020,7 @@ def register(server) -> None:
         mus = S._media(music, "audio", "music")
         length = float(S._probe(mus).get("duration") or 0)
         start = float(S._check_range("music_start_seconds", music_start_seconds, 0, 36000))
-        if engine == "dancer" and scail:
+        if engine == "dancer" and copier == "scail2":
             raise ValueError("copier='scail2' copies a dance clip; with engine='dancer' nothing is copied (use engine='copy' or 'auto')")
         if engine == "dancer" and style not in DANCER_STYLES:
             raise ValueError(f"Wan Dancer knows {', '.join(DANCER_STYLES)}; for {style} use engine='copy' or 'auto'")

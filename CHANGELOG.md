@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.65.2 (2026-12-23)
+Deploy: `bash deploy.sh mcp`.
+
+**What 5.65.1 did on the server**
+
+| Test | Result |
+|---|---|
+| Music-only dance with the new default (LTX reference dance, copied by Wan Animate 2), 10 s | **He dances**: the reference's moves, move for move, with his face and clothes. Motion 6.57 (every Wan Dancer run: 0.69-1.59). 35.5 minutes, 17.5 of them LTX making the reference. |
+| The same with SCAIL-2 (three chunks) | Dances (motion 8.7), every pose matches its reference through all three chunks, no jump or colour shift at the joins. 30.1 minutes: the copy itself 11.6 minutes against 17.3 for Wan Animate 2. |
+| `find_beats` | The file holds all 112 beats; 9 s, beside a running GPU job. |
+| `split_image_layers`, 4 layers of a concert poster at best quality | 15 min 23 s. The title and the art deco frame came off cleanly as one layer; the player, moon and rooftops stayed together on another; one layer is plain black and one is empty. |
+| Unloading every model before sampling (5.65.1) | **No gain.** Wan Animate 2: 499 s and 467 s for a 77-frame window, 454 s without it. SCAIL-2: 335 s for an 81-frame chunk both ways. After freeing 9 GB the model still got 7.6 GB: ComfyUI keeps the rest for the sampling itself. |
+
+**Changed**
+- **The reference dance is made at 480p at the standard level.** It is only read for its motion, at 480x832 and
+  16 fps; at the server's best level and 720p LTX spent 17 minutes on it, most of it in refine passes run wholly off
+  the card. Also for the dance shots of `create_clone_music_video`. Not yet run.
+- **`copier="auto"` is SCAIL-2 where its files are installed**, else Wan Animate 2 (`copier="animate2"` still picks
+  it). Two comparisons on this card with the same photo and clip: 5 s in 5.9 minutes against 8.7, and 10 s in 11.6
+  against 17.3.
+- **Unloading before sampling is off** unless `FREE_BEFORE_SAMPLING=1`. It did what it was built to do and that did
+  not make anything faster; my reading of the log in 5.65.1 was wrong.
+- `split_image_layers` counts a layer under 1% as empty and says when the model found fewer parts than were asked
+  for (the poster's fourth layer held 0.3% and passed as "0% of the picture").
+
 ## 5.65.1 (2026-12-23)
 Deploy: `bash deploy.sh mcp`. Nothing in ComfyUI or the singer service changes.
 

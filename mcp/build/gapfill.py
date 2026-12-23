@@ -276,9 +276,11 @@ def layer_report(paths: list) -> tuple[list, list]:
     if rows and all(r[1] is None for r in rows):
         warns.append("the layers came back without transparency (flat pictures): this ComfyUI's SaveImage did not keep "
                      "the alpha channel")
-    for i, share in rows:
-        if share is not None and share < 0.002:
-            warns.append(f"layer {i} is empty")
+    # 5.65.2: under 1% counts as empty (a best-quality run returned a fourth layer at 0.3%, shown as "0%", unwarned)
+    empty = [i for i, share in rows if share is not None and share < 0.01]
+    if empty:
+        warns.append(("layer " + ", ".join(str(i) for i in empty) + (" is" if len(empty) == 1 else " are") + " empty")
+                     + (": the model found fewer parts than the layers asked for" if len(rows) - len(empty) >= 2 else ""))
     return rows, warns
 
 
