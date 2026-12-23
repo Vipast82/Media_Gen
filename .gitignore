@@ -5,3 +5,8 @@ state/
 outputs/
 .env
 *.local.yaml
+
+# kept by the owner, never tracked
+CLAUDE.local.md
+scan-patterns.txt
+dist/
