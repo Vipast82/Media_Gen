@@ -126,21 +126,27 @@ assert S.LOCAL_RUNNERS["beat_grid"] is G.run_beats and S.LOCAL_RUNNERS["voice_is
 S.load_state()
 lib = sorted(n for n in S.library_names() if n not in S.private_names())[0] if hasattr(S, "library_names") else "personal"
 store = {}
-keep = (S._get, S._update, S._sidecar)
+keep = (S._get, S._update)
 S._get = lambda j: store.get(j)
 S._update = lambda j, **kw: store[j].update(kw)
-S._sidecar = lambda *a, **k: None
 import time as _t  # noqa: E402
 real_sleep = _t.sleep
 _t.sleep = lambda s: real_sleep(min(s, 0.01))
 try:
-    store["B1"] = {"id": "B1", "status": "running", "library": lib, "name": "song", "tool": "find_beats",
+    store["B1"] = {"id": "B1", "status": "queued", "library": lib, "name": "song", "tool": "find_beats",
+                   "model": "Beat This!", "created": S.now(),
                    "params": {"inputs": {"audio": str(tone)}, "duration": 6.0, "click": True}}
     G.run_beats(None, "B1")
     j = store["B1"]
     assert j["status"] == "done" and set(j["files"]) == {"json", "mp3"}, j
     grid = json.loads(S._url_to_path(j["files"]["json"]).read_text())
     assert grid["bpm"] == 120.0 and grid["beats_per_bar"] == 4 and grid["downbeats"] == [0.5, 2.5, 4.5] and grid["source"] == "tone.wav"
+    # 5.65.1: on the server the file held the job's details and the number of beats, not the beats (the details file
+    # of a result is <its name>.json, and it was written over the grid)
+    assert grid["beats"] == [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5], grid["beats"]
+    assert grid["job_id"] == "B1" and grid["tool"] == "find_beats" and "MIT" in grid["license"], "the same file names the job"
+    assert len(list(S._url_to_path(j["files"]["json"]).parent.glob("song_B1*.json"))) == 1, "one json, not two"
+    assert j.get("started"), "5.65.1: the runner marks the job as started (it read queued while it ran, with no run time)"
     assert j["analysis"] == {"bpm": 120.0, "beats_per_bar": 4, "beats": 9, "bars": 3, "first_downbeat": 0.5}
     info = S._probe(str(S._url_to_path(j["files"]["mp3"])))
     assert 5.9 <= info["duration"] <= 6.2 and info.get("has_audio")
@@ -150,7 +156,8 @@ try:
     assert "B1_beats" in state["cancelled"] and "B1_beats" in state["deleted"], "the service is told the job is over"
     assert not (S.SINGER_DIR / "work" / "B1_beats").exists(), "the shared work folder is removed"
 
-    store["V1"] = {"id": "V1", "status": "running", "library": lib, "name": "talk", "tool": "isolate_voice",
+    store["V1"] = {"id": "V1", "status": "queued", "library": lib, "name": "talk", "tool": "isolate_voice",
+                   "model": "Voice Isolator", "created": S.now(),
                    "params": {"inputs": {"audio": str(tone)}, "duration": 6.0, "keep": "everyone"}}
     G.run_isolate(None, "V1")
     j = store["V1"]
@@ -160,6 +167,7 @@ try:
     assert state["posts"][-1]["limit_seconds"] >= 1200
     v = S._probe(str(S._url_to_path(j["files"]["voice_flac"])))
     assert 5.9 <= v["duration"] <= 6.1 and "everyone who speaks" in j["notes"][0] and "-18.2 dB" in j["notes"][0]
+    assert j.get("started") and S._url_to_path(j["files"]["voice_flac"]).with_suffix(".json").is_file()
 
     for mode, want in (("old", "deploy.sh singer"), ("fail", "under half a second")):
         state["mode"] = mode
@@ -199,7 +207,7 @@ try:
     finally:
         S.submit, S._media = real, real_media
 finally:
-    S._get, S._update, S._sidecar = keep
+    S._get, S._update = keep
     _t.sleep = real_sleep
     srv.shutdown()
 ui = open(os.path.join(here, "..", "build", "ui", "index.html")).read()

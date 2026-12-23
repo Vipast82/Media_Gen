@@ -52,6 +52,7 @@ dance_video: optional clip whose moves the dance shots copy. Without it, LTX fir
 broll: optional list of up to 8 prompts for scenery shots (LTX) mixed into the stretches without singing.
 prompt: optional scene for all shots ("a cozy farmhouse decorated for Christmas").
 size: vertical (default) or landscape. sharpen: upscale each performance shot 2x first (RelayVSR; default true).
+beat_cuts: move the cuts between shots onto the song's beat (default true; Beat This! in the singer service).
 This is long: about 1-2 hours per minute of song on a 16 GB card."""
 
 
@@ -156,6 +157,45 @@ def shot_list(parts: list, names: list[str], broll: list[str]) -> list[dict]:
     return [dict(x, start=round(x["start"], 3), end=round(x["end"], 3)) for x in shots]
 
 
+BEAT_CUT_NEAR = 0.6         # a cut inside a sung or a danced stretch moves this far to land on a downbeat
+BEAT_CUT_EDGE = 0.25        # a cut where singing starts or stops moves only this far, and to any beat
+BEAT_SHOT_MIN = 2.4         # no shot is made shorter than this by moving a cut
+
+
+def snap_shots(shots: list, grid: Optional[dict]) -> tuple[list, int]:
+    """5.65.1: the cuts between shots moved onto the song's beat (find_beats' grid: {"beats", "downbeats"}). A cut
+    between two shots of the same kind of stretch (both sung, or both without singing) goes to the nearest downbeat
+    within BEAT_CUT_NEAR; a cut where the singing starts or stops goes to the nearest beat within BEAT_CUT_EDGE, since
+    that cut is placed by the words. The first start and the last end stay. Returns (shots, cuts moved)."""
+    grid = grid or {}
+    beats = [float(t) for t in grid.get("beats") or []]
+    downs = [float(t) for t in grid.get("downbeats") or []] or beats
+    if len(shots) < 2 or len(beats) < 4:
+        return shots, 0
+    out = [dict(x) for x in shots]
+    sung = lambda x: x["kind"] in ("close", "body")             # noqa: E731
+    moved = 0
+    for i in range(len(out) - 1):
+        a, b = out[i], out[i + 1]
+        cut = float(a["end"])
+        if abs(float(b["start"]) - cut) > 0.01:                  # not a shared cut
+            continue
+        same = sung(a) == sung(b)
+        tries = [(min(downs, key=lambda t: abs(t - cut)), BEAT_CUT_NEAR)] if same else []
+        tries.append((min(beats, key=lambda t: abs(t - cut)), BEAT_CUT_EDGE))     # else a plain beat, a short way
+        for near, reach in tries:
+            if abs(near - cut) > reach + 1e-6:
+                continue
+            if abs(near - cut) < 0.02:                          # it is on the beat already
+                break
+            if near - float(a["start"]) < BEAT_SHOT_MIN - 1e-6 or float(b["end"]) - near < BEAT_SHOT_MIN - 1e-6:
+                continue
+            a["end"] = b["start"] = round(near, 3)
+            moved += 1
+            break
+    return out, moved
+
+
 # ------------------------------------------------------------------ the job
 def _child(client, jid: str, prod: dict, key: str, tool: str, label: str, **kw) -> dict:
     if not prod.get(key):
@@ -229,7 +269,22 @@ def run_clone_video(client, jid: str) -> None:
         wf = _file(tr, "words_json")
         words = json.loads(wf.read_text()).get("words") if wf else []
         parts = parts_from_words(words or [], duration, names)
-    shots = prod.get("shots") or shot_list(parts, names, p.get("broll") or [])
+    shots = prod.get("shots")
+    if not shots:
+        shots = shot_list(parts, names, p.get("broll") or [])
+        if p.get("beat_cuts", True):           # 5.65.1: cuts on the beat, when the singer service can hear it
+            try:
+                import gapfill
+                S._update(jid, progress="listening for the beat, to cut on it")
+                grid = gapfill.beat_grid(jid, song)
+            except S.JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: cuts not put on the beat: %s", jid, exc)
+                grid = None
+            if grid:
+                shots, moved = snap_shots(shots, grid)
+                prod["beat_cuts"] = {"bpm": grid.get("bpm"), "moved": moved, "cuts": max(0, len(shots) - 1)}
     prod["shots"] = shots
     prod["parts"] = parts
     S._update(jid, prod=prod)
@@ -326,6 +381,11 @@ def run_clone_video(client, jid: str) -> None:
              + ("; each performance shot upscaled 2x" if p.get("sharpen", True) else ""),
              "who sings when: " + "; ".join(f"{x['start']:.1f}-{x['end']:.1f} s {x['who']}" for x in parts)] + fallbacks
     notes += [n for n in (ed.get("notes") or []) if "fps" in str(n) and "fitted" in str(n)]     # 5.63.0
+    bc = prod.get("beat_cuts") or {}
+    if bc.get("cuts"):
+        notes.append(f"{bc.get('moved', 0)} of {bc['cuts']} cuts were moved onto the beat"
+                     + (f" ({bc['bpm']:g} BPM)" if bc.get("bpm") else "")
+                     + "; a cut placed by where the singing starts or stops moves at most a quarter second")
     info = S._probe(mp4)
     S._update(jid, status="done", finished=S.now(), files={"mp4": S._url(mp4), "shots_json": S._url(plan)},
               video=info, duration=info.get("duration"), notes=notes, progress=None, prod=prod)
@@ -405,6 +465,7 @@ def register(server) -> None:
                                  dance_energy: Literal["low", "medium", "high", "max"] = "medium",
                                  broll: Optional[list] = None, prompt: Optional[str] = None,
                                  size: Literal["vertical", "landscape"] = "vertical", sharpen: bool = True,
+                                 beat_cuts: bool = True,
                                  seed: Optional[int] = None, name: Optional[str] = None) -> str:
         if not likeness_consent:
             raise ValueError(B.CONSENT_TEXT)
@@ -422,6 +483,7 @@ def register(server) -> None:
         if not 10 <= duration <= 600:
             raise ValueError(f"song: 10-600 s (got {duration:.0f} s)")
         params = {"characters": chars, "duration": round(duration, 3), "size": size, "sharpen": bool(sharpen),
+                  "beat_cuts": bool(beat_cuts),
                   "dance_style": dance_style, "dance_energy": dance_energy, "seed": S._seed(seed),
                   "dance_engine": dance_engine,
                   "prompt": S._check_text("prompt", prompt or "", 400, required=False),

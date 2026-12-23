@@ -120,10 +120,18 @@ def _frames(path: Path) -> int:
         return 0
 
 
+def _started(jid: str, job: dict) -> None:
+    """5.65.1: a runner marks its own job as started (the worker does not): without it the job read "queued" while
+    it ran and had no run time, so it never fed the learned estimates."""
+    if job.get("status") != "running" or not job.get("started"):
+        S._update(jid, status="running", started=job.get("started") or S.now())
+
+
 def run_video_matte(client, jid: str) -> None:
     import gameassets as ga
     job = S._get(jid)
     p = job["params"]
+    _started(jid, job)
     src = Path(p["inputs"]["video"])
     plan = p["plan"]
     w, h, fps, secs = plan["width"], plan["height"], plan["fps"], plan["seconds"]
@@ -276,6 +284,7 @@ def layer_report(paths: list) -> tuple[list, list]:
 def run_layers(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
+    _started(jid, job)
 
     def make():
         src = Path(p["inputs"]["image"])
@@ -454,17 +463,20 @@ def run_beats(client, jid: str) -> None:
     import json
     job = S._get(jid)
     p = job["params"]
+    _started(jid, job)
     src = Path(p["inputs"]["audio"])
     S._update(jid, progress="listening for the beat (Beat This!)")
     g = singer_tool(jid, src, "beats")
     folder = S._dest(job["library"], "music")
     stem = f"{job['name']}_{jid[:8]}"
     grid = folder / f"{stem}_beats.json"
-    grid.write_text(json.dumps({"source": src.name, "seconds": g.get("seconds"), "bpm": g.get("bpm"),
-                                "beats_per_bar": g.get("beats_per_bar"), "beats": g.get("beats") or [],
-                                "downbeats": g.get("downbeats") or []}, indent=1))
+    # 5.65.1: one file holds the grid and the job's details. The details file of a result is <its name>.json, which
+    # for a .json result is the result itself: 5.65.0 wrote the grid and then overwrote it with the details.
+    S._sidecar(grid, S._get(jid), source=src.name, seconds=g.get("seconds"), bpm=g.get("bpm"),
+               beats_per_bar=g.get("beats_per_bar"), beats=g.get("beats") or [], downbeats=g.get("downbeats") or [])
     files = {"json": S._url(grid)}
-    notes = [f"Beat This!: {beat_words(g)}", "json: every beat and downbeat in seconds from the start of the file"]
+    notes = [f"Beat This!: {beat_words(g)}", "json: every beat and downbeat in seconds from the start of the file "
+                                              "(beats, downbeats), with bpm and beats_per_bar"]
     if p.get("click") and g.get("beats"):
         work = S.STATE_DIR / "work" / f"{jid}_beats"
         work.mkdir(parents=True, exist_ok=True)
@@ -482,7 +494,6 @@ def run_beats(client, jid: str) -> None:
                          "the grid is right")
         finally:
             shutil.rmtree(work, ignore_errors=True)
-    S._sidecar(grid, S._get(jid), beats=len(g.get("beats") or []), bpm=g.get("bpm"))
     S._update(jid, status="done", finished=S.now(), files=files, notes=notes, progress=None,
               analysis={"bpm": g.get("bpm"), "beats_per_bar": g.get("beats_per_bar"), "beats": len(g.get("beats") or []),
                         "bars": len(g.get("downbeats") or []),
@@ -493,6 +504,7 @@ def run_beats(client, jid: str) -> None:
 def run_isolate(client, jid: str) -> None:
     job = S._get(jid)
     p = job["params"]
+    _started(jid, job)
     src = Path(p["inputs"]["audio"])
     secs = float(p.get("duration") or 0)
     work = S.STATE_DIR / "work" / f"{jid}_voice"

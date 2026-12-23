@@ -1,5 +1,29 @@
 # Changelog
 
+## 5.65.1 (2026-12-23, in progress: live tests of 5.65.0 still running)
+Deploy: `bash deploy.sh mcp`.
+
+**Ran on the server (5.65.0)**
+- `find_beats`: 150 BPM, 4 beats in a bar, 112 beats in a 45 s song, in 5 s.
+- `isolate_voice`: 10 s of a storm scene in 53 s on the CPU; the voice track is silent (-58 to -86 dB) while only
+  wind and footsteps sound, and carries the spoken line.
+- `remove_video_background`: 168 frames at 832x480 in 66 s with hair strands kept; 151 frames at 1280x704 on green
+  in 40 s.
+
+**Fixed**
+- **`find_beats` lost its beat list.** The file held the job's details and the number of beats, not the beats: the
+  details file of a result is `<its name>.json`, which for a JSON result is the result itself, and it was written
+  second. One file now holds both.
+- **Jobs of the new tools read "queued" while they ran** (find_beats, isolate_voice, split_image_layers) and had no
+  run time, so they could never get a learned time estimate. Each now marks itself as started.
+
+**New**
+- **Cuts on the beat in `create_clone_music_video`** (`beat_cuts`, default true). When the shot plan is first made
+  the song's beat grid is read, and each cut between two shots moves to the nearest downbeat within 0.6 s. A cut
+  placed by where the singing starts or stops moves at most a quarter second, to any beat. No shot becomes shorter
+  than 2.4 s, the first start and the last end stay, and without the singer service the plan is as before. The
+  result says how many cuts moved.
+
 ## 5.65.0 (2026-12-23)
 Deploy: `bash deploy.sh mcp singer`. The singer image is rebuilt (two small packages are added; PyTorch stays as it
 is), which takes a while; `bash deploy.sh mcp` alone gives everything below except `find_beats` and `isolate_voice`,
