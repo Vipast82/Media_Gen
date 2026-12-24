@@ -478,6 +478,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         out.update(_timing(j))
         out["error"] = (j.get("error") or "")[:300] or None
         out["warning"] = j.get("warning")
+        out["verdict"], out["failed_checks"] = j.get("verdict"), j.get("failed_checks")
         out["prompt"] = text[:240]
         out["seed"] = p.get("seed")
         out["thumb"] = _thumb(j)

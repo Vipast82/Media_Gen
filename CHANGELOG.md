@@ -1,5 +1,39 @@
 # Changelog
 
+## 5.66.0 (2026-12-24)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from a review of 46 models built on 5.65.1 (9 pass, 19 small
+flaw, 18 redo).
+
+**Not run on the server yet.** Only the checks without a GPU have run. Rebuild first: EN-WOODPECKER, BS-WEDGIE, EN-FROG,
+EN-MOLE, EN-WBOAR, NPC-RANDY, GEAR-X-PALADIN-SHIELD.
+
+**Changed**
+- **The reference picture is drawn from the cut-out views, not the whole sheet.** The rig plan's joints were drawn onto
+  EN-FROG and the wings panel's colour key onto EN-HAWK, and both were built that way.
+- **Winged characters on the parts route.** `wings`, `expected_parts` and `other_ground_contacts` reach it (they were
+  dropped without a note). Wings in the description or in `expected_parts` make the body a bird even when the vision
+  model says "biped"; the prompt rules out arms and hands unless arms were asked for; the picture is checked for arms
+  and drawn once more if it has them. `wings="as_drawn"` keeps folded wings folded.
+- **A drawing that disagrees with its partner no longer shapes the model** on the parts route (new
+  `shape_views=["agree"]`; the side drawing still counts, which "auto" would leave out for upright characters). If the
+  leg count is still wrong after the model's own retry, it is built once more from the clean picture alone, which adds
+  a build's time to those jobs.
+- **The tail step cannot take a leg.** On four legs or more a part that reaches the ground is never the tail while the
+  leg count is right; on two, the legs are counted without it (a dropped tail does lie on the ground). The legs are
+  counted before and after on a copy, and the original stays if one is gone. Birds keep their feather tail.
+- **"The lens step did not run" and "the tail step did not run"** are said only when the step threw. The lens note was
+  on all 46 jobs. The wrong lens tint on EN-BEAR and EN-GECKO has another cause, still unknown.
+- **`verdict` (pass, needs_review, fail) and `failed_checks`** on every finished 3D job, in the structured result, the
+  text reply and `/api/jobs`. `status` stays "done". No answer from the vision model is needs_review, not pass.
+- **A character picked with `object=`** takes the character route when `expected_legs` or the description says it is one.
+- A drawing left out by the checks gives needs_review (Nature Shield's grips are only on its back drawing).
+- The reference prompt no longer asks for open hands on a character that holds something (likely why the Baroness's
+  rolling pin and Capo's sack stayed behind; not proven).
+- `tools/package.sh` builds again: its key check matched its own line.
+
+**Open:** thin rings breaking up (Paladin Shield, Warhammer), doubled prop parts (Regulator's Reach, Twin-Valve
+Crossbow), paint running onto neighbouring parts (Bunny, Elite Rhino, Weasel).
+
 ## 5.65.2 (2026-12-23)
 Deploy: `bash deploy.sh mcp`.
 

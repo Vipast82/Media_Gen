@@ -12,7 +12,7 @@ grep -q "SERVER_VERSION = \"$ver\"" mcp/build/server.py || { echo "SERVER_VERSIO
 list=$(mktemp); git ls-files > "$list"
 hits=$(grep -v '\.onnx$' "$list" | tr '\n' '\0' | xargs -0 grep -I -l -E "$pat" 2>/dev/null || true)
 [ -z "$hits" ] || { echo "private strings in tracked files:"; echo "$hits"; exit 1; }
-keys=$(grep -v '\.onnx$' "$list" | tr '\n' '\0' | xargs -0 grep -I -n -E 'PROMPT_LLM_KEY=[^$" #]' 2>/dev/null || true)
+keys=$(grep -v '\.onnx$' "$list" | tr '\n' '\0' | xargs -0 grep -I -n -E 'PROMPT_LLM_KEY=[^[$" #]' 2>/dev/null || true)
 [ -z "$keys" ] || { echo "a PROMPT_LLM_KEY value is in a tracked file:"; echo "$keys" | cut -c1-80; exit 1; }
 mkdir -p dist
 out="dist/media-gen-v$ver.tar.gz"

@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.65.2"
+SERVER_VERSION = "5.66.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -8349,6 +8349,9 @@ def _describe(job: dict) -> str:
                          f"sound: {'yes' if v.get('has_audio') else 'no'}")
         if job.get("enhanced_prompt"):
             lines.append(f"enhanced prompt: {job['enhanced_prompt'][:400]}")
+        if job.get("verdict"):
+            names = ", ".join(dict.fromkeys(c["check"] for c in job.get("failed_checks") or []))
+            lines.append(f"verdict: {job['verdict']}" + (f" (failed checks: {names})" if names else ""))
         if job.get("warning"):
             lines.append(f"WARNING: {job['warning']}")
         if job.get("kind") not in ("model3d", "model3d_check") and (not files or any(not _file_gone(u) for u in files.values())):
@@ -8902,6 +8905,9 @@ def _job_struct(job: dict) -> dict:
         out["error"] = str(job["error"])[:1000]
     if job.get("warning"):
         out["warning"] = str(job["warning"])[:1000]
+    if job.get("verdict"):                              # 3D models (5.66.0): pass | needs_review | fail
+        out["verdict"] = job["verdict"]
+        out["failed_checks"] = list(job.get("failed_checks") or [])[:20]
     if job.get("notes"):
         out["notes"] = [str(n)[:500] for n in job["notes"]][:30]
     return out

@@ -735,12 +735,36 @@ def _skip(res: dict, why: str) -> dict:
     return res
 
 
+def _is_leg(glb: Path, m: dict, c: dict, expected_legs: int) -> bool:
+    """5.66.0 (EN-WBOAR lost a hind leg): a part on the ground of a body whose legs are all there. On four legs or
+    more it is never the tail. On two the King's dropped tail does lie on the ground, so there the legs are counted
+    without the part, and it is a leg when one goes missing."""
+    if c["lowest"] >= GROUND:
+        return False
+    import legs
+    import tempfile
+    import trimesh
+    whole = legs.count_legs(glb, expected_legs)
+    if not whole:
+        return False
+    n = int(whole.get("reaching") or 0)
+    if expected_legs >= 4 and n == expected_legs:
+        return True
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "without.glb"
+        trimesh.Trimesh(m["wpos"], m["wf"][~c["faces"]], process=False).export(f)
+        left = legs.count_legs(f, expected_legs)
+    return bool(left) and int(left.get("reaching") or 0) < min(n, expected_legs)
+
+
 def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = None,
-                 back_drawing: Optional[Path] = None, out: Optional[Path] = None, description: str = "") -> dict:
+                 back_drawing: Optional[Path] = None, out: Optional[Path] = None, description: str = "",
+                 expected_legs: Optional[int] = None) -> dict:
     """Replace a clearly wrong tail with a tube swept along the tail the side drawing shows (see the module note and
     the TAIL_* / TUBE_* constants). front_drawing is accepted for the pipeline's call but not used: a one-drawing
     build already follows it, and it shows the tail at the side, where the back drawing hangs it straight down. Writes
-    out (default: in place) only when it rebuilds. -> {"rebuilt": bool, "note": str or None, "skipped": reason or
+    out (default: in place) only when it rebuilds. expected_legs: with it, a leg is never taken for the tail (see
+    _is_leg). -> {"rebuilt": bool, "note": str or None, "skipped": reason or
     None, plus measurements}."""
     import cv2
     glb = Path(glb)
@@ -759,7 +783,7 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     if not cands:
         return _skip(res, "no tail-like part found low behind the body")
     R = T.RES
-    pick = None
+    pick, legs_met = None, 0
     for c in cands:
         dt = _drawn_tail(m, ~c["faces"], side)
         if dt is None:
@@ -770,8 +794,13 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
         overlap = float((tsil & near).sum() / max(tsil.sum(), 1))
         if overlap < 0.3:
             continue                                   # not where the drawing has its tail: a leg, a hem
+        if expected_legs and _is_leg(glb, m, c, expected_legs):
+            legs_met += 1
+            continue
         pick = (c, dt, tsil, overlap)
         break
+    if pick is None and legs_met:
+        return _skip(res, "the only tail-like part where the drawing has its tail is a leg")
     if pick is None:
         return _skip(res, "no tail-like part of the model lies where the side drawing has its tail (or none comes off "
                           "on its own)")

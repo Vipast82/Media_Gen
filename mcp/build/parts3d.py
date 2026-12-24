@@ -45,6 +45,9 @@ VIEW_TEXT = {
              "to the sides, clear of the body, hands open; feet apart, flat on the ground",
     "front_bird": "seen straight from the front at eye level, standing upright, both wings spread out to the sides, "
                   "clear of the body; feet apart, flat on the ground",
+    # 5.66.0: wings="as_drawn"
+    "front_bird_as_drawn": "seen straight from the front at eye level, standing upright, its wings held exactly as the "
+                           "sheet's front view shows them (folded wings stay folded); feet apart, flat on the ground",
     # without "on all fours ... not standing upright" Klein drew the four-legged Bear standing upright
     "left4": "seen exactly from its left side, facing left, at eye level, standing ON ALL FOURS like a real {animal} "
              "walking: body horizontal, all four feet flat on the ground, four legs visible and apart, head level and "
@@ -59,6 +62,12 @@ VIEW_TEXT = {
              "body horizontal, all four feet flat on the ground, not standing upright",
     "left": "seen exactly from its left side, facing left, at eye level, in the same pose",
 }
+# 5.66.0: BS-WEDGIE's picture came out with sleeved arms and hands, EN-WOODPECKER's with arms and wings
+NO_ARMS = " Its wings are its only upper limbs: no arms, no hands, no sleeves, no paws. "
+WINGS_AND_ARMS = "; its arms are held down and out, in front of the wings"
+# 5.66.0 (MG-16): "hands open" was asked of characters that hold something, and their props stayed behind in the air
+# when the arms moved (the Baroness's rolling pin, Capo's sack)
+HOLDING = "each hand closed round what the sheet shows it holding ({held}), which moves with the hand"
 REF_A = ("Turn the character sheet in the first image into ONE clean reference picture for 3D modelling. Draw the "
          "same character once, full body, {view}. Keep everything identical to the sheet: body proportions, head "
          "shape, ears, face, eyes, colours and markings, clothing, and every item it wears or carries, where the "
@@ -118,9 +127,29 @@ _WORN_RX = re.compile(r"\b(?:vest|shirt|jacket|cape|cloak|scarf|bandana|bow ?tie
                       r"apron|onesie|harness)\b", re.I)
 
 
-def body_plan(description: Optional[str], expected_legs: Optional[int]) -> str:
+def _count(part: str, description: Optional[str], expected_parts: Optional[dict]) -> Optional[int]:
+    """How many wings or arms the caller asked for: expected_parts first, then the description's count, else None."""
+    v = (expected_parts or {}).get(part, (expected_parts or {}).get(part.rstrip("s")))
+    if v is not None:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            pass
+    import legs
+    return legs.expected_counts(description).get(part)
+
+
+def has_wings(description: Optional[str], expected_parts: Optional[dict] = None) -> bool:
+    n = _count("wings", description, expected_parts)
+    if n is not None:
+        return n > 0
     d = (description or "").lower()
-    if re.search(r"\bwings?\b", d) and (expected_legs in (None, 2)) and not re.search(r"\b(?:four|4) legs\b", d):
+    return bool(re.search(r"\bwing(?:s|ed)\b", d)) and not re.search(r"\bwithout (?:\w+ )?wings\b", d)
+
+
+def body_plan(description: Optional[str], expected_legs: Optional[int], expected_parts: Optional[dict] = None) -> str:
+    d = (description or "").lower()
+    if has_wings(d, expected_parts) and (expected_legs in (None, 2)) and not re.search(r"\b(?:four|4) legs\b", d):
         return "bird"
     if expected_legs == 4 or re.search(r"\b(?:four|4) (?:short |long )?legs\b|\bon all fours\b|\bquadruped\b", d):
         return "quadruped"
@@ -192,9 +221,10 @@ def normalise_plan(data, description: Optional[str], plan_hint: str) -> dict:
     return out
 
 
-def make_plan(sheet_path: str, description: Optional[str], expected_legs: Optional[int], llm) -> tuple:
+def make_plan(sheet_path: str, description: Optional[str], expected_legs: Optional[int], llm,
+              expected_parts: Optional[dict] = None) -> tuple:
     """-> (plan, note)"""
-    hint = body_plan(description, expected_legs)
+    hint = body_plan(description, expected_legs, expected_parts)
     data, note = None, None
     if llm is not None:
         try:
@@ -209,6 +239,10 @@ def make_plan(sheet_path: str, description: Optional[str], expected_legs: Option
     plan = normalise_plan(data, description, hint)
     if expected_legs == 4:
         plan["body"] = "quadruped"
+    elif hint == "bird" and not (plan["body"] == "quadruped" and expected_legs is None):
+        # 5.66.0: the vision model called winged characters "biped", and the picture was then asked for arms and open
+        # hands. Only a four-legged body with wings, when no leg count says otherwise, stays as the model saw it
+        plan["body"] = "bird"
     return plan, note
 
 
@@ -272,6 +306,23 @@ def same_pose(ref_png: str, png: str, view: str, body: str, llm) -> Optional[boo
         return None
     v = (data or {}).get("same")
     return bool(v) if isinstance(v, bool) else None
+
+
+def arms_beside_wings(png: str, llm) -> Optional[bool]:
+    """Does the reference picture of a winged character show arms or hands? None without an answer (5.66.0)."""
+    if llm is None:
+        return None
+    from mesh3d import _img_part
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(Path(png), 1024), {"type": "text", "text": (
+            "This character should have two wings and no arms. Does the picture show any arm, hand, sleeve or raised paw "
+            "on it, instead of a wing or as well as the wings? Feathers at a wing's tip are not a hand. Answer: "
+            "{\"arms\": true or false}")}], 60, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: arms check gave no answer (%s)", exc)
+        return None
+    v = (data or {}).get("arms")
+    return v if isinstance(v, bool) else None
 
 
 def prop_only(png: str, name: str, llm) -> Optional[bool]:
@@ -402,6 +453,8 @@ def run_parts(client, jid: str) -> None:
     lib, nm, seed = job["library"], job["name"], int(p.get("seed") or 0)
     notes: list = list(p.get("view_notes") or [])
     files: dict = {}
+    from mesh3d import child_checks, failed, verdict_of
+    checks: list = []                            # 5.66.0: what this route found itself; the model's own are added
     if job["status"] != "running":
         S._update(jid, status="running", started=S.now())
 
@@ -436,7 +489,7 @@ def run_parts(client, jid: str) -> None:
     # "both": the kit, and the merged model as glb_merged
     # A job queued before 5.42.0 has no assembly and was asked as the kit (new requests always carry one)
     assembly = p.get("assembly") or "kit"
-    sheet = p["sheet_ref"]                       # the sheet (or the framed views side by side) as Klein's reference
+    sheet = p["sheet_ref"]                       # the cut-out views side by side, as Klein's reference
     description = p.get("description") or ""
     # 1. the plan
     if prod.get("plan"):
@@ -445,7 +498,8 @@ def run_parts(client, jid: str) -> None:
         S._update(jid, progress="listing the items to build as separate parts (vision model)")
         # 5.40.1: from the character's own views, not the whole sheet (the King's sheet gave a backpack and a pipe
         # from its other drawings)
-        plan, pnote = make_plan(p.get("views_path") or p["sheet_path"], description, p.get("expected_legs"), llm)
+        plan, pnote = make_plan(p.get("views_path") or p["sheet_path"], description, p.get("expected_legs"), llm,
+                                p.get("expected_parts"))
         if pnote:
             notes.append(pnote)
         prod["plan"] = plan
@@ -456,10 +510,33 @@ def run_parts(client, jid: str) -> None:
     off = [it["name"] for it in items]
     anchor_view = "left" if body == "quadruped" else "front"
     vtext = VIEW_TEXT["left4"].format(animal=animal) if body == "quadruped" else \
-        VIEW_TEXT["front_bird"] if body == "bird" else VIEW_TEXT["front"]
+        VIEW_TEXT["front_bird_as_drawn" if p.get("wings") == "as_drawn" else "front_bird"] if body == "bird" else \
+        VIEW_TEXT["front"]
+    armless = body == "bird" and not _count("arms", description, p.get("expected_parts"))
+    if body == "bird" and not armless:           # a winged character that was said to have arms too
+        vtext += WINGS_AND_ARMS
+    held = [it["name"] for it in plan["items"] if str(it["attach"]).startswith("hand_")]
+    if held and body == "biped":
+        vtext = vtext.replace("hands open", HOLDING.format(held=_join(held)))
     # 2. picture A: one clean reference picture with the items on
-    a_cj, a_png = edit("ref_a", "drawing the reference picture with the items on (FLUX Klein)",
-                       REF_A.format(view=vtext) + CLEAN, [sheet], seed)
+    ask_a = REF_A.format(view=vtext) + (NO_ARMS if armless else "") + CLEAN
+    a_cj, a_png = edit("ref_a", "drawing the reference picture with the items on (FLUX Klein)", ask_a, [sheet], seed)
+    if armless and a_png:
+        # everything after this is drawn from picture A: arms on it are built (all 6 winged models of 2026-12-24)
+        if "arms_a" not in prod:
+            prod["arms_a"] = arms_beside_wings(a_png, llm)
+            S._update(jid, prod=prod)
+        if prod["arms_a"]:
+            a_cj, a_png = edit("ref_a_2", "drawing the reference picture again, without arms (FLUX Klein)",
+                               ask_a + " The character has NO ARMS: where arms would be there are only its two wings.",
+                               [sheet], seed + SEED_STEP)
+            if "arms_a2" not in prod:
+                prod["arms_a2"] = arms_beside_wings(a_png, llm) if a_png else None
+                S._update(jid, prod=prod)
+            notes.append("the reference picture showed arms on a winged character, so it was drawn again"
+                         + (", and the second one shows arms too: look at reference_png" if prod["arms_a2"] else ""))
+            if prod["arms_a2"]:
+                checks.append(failed("reference_picture", "needs_review", "arms drawn on a winged character, twice"))
     files["reference_png"] = (S._get(a_cj).get("files") or {}).get("png")
     if off and a_png and not prod.get("checked_a"):
         seen = still_visible(a_png, off, llm)  # an item the reference picture doesn't show is not built
@@ -527,6 +604,8 @@ def run_parts(client, jid: str) -> None:
                 good = same_pose(base_png, cpng, v, body, llm) if cpng else False
                 if good is False and v != "front":
                     notes.append(f"the {what}{v} view came out in another pose twice: the model is built without it")
+                    checks.append(failed("drawing_left_out", "needs_review",
+                                         f"the {v} view could not be drawn, so that side of the model is a guess"))
                     continue
                 if good is False:                 # the build needs a front picture (the Elephant failed without one)
                     notes.append(f"the {what}front view came out in another pose twice: the second one is used anyway")
@@ -545,34 +624,57 @@ def run_parts(client, jid: str) -> None:
     S._update(jid, progress="building the model from the views" if assembly == "merged" else
               "building the body from the clean views")
     body_desc = body_description(description, off)
-    # the clean views are drawn from one picture, so they agree: all of them shape the body (the King's tail came
-    # out thin and hidden behind the cape from front + back alone)
+    # every clean view shapes the body (the King's tail came out thin and hidden behind the cape from front + back
+    # alone), except one that disagrees with its mirror partner. 5.66.0: they are drawn from one picture but do not
+    # always agree (15 of 46 jobs), and "all" forced those in: EN-MOLE got 6 legs twice from a clean picture
+    x_parts = dict(p.get("expected_parts") or {})
+    if off:                                      # the bare body is not checked for what was taken off it
+        x_parts = {k: v for k, v in x_parts.items() if k not in ("held_props", "worn")}
+
+    def legs_wrong(j: Optional[dict]) -> bool:
+        return any(c["check"] == "legs" and c["level"] == "fail" for c in child_checks(j))
+
     def build(views: dict, desc: str, ref_png, key: str, what: str) -> tuple:
         """The model from the drawn views, checked against the clean picture it was built from (5.41.2): under
-        BODY_FIT_MIN built again from that picture alone and the better one kept. -> (job, files, glb path)."""
-        kw = dict(views=views, library=lib, route="single", shape_views=["all"],
+        BODY_FIT_MIN, or with its leg count still wrong after its own retry (5.66.0), built again from that picture
+        alone and the better one kept. -> (job, files, glb path)."""
+        kw = dict(views=views, library=lib, route="single", shape_views=["agree"],
                   wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them
                   description=desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_{key}",
                   game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
                   keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
                   texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
+                  expected_parts=x_parts or None, other_ground_contacts=p.get("other_ground_contacts"),
                   fix_pose=False, **__import__("mesh3d").quality_kw(p))
         _, bj = run(key, "generate_3d_model", f"the {what}", **kw)
         bf = dict(bj.get("files") or {})
         glb = S._url_to_path(bf["glb"])
         fit = body_fit(glb, ref_png, anchor_view)
-        if fit is not None and fit < BODY_FIT_MIN:
-            S._update(jid, progress=f"the {what} matches the clean picture only {fit:.2f}: building it again from "
-                                    "that picture alone")
+        poor, bad_legs = fit is not None and fit < BODY_FIT_MIN, legs_wrong(bj)
+        if poor or bad_legs:
+            S._update(jid, progress=(f"the {what} matches the clean picture only {fit:.2f}" if poor else
+                                     f"the {what} has the wrong number of legs")
+                      + ": building it again from that picture alone")
+            bj2, b2, fit2 = None, {}, None
             try:
                 _, bj2 = run(f"{key}_2", "generate_3d_model", f"the {what} again, from the clean picture alone",
                              **dict(kw, shape_views=["none"], seed=seed + 1, name=f"{nm}_{key}2"))
                 b2 = dict(bj2.get("files") or {})
                 fit2 = body_fit(S._url_to_path(b2["glb"]), ref_png, anchor_view) if b2.get("glb") else None
             except RuntimeError as exc:
-                bj2, b2, fit2 = None, {}, None
+                bj2 = None
                 notes.append(f"the second {what} build failed ({str(exc)[:120]})")
-            if fit2 is not None and fit2 > fit:
+            if bad_legs:
+                # the legs decide; a second build that lost the picture's outline is no better
+                ok2 = bool(b2.get("glb")) and not legs_wrong(bj2) and (fit2 is None or poor or fit2 >= BODY_FIT_MIN)
+                if ok2:
+                    notes.append(f"the first {what} had the wrong number of legs (built from all the views): built "
+                                 "again from the clean picture alone, and that one is used")
+                    bj, bf, glb = bj2, b2, S._url_to_path(b2["glb"])
+                elif bj2 is not None:
+                    notes.append(f"the {what} has the wrong number of legs, and a second build from the clean picture "
+                                 "alone was no better: the first is kept")
+            elif fit2 is not None and fit2 > fit and not legs_wrong(bj2):
                 notes.append(f"the first {what} matched the clean picture's outline only {fit:.2f} (built from all "
                              f"the views): built again from the clean picture alone, {fit2:.2f}, and that one is used")
                 bj, bf, glb = bj2, b2, S._url_to_path(b2["glb"])
@@ -592,7 +694,7 @@ def run_parts(client, jid: str) -> None:
                  "the items as separate parts)"] + notes + \
                 [f"model: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
         S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
-                  warning=bjob.get("warning"), model=bjob.get("model"))
+                  warning=bjob.get("warning"), model=bjob.get("model"), **verdict_of(checks + child_checks(bjob)))
         log.info("job %s done: parts route, merged model %s", jid, prod.get("body"))
         return
     notes += [f"body: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
@@ -654,6 +756,7 @@ def run_parts(client, jid: str) -> None:
         if ok is False:
             notes.append(f"the {name} could not be drawn on its own (the picture model kept drawing the character): "
                          "it was left off")
+            checks.append(failed("prop_missing", "fail", f"the {name} was left off"))
             continue
         files[f"prop_{tag}_png"] = (S._get(cj).get("files") or {}).get("png")
         S._update(jid, progress=f"building the {name} ({k + 1} of {len(props)})")
@@ -679,6 +782,7 @@ def run_parts(client, jid: str) -> None:
                     exc = exc2
             if pjob is None:
                 notes.append(f"the {name} failed to build ({str(exc)[:160]}): it was left off")
+                checks.append(failed("prop_missing", "fail", f"the {name} was left off"))
                 if ppng:     # its colours still claim its place in the picture, near where it hangs (placefit)
                     unbuilt_pics[name] = {"picture": ppng, "attach": [it["attach"]] + list(it.get("also") or [])}
                 continue
@@ -712,9 +816,11 @@ def run_parts(client, jid: str) -> None:
             parts_info["props"] = r.get("placed") or []
             for sk in r.get("skipped") or []:
                 notes.append(f"not attached: {sk}")
+                checks.append(failed("prop_missing", "fail", f"not attached: {sk}"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: assembly failed: %s", jid, exc)
             notes.append(f"the props could not be attached ({str(exc)[:120]}); they are in the glb_prop_* files")
+            checks.append(failed("prop_missing", "fail", "the props could not be attached"))
     S._update(jid, progress="drawing the review views of the assembled model")
     try:                                          # the body's own review saw it without its props: draw them all
         import shutil
@@ -744,6 +850,8 @@ def run_parts(client, jid: str) -> None:
             aviews = draw_views(a_cj, a_png, [], [], pre="m_")
             mjob, mfiles, mglb = build(aviews, description, a_png, "merged", "merged model")
             files["glb_merged"] = mfiles.get("glb")
+            notes.append(f"glb_merged was checked on its own: {mjob.get('verdict') or 'no verdict'} (this job's verdict "
+                         "is the kit's)")
             if mfiles.get("review_png"):
                 files["merged_review_png"] = mfiles["review_png"]
         except Exception as exc:  # noqa: BLE001 - the kit is already done: the merged model is extra
@@ -755,7 +863,7 @@ def run_parts(client, jid: str) -> None:
             ([f"eyewear built on the body: {', '.join(eyewear_built)}"] if eyewear_built else []) + \
             removed_note + notes
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
-              warning=bjob.get("warning"), model=bjob.get("model"))
+              warning=bjob.get("warning"), model=bjob.get("model"), **verdict_of(checks + child_checks(bjob)))
     log.info("job %s done: parts route, body %s, %d prop(s)", jid, prod.get("body"), len(built))
 
 
