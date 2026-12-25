@@ -121,6 +121,9 @@ class Fake:
             kind, about = "invented", re.search(r"3D model seen from the ([a-z-]+)\.", text).group(1)
         elif "Look only for its" in text:                       # 5.66.1: a part on its own; no answer unless scripted
             kind, about = "part", re.search(r"Look only for its (.+?)\.", text).group(1)
+        elif "grown together" in text or "look straight ahead" in text or "Somebody checking" in text:
+            kind, about = ("fused" if "grown together" in text else "straight" if "straight ahead" in text else   # 5.66.2
+                           "confirm"), None
         else:
             raise AssertionError("unknown question: " + text[:120])
         self.calls.append((kind, about, len(sizes), sizes, text))
@@ -171,7 +174,7 @@ check(res["defects"] == [] and res["problems"] == [] and res["warning"] is None,
 check(kinds.count("drawing") == 1 and kinds.count("group") == 4 and kinds.count("second_face") == 1
       and kinds.count("doubled") == 2 and kinds.count("eyes") == 1 and kinds.count("invented") == 3,
       f"questions asked: 1 drawing, 4 groups, 1 second face, 2 both-sides, 1 eyes, 3 invented (got {kinds})")
-check(res["calls"] == len(fake.calls) == 13, f"13 questions for a creature with a tail and one item (got {res['calls']})")
+check(res["calls"] == len(fake.calls) == 15, f"15 questions for a creature with a tail and one item (got {res['calls']})")
 check(len(res["raw"]) == res["calls"] and all("answer" in r and r["ask"] for r in res["raw"]),
       "raw keeps every question and its answer")
 check([c[1] for c in fake.calls if c[0] == "doubled"] == ["tail", "briefcase"],
@@ -249,7 +252,7 @@ check("second tail at the shoulder" in (res["warning"] or ""), "...and it is in 
 res, fake = run(with_remark("second tail at the shoulder", passes=(0, 1)), votes=2)
 check(res["verdict"] == "bad" and any(p["part"] == "tail" for p in res["problems"]),
       f"votes=2 and both passes say it: bad (got {res['verdict']})")
-check(res["calls"] == 17, f"votes=2 adds the four group questions of the second pass (got {res['calls']})")
+check(res["calls"] == 19, f"votes=2 adds the four group questions of the second pass (got {res['calls']})")
 res, fake = run(with_remark("second tail at the shoulder", passes=(0,)), votes=2)
 check(res["verdict"] == "unsure", "votes=2 and only one pass says it: unsure")
 for text in ("the tail is split into two distinct points, looks like a double tail", "two boars fused together",
@@ -341,8 +344,8 @@ many["group"] = lambda views: {"counts": dict(PARTS0, briefcase=1, strap=1, hat=
                                "unsure": [], "problems": [], "changed": []}
 res, fake = run(many)
 k2 = [c[0] for c in fake.calls]
-check(res["verdict"] == "good" and k2.count("doubled") == 2 and k2.count("doubled_many") == 1 and res["calls"] == 14
-      and len(res["doubled"]["asked"]) == 5, f"five single items: three both-sides questions, 14 in all (got {res['calls']})")
+check(res["verdict"] == "good" and k2.count("doubled") == 2 and k2.count("doubled_many") == 1 and res["calls"] == 16
+      and len(res["doubled"]["asked"]) == 5, f"five single items: three both-sides questions, 16 in all (got {res['calls']})")
 
 # ---------------------------------------------------------------- 7. the framed drawings as reference
 fr = tmp / "framed"

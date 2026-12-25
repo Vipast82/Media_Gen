@@ -160,7 +160,7 @@ check(j["verdict"] == "needs_review" and "tail" in j["failed_checks"][0]["what"]
 j, c = build("randy", two, description="Randy, a mechanic, two arms", expected_legs=2)
 check("tail" not in c["view_left"]["prompt"], "no tail for a man")
 j, c = build("spur", two, {"added": [[], [], ["a dark spur on the heel"], []]}, description="Randy, a mechanic", expected_legs=2)
-check("no a dark spur" in c["view_back_2"]["prompt"] and j["verdict"] == "pass", list(c))
+check("no dark spur" in c["view_back_2"]["prompt"] and j["verdict"] == "pass", list(c))
 FITS.update({("body", "front"): 0.6, ("body2", "front"): 0.8})
 j, c = build("tailfit", two, **king)
 check(c["body2"]["shape_views"] == ["left"], "a second build of a tailed character keeps the picture with the tail")

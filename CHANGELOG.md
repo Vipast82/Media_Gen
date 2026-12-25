@@ -1,5 +1,41 @@
 # Changelog
 
+## 5.66.2 (2026-12-25)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from ten test builds on 5.66.1 looked at from all 16 views.
+
+**What 5.66.1 did on the server:** BS-CAPO, EN-MOLE, GEAR-X-PALADIN-SHIELD and EN-FROG are right. BS-BISONCHIEF has two horns
+and EL-RHINO one bow. Still wrong: BS-KING (short tail, slits in the cape), BS-BARONESS (a second lump under the tail, no
+rings, the rolling pin built twice), BS-MATRIARCH (a second pair of ears), the heads of BS-BISONCHIEF and EL-RHINO (turned),
+the Bison Chief's chair (two pieces), EN-WOODPECKER's crest (beside the hat). The model check said needs_review ten times.
+
+**5.66.2 has not run on the server yet.** The causes were read from the clean pictures of those ten jobs; what the picture
+model draws from the new prompts, and what the vision model answers, is not known. Rebuild first: BS-KING, BS-BARONESS,
+BS-MATRIARCH, BS-BISONCHIEF, EL-RHINO, EN-WOODPECKER; then BS-CAPO and EN-MOLE.
+
+**Changed**
+- **One drawing for the tail of an upright character.** The side picture draws it raised, the back picture hanging, and both
+  were built. The side picture now shapes the model with the front one; the back picture only paints and checks it. What only
+  the back shows (a bow, a buckle) is painted, not shaped. Birds are built as before.
+- **Heads in strict profile.** The side pictures of the Bison Chief, the Rhino and the Matriarch had the head turned to the
+  viewer. The prompt now asks for a strict profile, the picture is checked, and a turned head is straightened in that same
+  picture before anything is built from it. The tail of a four-legged animal must be in that picture too (the Matriarch's
+  was not).
+- **Crests, mohawks and the like** named in the description are asked for on the middle line of the head, checked, and moved
+  there if needed.
+- **Held items from the side.** The Baroness's pin was beside her in front and ahead of her chest from the side. The side
+  prompt now says which side of the body the item is on, and the picture is drawn once more when it is ahead of the chest.
+- **Items on an animal's back** are asked for in the front picture (the Bison Chief's chair was not in it).
+- **"Added" parts** are asked about twice, and a part the character should have is never one: Capo's and the Matriarch's own
+  tails were called added. A small one that stays is a note; a second body part is still a failed check.
+- **The model check** asks about each remark once more (6 at most) and passes a model whose remarks are small or not there.
+  New questions: is a held item two grown together, is a four-legged animal's head turned, how many ears (also from behind).
+  The first two give needs_review and no second build, and so do too many ears unless `expected_parts` names the ears. A remark about the arms
+  of an animal without arms is dropped, and views that disagree about an item nobody asked for no longer count.
+
+A character takes up to about 12 more vision questions, and one more picture edit for each thing that is corrected.
+
+**Open:** as under 5.66.1.
+
 ## 5.66.1 (2026-12-25)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from a review of the first 14 models built on 5.66.0 (1 pass, 6
 small flaws, 7 redo).
@@ -7,9 +43,7 @@ small flaws, 7 redo).
 **What 5.66.0 did on the server:** birds are birds again (EN-WOODPECKER, BS-WEDGIE), no rig marks (EN-FROG), four legs on
 EN-MOLE and EN-WBOAR, NPC-RANDY faces forward. Upright characters lost their tail, and the Paladin Shield's rim is torn.
 
-**5.66.1 has not run on the server yet.** The outline checks were tried on the clean pictures of the 5.66.0 jobs; what the
-picture model draws from the new prompts, and what the vision model answers, is not known. Rebuild first: BS-KING, BS-CAPO,
-BS-BARONESS, BS-BISONCHIEF, EL-RHINO, BS-MATRIARCH, EN-MOLE, GEAR-X-PALADIN-SHIELD; then EN-WOODPECKER and EN-FROG.
+Deployed 2026-12-25; what it did on the server is under 5.66.2.
 
 **Changed**
 - **Tails on upright characters.** The side and back prompts ask for the tail when `expected_parts` or the description has
