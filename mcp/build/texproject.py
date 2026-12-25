@@ -528,15 +528,18 @@ def mirror_agreement(a_img, b_img) -> Optional[dict]:
     n, lab, st, cen = cv2.connectedComponentsWithStats(x, connectivity=8)
     dt = cv2.distanceTransform(x, cv2.DIST_L2, 5)
     u = max(1, int(np.logical_or(ca, cb).sum()))
-    part = None
+    part, per = None, {}
     for i in range(1, n):
         sel = lab == i
         thick, area = float(dt[sel].max()) / H, float(st[i, cv2.CC_STAT_AREA]) / u
+        one = {"thick": round(thick, 3), "area": round(area, 3), "in": "a" if ca[sel].mean() > 0.5 else "b",
+               "x": round(float(cen[i][0] - oa) / A.shape[1], 2), "y": round(float(cen[i][1]) / H, 2)}
         if part is None or thick > part["thick"]:
-            part = {"thick": round(thick, 3), "area": round(area, 3), "in": "a" if ca[sel].mean() > 0.5 else "b",
-                    "x": round(float(cen[i][0] - oa) / A.shape[1], 2), "y": round(float(cen[i][1]) / H, 2)}
+            part = one
+        if thick > per.get(one["in"], {"thick": -1})["thick"]:
+            per[one["in"]] = one                    # the thickest patch each of the two shows alone
     big = part is not None and part["thick"] >= AGREE_THICK and part["area"] >= AGREE_AREA
-    return {"iou": round(best, 3), "part": part, "disagree": bool(big or best < AGREE_IOU)}
+    return {"iou": round(best, 3), "part": part, "per": per, "disagree": bool(big or best < AGREE_IOU)}
 
 
 def _picture_spot(x: float, y: float) -> str:
@@ -545,12 +548,29 @@ def _picture_spot(x: float, y: float) -> str:
     return f"{v} {h}" if h != "centre" else (f"{v} centre" if v != "middle" else "centre")
 
 
-def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool = False) -> tuple:
+TAIL_IOU = 0.70         # 5.66.1: a back drawing that differs by a tail still covers this much of the front's outline
+
+
+def _only_a_tail(r: dict) -> bool:
+    """Is a front/back disagreement (a: front, b: back) the tail that only the back can show? Then the back has a patch
+    in the lower part of the body that the front lacks, and the front has none of its own. (The King's first sheet had
+    his tail beside him in front as well: that one is still a conflict.)"""
+    per = r.get("per") or {}
+    b, a = per.get("b"), per.get("a")
+    return bool(b and b["thick"] >= AGREE_THICK and b["y"] > 0.35 and r["iou"] >= TAIL_IOU
+                and not (a and a["thick"] >= AGREE_THICK and a["area"] >= AGREE_AREA))
+
+
+def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool = False, tail: bool = False,
+                     keep_front: bool = False) -> tuple:
     """Which of the extra drawings may shape the model with the anchor (5.38.5). Front and back are compared, and
     left and right. When a pair disagrees, the drawing that shows the extra part is left out of the shape (5.38.6:
     the back was always the one dropped), never the anchor: with the anchor in the pair, its partner goes. A left-out
     drawing still paints and checks the model. need_check (the "auto" default): an extra drawing whose partner is
     missing, or that could not be compared, is left out too, since nothing says it agrees.
+    tail (5.66.1): the character has one, so a part low on the body that only the back drawing shows is no conflict.
+    keep_front: the back is the one left out, whichever shows the extra part (a four-legged animal's front drawing is the
+    only one with its face and both horns: BS-BISONCHIEF was built without it and got a third horn).
     -> (kept views, {view: reason left out}, notes)."""
     keep, out, notes = list(extra), {}, []
     have = {_view_key(k): v for k, v in drawings.items() if v and Path(v).is_file()}
@@ -570,11 +590,16 @@ def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool 
         checked |= {a, b}
         if not r["disagree"]:
             continue
+        if tail and a == "front" and _only_a_tail(r):
+            notes.append("the back drawing shows the tail, which the front cannot: it shapes the model")
+            continue
         pt = r["part"] or {}
         thick = pt.get("thick", 0) >= AGREE_THICK
         shown = (a if pt.get("in") == "a" else b) if thick else b
         other = b if shown == a else a
         drop = other if shown == anchor else shown
+        if keep_front and a == "front":
+            drop = "back"
         if drop not in keep:
             continue
         keep.remove(drop)

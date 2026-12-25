@@ -1,11 +1,48 @@
 # Changelog
 
+## 5.66.1 (2026-12-25)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from a review of the first 14 models built on 5.66.0 (1 pass, 6
+small flaws, 7 redo).
+
+**What 5.66.0 did on the server:** birds are birds again (EN-WOODPECKER, BS-WEDGIE), no rig marks (EN-FROG), four legs on
+EN-MOLE and EN-WBOAR, NPC-RANDY faces forward. Upright characters lost their tail, and the Paladin Shield's rim is torn.
+
+**5.66.1 has not run on the server yet.** The outline checks were tried on the clean pictures of the 5.66.0 jobs; what the
+picture model draws from the new prompts, and what the vision model answers, is not known. Rebuild first: BS-KING, BS-CAPO,
+BS-BARONESS, BS-BISONCHIEF, EL-RHINO, BS-MATRIARCH, EN-MOLE, GEAR-X-PALADIN-SHIELD; then EN-WOODPECKER and EN-FROG.
+
+**Changed**
+- **Tails on upright characters.** The side and back prompts ask for the tail when `expected_parts` or the description has
+  one, and what the front hides is taken from the sheet. Both pictures are checked for the tail and drawn once more without
+  it. A tail that only the back shows is no longer a conflict with the front (the back pictures of the Baroness, Capo and the
+  King now all shape the model). A second build keeps the side picture.
+- **The back of a four-legged animal** is checked for being a side view: its outline against the side picture's (Bison
+  Chief 0.82, Matriarch 0.79, the Rhino's real back view 0.49; 0.70 is the limit), then its own question about where the
+  head points. Wrong twice: left out. **The front is never left out for the back**, a second build keeps it, and the two
+  builds are compared from the front as well as the side.
+- **The model check** asks for tails, horns, ears and wings one at a time, in the views that show them; an expected part that
+  cannot be found is a fail. Front paws on a four-legged animal count as legs (EN-MOLE was right and failed), but a second
+  pair besides four legs is still a fault. One item seen from both sides is asked about again before it counts as two. A
+  count of something `expected_parts` does not name gives needs_review and no second build.
+- **One held item, one hand.** The prompt says what each hand does and that the other is empty; the clean picture's held
+  items are counted, and it is drawn once more when the count is wrong.
+- **Parts nobody drew** (the Matriarch's puff, Randy's heel spur): each clean picture is compared with the drawings, and
+  drawn once more if something was added. What is left is reported.
+- **Crouched, sitting, kneeling and lying characters** keep that pose in the prompts and the checks.
+- **Round rims.** The Paladin Shield's rim was already cut away in the framed drawings: its lit part has the panel's own
+  grey. A round drawing with gaps in its outline is now kept as a whole disc, on a background its rim stands out from.
+
+A character takes a few more vision questions, and one more picture for each one that has to be drawn again.
+
+**Open:** goggle straps and buckles that only the back shows are painted, not shaped (EN-FROG), lettering (BS-WEDGIE), paint
+running onto neighbouring parts, doubled prop parts (Regulator's Reach, Twin-Valve Crossbow), rims that are not round
+(Warhammer), the second buckle on Randy's back, the wrong lens tint on EN-BEAR and EN-GECKO.
+
 ## 5.66.0 (2026-12-24)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from a review of 46 models built on 5.65.1 (9 pass, 19 small
 flaw, 18 redo).
 
-**Not run on the server yet.** Only the checks without a GPU have run. Rebuild first: EN-WOODPECKER, BS-WEDGIE, EN-FROG,
-EN-MOLE, EN-WBOAR, NPC-RANDY, GEAR-X-PALADIN-SHIELD.
+Deployed 2026-12-24; what it did on the server is under 5.66.1.
 
 **Changed**
 - **The reference picture is drawn from the cut-out views, not the whole sheet.** The rig plan's joints were drawn onto

@@ -3632,10 +3632,14 @@ def register(server) -> None:
                         want |= {v for v in ("left", "right") if v in framed}
                     extra_v = [v for v in ("front", "left", "right", "back") if v in want and v in framed and v != anchor]
                     if extra_v:
+                        import parts3d
                         import texproject
                         try:
-                            kept, left_out, cnotes = texproject.shape_view_check(framed, anchor, extra_v,
-                                                                                 need_check=auto)
+                            # 5.66.1: a tail behind an upright body is no conflict; four legs always keep their front
+                            kept, left_out, cnotes = texproject.shape_view_check(
+                                framed, anchor, extra_v, need_check=auto,
+                                tail=agree and anchor == "front" and parts3d.has_tail(description, expected_parts),
+                                keep_front=anchor in ("left", "right") and (agree or (expected_legs or 0) >= 4))
                         except Exception as exc:  # noqa: BLE001
                             log.warning("drawing agreement check failed: %s", exc)
                             # a drawing that could not be checked does not shape the model by default
@@ -3645,7 +3649,9 @@ def register(server) -> None:
                         for v, why in left_out.items():
                             if auto or agree:
                                 notes.append(f"{why}: the {v} drawing paints and checks the model but does not shape it, "
-                                             "so the part is not built twice")
+                                             "so the part is not built twice"
+                                             + (" (a strap or a buckle only the back shows is painted, not shaped)"
+                                                if v == "back" else ""))
                             else:
                                 notes.append(f"{why}; it shapes the model anyway because shape_views asked for it, "
                                              "so look for a part built twice")

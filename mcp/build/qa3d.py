@@ -228,7 +228,7 @@ ASK_INVENTED = ("The first picture is the concept drawing{of}. The second pictur
                 "Answer only with JSON: {{\"answer\": \"yes\" | \"no\" | \"unsure\", \"what\": \"...\", "
                 "\"where\": \"...\"}}")
 
-STRICT_CHECKS = ("doubled", "eyes", "invented")
+STRICT_CHECKS = ("doubled", "eyes", "invented", "parts")
 DOUBLED_CALLS = 3                # one question per single item; beyond this many the rest share the last question
 INVENTED_VIEWS = ("left", "right", "back")
 EYE_VIEWS = ("front", "front-left", "front-right", "left", "right")
@@ -820,6 +820,54 @@ def ask_doubled(llm: Callable, tiles: list, items: list) -> dict:
     return out
 
 
+# 5.66.1: a part the caller expects gets a question of its own, in the views that show it best. In groups of four views
+# the check counted a tail on two raccoons that have none (a cape, a gold stub) and two horns on a bison with three
+PART_VIEWS = {"tails": ("back", "left", "right", "bottom"), "horns": ("top", "front", "left", "right"),
+              "ears": ("front", "top", "back"), "wings": ("front", "back", "top")}
+PART_NOTES = {"tails": "A tail grows out of the lower back or the rump. A cape, a belt end, a strap, a small stub of trim, a "
+                       "spur on a heel and a tuft of fur elsewhere are NOT tails.",
+              "horns": "Count every horn, also one on top of the head, behind an ear or on the back. Tusks and ears are not "
+                       "horns.", "ears": "Count each ear once.", "wings": "Count folded wings too, each once."}
+ITEM_VIEWS = ("front", "back", "top", "left")
+ASK_PART = ("The pictures show ONE 3D model, {what}, from these sides: {views}. Look only for its {part}. {note} How many "
+            "{part} does the whole model have? Count each one once, even when several pictures show it. Say what you see "
+            "there, not what the description promises; 0 when you find none. Answer only with JSON: {{\"n\": <number>, "
+            "\"view\": \"<view that shows it best>\", \"where\": \"...\"}}")
+
+
+def ask_part(llm: Callable, tiles: list, what: str, part: str, order: Optional[tuple] = None) -> Optional[dict]:
+    """How many of one part the whole model has. -> {"n": number or None (could not be found), "view", "where"}; None
+    without an answer."""
+    by = dict(tiles)
+    views = [v for v in (order or PART_VIEWS.get(part) or ITEM_VIEWS) if v in by]
+    if not views:
+        return None
+    content: list = []
+    for v in views:
+        content += [{"type": "text", "text": f"View: {v}"}, _img(Path(by[v]))]
+    content.append({"type": "text", "text": ASK_PART.format(what=what, views=", ".join(views), part=part,
+                                                            note=PART_NOTES.get(part, ""))})
+    try:
+        data = llm(SYSTEM, content, 200, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("part question: no answer for %s (%s)", part, exc)
+        return None
+    if not isinstance(data, dict) or "n" not in data:
+        return None
+    return {"n": _num(data.get("n")), "view": str(data.get("view") or views[0])[:30],
+            "where": str(data.get("where") or "")[:120]}
+
+
+def paws_as_legs(counts: dict, exp: dict) -> dict:
+    """On four legs or more without arms, limbs a group of views called arms are front legs, as long as legs and arms
+    together are no more than the legs expected (EN-MOLE: "2 legs, 2 arms" failed a correct mole). More than that is
+    still a second pair of paws held up under the body."""
+    legs, arms, want = counts.get("legs"), counts.get("arms"), exp.get("legs")
+    if (want or 0) >= 4 and exp.get("arms") == 0 and arms and (legs or 0) + arms <= want:
+        return dict(counts, legs=(legs or 0) + arms, arms=0)
+    return counts
+
+
 _EYE_KEYS = ("same_size", "same_height", "extra_eye", "chrome", "pupils_match", "blurry")
 _EYE_BAD_ANSWER = {"same_size": "no", "same_height": "no", "extra_eye": "yes", "chrome": "yes", "pupils_match": "no",
                    "blurry": "yes"}
@@ -1152,7 +1200,7 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
         for g in grouping:
             dimg, dlabel = group_ref(g)
             groups.append(ask_group(rec.mark("group", views=[v for v, _ in g]), g, what, props, dimg, dlabel))
-        groups = [g for g in groups if g]
+        groups = [dict(g, counts=paws_as_legs(g["counts"], exp)) for g in groups if g]
         if groups:
             passes.append(groups)
     if not passes:
@@ -1185,9 +1233,35 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
                     sides[key] = got[word]
     unanswered_doubled = [w for k, w in singles if "doubled" in checks and w in asked_doubled and k not in sides]
 
+    # 5.66.1: each part asked for, on its own; its answer replaces the groups' count
+    asked_items = [str(x).lower() for k in ("held_props", "held", "props", "worn")
+                   for x in (lambda v: v if isinstance(v, (list, tuple)) else [v] if v else [])((expected_parts or {}).get(k))]
+
+    def asked_for(k) -> bool:
+        """Did the caller ask for this item? Without expected_parts every item counts, as before."""
+        return not expected_parts or any(k.lower() in a or a in k.lower() for a in asked_items)
+    direct: dict = {}
+    if "parts" in checks:
+        for k in PART_VIEWS:
+            if exp.get(k) is not None and (exp[k] or any(g["counts"].get(k) for g in passes[0])):
+                got = ask_part(rec.mark("part", about=k), tiles, what, k)
+                if got:
+                    direct[k] = got
+        for k in props:                          # an item seen from both flanks is not two items (Capo's one sack)
+            if asked_for(k) and (sides.get(k) or {}).get("doubled") and not _paired_item(k):
+                got = ask_part(rec.mark("part", about=k), tiles, what, k)
+                if got and got["n"] == 1:
+                    sides[k] = dict(sides[k], doubled=False, whole=1)
+                    direct[k] = got
+
     def problems_of(groups):
         counts, views, disagree, unsure = _combine(groups, keys, sides)
-        found = []
+        found, soft = [], []
+        for k, d in direct.items():
+            if d["n"] is not None and d["n"] == counts.get(k) and k in disagree and k in PARTS:
+                disagree.remove(k)               # two sure groups differed; the part's own question settles it
+            counts[k], views[k] = d["n"] or 0, d["view"]
+            unsure = [u for u in unsure if u != k]
         for k in keys:
             if k not in counts:
                 continue
@@ -1208,15 +1282,20 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
                 why = (" (one on each side: the left and the right view each show one)" if both else
                        " (a head or face at both ends?)" if k in ("heads", "faces") and m > ref_n else
                        " (an extra pair of limbs held up under the body?)" if k == "arms" and m > ref_n else "")
-                found.append({"part": k, "what": f"{m} {k} where the {src} has {ref_n}{why}",
-                              "views": ["left", "right"] if both else [views.get(k, "")]})
-        return counts, found, disagree, unsure, groups
+                if k in direct and not m:
+                    why = " (it is missing, or cannot be found from any side)"
+                # an item nobody asked for by name is worth a look, not a fail or a second build (BS-BARONESS was built
+                # twice over hair curlers, BS-CAPO over smoke bombs)
+                (soft if k in props and not asked_for(k) else found).append(
+                    {"part": k, "what": f"{m} {k} where the {src} has {ref_n}{why}",
+                     "views": ["left", "right"] if both else [views.get(k, "")]})
+        return counts, found, disagree, unsure, groups, soft
 
     results = [problems_of(g) for g in passes]
     second = None
     if exp.get("faces") == 1 or exp.get("heads") == 1:
         second = ask_second_face(rec.mark("second_face", views=["front", "back"]), tiles, what)
-    counts, found, disagree, unsure, groups = results[0]
+    counts, found, disagree, unsure, groups, soft = results[0]
     if len(results) > 1:                           # votes: a problem counts only when both passes see it
         other = {(p["part"], p["what"]) for p in results[1][1]}
         confirmed = [p for p in found if (p["part"], p["what"]) in other]
@@ -1231,6 +1310,8 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
         s = sides.get(key) or {}
         if _paired_item(word) or _paired_item(key):
             continue                               # a pair by name: one on each side is how it should look
+        if key in props and not asked_for(key):
+            continue
         if s.get("doubled") and not any(p["part"] == key for p in found):
             found.append({"part": key, "what": f"{s.get('whole') or 2} {key} where the drawing has 1 (one on each "
                           "side: the left and the right view each show one)", "views": ["left", "right"]})
@@ -1384,7 +1465,7 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
     said_note = [d for d in said_open if not (d["source"] == "changed" and any(c["what"] in d["what"] for c in ch.values()))]
     if found:
         verdict = "bad"
-    elif (disagree or unsure_needed or ch or said_open or doubled_unsure or eye_unsure or inv_yes or inv_open):
+    elif (soft or disagree or unsure_needed or ch or said_open or doubled_unsure or eye_unsure or inv_yes or inv_open):
         verdict = "unsure"
     else:
         verdict = "good"
@@ -1432,6 +1513,7 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
             + (f"; counts {', '.join(f'{k} {v}' for k, v in cm.items() if v or k in exp)}" if cm else "")
             + ("; problems: " + "; ".join(f"{p['what']} (see {', '.join(v for v in p['views'] if v) or 'the views'})"
                                           for p in found) if found else "")
+            + ("; to look at (not asked for by name): " + "; ".join(p["what"] for p in soft) if soft else "")
             + (f"; views disagree about: {', '.join(disagree)}" if disagree else "")
             + (f"; couldn't see: {', '.join(unsure_needed)}" if unsure_needed else "")
             + ("; different from the drawing: " + "; ".join(f"{c['what']} ({c['view']})" if c['view'] else c['what']
@@ -1459,7 +1541,7 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
                                                                          if any(p["views"]) else "") for p in found)
                    + ". Look at the review views before using it")
     elif verdict == "unsure":
-        why = (disagree + unsure_needed + [f"{k} may differ from the drawing" for k in ch]
+        why = ([p["what"] for p in soft] + disagree + unsure_needed + [f"{k} may differ from the drawing" for k in ch]
                + [f"{w} may be doubled" for w in doubled_unsure]
                + ([f"eyes: {'; '.join(eyes.get('issues') or []) or 'no clear answer'}"] if eye_unsure else [])
                + [f"not in the drawings: {x}" for x in invented["what"]]

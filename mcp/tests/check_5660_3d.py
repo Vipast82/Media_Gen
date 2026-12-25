@@ -200,7 +200,7 @@ tool(library="game", sheet="upload:sheet.png", object="2", description="a round 
 check(sent[-1]["workflow"] != "mesh3d_parts", "a picked prop does not")
 
 # shape_views "agree": the drawing that disagrees is left out, the side drawing (no partner) stays
-T.shape_view_check = lambda framed, anchor, extra, need_check=False: (
+T.shape_view_check = lambda framed, anchor, extra, need_check=False, **k: (
     [v for v in extra if v != "back"], {"back": "the front and back drawings disagree"}, [])
 for arg, want in ((["agree"], ["left"]), (["all"], ["left", "back"])):
     tool(library="game", views={v: "x" for v in views}, route="single", description="a mole on two legs", expected_legs=2,
@@ -285,7 +285,7 @@ mole_d = dict(description="a mole on four legs", expected_legs=4)
 six = [M.failed("legs", "fail", "6 legs where 4 are expected")]
 LEGS.update(mole_body=six)
 j, names = build("mole", {"body": "quadruped", "items": []}, **mole_d)
-check(names[-1] == "mole_body2" and seen[-1]["shape_views"] == ["none"], f"wrong legs: once more, from one picture {names}")
+check(names[-1] == "mole_body2" and seen[-1]["shape_views"] == ["front"], f"wrong legs: once more, without the back {names}")
 check(j["verdict"] == "pass" and j["files"]["glb"].endswith("mole_body2.glb"), j["files"])
 LEGS.update(bad_body=six, bad_body2=six)
 j, names = build("bad", {"body": "quadruped", "items": []}, **mole_d)
