@@ -61,14 +61,15 @@ check(not r2["rebuilt"], ("a second pass leaves the new tail alone", r2))
 fat = tmp / "fat.glb"
 
 
-def fat_tail(path: Path) -> None:
-    """CT's body with the tail its side drawing shows (a little thinner), all in one fur colour."""
+def fat_tail(path: Path, upto: float = 1.0) -> None:
+    """CT's body with the tail its side drawing shows (a little thinner), all in one fur colour; upto: only the first
+    part of it."""
     from skimage.measure import marching_cubes
     lo, hi, k = np.array([-0.7, -0.02, -1.05]), np.array([0.7, 1.65, 0.5]), 80
     g = np.stack(np.meshgrid(*[np.linspace(lo[i], hi[i], k) for i in range(3)], indexing="ij"), -1)
     q = (g - np.array([0.0, 0.8, 0.0])) / np.array([0.38, 0.8, 0.34])
     d = (np.linalg.norm(q, axis=-1) - 1.0) * 0.34
-    for t in np.linspace(0, 1, 24):
+    for t in np.linspace(0, upto, 24):
         c = np.array([0.0, 0.36 + 0.06 * np.sin(np.pi * t) - 0.12 * t, -0.25 - 0.62 * t])
         d = np.minimum(d, np.linalg.norm(g - c, axis=-1) - 0.09 * (1.0 - 0.45 * t ** 3))
     v, f, _n, _ = marching_cubes(d, 0.0, spacing=tuple((hi - lo) / (k - 1)))
@@ -98,6 +99,15 @@ check(TF._ring_swings(TF._band_tones(m1, c)) >= 2, "the model's tail has rings n
 tex = np.asarray(T._image_array(m1["gltf"], m1["binary"], m1["img_i"]).convert("RGB")).astype(int)
 check(np.abs(tex[320:460, 40:200] - np.array(CT.FUR)).max() <= 2, "the head's paint is untouched")
 check(TF._ring_swings(np.array([10, 90, 20, 80.0])) == 3 and TF._ring_swings(np.array([10, 20, 12, 22.0])) == 0, "swings")
+# 5.67.1: the King's real stub was long enough to be found as a tail, and was then left as it was
+stub = tmp / "stub.glb"
+fat_tail(stub, 0.45)
+check(TF.find_tail(stub) and TF.find_tail(stub)[0]["length"] >= TF.TAIL_MIN_LEN, "this stub is found as a tail")
+r = TF.rebuild_tail(stub, side, out=tmp / "stub_out.glb", description=RINGED, expected_legs=2)
+check(r["rebuilt"] and "stub" in r["note"] and r["removed_faces"] == 0, r)
+r = TF.rebuild_tail(stub, side, out=tmp / "stub_out4.glb", description=RINGED, expected_legs=4)
+check(not (r["rebuilt"] and "stub" in (r["note"] or "")), "only on an upright character")
+
 for d, want in (("one ringed tail", True), ("a tail with dark rings", True), ("striped tail", True),
                 ("a tail. A ring on its finger", False), ("a bushy tail", False)):
     check(bool(TF._RINGED.search(d)) == want, d)

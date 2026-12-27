@@ -119,6 +119,8 @@ class Fake:
             kind, about = "eyes", None
         elif "painted copy of a prop or body part" in text:
             kind, about = "invented", re.search(r"3D model seen from the ([a-z-]+)\.", text).group(1)
+        elif "grows out of the rump" in text:                   # 5.67.1
+            kind, about = "tail", None
         elif "Look only for its" in text:                       # 5.66.1: a part on its own; no answer unless scripted
             kind, about = "part", re.search(r"Look only for its (.+?)\.", text).group(1)
         elif "grown together" in text or "look straight ahead" in text or "Somebody checking" in text:

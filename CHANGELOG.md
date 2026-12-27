@@ -1,5 +1,33 @@
 # Changelog
 
+## 5.67.1 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the test builds on 5.66.3 looked at from all 16 views. Contains 5.67.0.
+
+**What 5.66.3 did on the server:** seven of eight test builds were finished and looked at. BS-BISONCHIEF (head straight, two
+horns), EN-WOODPECKER (crest centred), EL-RHINO (no red, one bow) and BS-CAPO (one tail, one sack) have the parts they should;
+all four still end as "needs review". Two are still wrong: BS-KING's tail is a stub without rings, and BS-MATRIARCH has an
+orange paddle for a tail, which the check passed.
+
+EN-MOLE has four legs and one tail, with narrow smeared eyes, and also ends as "needs review". BS-BARONESS was still building.
+
+**What has run.** The tail step was run on the King's real model from that build: one ringed tail, 41% of his size, joined to
+the lower back, no stub to be seen, both legs kept. On Capo's it changes nothing.
+**Not run yet:** a whole build on 5.67.1, and the new question about short tails with the real vision model. Rebuild first:
+BS-KING, BS-MATRIARCH.
+
+**Changed**
+- **The King's stub.** On the server his stub was long enough (18% of his size, the drawn tail 45%) to be taken for a tail
+  without a fault, so nothing was done. A stub that ends well short of the drawn tail is now covered whether or not it counts
+  as a tail. 5.66.3 had been tried on a copy with rounded coordinates, where the stub was not found as a tail.
+- **The second build of a four-legged animal** keeps the side drawing as its main one and takes another seed. The
+  Matriarch's first build had four ears; the second was led by her front drawing, which hides the tail.
+- **The check looks at a short tail's shape**: "small, round, white" against what grows out of the rump, one more question for
+  four-legged animals with such a tail. A wrong one is reported as "needs review"; it does not start another build.
+- When a tail is not as drawn and is left alone, the job's notes say why. Before, only the server's log did.
+
+**Open:** as under 5.66.1; also smeared eyes (Bison Chief, Rhino, Mole), stray colours on the Woodpecker's tail feathers, dark marks
+on the King's shoulder trim, faint rings and an extra strap on Capo's back.
+
 ## 5.67.0 (2026-12-27)
 Deploy: `bash deploy.sh mcp`, once. After that, settings change on the console's new **Settings** page, without a restart.
 

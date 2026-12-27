@@ -74,6 +74,7 @@ RING_DRAWN = 2          # the side drawing changes tone at least this often alon
 RING_MODEL = 1          # ... and a model's tail that does so at most this often has lost its rings
 NOTCH_SPAN = 0.025      # the drawing's outline turns inward by NOTCH_TURN degrees within this (share of the picture)
 NOTCH_TURN = 40.0       # ... where a tail leaves the body
+SHORT_OF_DRAWN = 0.6     # a tail shorter than this share of the drawn one is reported when nothing could be done
 STUB_HUE = 18.0         # a drawn colour this far in hue from the tail's outer half is another part's (a cape's hem)
 STUB_ROOT = 0.7         # the new tail's root on the rump, as a share of its thickness where it comes into view
 MAX_HOLES = 2           # taking the old tail off may open at most this many holes
@@ -1325,6 +1326,17 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
                            "offset": None if off is None else round(off / size, 3), "club": club_drawn},
                side_iou=round(side_iou, 3), fit=dt["iou"], removed_in_body=round(in_body, 2),
                leftover=None if leftover is None else round(leftover["length"], 3))
+    # 5.67.1: a stub long enough to be taken for a tail (the King's real file: 0.18 of his size, the drawn one 0.45; a copy
+    # with rounded coordinates had none, so 5.66.3 looked right and did nothing on the server). It is not taken out, because
+    # part of it is the cape: the drawn tail goes over it
+    if not why:
+        r = _cover_stub(glb, out, m, side, back_drawing, want and (expected_legs or 2) == 2, dict(res), "")
+        if r["rebuilt"]:
+            return r
+    # the job's notes say why a tail that is not the drawn one was left (5.67.1: 5.66.3 said so in the log only)
+    short = want and c["length"] < SHORT_OF_DRAWN * res["drawn_tail"]["length"]
+    res["fault"] = "; ".join(why) or (f"{c['length']:.0%} of the model's size long, drawn {res['drawn_tail']['length']:.0%}"
+                                      if short else None)
     # rings the description names and the side drawing shows, and the model's paint does not (5.66.3: the Baroness's
     # back drawing had a plain tail, so hers came out brown with a few pale blotches): the shape stays, they are painted
     if not why and _RINGED.search(description or ""):

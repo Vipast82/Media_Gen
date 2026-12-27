@@ -228,7 +228,7 @@ ASK_INVENTED = ("The first picture is the concept drawing{of}. The second pictur
                 "Answer only with JSON: {{\"answer\": \"yes\" | \"no\" | \"unsure\", \"what\": \"...\", "
                 "\"where\": \"...\"}}")
 
-STRICT_CHECKS = ("doubled", "eyes", "invented", "parts", "fused", "straight", "confirm")
+STRICT_CHECKS = ("doubled", "eyes", "invented", "parts", "fused", "straight", "tail", "confirm")
 DOUBLED_CALLS = 3                # one question per single item; beyond this many the rest share the last question
 INVENTED_VIEWS = ("left", "right", "back")
 EYE_VIEWS = ("front", "front-left", "front-right", "left", "right")
@@ -872,6 +872,13 @@ ASK_STRAIGHT = ("The pictures show ONE 3D model of a four-legged animal, {what},
                 "look straight ahead. From above: does the head point straight on along the line of the back, or is it turned "
                 "to one side? From the front: does the face look straight at you, with as much of the left half as of the "
                 "right? Answer only with JSON: {{\"answer\": \"straight\" | \"turned\" | \"unsure\", \"where\": \"...\"}}")
+# 5.67.1: BS-MATRIARCH's small round white tail came out as an orange paddle as wide as her hips; the count said one tail,
+# and she passed. Its outline from the side fits the drawing's, so it takes a look at the shape
+TAIL_VIEWS = ("back", "left", "right")
+ASK_TAIL = ("The pictures show ONE 3D model of a four-legged animal from these sides: {views}. Its tail should be {tail}. Look "
+            "only at what grows out of the rump. Is the tail like that, or is it plainly another shape, size or colour: long, "
+            "flat like a paddle, as wide as the hips? Answer only with JSON: {{\"answer\": \"right\" | \"wrong\" | "
+            "\"unsure\", \"where\": \"<what the tail looks like>\"}}")
 # 5.66.2: all ten test models of 5.66.1 were "unsure", also the four that were right: one remark from one question was
 # enough ("the arms are larger", of a mole without arms). Each remark is asked about once more, on its own
 CONFIRM_MAX = 6
@@ -1328,6 +1335,13 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
         if got and got["answer"] == "turned":
             looks.append({"part": "heads", "what": "the head is turned to one side"
                           + (f" ({got['where']})" if got["where"] else ""), "views": ["top"]})
+    if "tail" in checks and (exp.get("legs") or 0) >= 4:
+        import parts3d
+        short = parts3d.short_tail(description)
+        got = _ask_views(rec.mark("tail"), tiles, TAIL_VIEWS, ASK_TAIL, tail=short) if short else None
+        if got and got["answer"] == "wrong":
+            looks.append({"part": "tails", "what": f"the tail is not {short} as described"
+                          + (f" ({got['where']})" if got["where"] else ""), "views": ["back"]})
 
     def problems_of(groups):
         counts, views, disagree, unsure = _combine(groups, keys, sides)

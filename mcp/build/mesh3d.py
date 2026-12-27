@@ -880,6 +880,8 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                 if r.get("rebuilt"):
                     changed = True
                     said.append(r.get("note"))
+                elif r.get("fault"):
+                    said.append(f"the tail is not as drawn ({r['fault']}) and was left as it is: {r.get('skipped')}")
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: tail step failed on %s: %s", jid, key, exc)
                 _skipped(said, "the tail step")
@@ -1653,7 +1655,12 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
         kw["views"] = refs
     else:
         kw["image"] = refs["front"]
-    if reason == "separate":
+    if reason == "separate" and (want or 0) >= 4 and p.get("shape_view") == side_v:
+        # 5.67.1: the side drawing stays the main one. BS-MATRIARCH's second build was led by her front drawing, which
+        # hides the tail, on the same seed: an orange paddle where the side drawing has a small white ball
+        kw.update(shape_from="anchor", anchor_view="side", shape_views=list(p.get("shape_views_arg") or ["agree"]))
+        how = f"on another seed, shaped by the {side_v} drawing as before"
+    elif reason == "separate":
         # the anchor drawing does not show where the part joins the body: the other drawing does (the King's front
         # shows his tail beside him; his side shows it leaving his back)
         other_view = "front" if p.get("shape_view") == side_v else "side"
