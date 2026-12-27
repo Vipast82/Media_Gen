@@ -72,6 +72,7 @@ STUB_SHORT = 0.08       # ... and reaches this much further back than the model 
 RING_TONE = 18.0        # a ring is this much lighter or darker (0-255) than its neighbour
 RING_DRAWN = 2          # the side drawing changes tone at least this often along a ringed tail ...
 RING_MODEL = 1          # ... and a model's tail that does so at most this often has lost its rings
+RING_FAINT = 0.75        # ... or bands this much weaker than the drawn ones
 NOTCH_SPAN = 0.025      # the drawing's outline turns inward by NOTCH_TURN degrees within this (share of the picture)
 NOTCH_TURN = 40.0       # ... where a tail leaves the body
 SHORT_OF_DRAWN = 0.6     # a tail shorter than this share of the drawn one is reported when nothing could be done
@@ -1021,6 +1022,15 @@ def _ring_swings(tones: np.ndarray) -> int:
     return n
 
 
+def _ring_strength(tones: np.ndarray) -> float:
+    """How far the tone along a tail typically lies from its even slope from end to end: one odd band hardly counts."""
+    t = np.asarray(tones, float)
+    if len(t) < 4:
+        return 0.0
+    x = np.arange(len(t))
+    return float(np.median(np.abs(t - np.polyval(np.polyfit(x, t, 1), x))))
+
+
 def _band_tones(m: dict, c: dict) -> np.ndarray:
     """The model's own tone along its tail: the median over each band of the way from the tip (a ring goes all the way
     round, a blotch does not move the median)."""
@@ -1342,7 +1352,11 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     if not why and _RINGED.search(description or ""):
         cols = _sample_colours(side, dt["mask"], P2, Rpx)
         res["rings"] = {"drawn": _ring_swings(cols.mean(1)), "model": _ring_swings(_band_tones(m, c))}
-        if res["rings"]["drawn"] >= RING_DRAWN and res["rings"]["model"] <= RING_MODEL:
+        # 5.67.2: or bands much fainter than the drawn ones (BS-BARONESS: one dark band and a dark tip on a brown tail
+        # counted as three changes of tone)
+        res["rings"]["strength"] = round(_ring_strength(_band_tones(m, c)) / max(_ring_strength(cols.mean(1)), 1e-6), 2)
+        if res["rings"]["drawn"] >= RING_DRAWN and (res["rings"]["model"] <= RING_MODEL or
+                                                    res["rings"]["strength"] < RING_FAINT):
             return _paint_rings(glb, out, m, c, cols, float(seg2[-1] / np.sqrt(sc[0] * sc[1])), res)
     if not why:
         return _skip(res, "the model's tail has no fault the drawings show (no undrawn neck, not lying on the ground "

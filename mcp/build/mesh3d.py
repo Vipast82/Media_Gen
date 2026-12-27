@@ -846,6 +846,8 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
             if r.get("eyes"):
                 changed = True
                 said.append(r.get("note"))
+            elif r.get("skipped") and "already matches" not in r["skipped"]:       # 5.67.2: the Mole's was only in the log
+                said.append(f"the eyes were not repainted from the front drawing: {r['skipped']}")
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: eye repaint failed on %s: %s", jid, key, exc)
             _skipped(said, "the eye repaint")
