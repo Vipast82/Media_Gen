@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.67.2 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`: smeared eyes and the Baroness's rings. Contains 5.67.0 and 5.67.1, so
+those need not be deployed first.
+
+**What has run.** Both steps on copies of the finished models from the server's 5.66.3 builds, looked at from the front, both
+three-quarter views and both sides. BS-BARONESS, BS-BISONCHIEF and EN-MOLE get one clear eye on each side; BS-KING, BS-CAPO and
+EN-WOODPECKER do not change; no paint lands anywhere else. The Baroness's tail gets two wide dark rings and a light tip.
+**Not run yet:** a whole build, on 5.67.1 or 5.67.2. Rebuild first: BS-KING, BS-MATRIARCH, BS-BARONESS, EN-MOLE, BS-BISONCHIEF,
+EL-RHINO.
+
+**Changed**
+- **The right spots are taken for eyes.** The step took the likeliest pair in the drawing: two spots at the Bison Chief's chair,
+  the pale stripes of the Baroness's mask. Every pair is now laid on the model, and the one whose surroundings match best in
+  colour is used. Narrow eyes, and heads with something beside them (a curler net), are found too.
+- **Black button eyes** with a highlight are eyes; the Mole's were taken for sunglasses and skipped.
+- **A head that sits lower or larger than drawn** is found (the Mole's eyes were 180 pixels lower on the model).
+- **Both eyes are repainted, or neither.** One old, ragged eye used to stay beside a new one.
+- **Eyes on the sides of a head** are left as painted. From the front, half of such an eye lands on the skin before it; that is
+  probably where the Rhino's second eye came from.
+- **Faint bands no longer count as rings**, and painted rings take the drawing's light and dark fur.
+- When the eyes were not repainted, the job's notes say why.
+
+**Open:** as under 5.67.1. Also a thin dark trace of the old eye on the Bison Chief, a lighter ring of skin round the Mole's eyes,
+slightly broken corners on the Baroness's mouth, and her crumpled bow. A Rhino built earlier keeps its second eye. The limits
+were set on seven models.
+
 ## 5.67.1 (2026-12-27)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the test builds on 5.66.3 looked at from all 16 views. Contains 5.67.0.
 

@@ -1022,6 +1022,25 @@ def _ring_swings(tones: np.ndarray) -> int:
     return n
 
 
+def _whole_rings(cols: np.ndarray, paint: np.ndarray) -> np.ndarray:
+    """The drawn rings (root to tip) with the one a skirt cuts off at the root made half a ring wide: _paint_rings goes on
+    there as a mirror image, so it comes out as wide as the others and not as a thin line.
+    Light and dark rings take the colours they have over the whole drawn tail (paint, its pixels): along its middle the
+    drawing's own shade leaves little between them."""
+    t = np.asarray(cols, float).mean(1)
+    dark = t < 0.5 * (np.percentile(t, 20) + np.percentile(t, 80))
+    turns = np.nonzero(np.diff(dark.astype(int)))[0] + 1
+    if len(turns) < 2:
+        return cols
+    tone = np.asarray(paint, float).mean(1)
+    cut = 0.5 * (np.percentile(tone, 10) + np.percentile(tone, 90))
+    cols = np.where(dark[:, None], np.median(paint[tone < cut], axis=0), np.median(paint[tone >= cut], axis=0))
+    half = int(round(0.5 * float(np.median(np.diff(turns)))))
+    if turns[0] >= half:
+        return cols
+    return np.concatenate([np.repeat(cols[:1], half - turns[0], axis=0), cols])
+
+
 def _ring_strength(tones: np.ndarray) -> float:
     """How far the tone along a tail typically lies from its even slope from end to end: one odd band hardly counts."""
     t = np.asarray(tones, float)
@@ -1357,7 +1376,8 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
         res["rings"]["strength"] = round(_ring_strength(_band_tones(m, c)) / max(_ring_strength(cols.mean(1)), 1e-6), 2)
         if res["rings"]["drawn"] >= RING_DRAWN and (res["rings"]["model"] <= RING_MODEL or
                                                     res["rings"]["strength"] < RING_FAINT):
-            return _paint_rings(glb, out, m, c, cols, float(seg2[-1] / np.sqrt(sc[0] * sc[1])), res)
+            wide = _whole_rings(cols, side[dt["mask"]])
+            return _paint_rings(glb, out, m, c, wide, float(seg2[-1] / np.sqrt(sc[0] * sc[1])) * len(wide) / len(cols), res)
     if not why:
         return _skip(res, "the model's tail has no fault the drawings show (no undrawn neck, not lying on the ground "
                           "or swung aside against the drawings)")
