@@ -1,5 +1,230 @@
 # Changelog
 
+## 5.67.2 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`: smeared eyes and the Baroness's rings. Contains 5.67.0 and 5.67.1, so
+those need not be deployed first.
+
+**What has run.** Both steps on copies of the finished models from the server's 5.66.3 builds, looked at from the front, both
+three-quarter views and both sides. BS-BARONESS, BS-BISONCHIEF and EN-MOLE get one clear eye on each side; BS-KING, BS-CAPO and
+EN-WOODPECKER do not change; no paint lands anywhere else. The Baroness's tail gets two wide dark rings and a light tip.
+**Not run yet:** a whole build, on 5.67.1 or 5.67.2. Rebuild first: BS-KING, BS-MATRIARCH, BS-BARONESS, EN-MOLE, BS-BISONCHIEF,
+EL-RHINO.
+
+**Changed**
+- **The right spots are taken for eyes.** The step took the likeliest pair in the drawing: two spots at the Bison Chief's chair,
+  the pale stripes of the Baroness's mask. Every pair is now laid on the model, and the one whose surroundings match best in
+  colour is used. Narrow eyes, and heads with something beside them (a curler net), are found too.
+- **Black button eyes** with a highlight are eyes; the Mole's were taken for sunglasses and skipped.
+- **A head that sits lower or larger than drawn** is found (the Mole's eyes were 180 pixels lower on the model).
+- **Both eyes are repainted, or neither.** One old, ragged eye used to stay beside a new one.
+- **Eyes on the sides of a head** are left as painted. From the front, half of such an eye lands on the skin before it; that is
+  probably where the Rhino's second eye came from.
+- **Faint bands no longer count as rings**, and painted rings take the drawing's light and dark fur.
+- When the eyes were not repainted, the job's notes say why.
+
+**Open:** as under 5.67.1. Also a thin dark trace of the old eye on the Bison Chief, a lighter ring of skin round the Mole's eyes,
+slightly broken corners on the Baroness's mouth, and her crumpled bow. A Rhino built earlier keeps its second eye. The limits
+were set on seven models.
+
+## 5.67.1 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the test builds on 5.66.3 looked at from all 16 views. Contains 5.67.0.
+
+**What 5.66.3 did on the server:** seven of eight test builds were finished and looked at. BS-BISONCHIEF (head straight, two
+horns), EN-WOODPECKER (crest centred), EL-RHINO (no red, one bow) and BS-CAPO (one tail, one sack) have the parts they should;
+all four still end as "needs review". Two are still wrong: BS-KING's tail is a stub without rings, and BS-MATRIARCH has an
+orange paddle for a tail, which the check passed.
+
+EN-MOLE has four legs and one tail, with narrow smeared eyes, and also ends as "needs review". BS-BARONESS was still building.
+
+**What has run.** The tail step was run on the King's real model from that build: one ringed tail, 41% of his size, joined to
+the lower back, no stub to be seen, both legs kept. On Capo's it changes nothing.
+**Not run yet:** a whole build on 5.67.1, and the new question about short tails with the real vision model. Rebuild first:
+BS-KING, BS-MATRIARCH.
+
+**Changed**
+- **The King's stub.** On the server his stub was long enough (18% of his size, the drawn tail 45%) to be taken for a tail
+  without a fault, so nothing was done. A stub that ends well short of the drawn tail is now covered whether or not it counts
+  as a tail. 5.66.3 had been tried on a copy with rounded coordinates, where the stub was not found as a tail.
+- **The second build of a four-legged animal** keeps the side drawing as its main one and takes another seed. The
+  Matriarch's first build had four ears; the second was led by her front drawing, which hides the tail.
+- **The check looks at a short tail's shape**: "small, round, white" against what grows out of the rump, one more question for
+  four-legged animals with such a tail. A wrong one is reported as "needs review"; it does not start another build.
+- When a tail is not as drawn and is left alone, the job's notes say why. Before, only the server's log did.
+
+**Open:** as under 5.66.1; also smeared eyes (Bison Chief, Rhino, Mole), stray colours on the Woodpecker's tail feathers, dark marks
+on the King's shoulder trim, faint rings and an extra strap on Capo's back.
+
+## 5.67.0 (2026-12-27)
+Deploy: `bash deploy.sh mcp`, once. After that, settings change on the console's new **Settings** page, without a restart.
+
+**What has run.** On a test machine, not on the server: a real Foundry-Router (0.181.410) with a stand-in model server behind
+it, and Media_Gen beside it. The page listed the personas, tested writing and pictures, saved, and kept the values over a
+restart; changing a persona's model in Foundry-Router changed who answered the next request with nothing done in Media_Gen.
+The new test changes every setting live and compares each module with what a restart gives.
+**Not run yet:** anything on the server, a real job through Foundry-Router, and a real model behind it.
+
+**Added**
+- **Settings page** (System, Settings): the language model, engines, checks and retries, lengths, loudness, queue, memory,
+  uploads, clean-up, the other services' addresses, and access. A saved value is used at once (a running job takes it from its
+  next step), wins over the app's YAML, and stays after a restart. "Undo" goes back to the YAML. Kept in
+  `state/settings.json`, readable by the server only.
+- **Foundry-Router as the language model.** Enter `http://<router>:11435` and a client key made there (Access, Clients &
+  keys); its personas are listed to pick from. The model behind a persona is changed in Foundry-Router only. The page warns
+  when a persona may use cloud models, because prompts and pictures of private libraries go there too.
+- **A second model for pictures** (`PROMPT_LLM_VISION_MODEL`), for when the one that writes cannot see. Blank: the same one.
+- A Test button (one short answer, one picture) that works before saving. Health shows which model last answered.
+
+**Changed**
+- One function talks to the language model; four copies of it are gone. An error that arrives inside a normal reply
+  (Foundry-Router's late errors) counts as an error, and a step waits while the router has no model to offer.
+- "Defaults for new jobs" moved from Health to Settings.
+- A general job time limit raised on the page now also raises the heavy tools' own limits.
+
+**Safety**
+- A saved key goes only to the address it was given for. A new address starts without one.
+- Changing where prompts go or a service's address needs the private PIN when one is set. Service addresses do not change while a job runs.
+- Password, token and host names ask for the current password, count as sign-in attempts, and refuse a change that would lock this browser out.
+- Secrets are never shown again or logged.
+
+**Still needs a restart:** a new version, ports, mounted folders, ComfyUI's version and start options, and which graphics card
+a container gets. The page lists them with the reason.
+
+## 5.66.3 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the eight test builds on 5.66.2 looked at from all 16 views.
+
+**What 5.66.2 did on the server:** EL-RHINO, BS-BARONESS, BS-CAPO and EN-MOLE have the shape they should, and the check can
+say pass again (EN-MOLE). Still wrong: BS-KING (his tail a stub), BS-MATRIARCH (a long pointed tail), BS-BISONCHIEF (head
+turned; the check passed it), EN-WOODPECKER (crest beside the hat). Also seen: red paint on the Rhino's rump, no clear rings
+on the Baroness's tail.
+
+**What has run.** The tail and paint steps were run on the real models of the King, the Rhino and the Baroness from those
+builds, copied from the server with a smaller colour map. The three corrections of the clean picture were run on the server
+with the picture model, on the pictures of the Bison Chief, the Matriarch and the Woodpecker, and did what they ask for.
+**Not run yet:** a whole build on 5.66.3. Rebuild first: BS-KING, BS-MATRIARCH, BS-BISONCHIEF, EN-WOODPECKER, EL-RHINO, BS-BARONESS.
+
+**Changed**
+- **A tail that is only a stub** (the King's ended 14% of his size short of the drawn one, fused to the notch in his cape) is
+  covered by the drawn tail, from the rump out, with the drawing's rings. Nothing is taken out of the model. Only for an
+  upright character whose description names the tail, and only when the stub ends up inside the new one.
+- **Rings on a ringed tail.** When the description names rings, the side drawing shows them and the model's tail has none,
+  they are painted on; the tail keeps its shape, and a bow on it stays.
+- **Patches of a colour no drawing shows there** (three red ones on the Rhino's grey rump) are painted over. Only small ones
+  inside one plain surface, and never where some drawing shows that colour.
+- **The head of a four-legged animal** is always straightened in the clean side picture; the vision model did not see the
+  turned one. The prompt now names what must go (the far eye, ear and horn).
+- **Short tails.** The clean picture of an animal whose description says it has a small or short tail, and of any rabbit, gets
+  that tail in place of the one it was drawn with.
+- **Crests.** The correction now takes the crest away and draws it anew above the head; "move it" had drawn a mark on the
+  Woodpecker's forehead and left the crest where it was.
+- A corrected picture that is no longer the same picture (outline under 0.72) is not used.
+
+A four-legged character takes one more picture edit, a short-tailed one two.
+
+**Open:** as under 5.66.1. The dents under the Rhino's red patches are in the shape and stay.
+
+## 5.66.2 (2026-12-25)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from ten test builds on 5.66.1 looked at from all 16 views.
+
+**What 5.66.1 did on the server:** BS-CAPO, EN-MOLE, GEAR-X-PALADIN-SHIELD and EN-FROG are right. BS-BISONCHIEF has two horns
+and EL-RHINO one bow. Still wrong: BS-KING (short tail, slits in the cape), BS-BARONESS (a second lump under the tail, no
+rings, the rolling pin built twice), BS-MATRIARCH (a second pair of ears), the heads of BS-BISONCHIEF and EL-RHINO (turned),
+the Bison Chief's chair (two pieces), EN-WOODPECKER's crest (beside the hat). The model check said needs_review ten times.
+
+Deployed 2026-12-26; what it did on the server is under 5.66.3.
+
+**Changed**
+- **One drawing for the tail of an upright character.** The side picture draws it raised, the back picture hanging, and both
+  were built. The side picture now shapes the model with the front one; the back picture only paints and checks it. What only
+  the back shows (a bow, a buckle) is painted, not shaped. Birds are built as before.
+- **Heads in strict profile.** The side pictures of the Bison Chief, the Rhino and the Matriarch had the head turned to the
+  viewer. The prompt now asks for a strict profile, the picture is checked, and a turned head is straightened in that same
+  picture before anything is built from it. The tail of a four-legged animal must be in that picture too (the Matriarch's
+  was not).
+- **Crests, mohawks and the like** named in the description are asked for on the middle line of the head, checked, and moved
+  there if needed.
+- **Held items from the side.** The Baroness's pin was beside her in front and ahead of her chest from the side. The side
+  prompt now says which side of the body the item is on, and the picture is drawn once more when it is ahead of the chest.
+- **Items on an animal's back** are asked for in the front picture (the Bison Chief's chair was not in it).
+- **"Added" parts** are asked about twice, and a part the character should have is never one: Capo's and the Matriarch's own
+  tails were called added. A small one that stays is a note; a second body part is still a failed check.
+- **The model check** asks about each remark once more (6 at most) and passes a model whose remarks are small or not there.
+  New questions: is a held item two grown together, is a four-legged animal's head turned, how many ears (also from behind).
+  The first two give needs_review and no second build, and so do too many ears unless `expected_parts` names the ears. A remark about the arms
+  of an animal without arms is dropped, and views that disagree about an item nobody asked for no longer count.
+
+A character takes up to about 12 more vision questions, and one more picture edit for each thing that is corrected.
+
+**Open:** as under 5.66.1.
+
+## 5.66.1 (2026-12-25)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from a review of the first 14 models built on 5.66.0 (1 pass, 6
+small flaws, 7 redo).
+
+**What 5.66.0 did on the server:** birds are birds again (EN-WOODPECKER, BS-WEDGIE), no rig marks (EN-FROG), four legs on
+EN-MOLE and EN-WBOAR, NPC-RANDY faces forward. Upright characters lost their tail, and the Paladin Shield's rim is torn.
+
+Deployed 2026-12-25; what it did on the server is under 5.66.2.
+
+**Changed**
+- **Tails on upright characters.** The side and back prompts ask for the tail when `expected_parts` or the description has
+  one, and what the front hides is taken from the sheet. Both pictures are checked for the tail and drawn once more without
+  it. A tail that only the back shows is no longer a conflict with the front (the back pictures of the Baroness, Capo and the
+  King now all shape the model). A second build keeps the side picture.
+- **The back of a four-legged animal** is checked for being a side view: its outline against the side picture's (Bison
+  Chief 0.82, Matriarch 0.79, the Rhino's real back view 0.49; 0.70 is the limit), then its own question about where the
+  head points. Wrong twice: left out. **The front is never left out for the back**, a second build keeps it, and the two
+  builds are compared from the front as well as the side.
+- **The model check** asks for tails, horns, ears and wings one at a time, in the views that show them; an expected part that
+  cannot be found is a fail. Front paws on a four-legged animal count as legs (EN-MOLE was right and failed), but a second
+  pair besides four legs is still a fault. One item seen from both sides is asked about again before it counts as two. A
+  count of something `expected_parts` does not name gives needs_review and no second build.
+- **One held item, one hand.** The prompt says what each hand does and that the other is empty; the clean picture's held
+  items are counted, and it is drawn once more when the count is wrong.
+- **Parts nobody drew** (the Matriarch's puff, Randy's heel spur): each clean picture is compared with the drawings, and
+  drawn once more if something was added. What is left is reported.
+- **Crouched, sitting, kneeling and lying characters** keep that pose in the prompts and the checks.
+- **Round rims.** The Paladin Shield's rim was already cut away in the framed drawings: its lit part has the panel's own
+  grey. A round drawing with gaps in its outline is now kept as a whole disc, on a background its rim stands out from.
+
+A character takes a few more vision questions, and one more picture for each one that has to be drawn again.
+
+**Open:** goggle straps and buckles that only the back shows are painted, not shaped (EN-FROG), lettering (BS-WEDGIE), paint
+running onto neighbouring parts, doubled prop parts (Regulator's Reach, Twin-Valve Crossbow), rims that are not round
+(Warhammer), the second buckle on Randy's back, the wrong lens tint on EN-BEAR and EN-GECKO.
+
+## 5.66.0 (2026-12-24)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from a review of 46 models built on 5.65.1 (9 pass, 19 small
+flaw, 18 redo).
+
+Deployed 2026-12-24; what it did on the server is under 5.66.1.
+
+**Changed**
+- **The reference picture is drawn from the cut-out views, not the whole sheet.** The rig plan's joints were drawn onto
+  EN-FROG and the wings panel's colour key onto EN-HAWK, and both were built that way.
+- **Winged characters on the parts route.** `wings`, `expected_parts` and `other_ground_contacts` reach it (they were
+  dropped without a note). Wings in the description or in `expected_parts` make the body a bird even when the vision
+  model says "biped"; the prompt rules out arms and hands unless arms were asked for; the picture is checked for arms
+  and drawn once more if it has them. `wings="as_drawn"` keeps folded wings folded.
+- **A drawing that disagrees with its partner no longer shapes the model** on the parts route (new
+  `shape_views=["agree"]`; the side drawing still counts, which "auto" would leave out for upright characters). If the
+  leg count is still wrong after the model's own retry, it is built once more from the clean picture alone, which adds
+  a build's time to those jobs.
+- **The tail step cannot take a leg.** On four legs or more a part that reaches the ground is never the tail while the
+  leg count is right; on two, the legs are counted without it (a dropped tail does lie on the ground). The legs are
+  counted before and after on a copy, and the original stays if one is gone. Birds keep their feather tail.
+- **"The lens step did not run" and "the tail step did not run"** are said only when the step threw. The lens note was
+  on all 46 jobs. The wrong lens tint on EN-BEAR and EN-GECKO has another cause, still unknown.
+- **`verdict` (pass, needs_review, fail) and `failed_checks`** on every finished 3D job, in the structured result, the
+  text reply and `/api/jobs`. `status` stays "done". No answer from the vision model is needs_review, not pass.
+- **A character picked with `object=`** takes the character route when `expected_legs` or the description says it is one.
+- A drawing left out by the checks gives needs_review (Nature Shield's grips are only on its back drawing).
+- The reference prompt no longer asks for open hands on a character that holds something (likely why the Baroness's
+  rolling pin and Capo's sack stayed behind; not proven).
+- `tools/package.sh` builds again: its key check matched its own line.
+
+**Open:** thin rings breaking up (Paladin Shield, Warhammer), doubled prop parts (Regulator's Reach, Twin-Valve
+Crossbow), paint running onto neighbouring parts (Bunny, Elite Rhino, Weasel).
+
 ## 5.65.2 (2026-12-23)
 Deploy: `bash deploy.sh mcp`.
 

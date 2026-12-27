@@ -1254,6 +1254,53 @@ def _parts(t) -> tuple:
     return a, m, tuple(int(v) for v in b), keep, bg, level
 
 
+ROUND_TOL = 0.015        # a round outline's points lie this near one ellipse (share of its longer axis) ...
+ROUND_SHARE = 0.6        # ... in at least this share of the directions round its centre
+ROUND_OUT = 0.03         # and at most this share of the drawing lies outside it
+
+
+def round_outline(m: np.ndarray) -> Optional[np.ndarray]:
+    """5.66.1: the full disc of a round drawing whose outline has gaps, else None. Where a lit metal rim has the panel's
+    own grey the outline is not found: GEAR-X-PALADIN-SHIELD's rim was cut away along a chord, in the front and the back
+    drawing, before any 3D step saw it, and the model has the same torn rim. m: the outline mask."""
+    import cv2
+    cs, _h = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        return None
+    pts = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
+    if len(pts) < 100:
+        return None
+    sel = cv2.convexHull(pts).reshape(-1, 2)      # gaps and notches lie inside the hull: start from its corners
+    lim, fit = 0.06, None
+    for _ in range(12):
+        if len(sel) < 8:
+            return None
+        (cx, cy), (d1, d2), ang = fit = cv2.fitEllipse(sel)
+        if not (d1 > 20 and d2 > 20 and np.isfinite([cx, cy, d1, d2, ang]).all()):
+            return None
+        th = np.deg2rad(ang)
+        q = (pts - (cx, cy)) @ np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]], dtype=np.float32)
+        off = (np.hypot(q[:, 0] / (d1 / 2), q[:, 1] / (d2 / 2)) - 1) * min(d1, d2) / max(d1, d2)
+        near = np.abs(off) <= max(lim, ROUND_TOL)
+        sel, lim = pts[near], lim * 0.7
+    if min(d1, d2) < 0.5 * max(d1, d2):
+        return None
+    turn = np.arctan2(q[near, 1] / d2, q[near, 0] / d1)
+    share = len(np.unique(((turn + np.pi) / (2 * np.pi) * 72).astype(int) % 72)) / 72
+    disc = np.zeros(m.shape, np.uint8)
+    cv2.ellipse(disc, fit, 1, -1)
+    disc = disc > 0
+    if share < ROUND_SHARE or (m & ~disc).sum() > ROUND_OUT * max(1, m.sum()):
+        return None
+    lost = disc & ~m & ~(cv2.erode(disc.astype(np.uint8), np.ones((5, 5), np.uint8)) == 0)
+    if lost.sum() <= 0.002 * disc.sum():
+        return None
+    # a handle or a stud outside the disc stays; scraps of panel and the thin shadow under it go
+    k = max(3, int(0.025 * max(d1, d2)))
+    solid = cv2.morphologyEx((m & ~disc).astype(np.uint8), cv2.MORPH_OPEN, np.ones((k, k), np.uint8)) > 0
+    return disc | solid
+
+
 def _frame(parts: dict, out: dict, scales: Optional[dict] = None, info: Optional[dict] = None) -> dict:
     """Frame each view of `parts` ({view: _parts tuple}) into the square picture out[view]. One scale for all the
     views given (the longest box side of these views spans 1/1.1 of the frame), times each view's own factor in
@@ -1273,7 +1320,13 @@ def _frame(parts: dict, out: dict, scales: Optional[dict] = None, info: Optional
             keep = _own(m, np.zeros(m.shape, dtype=bool), None, a, _background(a) if bg is None else np.asarray(bg))
         near = _around(a, keep, bg, level)
         bg = np.asarray(bg if near is None else near)
-        rim = cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        disc = round_outline(m)
+        if disc is not None:
+            # the whole disc as the sheet draws it, on a colour its rim does not have (the rim vanished because the
+            # panel has that colour, and the background removal would lose it again)
+            keep = disc
+            bg = np.array([255.0] * 3 if float(np.mean(bg)) < 215 else [110.0] * 3)
+        rim = cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0 if disc is None else disc
         clean = np.where((keep | rim)[..., None], a, bg.astype(a.dtype))
         if level is not None:
             # a floor drawn behind the drawing: inside the hull, what is not outline is brought to the panel colour

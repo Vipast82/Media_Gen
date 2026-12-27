@@ -224,13 +224,13 @@ for first, second, rebuilt in ((0.52, 0.81, True), (0.52, 0.40, False), (0.80, N
     used = jobs[dj["prod"]["body_2"]]["files"]["glb"] if rebuilt else jobs[dj["prod"]["body"]]["files"]["glb"]
     assert dj["files"]["glb_body"] == used, (first, second, dj["files"]["glb_body"], used)
     said = " ".join(dj["notes"])
-    assert ("built again from the clean picture alone" in said) == rebuilt, dj["notes"]
+    assert ("built again from the clean left and front pictures" in said) == rebuilt, dj["notes"]
     if first < P.BODY_FIT_MIN and not rebuilt:
         assert "so the first is kept" in said, dj["notes"]
     body2 = [c for c in calls if c[1] == "weasel_body2"]
     if body2:
         kw = jobs[dj["prod"]["body_2"]]["kw"]
-        assert kw["shape_views"] == ["none"] and kw["seed"] == parent["params"]["seed"] + 1, kw
+        assert kw["shape_views"] == ["front"] and kw["seed"] == parent["params"]["seed"] + 1, kw
 
 # 5.42.0: assembly "merged" (the tool's default) builds one model from picture A with the items on: nothing is taken off,
 # the views are drawn from A, no props and no placement

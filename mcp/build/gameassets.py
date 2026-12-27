@@ -1229,9 +1229,9 @@ def register(server) -> None:
     S.LOCAL_RUNNERS.update({"texture": run_texture, "icon_set": run_icon_set, "sprite_sheet": run_sprite_sheet,
                             "char_sheet": run_char_sheet, "upscale_video": run_upscale_video})
     for wf in ("texture", "icon_set", "sprite_sheet", "char_sheet"):
-        S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, 3600)
-    S.RUN_TIMEOUTS["upscale_video"] = max(S.JOB_TIMEOUT, 4 * 3600)
-    S.RUN_TIMEOUTS["seedvr2_video"] = max(S.JOB_TIMEOUT, 4 * 3600)
+        S.RUN_TIMEOUTS[wf] = 3600
+    S.RUN_TIMEOUTS["upscale_video"] = 4 * 3600
+    S.RUN_TIMEOUTS["seedvr2_video"] = 4 * 3600
     S.MODEL_LICENSES.update({"Qwen-Image-Edit 2511": "Apache-2.0 (with the Multiple-Angles and Lightning LoRAs, also "
                                                      "Apache-2.0)"})
     mcp = S.mcp

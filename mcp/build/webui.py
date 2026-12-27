@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import hmac
 from glob import escape as glob_escape
@@ -36,15 +37,20 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
 UI_DIR = Path(os.environ.get("UI_DIR", Path(__file__).parent / "ui"))
-GUI_PASSWORD = os.environ.get("GUI_PASSWORD", "")
+
+
+def _console_password(own: str, token: str, is_open: str) -> tuple:
+    """(the console's password, whether that is the MCP token)"""
+    as_token = not own and bool(token.strip()) and is_open.strip().lower() not in ("1", "true", "yes", "on")
+    return (token.strip() if as_token else own), as_token
+
+
 # 5.63.0: MCP_TOKEN guards /mcp only. With a token and no console password, POST /api/tools/<tool> still ran every
 # tool for anyone who could reach the port, so the token kept nobody out. In that setup the console now asks for the
 # MCP token as its password (set GUI_PASSWORD to give the console a password of its own), and a script may send it as
 # "Authorization: Bearer <token>". CONSOLE_OPEN=1 keeps the console open on purpose, as it was.
-TOKEN_AS_PASSWORD = (not GUI_PASSWORD and bool(os.environ.get("MCP_TOKEN", "").strip())
-                     and os.environ.get("CONSOLE_OPEN", "").strip().lower() not in ("1", "true", "yes", "on"))
-if TOKEN_AS_PASSWORD:
-    GUI_PASSWORD = os.environ.get("MCP_TOKEN", "").strip()
+GUI_PASSWORD, TOKEN_AS_PASSWORD = _console_password(os.environ.get("GUI_PASSWORD", ""), os.environ.get("MCP_TOKEN", ""),
+                                                    os.environ.get("CONSOLE_OPEN", ""))
 COMFY_INPUT_DIR = Path(os.environ.get("COMFY_INPUT_DIR", "/comfy-input"))
 DOCKER_SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 LOG_CONTAINERS = [c.strip() for c in os.environ.get("LOG_CONTAINERS", "media-mcp,media-comfyui,media-levo").split(",") if c.strip()]
@@ -225,17 +231,18 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     # were same-origin. Accept only IP-address hosts, localhost, the PUBLIC_BASE_URL host and names listed in UI_HOSTS.
     from urllib.parse import urlparse
     import ipaddress
-    ok_names = {"localhost", (urlparse(S.PUBLIC_BASE_URL).hostname or "").lower()}
-    ok_names |= {h.strip().lower() for h in os.environ.get("UI_HOSTS", "").split(",") if h.strip()}
-    allowed_env = os.environ.get("ALLOWED_HOSTS", "*").strip()
-    if allowed_env not in ("", "*", "off"):
-        ok_names |= {h.split(":")[0].strip().lower() for h in allowed_env.split(",") if h.strip()}
+    def _ok_names(base: str, ui_hosts: str, allowed: str) -> set:
+        names = {"localhost", (urlparse(base).hostname or "").lower()}
+        names |= {h.strip().lower() for h in ui_hosts.split(",") if h.strip()}
+        if allowed.strip() not in ("", "*", "off"):
+            names |= {h.split(":")[0].strip().lower() for h in allowed.split(",") if h.strip()}
+        return names
 
-    def _host_ok(hostport: str) -> bool:
+    def _host_ok(hostport: str, names: Optional[set] = None) -> bool:
         host = (urlparse("//" + (hostport or "")).hostname or "").lower()
         if not host:
             return False
-        if host in ok_names:
+        if host in (names or _ok_names(S.PUBLIC_BASE_URL, os.environ.get("UI_HOSTS", ""), os.environ.get("ALLOWED_HOSTS", "*"))):
             return True
         try:
             ipaddress.ip_address(host)
@@ -339,14 +346,19 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     # 5.63.0: TRUSTED_PROXY = the reverse proxy's address(es) or network(s), comma-separated. When set, X-Real-IP is
     # believed only from there. Unset keeps the old rule (believed from any private address), which a LAN client can
     # use to pose as a new client for every try; the overall limit on wrong passwords below is what holds then.
-    _trusted_proxy: list = []
-    for _net in os.environ.get("TRUSTED_PROXY", "").split(","):
-        if _net.strip():
-            try:
-                _trusted_proxy.append(ipaddress.ip_network(_net.strip(), strict=False))
-            except ValueError:
-                S.log.warning("TRUSTED_PROXY: %r is not an address or network; ignored", _net.strip())
-    LOGIN_MAX_HOUR = int(os.environ.get("LOGIN_MAX_HOUR", "60") or 0)     # wrong passwords an hour, all clients; 0 = no limit
+    @functools.lru_cache(maxsize=4)
+    def _proxies(text: str) -> tuple:
+        out = []
+        for net in text.split(","):
+            if net.strip():
+                try:
+                    out.append(ipaddress.ip_network(net.strip(), strict=False))
+                except ValueError:
+                    S.log.warning("TRUSTED_PROXY: %r is not an address or network; ignored", net.strip())
+        return tuple(out)
+
+    def _login_max_hour() -> int:                                          # wrong passwords an hour, all clients; 0 = no limit
+        return int(os.environ.get("LOGIN_MAX_HOUR", "60") or 0)
 
     def _client_key(request: Request) -> str:
         """Who is asking, for the wrong-password limits: behind the reverse proxy every request comes from the proxy's
@@ -354,6 +366,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         (TRUSTED_PROXY) or, with no TRUSTED_PROXY set, a private address."""
         peer = request.client.host if request.client else "?"
         real = (request.headers.get("x-real-ip") or "").strip()
+        _trusted_proxy = _proxies(os.environ.get("TRUSTED_PROXY", ""))
         try:
             addr = ipaddress.ip_address(peer)
             if real and (any(addr in n for n in _trusted_proxy) if _trusted_proxy else not addr.is_global):
@@ -385,28 +398,35 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     @api("/api/login", methods=("POST",), auth=False)
     async def login(request: Request):
+        body = await _json(request)
+        await _check_password(request, body.get("password", ""), 401)
+        return _signed_in({"ok": True}) if GUI_PASSWORD else {"ok": True}
+
+    def _signed_in(data: dict) -> JSONResponse:
+        resp = JSONResponse(data)
+        resp.set_cookie(COOKIE, _token(), max_age=SESSION_DAYS * 86400, httponly=True, samesite="strict")
+        return resp
+
+    async def _check_password(request: Request, given: Any, status: int) -> None:
+        """Raise unless this is the console's password (nothing to check when there is none). Wrong tries are counted."""
         ip = _client_key(request)
         recent = [t for t in _login_fail.get(ip, []) if t > time.time() - 300]
         if len(recent) >= 8:
             raise ApiError("too many wrong passwords; wait 5 minutes", 429)
         everyone = [t for t in _login_fail.get("l:*", []) if t > time.time() - 3600]
-        if LOGIN_MAX_HOUR > 0 and len(everyone) >= LOGIN_MAX_HOUR:
+        if _login_max_hour() > 0 and len(everyone) >= _login_max_hour():
             # 5.63.0: an overall limit, as the PIN has: a new X-Real-IP per try got past the per-client one
             raise ApiError("too many wrong passwords from all clients in the last hour; wait, or restart media-mcp "
                            "to clear the count", 429)
-        body = await _json(request)
         if not GUI_PASSWORD:
-            return {"ok": True}
-        if not hmac.compare_digest(str(body.get("password", "")).encode(), GUI_PASSWORD.encode()):
+            return
+        if not hmac.compare_digest(str(given or "").encode(), GUI_PASSWORD.encode()):
             _login_fail[ip] = recent + [time.time()]
             _login_fail["l:*"] = everyone + [time.time()]
             _prune_fails()
             await asyncio.sleep(1)
-            raise ApiError("wrong password", 401)
+            raise ApiError("wrong password", status)
         _login_fail.pop(ip, None)
-        resp = JSONResponse({"ok": True})
-        resp.set_cookie(COOKIE, _token(), max_age=SESSION_DAYS * 86400, httponly=True, samesite="strict")
-        return resp
 
     @api("/api/logout", methods=("POST",), auth=False)
     async def logout(request: Request):
@@ -478,6 +498,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         out.update(_timing(j))
         out["error"] = (j.get("error") or "")[:300] or None
         out["warning"] = j.get("warning")
+        out["verdict"], out["failed_checks"] = j.get("verdict"), j.get("failed_checks")
         out["prompt"] = text[:240]
         out["seed"] = p.get("seed")
         out["thumb"] = _thumb(j)
@@ -1478,28 +1499,19 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                   "the rhyme pattern of the line endings. Do not reuse the original lines. Answer with JSON only: "
                   '{"lines": {"<number>": "<new line>", ...}}')
         user = f"New topic: {topic}\n" + (f"Style / tone: {style}\n" if style else "") + f"Lines:\n{sheet}"
-        body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.8, "max_tokens": 6000,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         try:
-            body.update(S.llm_extra())
-        except json.JSONDecodeError:
-            pass
-        headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
-        try:
-            r = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=180)
+            text = S.llm_chat([{"role": "system", "content": system}, {"role": "user", "content": user}], 6000, 0.8, 180)
         except httpx.HTTPError as exc:
-            raise ApiError(f"could not reach Strata at {S.PROMPT_LLM_URL} ({type(exc).__name__}); is it running?", 502)
-        if r.status_code != 200:
-            raise ApiError(f"Strata answered HTTP {r.status_code}: {r.text[:200]}", 502)
-        text = r.json()["choices"][0]["message"].get("content") or ""
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+            raise ApiError(f"could not reach the language model at {S.PROMPT_LLM_URL} ({type(exc).__name__}); is it running?", 502)
+        except RuntimeError as exc:
+            raise ApiError(str(exc), 502)
         m = re.search(r"\{.*\}", text, flags=re.S)
         if not m:
-            raise ApiError("Strata did not return the lines as JSON; try again", 502)
+            raise ApiError("the language model did not return the lines as JSON; try again", 502)
         try:
             data = json.loads(m.group(0))
         except json.JSONDecodeError:
-            raise ApiError("Strata returned broken JSON; try again", 502)
+            raise ApiError("the language model returned broken JSON; try again", 502)
         got = data.get("lines", data)
         wanted = {ln["n"] for ln in todo}
         out = {}
@@ -1512,7 +1524,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def parody_suggest(request: Request):
         j = _analysis_job(request.path_params["jid"])
         if not S._llm_ready():
-            raise ApiError("no local LLM is configured (PROMPT_LLM_URL / PROMPT_LLM_MODEL)")
+            raise ApiError("no language model is set up: see Settings, Language model")
         body = await _json(request)
         topic = str(body.get("topic", "")).strip()
         if not topic:
@@ -1999,11 +2011,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             r, ms, err = await _probe_get(f"{pup_url}/health")
             puppet.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
             puppet["latency_ms"] = ms
-        llm: dict = {"configured": bool(S.PROMPT_LLM_URL), "url": S.PROMPT_LLM_URL, "model": S.PROMPT_LLM_MODEL}
-        if S.PROMPT_LLM_URL:
-            auth = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else None   # same key the rewrites use
-            r, ms, err = await _probe_get(f"{S.PROMPT_LLM_URL}/models", headers=auth)
-            llm["key_set"] = bool(S.PROMPT_LLM_KEY)
+        tg, see = S.llm_target(), S.llm_target(pictures=True)["model"]
+        llm: dict = {"configured": bool(tg["url"]), "url": tg["url"], "model": tg["model"],
+                     "vision_model": see if see != tg["model"] else "", "last": dict(S.LLM_LAST)}
+        if tg["url"]:
+            r, ms, err = await _probe_get(f"{tg['url']}/models", headers=S.llm_headers(tg["key"]))   # same key the rewrites use
+            llm["key_set"] = bool(tg["key"])
             llm["latency_ms"] = ms
             if r is not None and r.status_code == 200:
                 try:
@@ -2011,12 +2024,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                 except Exception:  # noqa: BLE001
                     ids = []
                 llm["models"] = ids[:20]
-                llm["model_listed"] = S.PROMPT_LLM_MODEL in ids
+                llm["model_listed"] = tg["model"] in ids and see in ids
             else:
                 llm["error"] = err or (f"HTTP {r.status_code}" if r is not None else "unreachable")
                 if r is not None and r.status_code in (401, 403):
-                    llm["error"] += (": the API key in PROMPT_LLM_KEY was refused" if S.PROMPT_LLM_KEY
-                                     else ": Strata wants an API key; set PROMPT_LLM_KEY")
+                    llm["error"] += (": the key was refused; change it under Settings, Language model" if tg["key"]
+                                     else ": it wants a key; set one under Settings, Language model")
         disks = [d for d in (_disk(out_root), _disk(S.STATE_DIR), _disk(COMFY_INPUT_DIR) if COMFY_INPUT_DIR.is_dir() else None) if d]
         seen, uniq = set(), []
         for d in disks:
@@ -2166,7 +2179,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             "Upload page": f"{base}/upload", "Download links": f"{base}/files/...",
             "PUBLIC_BASE_URL": base, "ALLOWED_HOSTS": allowed, "UI_HOSTS": os.environ.get("UI_HOSTS", "") or "(none)",
             "Console password": "on" if GUI_PASSWORD else "off",
-            "MCP authentication": "none (LAN only; protect it at the network or proxy)",
+            "MCP authentication": ("token" if os.environ.get("MCP_TOKEN", "").strip()
+                                   else "none (LAN only; protect it at the network or proxy)"),
             "Queue": f"one job at a time, up to {S.MAX_QUEUE} waiting", "ComfyUI run timeout": f"{S.JOB_TIMEOUT} s",
             "Video length": (f"one clip up to {S.LTX_MAX_SECONDS:g} s (VIDEO_MAX_SECONDS, 5-20); longer, up to "
                              f"{S.LONG_MAX_SECONDS:g} s, as joined clips of at most {S.LONG_SEGMENT_SECONDS:g} s"),
@@ -2461,6 +2475,121 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             raise ApiError("pick 1-500 files")
         rq = _req()
         return await _thread(lambda: rq.cleanup([str(x) for x in paths]))
+
+    # ------------------------------------------------------------ settings (5.67.0, livesettings.py)
+    live = S.livesettings
+
+    @api("/api/settings")
+    async def settings_get(request: Request):
+        return {**live.listing(), "password_on": bool(GUI_PASSWORD), "llm_last": dict(S.LLM_LAST)}
+
+    @api("/api/settings", methods=("POST",))
+    async def settings_set(request: Request):
+        """{"changes": {name: value, or null for what the app's YAML says}, "password": for the Access group}"""
+        body = await _json(request)
+        ch = body.get("changes")
+        if not isinstance(ch, dict) or not ch:
+            raise ApiError("nothing to change")
+        info = {k: live.LIVE.get(k) or {} for k in ch}
+        # as for notices (5.63.0): private jobs' prompts and pictures go to these addresses
+        if any(d.get("private") for d in info.values()) and not _unlocked(request):
+            raise ApiError("enter the PIN for private libraries first: their prompts and pictures go to this address", 403)
+        if any(d.get("idle") for d in info.values()) and any(S.CURRENT_JOB.values()):
+            raise ApiError("a job is running and uses these addresses; change them when it has finished", 409)
+        guarded = any(d.get("group") == "access" for d in info.values())
+        if guarded:
+            await _check_password(request, body.get("password"), 403)
+        if set(ch) & {"PUBLIC_BASE_URL", "UI_HOSTS", "ALLOWED_HOSTS"}:
+            def will(name: str) -> str:
+                if name not in ch:
+                    return live.current(name) or ""
+                return live.clean(name, ch[name]) if ch[name] is not None else live._yaml.get(name) or live.LIVE[name]["default"]
+            try:
+                names = _ok_names(will("PUBLIC_BASE_URL"), will("UI_HOSTS"), will("ALLOWED_HOSTS"))
+            except ValueError as exc:
+                raise ApiError(str(exc))
+            if not _host_ok(request.headers.get("host", ""), names):
+                raise ApiError("this would lock you out: the console would no longer answer on the name you are using now. "
+                               "Add it to \"More host names for the console\" first", 409)
+        try:
+            changed = await _thread(live.change, ch)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        except OSError as exc:
+            raise ApiError(f"nothing was changed: the state folder could not be written ({type(exc).__name__})", 500)
+        _tools_cache.clear()
+        _health_cache["t"] = 0
+        out = {"changed": changed, **live.listing(), "password_on": bool(GUI_PASSWORD), "llm_last": dict(S.LLM_LAST)}
+        # a new password signs every browser out; not the one that has just set it
+        return _signed_in(out) if guarded and GUI_PASSWORD else out
+
+    def _llm_asked(body: dict) -> dict:
+        """The address, key and models to try: what the page holds, saved or not. The saved key only ever goes to the
+        address it was saved for."""
+        now = S.llm_target()
+        try:
+            url = live.clean("PROMPT_LLM_URL", body.get("url") if body.get("url") is not None else now["url"])
+            key = live.clean("PROMPT_LLM_KEY", body.get("key") or "")
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        if not url:
+            raise ApiError("enter the address first")
+        if not key and live.origin(url) == live.origin(now["url"]):
+            key = now["key"]
+        text = str(body.get("model") or "").strip()
+        return {"url": url, "key": key, "text": text, "pictures": str(body.get("vision_model") or "").strip() or text}
+
+    @api("/api/settings/llm/models", methods=("POST",))
+    async def settings_llm_models(request: Request):
+        t = _llm_asked(await _json(request))
+        r, ms, err = await _probe_get(f"{t['url']}/models", headers=S.llm_headers(t["key"]))
+        if r is None:
+            raise ApiError(f"{t['url']} does not answer ({err})", 502)
+        if r.status_code in (401, 403):
+            raise ApiError("the key was refused" if t["key"] else "it wants a key", 502)
+        try:
+            rows = r.json()["data"] if r.status_code == 200 else None
+            rows = [m for m in rows if isinstance(m, dict) and m.get("id")]
+        except (ValueError, KeyError, TypeError):
+            rows = None
+        if rows is None:
+            raise ApiError(f"{t['url']} gives no list of models (HTTP {r.status_code}); is the address right?", 502)
+        out = []
+        for m in rows[:500]:
+            arch, own = m.get("architecture"), m.get("foundry")
+            own = own if isinstance(own, dict) else {}
+            sees = arch.get("input_modalities") if isinstance(arch, dict) else None
+            if isinstance(m.get("capabilities"), dict) and m["capabilities"].get("embedding"):
+                continue
+            out.append({"id": str(m["id"])[:200], "pictures": True if isinstance(sees, list) and "image" in sees else
+                        # a flexible persona lists text only until its router knows which model will look
+                        None if not isinstance(sees, list) or own.get("routing") == "flexible" else False,
+                        "description": str(own.get("description") or "")[:300], "served_model": str(own.get("served_model") or "")[:200],
+                        "routing": str(own.get("routing") or "")[:20]})
+        return {"url": t["url"], "models": out, "foundry": any(isinstance(m.get("foundry"), dict) for m in rows)}
+
+    @api("/api/settings/llm/test", methods=("POST",))
+    async def settings_llm_test(request: Request):
+        """One short written answer and one look at a test picture, from the address and models on the page."""
+        t = _llm_asked(await _json(request))
+        if not t["text"]:
+            raise ApiError("pick a model first")
+
+        def run() -> dict:
+            tg = {"url": t["url"], "key": t["key"], "timeout": 60, "model": t["text"]}
+            t0 = time.time()
+            try:
+                got = S._llm_json("Answer only with JSON: {\"word\": \"<the word the user names>\"}", "The word is anvil.", 200, 0.0,
+                                  timeout=60, target=tg)
+                good = "anvil" in str(got).lower()
+                text = {"ok": good, "says": f"answers in {time.time() - t0:.0f} s" if good else f"answers, but not what was asked ({str(got)[:80]})"}
+            except httpx.HTTPError as exc:
+                text = {"ok": False, "says": f"could not be reached ({type(exc).__name__})"}
+            except Exception as exc:  # noqa: BLE001
+                text = {"ok": False, "says": str(exc)[:300]}
+            pics = S.vision_test({**tg, "timeout": 120, "model": t["pictures"]})
+            return {"text": text, "pictures": {"ok": pics.startswith("ok"), "says": pics}}
+        return await _thread(run)
 
     @api("/api/prefs")
     async def prefs_get(request: Request):

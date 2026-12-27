@@ -724,6 +724,102 @@ def _skipped(said: list, what: str) -> None:
         said.append(line)
 
 
+# ---------------------------------------------------------------- the verdict (5.66.0, MG-21)
+
+VERDICTS = ("pass", "needs_review", "fail")
+
+
+def failed(check: str, level: str, what: str) -> dict:
+    """One entry of a job's failed_checks. level: "fail" (the model is wrong) or "needs_review" (a person should
+    look, or the check gave no answer)."""
+    return {"check": check, "level": level, "what": str(what)[:400]}
+
+
+def verdict_of(checks: list) -> dict:
+    """{"verdict": pass | needs_review | fail, "failed_checks": [...]}, the fields a 3D job ends with. status stays
+    "done" (there is a model to look at); a caller that reads only fields now sees that a check failed."""
+    worst = max((VERDICTS.index(c["level"]) for c in checks), default=0)
+    return {"verdict": VERDICTS[worst], "failed_checks": list(checks)}
+
+
+def child_checks(job: Optional[dict]) -> list:
+    """The failed checks of the child job that built the model, for the job that hands it on."""
+    return list((job or {}).get("failed_checks") or [])
+
+
+def left_out_checks(p: dict) -> list:
+    """MG-23: a drawing the checks took out of the build leaves its side guessed (the Nature Shield's grips are only
+    on its BACK drawing)."""
+    return [failed("drawing_left_out", "needs_review", f"the {v} drawing was not used, so that side of the model is a "
+                                                       "guess") for v in p.get("left_out_views") or []]
+
+
+def shape_failures(chk: Optional[dict]) -> list:
+    """build_checks' findings as failed checks. What a rebuild is worth (too many legs, two or more short, a crumpled
+    surface, a large separate part) fails the model; a stub, one leg short or a thin sheet asks for a look, because
+    the leg counter reads wing claws and tails as legs too often to fail a model on those alone."""
+    if not chk:
+        return []
+    out = []
+    retry = chk.get("retry") or []
+    lc, sq = chk.get("lc") or {}, chk.get("sq") or {}
+    if chk.get("want") is not None and lc.get("problems"):
+        out.append(failed("legs", "fail" if any(str(r).endswith("legs") for r in retry) else "needs_review",
+                          "; ".join(lc["problems"]) + f" ({chk['want']} expected from {chk.get('src')})"))
+    if sq.get("problems"):
+        out.append(failed("surface", "fail", "; ".join(sq["problems"])))
+    big = [sp for sp in (chk.get("separate") or []) if sp.get("share", 0) >= SEPARATE_RETRY]
+    if chk.get("separate"):
+        out.append(failed("separate_part", "fail" if big else "needs_review",
+                          f"{len(chk['separate'])} part(s) do not touch the body"))
+    if len(chk.get("problems") or []) > 0 and not out and not any(str(r).startswith("review:") for r in retry):
+        out.append(failed("shape", "needs_review", "; ".join(chk["problems"])))
+    return out
+
+
+# ---------------------------------------------------------------- the tail step
+
+_BIRD_RX = re.compile(r"\b(birds?|beaks?|tail feathers?|feather(?:ed|y)? tail|woodpecker|hawk|eagle|falcon|owl|crow|raven|"
+                      r"vulture|buzzard|goose|duck|chicken|rooster|hen|turkey|pigeon|parrot|penguin|heron|pelican|"
+                      r"ostrich|seagull|sparrow|peacock|flamingo|toucan|magpie|bluejay)s?\b", re.I)
+_SKIN_WINGS_RX = re.compile(r"\b(bat|dragon|wyvern|demon|devil|gargoyle|imp|griffin|gryphon|pterodactyl|succubus)s?\b", re.I)
+
+
+def feather_tailed(description: Optional[str], expected_parts: Optional[dict] = None) -> bool:
+    """A bird: its tail is a fan of feathers, which the tail step would replace with a smooth tube (5.66.0:
+    EN-WOODPECKER). Anything winged counts unless it is named as a bat, a dragon or the like."""
+    d = str(description or "")
+    if _SKIN_WINGS_RX.search(d):
+        return False
+    import parts3d
+    return bool(_BIRD_RX.search(d)) or parts3d.has_wings(d, expected_parts)
+
+
+def _tail_step(g: Path, side, front, back, desc: str, p: dict, want_legs: Optional[int]) -> dict:
+    """tailfix.rebuild_tail on a copy, taken over only when no leg went with the old tail (5.66.0: EN-WBOAR lost its
+    right hind leg to the tail step and still said "legs 4", a count made before the step)."""
+    import shutil
+    import legs
+    import tailfix
+    if feather_tailed(desc, p.get("expected_parts")):
+        return {"rebuilt": False, "note": None, "skipped": "a bird: its feather tail is not replaced with a tube"}
+    copy = g.with_name(g.stem + "_tailfix.glb")
+    try:
+        r = tailfix.rebuild_tail(g, side, front_drawing=front, back_drawing=back, out=copy, description=desc,
+                                 expected_legs=want_legs)
+        if not r.get("rebuilt"):
+            return r
+        n = [int((legs.count_legs(f, want_legs, p.get("other_ground_contacts")) or {}).get("reaching") or 0)
+             for f in (g, copy)]
+        if want_legs and n[1] < min(n[0], want_legs):     # a dropped tail that was counted as a leg may go
+            return dict(r, rebuilt=False, note=None, skipped=f"the rebuilt tail left {n[1]} legs of {n[0]}: the model "
+                                                             "is kept as it was")
+        shutil.copyfile(copy, g)
+        return r
+    finally:
+        copy.unlink(missing_ok=True)
+
+
 def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> list:
     """The part fixes after the paint (5.39.0), on the painted game model and its Hi3D copy: the eyes repainted from the
     front drawing (eyes.py), the eyewear rebuilt as clean geometry (glasses.py; else the 5.38.5 lens caps), and a tail
@@ -736,6 +832,7 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
     back = ins.get("view_back") if ins.get("view_back") and Path(ins["view_back"]).is_file() else None
     desc = str(p.get("description") or "")
     lens, out = None, []
+    want_legs = _expected_legs(S._get(jid) or {"params": p})[0]
     S._update(jid, progress="fixing the eyes, eyewear and tail")
     for key in ("glb", "glb_hi3d"):
         if key not in files:
@@ -749,6 +846,8 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
             if r.get("eyes"):
                 changed = True
                 said.append(r.get("note"))
+            elif r.get("skipped") and "already matches" not in r["skipped"]:       # 5.67.2: the Mole's was only in the log
+                said.append(f"the eyes were not repainted from the front drawing: {r['skipped']}")
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: eye repaint failed on %s: %s", jid, key, exc)
             _skipped(said, "the eye repaint")
@@ -773,20 +872,21 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                     lens = r.get("note")
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: lens step failed on %s: %s", jid, key, exc)
-            _skipped(said, "the lens step")
+                _skipped(said, "the lens step")       # 5.66.0: only when it threw (it was said on all 46 jobs)
         if not side:
             log.info("job %s: tail on %s: no side drawing (%s)", jid, key, ins.get("view_left"))
         else:
             try:
-                import tailfix
-                r = tailfix.rebuild_tail(g, side, front_drawing=front, back_drawing=back, description=desc)
+                r = _tail_step(g, side, front, back, desc, p, want_legs)
                 log.info("job %s: tail on %s: %s", jid, key, r.get("note") or r.get("skipped"))
                 if r.get("rebuilt"):
                     changed = True
                     said.append(r.get("note"))
+                elif r.get("fault"):
+                    said.append(f"the tail is not as drawn ({r['fault']}) and was left as it is: {r.get('skipped')}")
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: tail step failed on %s: %s", jid, key, exc)
-            _skipped(said, "the tail step")
+                _skipped(said, "the tail step")
         if changed:
             sizes[key] = g.stat().st_size
             reviewed.pop(str(g), None)
@@ -848,11 +948,14 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
     # already painted the first one (4-6 GPU minutes each), and the notes described the build that was thrown away
     qa_note, qa_warn = None, None
     contacts_note, contacts_warn = None, None
+    kept_chk: Optional[dict] = None            # the shape checks of the build that is delivered, for the verdict
+    qa_res: Optional[dict] = None
     reviewed: dict = {}                        # glb path -> (note, warning, result) of the close review
     if main_role == "game":
         try:
             chk = build_checks(job, S._url_to_path(files["glb"]))
             contacts_note = chk["note"]
+            kept_chk = chk
             if not chk.get("retry") and p.get("leg_retry", True):
                 chk = _review_for_retry(jid, p, chk, S._url_to_path(files["glb"]), reviewed, dest_dir, base)
             if chk.get("retry") and p.get("leg_retry", True):
@@ -861,6 +964,7 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
                     if retry.get("files"):
                         files, sizes = retry["files"], retry["sizes"]
                     contacts_note = retry["note"]
+                    kept_chk = retry.get("chk") or chk
                     contacts_warn = retry.get("warning")
             elif chk["problems"]:
                 contacts_warn = "; ".join(chk["problems"])
@@ -1015,7 +1119,46 @@ def finish_mesh3d(jid: str, entry: dict) -> None:
         if files.get("review_png") else (notes.append("angles_png shows the game model from 10 angles (8 turns every 45 "
                                                       "degrees, top, bottom): look at every angle before judging it")
                                          if files.get("angles_png") else None)
+    checks = []
+    if main_role != "game":
+        checks.append(failed("not_run", "needs_review", "no game version was made, so nothing was checked"))
+    else:
+        if kept_chk is not None and parts_notes:
+            # the parts steps ran after the legs were counted: count them again on the file that is delivered
+            try:
+                import legs
+                want = kept_chk.get("want")
+                lc = legs.count_legs(S._url_to_path(files["glb"]), want, p.get("other_ground_contacts"))
+                before = int((kept_chk.get("lc") or {}).get("reaching") or 0)
+                if lc and int(lc.get("reaching") or 0) < before:
+                    line = f"a leg was lost after the paint: {lc['reaching']} reach the ground, {before} did before"
+                    checks.append(failed("legs", "fail", line))
+                    warning = f"{warning}; {line}" if warning else line
+            except Exception as exc:  # noqa: BLE001
+                log.warning("job %s: second leg count failed: %s", jid, exc)
+                _skipped(notes, "the second leg count")
+        checks += shape_failures(kept_chk)
+        if (qa_res or {}).get("verdict") in ("bad", "unsure"):
+            bad = qa_res["verdict"] == "bad"
+            what = "; ".join(str(x.get("what")) for x in (qa_res.get("problems") or [])) if bad else ""
+            checks.append(failed("vision_review", "fail" if bad else "needs_review", what or qa_warn or "unsure"))
+        elif qa_warn:
+            checks.append(failed("vision_review", "needs_review", qa_warn))
+        elif p.get("qa", True) and not qa_note:
+            checks.append(failed("vision_review", "needs_review", "the model was not checked by the vision model"))
+        for name_, line in (("outline", outline_warn), ("texture", ut_warn)):
+            if line:
+                checks.append(failed(name_, "needs_review", line))
+        if (mapchk or {}).get("problems"):
+            checks.append(failed("texture_maps", "needs_review", "; ".join(mapchk["problems"])))
+        checks += left_out_checks(p)
+    if flat is not None and flat < FLAT_RATIO:
+        checks.append(failed("flat", "needs_review", f"the depth is {flat * 100:.0f}% of the size"))
+    if pc and pc["largest"] < 0.6 and pc["pieces"] >= 6:
+        checks.append(failed("pieces", "fail", f"{pc['pieces']} large loose parts"))
+    checks += [failed("not_run", "needs_review", n_) for n_ in dict.fromkeys(notes) if "did not run (an error" in str(n_)]
     S._update(jid, status="done", finished=S.now(), files=ordered, warning=warning, depth_ratio=flat,
+              **verdict_of(checks),
               **({"notes": notes} if notes else {}), **({"map_check": mapchk} if mapchk else {}))
     with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:    # TRELLIS.2 + Hi3D would otherwise stay in VRAM and RAM
         S._comfy_free(c)
@@ -1238,6 +1381,15 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
                 f"{'s' if len(cm['views']) != 1 else ''})")
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: colour match failed: %s", jid, exc)
+    try:                                         # a patch of another part's colour on a plain surface (Rhino, 5.66.3)
+        import texproject
+        st_ = texproject.drop_stray_colour(glb_path, {k: v for k, v in drawn_.items() if v})
+        if st_.get("patches"):
+            hy_note = ((hy_note + "; ") if hy_note else "") + (
+                f"{st_['patches']} small patch{'es' if st_['patches'] != 1 else ''} of a colour no drawing shows there "
+                f"(seen from the {', '.join(st_['views'])}) painted over")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: stray-colour check failed: %s", jid, exc)
     S._update(jid, progress="UltraTex: mending the texture seams")
     try:                                         # pale or dark one-texel rims the bake leaves along the UV seams
         import texproject
@@ -1505,7 +1657,12 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
         kw["views"] = refs
     else:
         kw["image"] = refs["front"]
-    if reason == "separate":
+    if reason == "separate" and (want or 0) >= 4 and p.get("shape_view") == side_v:
+        # 5.67.1: the side drawing stays the main one. BS-MATRIARCH's second build was led by her front drawing, which
+        # hides the tail, on the same seed: an orange paddle where the side drawing has a small white ball
+        kw.update(shape_from="anchor", anchor_view="side", shape_views=list(p.get("shape_views_arg") or ["agree"]))
+        how = f"on another seed, shaped by the {side_v} drawing as before"
+    elif reason == "separate":
         # the anchor drawing does not show where the part joins the body: the other drawing does (the King's front
         # shows his tail beside him; his side shows it leaving his back)
         other_view = "front" if p.get("shape_view") == side_v else "side"
@@ -1597,7 +1754,7 @@ def _retry_build(jid: str, job: dict, p: dict, chk: dict, files: dict, sizes: di
         note = (f"the first build had problems ({'; '.join(first_probs)}), so it was built once more {how}. "
                 f"First build: {says(chk, g1)}. Second build: {says(chk2, g2)}. The second has fewer problems "
                 f"({n2} against {n1}) and is the one kept (the first is glb_first_try)")
-        return {"files": out, "sizes": new_sizes, "note": note,
+        return {"files": out, "sizes": new_sizes, "note": note, "chk": chk2,
                 "warning": ("; ".join(chk2["problems"]) + " (after the second build)") if chk2["problems"] else None}
     files["glb_retry"] = cf.get("glb")
     note = (f"the first build had problems ({'; '.join(first_probs)}), so it was built once more {how}. First build: "
@@ -2038,7 +2195,7 @@ def run_mesh3d_prep(client, jid: str) -> None:
         what += f": \"{p['prepare'][:200]}\""
     notes = [f"picture {what} first (the picture the model was built from is picture_png)"]
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
-              warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"))
+              warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"), **verdict_of(child_checks(mjob)))
     log.info("job %s done: picture %s, 3D %s", jid, pic, mesh)
 
 
@@ -2308,7 +2465,9 @@ def run_mesh3d_flat(client, jid: str) -> None:
         S._sidecar(S._url_to_path(url), job, part=key)
     notes = list(p.get("view_notes") or []) + list(res["notes"]) + [
         "angles_png shows the model from 10 angles: look at every angle before judging it"]
-    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes)
+    # nothing counts or reviews this model: "pass" would claim a check that was not made
+    S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes,
+              **verdict_of([failed("vision_review", "needs_review", "built from the drawings without a model check")]))
 
 
 def _unflip(jid: str, v: str, before_ref: Optional[str], after_url: str, views: dict) -> Optional[str]:
@@ -2364,6 +2523,30 @@ def is_character(description: Optional[str], expected_legs=None) -> bool:
     if expected_legs is not None or not (description or "").strip():
         return True                          # no description: read as before (a character's head end)
     return bool(_CREATURE.search(description))
+
+
+_WHO_RX = re.compile(r"(?i)\b(?:character|creature|npc|humanoid)\b(?!['\u2019]s)|"
+                     r"\b(?:animal|person|man|woman|boy|girl|human|hero|heroine|villain|boss|monster|villager|mechanic|"
+                     r"guard|knight|wizard|king|queen|matriarch|lady|lord|merchant|farmer|soldier)\s*$")
+_FURNITURE_RX = re.compile(r"(?i)\b(?:table|chair|stool|bench|desk|bed|tripod|stand|easel|cauldron|cart|rack)\s*$")
+_BODY_RX = re.compile(r"(?i)\b(legs?|arms?|paws?|hooves|feet|tail|wings?|beak|snout|fur|feathers|beard|hair|face|"
+                      r"wearing|wears|shirt|trousers|overalls|jacket|vest)\b")
+
+
+def picked_character(description: Optional[str], expected_legs=None) -> bool:
+    """Is the drawing picked with object= a character? Most picks are props, so this asks for more than is_character:
+    legs were given, or the description's subject is someone ("an old man with a cane", not "the king's crown"), or
+    it names two different parts of a body or its clothes. No description and no legs: a prop, as before 5.66.0."""
+    d = str(description or "")
+    subject = re.split(r"(?i)[,.;:(]|\b(?:with|in|on|for|of|from|and|that|which|who|wearing|holding|standing|sitting)\b",
+                       d, maxsplit=1)[0]
+    if _FURNITURE_RX.search(subject):
+        return False                         # a table's legs
+    if expected_legs is not None:
+        return int(expected_legs) > 0
+    if _WHO_RX.search(subject):
+        return True
+    return len({w.lower().rstrip("s") for w in _BODY_RX.findall(d)}) >= 2
 
 
 def _end_on(framed: dict, side: str) -> bool:
@@ -2474,7 +2657,8 @@ def check_facing(framed: dict, notes: list, side_view: str = "auto", character: 
 
 
 def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, expected_legs, seed, refiner,
-                  game_faces, texture, texture_size, qa, texture_model, assembly="merged", quality=None) -> str:
+                  game_faces, texture, texture_size, qa, texture_model, assembly="merged", quality=None, wings="auto",
+                  expected_parts=None, other_ground_contacts=None) -> str:
     """route "parts" (5.40.0, parts3d.py): clean 3D-ready pictures first; assembly "merged" builds one model from them
     with the items on, "kit" the body and each prop separately, "both" the two."""
     from PIL import Image
@@ -2485,16 +2669,16 @@ def _submit_parts(framed: dict, notes: list, *, sheet, lib, name, description, e
         im.paste(Image.open(framed[v]).convert("RGB").resize((tile, tile), Image.LANCZOS), (i * tile, 0))
     views_path = str(S.UPLOAD_DIR / ("parts_" + __import__("uuid").uuid4().hex[:8] + "_views.png"))
     im.save(views_path)
-    if sheet:                                 # Klein reads the whole sheet; the item list only the character's views
-        sheet_ref, sheet_path = sheet, S._media(sheet, "image", "sheet")
-    else:                                     # separate views: side by side, as Klein's reference
-        sheet_path = views_path
-        sheet_ref = "upload:" + Path(sheet_path).name
+    # 5.66.0 (MG-22): Klein gets the cut-out views side by side, never the whole sheet. It drew the sheet's other
+    # panels onto the character: EN-FROG its rig plan's joints and bones, EN-HAWK the colour key of its wings panel
+    sheet_ref = "upload:" + Path(views_path).name
+    sheet_path = S._media(sheet, "image", "sheet") if sheet else views_path
     params = {"sheet_ref": sheet_ref, "sheet_path": sheet_path, "views_path": views_path, "description": description,
               "expected_legs": expected_legs, "seed": S._seed(seed), "refiner_arg": refiner,
               "game_faces": int(game_faces or 20000), "texture": bool(texture),
               "texture_size": int(texture_size or 1024), "qa": bool(qa), "texture_model_arg": texture_model,
-              "assembly": assembly, **(quality or {}),
+              "assembly": assembly, "wings": wings, "expected_parts": expected_parts,
+              "other_ground_contacts": other_ground_contacts, **(quality or {}),
               "view_notes": [n for n in notes if not str(n).startswith("views read from the sheet")] + [
                   n for n in notes if str(n).startswith("views read from the sheet")][:1]}
     return S.submit(tool="generate_3d_model", workflow="mesh3d_parts", kind="model3d", library=lib,
@@ -2590,7 +2774,8 @@ def run_mesh3d_fix(client, jid: str) -> None:
     notes += redraw_notes
     notes += [n for n in (mjob.get("notes") or []) if not n.startswith("views given")]
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
-              warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"), model=mjob.get("model"))
+              warning=mjob.get("warning"), depth_ratio=mjob.get("depth_ratio"), model=mjob.get("model"),
+              **verdict_of(child_checks(mjob) + left_out_checks(p)))
     log.info("job %s done: drew %s, fixed %s, 3D %s", jid, ", ".join(draws), ", ".join(p["fixes"]), mesh)
 
 
@@ -2702,7 +2887,10 @@ built as its own small model (2000 triangles), glasses are rebuilt on the face, 
 points (head top, hands, waist, back, flanks). The result glb has the body and each prop as separate meshes, plus
 glb_body, glb_prop_*, parts_json (attachment points and parent bones for the rig) and the pictures it built from.
 Clothing that hugs the body (vests, capes, scarves, bandanas, belts) stays on the body. "single" builds one mesh from
-the drawings as before 5.40. Objects and props from a sheet (object=...) always build as one.
+the drawings as before 5.40. Props picked from a sheet (object=...) build as one; a character picked with object= builds like any character (say
+who it is in description, or give expected_legs).
+Result: a finished job has verdict ("pass", "needs_review" or "fail") and failed_checks (a list of check, level and
+what). status "done" only says the job ran: read verdict before using the model.
 assembly: (parts route, 5.42.0) how the items end up. "merged" (default): ONE model built from the clean full-body
 reference picture with every item on (the views drawn from it), so hats, held objects and bags are fused into the mesh;
 no removal, no separate props, no placement: the dependable way to a good-enough game model. "kit": the body and each
@@ -2812,7 +3000,8 @@ checks; a drawing with no partner to check against is left out too). Each added 
 anchor and only over the first 60% of each stage's steps (where the parts go), so its surface detail (a vest band on
 a bear's rump) does not end up in the shape. ["none"]: the anchor drawing alone. Or name them: "front", "left",
 "right", "back", "side" (whichever side drawing there is), "all"; named drawings shape the model even when they
-disagree (the notes say so). About one more model pass per drawing.
+disagree (the notes say so). ["agree"]: every drawing except one that disagrees with its mirror partner. About one
+more model pass per drawing.
 sampling: "standard" (default) or "high" (about four times the sampling steps; slower, can give cleaner shapes).
 shape_resolution: 1024 (default) or 1536 voxels for the shape.
 clean_mesh: (default true) before the game mesh is cut, the refined mesh is rebuilt as one watertight solid (loose
@@ -2848,7 +3037,8 @@ character from every drawing on the sheet (face, flank and tail in one picture, 
 shape is built from that; it comes back as anchor_view_png. A side drawing cannot show the face or the width (they
 are guessed, then the width is scaled to the front and back drawings); a front drawing cannot show the back (a tail
 may come out loose). The three-quarter view shows both, at the cost of trusting the redraw: look at anchor_view_png.
-wings: for winged characters built from an anchor drawing. "auto" (default): when the front drawing shows the wings
+wings: for winged characters. On the parts route "auto" and "spread" draw the reference picture with both wings
+spread and "as_drawn" keeps them as the drawings show them. Built from an anchor drawing: "auto" (default): when the front drawing shows the wings
 folded, FLUX 3 Klein redraws it first with both wings spread (using the sheet's "wings spread" drawing when it has
 one) and the model is built from that, so the wings come out open and separate and can be rigged to flap; folded wings
 are built fused to the body. "spread": always redraw. "as_drawn": never. The redrawn front comes back as
@@ -2871,9 +3061,9 @@ def register(server) -> None:
     mcp = S.mcp
     S.BUILDERS["mesh3d"] = build_mesh3d
     S.FINISHERS["model3d"] = finish_mesh3d
-    S.RUN_TIMEOUTS["mesh3d"] = max(S.JOB_TIMEOUT, 5400)
+    S.RUN_TIMEOUTS["mesh3d"] = 5400
     S.BUILDERS["mesh3d_d3d"] = build_mesh3d
-    S.RUN_TIMEOUTS["mesh3d_d3d"] = max(S.JOB_TIMEOUT, 4 * 3600)     # four views at 1024: about 40-60 minutes
+    S.RUN_TIMEOUTS["mesh3d_d3d"] = 4 * 3600     # four views at 1024: about 40-60 minutes
     S.LOCAL_RUNNERS["mesh3d_d3d"] = run_mesh3d_d3d
     S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
     S.LOCAL_RUNNERS["mesh3d_fix"] = run_mesh3d_fix
@@ -2882,7 +3072,7 @@ def register(server) -> None:
     S.LOCAL_RUNNERS["mesh3d_flat"] = run_mesh3d_flat
     S.LOCAL_RUNNERS["mesh3d"] = run_mesh3d_safe
     S.LIGHT_WORKFLOWS.add("mesh3d_flat")
-    S.RUN_TIMEOUTS["mesh3d_fix"] = max(S.JOB_TIMEOUT, 5 * 3600)
+    S.RUN_TIMEOUTS["mesh3d_fix"] = 5 * 3600
     S.MODEL_LICENSES.update(LICENSES)
     S.HEALTH_EXTRA.append(health)
     doc = DOC.replace("{LIBRARY_NOTE}", S.LIBRARY_NOTE).replace("{MEDIA_NOTE}", S.MEDIA_NOTE).replace("{REMOTE_NOTE}", S.REMOTE_NOTE)
@@ -2915,7 +3105,7 @@ def register(server) -> None:
         anchor_model: Literal["pixal3d", "trellis2"] = "trellis2",
         anchor_view: Literal["auto", "front", "side", "three_quarter"] = "auto",
         anchor_image: Optional[str] = None,
-        shape_views: Optional[list[Literal["auto", "none", "front", "left", "right", "back", "side", "all"]]] = None,
+        shape_views: Optional[list[Literal["auto", "none", "agree", "front", "left", "right", "back", "side", "all"]]] = None,
         sampling: Literal["standard", "high"] = "standard",
         shape_resolution: Literal[1024, 1536] = 1024,
         wings: Literal["auto", "spread", "as_drawn", "drawn"] = "auto",
@@ -3144,6 +3334,8 @@ def register(server) -> None:
             stem = "mv_" + __import__("uuid").uuid4().hex[:8]
             vdir = S.UPLOAD_DIR / "views"            # the framed views: inputs, not uploads to list
             vdir.mkdir(parents=True, exist_ok=True)
+            # 5.66.0 (MG-24): object= says which drawing, not what it is (NPC-RANDY, object="2", was built as a prop)
+            prop = bool(sheet and object) and not picked_character(description, expected_legs)
             if sheet:
                 src = S._media(sheet, "image", "sheet")
                 src_stem = __import__("re").sub(r"^[0-9a-f]{8}(?:[0-9a-f]{8})?_", "", Path(src).stem)     # not the upload's prefix
@@ -3151,10 +3343,10 @@ def register(server) -> None:
                 framed, notes = sheetviews.from_sheet(src, vdir, stem, side_view,
                                                       ocr=studio.ocr_lines if studio else None, obj=object, skip=skip,
                                                       hint=" ".join(x for x in (name, src_stem) if x),
-                                                      character=not object and is_character(description, expected_legs))
+                                                      character=not prop and is_character(description, expected_legs))
                 # which way the side faces, checked by the vision model (MG-15 characters, MG-17 props)
                 check_facing(framed, notes, side_view,
-                             character=not (sheet and object) and is_character(description, expected_legs))
+                             character=not prop and is_character(description, expected_legs))
             else:
                 pics = {v: S._media(ref, "image", f"views.{v}") for v, ref in views.items()}
                 framed, notes = sheetviews.from_pictures(pics, vdir, stem)
@@ -3176,7 +3368,7 @@ def register(server) -> None:
             nested = bool(getattr(getattr(S, "_CAPTURE", None), "on", False))
             use_parts = route == "parts" or (
                 route == "auto" and not nested and method == "generate" and not turnaround and not fix_views
-                and not (sheet and object) and is_character(description, expected_legs))
+                and not prop and is_character(description, expected_legs))
             if use_parts:
                 if method != "generate" or turnaround or fix_views:
                     raise ValueError('route="parts" builds from the clean pictures it draws itself: leave out '
@@ -3185,7 +3377,8 @@ def register(server) -> None:
                                      description=description, expected_legs=expected_legs, seed=seed,
                                      refiner=refiner, game_faces=game_faces, texture=texture,
                                      texture_size=texture_size, qa=qa, texture_model=texture_model,
-                                     assembly=assembly, quality=QUAL)
+                                     assembly=assembly, quality=QUAL, wings=wings, expected_parts=expected_parts,
+                                     other_ground_contacts=other_ground_contacts)
             if method in ("extrude", "lathe") and fix_views:     # redraw first (a wall out), then build from those
                 notes.append(f"the views are redrawn first as asked, then the prop is built from them ({method})")
                 return _submit_fix_views(framed, notes, fix_views, lib=lib, name=name or (src_stem if sheet else None),
@@ -3207,7 +3400,7 @@ def register(server) -> None:
                                              else "extruded from the drawings (no GPU)"),
                                 eta="about 30 seconds")
             if turnaround:                       # redraw a consistent set from all the drawings, then build from it
-                kind = "object" if (sheet and object) else "character"
+                kind = "object" if prop else "character"
                 about = f" It is {gen_text(description).rstrip('. ')}." if gen_text(description) else ""
                 # the real front drawing stays in the set: a model is never built from drawn views alone (round 4)
                 draws = {v: TURN_SHEET_PROMPT.format(kind="object" if kind == "object" else "character or creature",
@@ -3224,8 +3417,9 @@ def register(server) -> None:
                                          extra={**CHK, "keep_views": ["front"], "leg_retry": bool(leg_retry),
                                                 "pose_fixed": kind == "character", "drawn_legs": expected_legs,
                                                 "shape_from_arg": "views"})
-            rigid = bool(sheet and object)
+            rigid = prop
             anchor = None
+            left_out_views: list = []            # drawings the checks took out of the build: nothing shows that side
             sf = shape_from
             if sf == "auto":                     # characters: one drawing decides the shape (5.38.0); props: all views
                 sf = "views" if rigid or not is_character(description, expected_legs) else "anchor"
@@ -3377,6 +3571,7 @@ def register(server) -> None:
                                          + f"; the {v} drawing is kept anyway (it is a real drawing, the others were drawn)")
                             continue
                         framed.pop(v, None)
+                        left_out_views.append(v)
                         notes.append(reason[v])
                 if part_check and len(framed) > 1 and not rigid:
                     # named parts placed in each drawing (vision) and checked against the outlines in code: a part seen
@@ -3390,7 +3585,8 @@ def register(server) -> None:
                                                    llm=_pr._llm_json if vis_ok else None)
                         for v in pc.get("drop") or []:
                             if v != "front" and v not in keep_views and v not in (fix_views or {}):
-                                framed.pop(v, None)
+                                if framed.pop(v, None):
+                                    left_out_views.append(v)
                         if pc.get("redraw"):
                             fix_views = dict(fix_views or {})
                             for v, text in pc["redraw"].items():
@@ -3416,6 +3612,7 @@ def register(server) -> None:
                                              paint_views=paint_views, drop_strays=drop_strays, description=description,
                                              qa=qa, mv_fov=mv_fov,
                                              extra={**CHK, "leg_retry": bool(leg_retry), "pose_fixed": bool(stance),
+                                                    "left_out_views": left_out_views,
                                                     "drawn_legs": expected_legs if expected_legs is not None else
                                                     (stance["side"] if stance else None), "keep_views": keep_views})
                 local = framed["front"]
@@ -3433,6 +3630,11 @@ def register(server) -> None:
             if anchor:
                 CHK = {**CHK, "shape_from": "anchor", "shape_view": anchor}
                 want = set(shape_views or ["auto"])
+                # 5.66.0 "agree" (the parts route): every drawing shapes the model but one that disagrees with its
+                # mirror partner. "auto" would also leave out the side drawing, which has no partner
+                agree = "agree" in want
+                if agree:
+                    want = {"all"}
                 auto = "auto" in want and not (want & {"front", "left", "right", "back", "side", "all"})
                 if "none" in want or (auto and anchor == "three_quarter"):
                     want = set()
@@ -3448,10 +3650,14 @@ def register(server) -> None:
                         want |= {v for v in ("left", "right") if v in framed}
                     extra_v = [v for v in ("front", "left", "right", "back") if v in want and v in framed and v != anchor]
                     if extra_v:
+                        import parts3d
                         import texproject
                         try:
-                            kept, left_out, cnotes = texproject.shape_view_check(framed, anchor, extra_v,
-                                                                                 need_check=auto)
+                            # 5.66.1: a tail behind an upright body is no conflict; four legs always keep their front
+                            kept, left_out, cnotes = texproject.shape_view_check(
+                                framed, anchor, extra_v, need_check=auto,
+                                tail=agree and anchor == "front" and parts3d.has_tail(description, expected_parts),
+                                keep_front=anchor in ("left", "right") and (agree or (expected_legs or 0) >= 4))
                         except Exception as exc:  # noqa: BLE001
                             log.warning("drawing agreement check failed: %s", exc)
                             # a drawing that could not be checked does not shape the model by default
@@ -3459,13 +3665,15 @@ def register(server) -> None:
                                 f"the drawings could not be compared ({str(exc)[:60]})"]
                         notes += cnotes
                         for v, why in left_out.items():
-                            if auto:
+                            if auto or agree:
                                 notes.append(f"{why}: the {v} drawing paints and checks the model but does not shape it, "
-                                             "so the part is not built twice")
+                                             "so the part is not built twice"
+                                             + (" (a strap or a buckle only the back shows is painted, not shaped)"
+                                                if v == "back" else ""))
                             else:
                                 notes.append(f"{why}; it shapes the model anyway because shape_views asked for it, "
                                              "so look for a part built twice")
-                        if auto:
+                        if auto or agree:
                             extra_v = kept
                     if extra_v:
                         CHK = {**CHK, "shape_views": extra_v}
@@ -3491,7 +3699,7 @@ def register(server) -> None:
                   "qa": bool(qa), "mv_fov": mv_fov, "leg_retry": bool(leg_retry), "expected_legs": expected_legs,
                   **CHK}
         if multi:
-            params.update(views_png=views_png, view_notes=notes, sheet=sheet, views=views, side_view=side_view,
+            params.update(views_png=views_png, view_notes=notes, left_out_views=left_out_views, sheet=sheet, views=views, side_view=side_view,
                           paint_views=bool(paint_views))
         nm = S.slug(name or (src_stem if sheet else Path(local).stem.replace("_front", "")) + "_3d", "model3d")
         if prepare or shaded:

@@ -58,6 +58,8 @@ services:
       MAX_QUEUE: '20'
       ALLOWED_HOSTS: 'mediagen.example.lan,SERVER_IP:8190,media-mcp:8190'   # your console host name(s); '*' turns DNS-rebinding protection off
       MCP_TRANSPORT: both
+      # 5.67.0: these are only the starting values. The console's Settings page changes them, and most others here,
+      # without a restart. For Foundry-Router: http://ROUTER_IP:11435/v1, a persona's name, and a client key made there.
       PROMPT_LLM_URL: http://LLM_HOST:PORT/v1
       PROMPT_LLM_MODEL: your-llm-model-name
       PROMPT_LLM_KEY: 'your-llm-api-key'

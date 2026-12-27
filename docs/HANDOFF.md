@@ -46,6 +46,11 @@ closes an item, or delete it once it is stale.
 - **A test clip must contain what the tool is tested on.** The first voice-isolation test had one spoken line and
   looked like a failure; a mix with known clean speech settled it.
 
+## Settings without a restart (5.67.0)
+
+`mcp/build/livesettings.py` holds the list of settings and changes them while the server runs. Not yet tried on the server:
+pointing it at Foundry-Router there, and a job that uses it for writing and for looking at pictures.
+
 ## Open items, most useful first
 
 1. Deploy 5.65.2 and run one default music-only dance (time, and quality with the 480p reference).

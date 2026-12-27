@@ -950,8 +950,12 @@ def register(server) -> None:
     S.LOCAL_RUNNERS.update({"dance_copy": run_dance_copy, "dance_music": run_dance_music, "s2v_long": run_s2v})
     for wf, secs in (("dance_copy", 12 * 3600), ("dance_music", 6 * 3600), ("s2v_long", 3 * 3600),
                      ("animate2", 3600), ("scail2", 3 * 3600), ("dance", 4 * 3600), ("s2v", 3 * 3600)):
-        S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, secs)
+        S.RUN_TIMEOUTS[wf] = secs
     S.MODEL_LICENSES.update(LICENSES)
+
+    @S.livesettings.on_change
+    def scail_build(names: set, before: dict) -> None:      # 5.67.0: requirements.py holds this same list
+        SETS["scail2"][0] = SCAIL_UNET
     try:
         import requirements as rq
         rq.SOURCES.update(SOURCES)

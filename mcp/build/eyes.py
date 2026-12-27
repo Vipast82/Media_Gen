@@ -36,7 +36,7 @@ EYE_HEAD = 0.55        # eyes are looked for in this top share of the figure's h
 EYE_WHITE_L = 160      # a sclera pixel is at least this light (luminance 0-255; the King's eye behind his monocle
 #                        glass is about 180) ...
 EYE_WHITE_SAT = 0.18   # ... and this grey ((max - min) / max of RGB): fur and skin highlights are tinted
-EYE_SIZE = (0.01, 0.05)    # a sclera's half-width, as a share of the figure's height (a catchlight is smaller)
+EYE_SIZE = (0.008, 0.05)   # a sclera's half-width, as a share of the figure's height (a catchlight is smaller)
 EYE_FILL = 0.40        # a sclera fills at least this share of its convex hull (fur streaks are ragged)
 EYE_ENCLOSED = 0.5     # a sclera is ringed by darker paint (lids, outline, iris) on at least this share of its edge:
 #                        a pale fur patch shades into the fur round it
@@ -50,13 +50,30 @@ EYE_CENTRE = 0.22      # the pair's midpoint is within this share of their dista
 EYE_CROP = 1.6         # the drawing's eye crop (and correlation window) is a circle this many eye radii across
 EYE_PAINT = 1.25       # the painted circle is this many eye radii (covers a smear round the model's old eye)
 EYE_FEATHER = 0.15     # the painted circle's edge fades over this outer share of its radius
-EYE_PAIR_SHIFT = 0.035 # the pair's registration moves it at most this share of the figure's height
-EYE_PAIR_SCALE = (0.85, 1.2)   # ... and scales it within this range (one scale for both eyes: same size)
-EYE_SHIFT = 0.2        # each eye then moves at most this share of its diameter on its own, each way (the King's
+EYE_PAIR_SHIFT = 0.1   # the pair's registration moves it at most this share of the figure's height
+EYE_PAIR_SCALE = (0.7, 1.2)   # ... and scales it within this range (one scale for both eyes: same size)
+EYE_PAIR_SIDE = 0.05   # ... and this share sideways
+EYE_FAR_SHIFT = 0.25   # a head at another height and size than drawn (EN-MOLE: his upright drawing on a crawling model, 1.6
+EYE_FAR_SCALE = 1.8    # times as large and 0.23 lower): looked for this far off and this large, and taken only when
+EYE_FAR_GAIN = 0.15    # ... the pair then matches this much better
+EYE_PAIR_DE = 100.0    # a pair's match loses its mean colour difference (Lab) over this ...
+EYE_PAIR_NEAR = 0.2    # ... and this much for each unit of size (log) and place away from the drawing's
+EYE_MIN_PAIR = 0.5     # the box round both eyes must match the model's front render at least this well, in colour
+EYE_SMALL = 0.01       # a sclera smaller than this share of the height is a sliver: the eye goes on into the dark beside it
+EYE_SHIFT = 0.3        # each eye then moves at most this share of its diameter on its own, each way (the King's
 #                        model eyes sit closer together than drawn: about 8 px each at RES)
 EYE_MIN_NCC = 0.45     # the eye crop must correlate at least this well with the model's front render
-EYE_COS_EYE = 0.5      # an eye whose surface faces the front less than this (median cosine) is skipped
-EYE_COS_MIN = 0.3      # texels facing the front less than this are never touched (fully painted from 0.5)
+EYE_COS_EYE = 0.58     # an eye whose surface faces the front less than this (median cosine) is skipped (EL-RHINO's
+#                        sit on the sides of the head, 0.44 and 0.51: painted from the front, half an eye lands on the
+#                        skin before the eyeball, a second eye from the side; those that take it well have 0.66 and up)
+EYE_COS_MIN = 0.2      # texels facing the front less than this are never touched ...
+EYE_COS_FULL = 0.4     # ... and fully painted from here
+EYE_PAIRS = 6          # pairs in the drawing tried on the model, best first (BS-BISONCHIEF: two spots on his chair won)
+EYE_BUTTON_L = 60      # a button eye (EN-MOLE: a black oval with a highlight, no white) is at most this light, ...
+EYE_BUTTON_FILL = 0.85 # ... fills this share of its convex hull, ...
+EYE_BUTTON_RING = 45   # ... is this much darker than what surrounds it, ...
+EYE_BUTTON_LIT = 60    # ... and has a highlight this much lighter than itself inside
+EYE_OLD_REACH = 2.4    # the model's old eye is looked for this many eye radii round the new one, on the surface itself
 EYE_LENS_L = 80        # luminance under which the drawing's paint round the eyes counts as a dark lens (the eyes are
 #                        then skipped: the lens step shows the painted eyes through its tint)
 EYE_LEFTOVER = 0.18    # the model's own sclera (white centred on the eye) running out of the painted circle, as a
@@ -86,8 +103,9 @@ def _head_centre(mask: np.ndarray, y: float, band: int) -> Optional[float]:
     cols = []
     for row in mask[y0:y1]:
         xs = np.nonzero(row)[0]
-        if len(xs):
-            cols.append((xs.min() + xs.max()) / 2.0)
+        if len(xs):                                 # the widest unbroken run: a loose curler beside the head is not it
+            run = max(np.split(xs, np.nonzero(np.diff(xs) > 1)[0] + 1), key=len)
+            cols.append((run[0] + run[-1]) / 2.0)
     return float(np.median(cols)) if cols else None
 
 
@@ -123,7 +141,7 @@ def find_eyes(drawing) -> dict:
     sat = (mx - mn) / np.maximum(mx, 1.0)
     mask = T._drawing_mask(img.astype(np.uint8))
     bb = T._bbox(mask)
-    res = {"eyes": [], "lens": False, "skipped": None, "candidates": 0}
+    res = {"eyes": [], "pairs": [], "lens": False, "skipped": None, "candidates": 0}
     if bb is None:
         res["skipped"] = "no figure in the drawing"
         return res
@@ -163,14 +181,26 @@ def find_eyes(drawing) -> dict:
         ir = EYE_IRIS * rw
         ex0, ey0 = min(x, px - ir), min(y, py - ir)
         ex1, ey1 = max(x + w, px + ir), max(y + h, py + ir)
+        if rw < EYE_SMALL * H:                      # a narrowed eye: a sliver of white beside a dark iris
+            q = int(math.ceil(4 * rw))
+            A0, B0, A1, B1 = max(0, x - q), max(0, y - int(rw)), min(T.RES, x + w + q), min(T.RES, y + h + int(rw))
+            part = L[B0:B1, A0:A1] < EYE_BUTTON_L
+            part |= white[B0:B1, A0:A1]
+            _k, pl_ = cv2.connectedComponents(part.astype(np.uint8), connectivity=8)
+            on = np.isin(pl_, np.unique(pl_[(lab[B0:B1, A0:A1] == i)]))
+            _oy, ox = np.nonzero(on)
+            ex0, ex1 = min(ex0, A0 + ox.min()), max(ex1, A0 + ox.max() + 1)
         r = 0.5 * max(ex1 - ex0, ey1 - ey0)
         cands.append({"x": 0.5 * (ex0 + ex1), "y": 0.5 * (ey0 + ey1), "r": r, "white": (cx, cy, rw),
                       "pupil": (px, py, pr), "score": fill * enclosed})
+    cands += _buttons(L, head, H)
     res["candidates"] = len(cands)
-    best = None
+    pairs = []
     for i in range(len(cands)):
         for j in range(i + 1, len(cands)):
             a, b = sorted((cands[i], cands[j]), key=lambda c: c["x"])
+            if bool(a.get("button")) != bool(b.get("button")):
+                continue
             rm = 0.5 * (a["r"] + b["r"])
             dx, dy = b["x"] - a["x"], abs(b["y"] - a["y"])
             if dy > EYE_PAIR_DY * rm or max(a["r"], b["r"]) / min(a["r"], b["r"]) > EYE_PAIR_R:
@@ -178,33 +208,71 @@ def find_eyes(drawing) -> dict:
             if not EYE_PAIR_DX[0] * rm <= dx <= EYE_PAIR_DX[1] * rm:
                 continue
             mid = 0.5 * (a["x"] + b["x"])
-            c = _head_centre(mask, 0.5 * (a["y"] + b["y"]), max(2, int(rm)))
+            # at the eyes' height or a little above or below: the Baroness's curler net sticks out beside her eyes
+            cs = [_head_centre(mask, 0.5 * (a["y"] + b["y"]) + u * H, max(2, int(rm))) for u in (0.0, -0.05, 0.05)]
+            c = min((v for v in cs if v is not None), key=lambda v: abs(mid - v), default=None)
             if c is None or abs(mid - c) > EYE_CENTRE * dx:
                 continue
             sym = 1.0 - abs(mid - c) / (EYE_CENTRE * dx)
             score = (a["score"] + b["score"]) * (0.5 + 0.5 * sym) * (1.0 - dy / (EYE_PAIR_DY * rm) * 0.5)
-            if best is None or score > best[0]:
-                best = (score, a, b)
-    if best is None:
+            pairs.append((score, a, b))
+    if not pairs:
         res["lens"] = _dark_lenses(L, head, H)
         res["skipped"] = "eyes behind dark lenses" if res["lens"] else "no pair of eyes found in the front drawing"
         return res
-    _s, a, b = best
-    r = max(a["r"], b["r"])                         # one size for both: the eye drawn less covered
-    for e in (a, b):
-        ring = _ring(L, e["x"], e["y"], 1.3 * r, 2.2 * r)
-        if ring is not None and float(np.median(ring)) < EYE_LENS_L and \
-                float(np.percentile(ring, 90)) < 1.25 * EYE_LENS_L:
-            res["lens"] = True
-    if res["lens"]:
-        res["skipped"] = "eyes behind dark lenses"
+    for _s, a, b in sorted(pairs, key=lambda q: -q[0]):
+        r = max(a["r"], b["r"])                     # one size for both: the eye drawn less covered
+        for e in (a, b):
+            ring = _ring(L, e["x"], e["y"], 1.3 * r, 2.2 * r)
+            if ring is not None and float(np.median(ring)) < EYE_LENS_L and \
+                    float(np.percentile(ring, 90)) < 1.25 * EYE_LENS_L:
+                res["lens"] = res["lens"] or not res["pairs"]
+                break
+        else:
+            res["pairs"].append([{"x": round(e["x"], 1), "y": round(e["y"], 1), "r": round(r, 1)} for e in (a, b)])
+    if res["lens"] or not res["pairs"]:             # the likeliest pair sits behind dark lenses
+        res.update(lens=True, pairs=[], skipped="eyes behind dark lenses")
         return res
-    res["eyes"] = [{"x": round(e["x"], 1), "y": round(e["y"], 1), "r": round(r, 1)} for e in (a, b)]
+    res["pairs"] = res["pairs"][:EYE_PAIRS]
+    res["eyes"] = res["pairs"][0]
     return res
 
 
+def _buttons(L: np.ndarray, head: np.ndarray, H: float) -> list:
+    """Button eyes: compact dark ovals with a highlight, on lighter paint, too small for a sunglasses lens. As the
+    candidates of find_eyes."""
+    import cv2
+    dark = ((L < EYE_BUTTON_L) & head).astype(np.uint8)
+    n, lab, st, _cen = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    out = []
+    for i in range(1, n):
+        x, y, w, h, a = (int(v) for v in st[i])
+        r = 0.5 * max(w, h)
+        if not EYE_SIZE[0] * H <= r <= 0.8 * EYE_SIZE[1] * H or min(w, h) < 0.45 * max(w, h):
+            continue
+        X0, Y0, X1, Y1 = max(0, x - 8), max(0, y - 8), min(T.RES, x + w + 8), min(T.RES, y + h + 8)
+        comp = (lab[Y0:Y1, X0:X1] == i).astype(np.uint8)
+        hull = cv2.convexHull(cv2.findNonZero(comp))
+        area = max(float(cv2.contourArea(hull)), 1.0)
+        whole = np.zeros_like(comp)
+        cv2.fillConvexPoly(whole, hull, 1)
+        ring = cv2.dilate(whole, np.ones((13, 13), np.uint8)).astype(bool) & ~cv2.dilate(whole, np.ones((5, 5), np.uint8)).astype(bool)
+        crop = L[Y0:Y1, X0:X1]
+        own = float(np.median(crop[comp > 0]))
+        inner = cv2.erode(whole, np.ones((3, 3), np.uint8)) > 0
+        if a / area < EYE_BUTTON_FILL * 0.85 or not ring.any() or not inner.any():
+            continue
+        fill = min(1.0, float(((whole > 0) & (comp > 0)).sum() + (inner & (comp == 0)).sum()) / max(int(whole.sum()), 1))
+        apart = float((crop[ring] > own + EYE_BUTTON_RING).mean())
+        if fill < EYE_BUTTON_FILL or apart < 0.8 or float(crop[inner].max()) < own + EYE_BUTTON_LIT:
+            continue
+        cx, cy = x + 0.5 * (w - 1), y + 0.5 * (h - 1)
+        out.append({"x": cx, "y": cy, "r": 1.1 * r, "score": 0.8 * fill * apart, "button": True})
+    return out
+
+
 def _ring(L: np.ndarray, cx: float, cy: float, r0: float, r1: float) -> Optional[np.ndarray]:
-    h, w = L.shape
+    h, w = L.shape[:2]
     R = int(math.ceil(r1)) + 1
     X0, Y0, X1, Y1 = max(0, int(cx) - R), max(0, int(cy) - R), min(w, int(cx) + R + 1), min(h, int(cy) + R + 1)
     yy, xx = np.mgrid[Y0:Y1, X0:X1]
@@ -244,6 +312,26 @@ def _crisp(img: np.ndarray, sigma: float, amount: float = EYE_SHARP) -> np.ndarr
     return np.clip(u, cv2.erode(a, np.ones((k, k), np.uint8)), cv2.dilate(a, np.ones((k, k), np.uint8)))
 
 
+def _runs_on(p3: np.ndarray, part: np.ndarray, start: np.ndarray, step: float) -> np.ndarray:
+    """The points of `part` that can be reached from `start` over the surface in steps of `step`, through either."""
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    out = np.zeros(len(p3), bool)
+    idx = np.nonzero(part | start)[0]
+    if not part.any() or not start.any():
+        return out
+    tree = cKDTree(p3[idx])
+    _n, lab = connected_components(tree.sparse_distance_matrix(tree, step, output_type="coo_matrix"), directed=False)
+    out[idx] = np.isin(lab, np.unique(lab[start[idx]]))
+    return out & part
+
+
+def _pale(rgb: np.ndarray) -> np.ndarray:
+    """A sclera's colour: light and grey."""
+    mx, mn = rgb.max(-1), rgb.min(-1)
+    return (rgb @ _LUM > EYE_WHITE_L) & ((mx - mn) / np.maximum(mx, 1.0) < EYE_WHITE_SAT)
+
+
 # ------------------------------------------------------------------ the model's front view
 
 def _front_render(pos, faces, uv, tex: np.ndarray, s: float, t: np.ndarray):
@@ -275,22 +363,26 @@ def _front_render(pos, faces, uv, tex: np.ndarray, s: float, t: np.ndarray):
     return out, ids, zb
 
 
-def _ncc_search(img: np.ndarray, tpl: np.ndarray, cx: float, cy: float, reach: int):
+def _ncc_search(img: np.ndarray, tpl: np.ndarray, cx: float, cy: float, reach: int, reach_y: Optional[int] = None):
     """Best normalised correlation of tpl (odd-sized, centred on its middle pixel) placed round (cx, cy) in img,
     within reach pixels each way: (score, dx, dy)."""
     import cv2
-    th, tw = tpl.shape
+    th, tw = tpl.shape[:2]
+    ry = reach if reach_y is None else reach_y
     hy, hx = th // 2, tw // 2
-    X0, Y0 = int(round(cx)) - hx - reach, int(round(cy)) - hy - reach
-    X1, Y1 = int(round(cx)) + hx + reach + 1, int(round(cy)) + hy + reach + 1
-    if X0 < 0 or Y0 < 0 or X1 > img.shape[1] or Y1 > img.shape[0] or float(tpl.std()) < 1e-3:
+    X0, Y0 = int(round(cx)) - hx - reach, int(round(cy)) - hy - ry
+    X1, Y1 = int(round(cx)) + hx + reach + 1, int(round(cy)) + hy + ry + 1
+    if float(tpl.std()) < 1e-3:
         return -1.0, 0, 0
-    win = img[Y0:Y1, X0:X1].astype(np.float32)
+    pad = max(0, -X0, -Y0, X1 - img.shape[1], Y1 - img.shape[0])
+    if pad:
+        img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    win = img[Y0 + pad:Y1 + pad, X0 + pad:X1 + pad].astype(np.float32)
     r = cv2.matchTemplate(win, tpl.astype(np.float32), cv2.TM_CCOEFF_NORMED)
     r = np.nan_to_num(r, nan=-1.0)
     j = int(np.argmax(r))
     dy, dx = divmod(j, r.shape[1])
-    return float(r.flat[j]), dx - reach + (int(round(cx)) - cx), dy - reach + (int(round(cy)) - cy)
+    return float(r.flat[j]), dx - reach + (int(round(cx)) - cx), dy - ry + (int(round(cy)) - cy)
 
 
 def _crop(img: np.ndarray, cx: float, cy: float, half: int, scale: float = 1.0) -> np.ndarray:
@@ -301,7 +393,7 @@ def _crop(img: np.ndarray, cx: float, cy: float, half: int, scale: float = 1.0) 
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
 
 
-def _register(dL: np.ndarray, mL: np.ndarray, eyes: list, H: float):
+def _register(dL: np.ndarray, mL: np.ndarray, dC: np.ndarray, mC: np.ndarray, eyes: list, H: float):
     """Where the drawing's eyes lie on the model's front render. The pair is placed first (one shift and scale for
     the box round both eyes), then each eye is matched on its own round that place, within EYE_SHIFT, at one scale
     for both (the eyes stay the same size). -> (scale, [(x, y, ncc) per eye in render pixels], pair ncc)."""
@@ -314,20 +406,35 @@ def _register(dL: np.ndarray, mL: np.ndarray, eyes: list, H: float):
     half_y = int(math.ceil((max(ys) - min(ys)) / 2 + EYE_CROP * r))
     dLb = cv2.GaussianBlur(dL, (0, 0), max(1.0, r / 10))
     mLb = cv2.GaussianBlur(mL, (0, 0), max(1.0, r / 10))
-    reach = int(math.ceil(EYE_PAIR_SHIFT * H))
-    best = (-2.0, 1.0, 0.0, 0.0)
-    for k in np.linspace(EYE_PAIR_SCALE[0], EYE_PAIR_SCALE[1], 8):
-        hx, hy = int(round(half_x * k)), int(round(half_y * k))
-        M = np.float32([[1 / k, 0, cx - hx / k], [0, 1 / k, cy - hy / k]])
-        tpl = cv2.warpAffine(dLb, M, (2 * hx + 1, 2 * hy + 1), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                             borderMode=cv2.BORDER_REPLICATE)
-        v, dx, dy = _ncc_search(mLb, tpl, cx, cy, reach)
-        if v > best[0]:
-            best = (v, float(k), dx, dy)
-    pair_v, kp, pdx, pdy = best
+    dCb = cv2.GaussianBlur(dC, (0, 0), max(1.0, r / 10))
+    mCb = cv2.GaussianBlur(mC, (0, 0), max(1.0, r / 10))
+
+    def place(ks, shift, near) -> tuple:
+        top_ = (-9.0, 1.0, 0.0, 0.0, -1.0, -9.0)
+        for k in ks:
+            hx, hy = int(round(half_x * k)), int(round(half_y * k))
+            M = np.float32([[1 / k, 0, cx - hx / k], [0, 1 / k, cy - hy / k]])
+            tpl = cv2.warpAffine(dCb, M, (2 * hx + 1, 2 * hy + 1), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                 borderMode=cv2.BORDER_REPLICATE)
+            v, dx, dy = _ncc_search(mCb, tpl, cx, cy, int(math.ceil(EYE_PAIR_SIDE * H)), int(math.ceil(shift * H)))
+            at = _crop(mCb, cx + dx, cy + dy, max(hx, hy))
+            at = at[max(hx, hy) - hy:max(hx, hy) + hy + 1, max(hx, hy) - hx:max(hx, hy) + hx + 1]
+            off = float(np.sqrt(((at - tpl) ** 2).sum(2).mean()))
+            # like for like, the place nearest to where it is drawn, at the size it is drawn
+            plain = v - off / EYE_PAIR_DE
+            v_ = plain - EYE_PAIR_NEAR * (abs(math.log(k)) + 2.0 * math.hypot(dx, dy) / H) * near
+            if v_ > top_[0]:
+                top_ = (v_, float(k), dx, dy, v, plain)
+        return top_
+
+    best = place(np.linspace(EYE_PAIR_SCALE[0], EYE_PAIR_SCALE[1], 11), EYE_PAIR_SHIFT, 1.0)
+    far = place(np.arange(EYE_PAIR_SCALE[0], EYE_FAR_SCALE + 0.01, 0.1), EYE_FAR_SHIFT, 0.0)
+    if far[5] > best[5] + EYE_FAR_GAIN:
+        best = far
+    _s, kp, pdx, pdy, pair_v, _p = best
     guess = [(cx + pdx + kp * (e["x"] - cx), cy + pdy + kp * (e["y"] - cy)) for e in eyes]
     top = (-9.0, 1.0, None)
-    for k in np.linspace(EYE_PAIR_SCALE[0], EYE_PAIR_SCALE[1], 8):
+    for k in kp * np.linspace(0.85, 1.15, 7):
         half = int(math.ceil(EYE_CROP * r * k))
         step = max(1, int(math.ceil(EYE_SHIFT * 2 * r * k)))
         got = []
@@ -381,8 +488,18 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
     dL = img.astype(np.float32) @ _LUM
     bb = T._bbox(T._drawing_mask(img))
     H = float(bb[3] - bb[1])
-    eyes = found["eyes"]
-    k, placed, pair_ncc = _register(dL, mL, eyes, H)
+    # 5.67.2: the likeliest pair in the drawing need not be the eyes (two spots on the Bison Chief's chair, two spikes on the
+    # Rhino's collar): each is laid on the model, and the one whose surroundings match best is taken
+    # (the box round both, in colour: one spike or brow patch alone can look like any other)
+    m_lab = T._lab(rend.reshape(-1, 3)).reshape(rend.shape).astype(np.float32)
+    d_lab = T._lab(img.reshape(-1, 3).astype(np.float32)).reshape(rend.shape).astype(np.float32)
+    tried = [(pair, *_register(dL, mL, d_lab, m_lab, pair, H)) for pair in found["pairs"]]
+    eyes, k, placed, pair_ncc = max(tried, key=lambda q: q[3])
+    res["pair_match"] = [round(q[3], 2) for q in tried]
+    res["pairs_tried"] = [[round(e[2], 2) for e in q[2]] for q in tried]
+    if pair_ncc < EYE_MIN_PAIR:
+        res["skipped"] = "the drawing's eyes were not found on the model (match %.2f)" % pair_ncc
+        return res
     # every texel's surface point, its facing and where the front view sees it
     ys, xs, f, bary = T._texel_map(uv, faces, size)
     p3 = (pos[faces[f]] * bary[:, :, None]).sum(1)
@@ -394,12 +511,10 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
     py = np.clip(np.round(pq[:, 1]).astype(int), 0, T.RES - 1)
     extent = float(np.ptp(pos, axis=0).max()) or 1.0
     seen = (-(p3 @ toward) <= zb[py, px] + EYE_VIS_TOL * extent) & np.isfinite(zb[py, px])
-    face_w = np.clip((cos - EYE_COS_MIN) / (EYE_COS_EYE - EYE_COS_MIN), 0.0, 1.0)
+    face_w = np.clip((cos - EYE_COS_MIN) / (EYE_COS_FULL - EYE_COS_MIN), 0.0, 1.0)
     # rims standing in front of the eyes (glasses, a monocle) take the drawing's colour of the face behind them in
     # the front view: they keep their own paint
     face_w[T._thin_faces(pos, faces, EYE_THIN * extent)[f]] = 0.0
-    m_lab = T._lab(rend.reshape(-1, 3)).reshape(rend.shape)
-    d_lab = T._lab(img.reshape(-1, 3).astype(np.float32)).reshape(rend.shape)
     sx, sy = full.shape[1] / float(T.RES), full.shape[0] / float(T.RES)
     crisp = _crisp(full, EYE_SHARP_SIGMA * 0.5 * (sx + sy))
     weight = np.zeros(len(f), np.float32)
@@ -407,7 +522,20 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
     dwhite = (dL > EYE_WHITE_L)
     mx_, mn_ = rend.max(2), rend.min(2)
     mwhite = (mL > EYE_WHITE_L) & ((mx_ - mn_) / np.maximum(mx_, 1.0) < EYE_WHITE_SAT)
-    for e, (mx, my, ncc) in zip(eyes, placed):
+    # 5.67.2: an eye that matches is left alone only when the other one does too: the Baroness kept one old, ragged eye
+    # beside a new one
+    def matches(e, mx, my) -> tuple:
+        h = int(round(e["r"] * k))
+        cy_, cx_ = np.mgrid[-h:h + 1, -h:h + 1]
+        disc = np.hypot(cx_, cy_) <= h
+        mc, dc = _crop(mL, mx, my, h), _crop(dL, e["x"], e["y"], h, k)
+        same = float(np.corrcoef(mc[disc], dc[disc])[0, 1]) if mc[disc].std() > 1e-3 and dc[disc].std() > 1e-3 else 0.0
+        de = float(np.linalg.norm(np.stack([_crop(m_lab[..., c], mx, my, h) - _crop(d_lab[..., c], e["x"], e["y"], h, k)
+                                            for c in range(3)], -1), axis=2)[disc].mean())
+        return same, de
+    alike = [matches(e, mx, my) for e, (mx, my, _n) in zip(eyes, placed)]
+    keep = all(same >= EYE_KEEP_NCC and de <= EYE_KEEP_DE for same, de in alike)
+    for (same, de), e, (mx, my, ncc) in zip(alike, eyes, placed):
         d = {"drawing": (e["x"], e["y"]), "model": (round(mx, 1), round(my, 1)), "ncc": round(ncc, 2),
              "scale": round(k, 3), "r": e["r"], "painted": False}
         res["detail"].append(d)
@@ -421,15 +549,8 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
         if core.sum() < 20 or float(np.median(cos[core])) < EYE_COS_EYE:
             d["why"] = "the eye's surface does not face the front"
             continue
-        h = int(round(e["r"] * k))
-        cy_, cx_ = np.mgrid[-h:h + 1, -h:h + 1]
-        disc = np.hypot(cx_, cy_) <= h
-        mc, dc = _crop(mL, mx, my, h), _crop(dL, e["x"], e["y"], h, k)
-        same = float(np.corrcoef(mc[disc], dc[disc])[0, 1]) if mc[disc].std() > 1e-3 and dc[disc].std() > 1e-3 else 0.0
-        de = float(np.linalg.norm(np.stack([_crop(m_lab[..., c], mx, my, h) - _crop(d_lab[..., c], e["x"], e["y"], h, k)
-                                            for c in range(3)], -1), axis=2)[disc].mean())
         d["already"] = (round(same, 2), round(de, 1))
-        if same >= EYE_KEEP_NCC and de <= EYE_KEEP_DE:
+        if keep:
             d["why"] = "the model's eye already matches the drawing"
             continue
         # the model's old sclera running out of the circle (white the drawing doesn't have there) would show as a
@@ -463,6 +584,35 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
         better = w > weight[idx]
         weight[idx[better]] = w[better]
         colour[idx[better]] = T._bilinear(crisp, q[better])
+        # 5.67.2: what is left of the model's own eye round the corner, where the front view does not see it (EL-RHINO had
+        # a second eye beside the new one from the side): its white, and the black touching it, take the skin's colour
+        skin = _ring(np.dstack([img.astype(np.float32), dL]).reshape(T.RES, T.RES, 4), e["x"], e["y"], 1.3 * e["r"], 2.0 * e["r"])
+        if skin is not None:
+            tone = np.median(skin[:, :3], axis=0)
+            mid = p3[core & (dist < 0.5 * e["r"] * k)]
+            if len(mid) and not _pale(tone[None])[0]:
+                far = np.linalg.norm(p3 - np.median(mid, axis=0), axis=1) * s / max(e["r"] * k, 1e-6)
+                near_eye = (far < EYE_OLD_REACH) & (dist >= rm * (1.0 - EYE_FEATHER)) & ~(seen & (cos > EYE_COS_FULL))
+                was = tex[ys, xs]
+                pale = _pale(was)
+                white_ = near_eye & pale
+                # only white that runs on from the old eye under the new one: a raccoon's white brow is its own
+                white_ &= _runs_on(p3, white_, pale & inside & (dist < e["r"] * k), 0.12 * e["r"] * k / s)
+                if white_.sum() >= 12:
+                    from scipy.spatial import cKDTree
+                    black = near_eye & (was @ _LUM < EYE_BUTTON_L) & (tone @ _LUM > EYE_BUTTON_L + 30)
+                    if black.any():
+                        gap, _i = cKDTree(p3[white_]).query(p3[black])
+                        ib = np.nonzero(black)[0][gap * s < 0.6 * e["r"] * k]
+                        white_[ib] = True
+                    grow, _i = cKDTree(p3[white_]).query(p3[near_eye], distance_upper_bound=0.12 * e["r"] * k / s)
+                    white_[np.nonzero(near_eye)[0][np.isfinite(grow)]] = True
+                    fresh = white_ & (weight < 1.0)
+                    # over the old eye the skin; the new eye's feathered edge stays on top
+                    w0 = weight[fresh][:, None]
+                    colour[fresh] = colour[fresh] * w0 + tone * (1.0 - w0)
+                    weight[fresh] = 1.0
+                    d["old_eye"] = int(white_.sum())
         d["painted"] = True
         res["eyes"] += 1
     if _DEBUG.get("on"):

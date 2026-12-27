@@ -528,15 +528,18 @@ def mirror_agreement(a_img, b_img) -> Optional[dict]:
     n, lab, st, cen = cv2.connectedComponentsWithStats(x, connectivity=8)
     dt = cv2.distanceTransform(x, cv2.DIST_L2, 5)
     u = max(1, int(np.logical_or(ca, cb).sum()))
-    part = None
+    part, per = None, {}
     for i in range(1, n):
         sel = lab == i
         thick, area = float(dt[sel].max()) / H, float(st[i, cv2.CC_STAT_AREA]) / u
+        one = {"thick": round(thick, 3), "area": round(area, 3), "in": "a" if ca[sel].mean() > 0.5 else "b",
+               "x": round(float(cen[i][0] - oa) / A.shape[1], 2), "y": round(float(cen[i][1]) / H, 2)}
         if part is None or thick > part["thick"]:
-            part = {"thick": round(thick, 3), "area": round(area, 3), "in": "a" if ca[sel].mean() > 0.5 else "b",
-                    "x": round(float(cen[i][0] - oa) / A.shape[1], 2), "y": round(float(cen[i][1]) / H, 2)}
+            part = one
+        if thick > per.get(one["in"], {"thick": -1})["thick"]:
+            per[one["in"]] = one                    # the thickest patch each of the two shows alone
     big = part is not None and part["thick"] >= AGREE_THICK and part["area"] >= AGREE_AREA
-    return {"iou": round(best, 3), "part": part, "disagree": bool(big or best < AGREE_IOU)}
+    return {"iou": round(best, 3), "part": part, "per": per, "disagree": bool(big or best < AGREE_IOU)}
 
 
 def _picture_spot(x: float, y: float) -> str:
@@ -545,12 +548,29 @@ def _picture_spot(x: float, y: float) -> str:
     return f"{v} {h}" if h != "centre" else (f"{v} centre" if v != "middle" else "centre")
 
 
-def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool = False) -> tuple:
+TAIL_IOU = 0.70         # 5.66.1: a back drawing that differs by a tail still covers this much of the front's outline
+
+
+def _only_a_tail(r: dict) -> bool:
+    """Is a front/back disagreement (a: front, b: back) the tail that only the back can show? Then the back has a patch
+    in the lower part of the body that the front lacks, and the front has none of its own. (The King's first sheet had
+    his tail beside him in front as well: that one is still a conflict.)"""
+    per = r.get("per") or {}
+    b, a = per.get("b"), per.get("a")
+    return bool(b and b["thick"] >= AGREE_THICK and b["y"] > 0.35 and r["iou"] >= TAIL_IOU
+                and not (a and a["thick"] >= AGREE_THICK and a["area"] >= AGREE_AREA))
+
+
+def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool = False, tail: bool = False,
+                     keep_front: bool = False) -> tuple:
     """Which of the extra drawings may shape the model with the anchor (5.38.5). Front and back are compared, and
     left and right. When a pair disagrees, the drawing that shows the extra part is left out of the shape (5.38.6:
     the back was always the one dropped), never the anchor: with the anchor in the pair, its partner goes. A left-out
     drawing still paints and checks the model. need_check (the "auto" default): an extra drawing whose partner is
     missing, or that could not be compared, is left out too, since nothing says it agrees.
+    tail (5.66.1): the character has one, so a part low on the body that only the back drawing shows is no conflict.
+    keep_front: the back is the one left out, whichever shows the extra part (a four-legged animal's front drawing is the
+    only one with its face and both horns: BS-BISONCHIEF was built without it and got a third horn).
     -> (kept views, {view: reason left out}, notes)."""
     keep, out, notes = list(extra), {}, []
     have = {_view_key(k): v for k, v in drawings.items() if v and Path(v).is_file()}
@@ -570,11 +590,16 @@ def shape_view_check(drawings: dict, anchor: str, extra: list, need_check: bool 
         checked |= {a, b}
         if not r["disagree"]:
             continue
+        if tail and a == "front" and _only_a_tail(r):
+            notes.append("the back drawing shows the tail, which the front cannot: it shapes the model")
+            continue
         pt = r["part"] or {}
         thick = pt.get("thick", 0) >= AGREE_THICK
         shown = (a if pt.get("in") == "a" else b) if thick else b
         other = b if shown == a else a
         drop = other if shown == anchor else shown
+        if keep_front and a == "front":
+            drop = "back"
         if drop not in keep:
             continue
         keep.remove(drop)
@@ -1182,6 +1207,14 @@ INV_DENSE = 0.30       # share of edge pixels in a window of the painted model t
 INV_CALM = 0.12        # ... where the drawing (anywhere near) and the Hi3D paint have at most this share
 INV_MIXED = 25.0       # Lab spread (10th to 90th percentile) of the drawing over a patch above which it shows two parts
 INV_MAX_SHARE = 0.08   # more of a view flagged than this: the drawing doesn't register, nothing is changed
+# a small patch of a colour no drawing shows there (drop_stray_colour, 5.66.3)
+STRAY_MIN_IOU = 0.7     # the drawing fits the model's outline this well
+STRAY_REACH = 0.03      # drawn colours this near (share of the picture) count as shown there
+STRAY_HUE = 26.0        # hue and colourfulness (Lab a, b) this far from every one of them is stray
+STRAY_MIN = 0.0002      # a patch covers this share of the outline at least ...
+STRAY_MAX = 0.02        # ... and at most
+STRAY_EDGE = 0.017      # it is taken out this far past its edge (its painted dark outline goes with it)
+STRAY_PLAIN = 14.0      # the surface around it varies less than this in hue
 INV_MIN_IOU = 0.6      # a drawing is used down to this outline match: every patch is still checked pixel by pixel
 #                        against the drawing being calm all round it (5.38.6: the King's back drawing matches 0.69
 #                        because of his tail, and the logo Hi3D invented on his cape back was never looked at)
@@ -1330,6 +1363,144 @@ def drop_invented_detail(glb: Path, hi3d_glb: Path, drawings: dict, out: Optiona
         img_out.putalpha(base.getchannel("A"))
     _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(img_out), "image/png")})
     res["share"] = round(float((weight * ta).sum() / max(float(ta.sum()), 1e-12)), 4)
+    return res
+
+
+def drop_stray_colour(glb: Path, drawings: dict, out: Optional[Path] = None, min_iou: float = STRAY_MIN_IOU) -> dict:
+    """Take out small patches of a colour no drawing shows there (5.66.3: three red, wound-like patches on the
+    Rhino's grey rump, in the colour of his neckerchief; drop_invented_detail looks for busy paint only and
+    match_drawing_colours moves whole colours, so both passed them). For every drawing that fits the model's outline
+    from its side: a texel is stray when no drawn colour within STRAY_REACH of its place has its hue. A patch of
+    stray texels goes when it is small, lies inside one plain surface the drawing agrees with (never at the outline
+    or next to another part: a bow drawn from another angle is stray at its edge, not an island), and no other
+    drawing shows its colour there. It is filled from the paint around it.
+    -> {"patches": n, "share": share of the surface repainted, "views": [views a patch was found in]}."""
+    import cv2
+    from scipy import ndimage
+    glb = Path(glb)
+    res = {"patches": 0, "share": 0.0, "views": []}
+    gltf, binary, pos, faces, uv, _nrm, img_i = _load(glb)
+    base = _image_array(gltf, binary, img_i)
+    rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+    if rgb.shape[0] != rgb.shape[1]:
+        return res
+    size = rgb.shape[0]
+    ys, xs, f, bary = _texel_map(uv, faces, size)
+    p3 = (pos[faces[f]] * bary[:, :, None]).sum(1)
+    fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
+    a3 = 0.5 * np.linalg.norm(fn, axis=1)
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    n3 = fn[f]
+    extent = float(np.ptp(pos, axis=0).max()) or 1.0
+    paint = rgb[ys, xs]
+    ab = _lab(paint)[:, 1:]
+    q, reach = 4, max(1, int(round(STRAY_REACH * RES / 4)))
+    small = RES // q
+    seen_views = []
+    shown = np.zeros(len(p3), bool)            # some drawing shows this texel's colour at its place
+    for view, path in (drawings or {}).items():
+        key = _view_key(view)
+        if key not in AZIMUTH or not path or not Path(path).is_file():
+            continue
+        img = np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS))
+        target = _drawing_mask(img)
+        right, down, toward = _basis(key)
+        depth = -(pos @ toward)
+        xy0 = np.stack([pos @ right, pos @ down], axis=1)
+        fit = _fit_view(xy0, depth, faces, target)
+        if not fit or fit[2] < min_iou:
+            continue
+        sc, t, _iou = fit
+        ids, zb = _render(xy0 * sc + t, depth, faces, RES)
+        pq = np.stack([p3 @ right, p3 @ down], axis=1) * sc + t
+        px = np.clip(np.round(pq[:, 0]).astype(int), 0, RES - 1)
+        py = np.clip(np.round(pq[:, 1]).astype(int), 0, RES - 1)
+        near = -(p3 @ toward) <= zb[py, px] + HYB_VIS_TOL * extent
+        sel = near & (n3 @ toward > 0.1)
+        if sel.sum() < 500:
+            continue
+        got = np.zeros((RES, RES), bool)
+        got[py[sel], px[sel]] = True
+        iy, ix = ndimage.distance_transform_edt(~got, return_distances=False, return_indices=True)
+        pic = np.zeros((RES, RES, 3), np.float32)
+        pic[py[sel], px[sel]] = paint[sel]
+        pic = pic[iy, ix]
+        # the least hue difference to any drawn colour near the place, at a quarter of the size
+        mab = cv2.resize(_lab(pic.reshape(-1, 3)).reshape(RES, RES, 3)[..., 1:].astype(np.float32), (small, small),
+                         interpolation=cv2.INTER_AREA)
+        dab = _lab(img.reshape(-1, 3).astype(np.float32)).reshape(RES, RES, 3)[::q, ::q, 1:].astype(np.float32)
+        dm = target[::q, ::q]
+        pad = np.pad(dab, ((reach, reach), (reach, reach), (0, 0)))
+        padm = np.pad(dm, reach)
+        least = np.full((small, small), 1e3, np.float32)
+        for dy in range(-reach, reach + 1):
+            for dx in range(-reach, reach + 1):
+                if dy * dy + dx * dx > reach * reach:
+                    continue
+                y_, x_ = reach + dy, reach + dx
+                d = np.linalg.norm(mab - pad[y_: y_ + small, x_: x_ + small], axis=2)
+                d[~padm[y_: y_ + small, x_: x_ + small]] = 1e3
+                least = np.minimum(least, d)
+        least = cv2.resize(least, (RES, RES), interpolation=cv2.INTER_LINEAR)
+        sil = ids >= 0
+        shown |= sel & (n3 @ toward > 0.3) & (least[py, px] < STRAY_HUE)
+        seen_views.append((key, toward, pic, least, sil, sel, near, px, py))
+    weight = np.zeros(len(p3), np.float32)
+    fill = paint.copy()
+    pad_px = max(3, int(STRAY_EDGE * RES))
+    for key, toward, pic, least, sil, sel, near, px, py in seen_views:
+        flag = ((least >= STRAY_HUE) & sil).astype(np.uint8)
+        # a grown patch swallows its own dark outline and the slivers between its pieces
+        flag = cv2.morphologyEx(flag, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        n, lab, st, _c = cv2.connectedComponentsWithStats(flag, 8)
+        area = float(sil.sum())
+        hole = np.zeros((RES, RES), np.uint8)
+        found = 0
+        for i in range(1, n):
+            if not STRAY_MIN * area <= st[i, 4] <= STRAY_MAX * area:
+                continue
+            comp = (lab == i).astype(np.uint8)
+            grown = cv2.dilate(comp, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad_px + 1,) * 2)) > 0
+            ring = (cv2.dilate(grown.astype(np.uint8),
+                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad_px + 1,) * 2)) > 0) & ~grown
+            if (~sil & (ring | grown)).any() or (least[ring] >= STRAY_HUE * 0.6).mean() > 0.03:
+                continue
+            rl = _lab(pic[ring])
+            if float(np.linalg.norm(np.percentile(rl[:, 1:], 90, axis=0) - np.percentile(rl[:, 1:], 10, axis=0))) \
+                    > STRAY_PLAIN:
+                continue                                     # not one plain surface all round it
+            on = sel & (lab[py, px] == i)
+            if not on.any() or shown[on].mean() > 0.2:
+                continue                                     # another drawing shows it
+            hole[grown] = 255
+            found += 1
+        if not found:
+            continue
+        filled = cv2.inpaint(np.clip(pic + 0.5, 0, 255).astype(np.uint8), hole, 5, cv2.INPAINT_TELEA)
+        filled = np.where(hole[..., None] > 0, cv2.GaussianBlur(filled, (0, 0), 3.0), filled).astype(np.float32)
+        soft = cv2.GaussianBlur((hole > 0).astype(np.float32), (0, 0), 1.5)
+        soft = np.where(hole > 0, np.maximum(soft, 0.6), soft)
+        w = np.where(near & (n3 @ toward > 0.0), soft[py, px], 0.0)
+        w = np.where((hole[py, px] > 0) & (w > 0), np.minimum(1.0, w * 1.6), w).astype(np.float32)
+        take = w > weight
+        fill[take] = filled[py[take], px[take]]
+        weight = np.maximum(weight, w)
+        res["patches"] += found
+        res["views"].append(key)
+    if not res["patches"]:
+        return res
+    new = rgb.copy()
+    new[ys, xs] = paint * (1 - weight[:, None]) + fill * weight[:, None]
+    ins = np.zeros((size, size), bool)
+    ins[ys, xs] = True
+    new = _fill_gutters(new, ins, reach=max(4, round(8 * size / 1024.0)))
+    img_out = Image.fromarray(np.clip(new + 0.5, 0, 255).astype(np.uint8))
+    if base.mode in ("RGBA", "LA"):
+        img_out.putalpha(base.getchannel("A"))
+    _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(img_out), "image/png")})
+    nt = np.maximum(np.bincount(f, minlength=len(faces)), 1)
+    ta = (a3 / nt)[f]
+    res["share"] = round(float((weight * ta).sum() / max(float(a3.sum()), 1e-12)), 4)
     return res
 
 

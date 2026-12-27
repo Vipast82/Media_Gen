@@ -29,6 +29,11 @@ one), its file name on the `COPY` line of `mcp/build/Dockerfile` (a test fails o
   and ends with `S._update(jid, status="done", files=..., notes=...)`. `S._sidecar(path)` writes `<path stem>.json`:
   never give it a result that is itself a `.json` file unless the details belong in that file.
 - Model files: `requirements.py` (`SOURCES`, `SETS`, `needs()`); a module adds its own in `register`.
+- A setting is an environment variable read in a module-level line (`X = os.environ.get("X", ...)`) or per call, and has an entry
+  in `livesettings.py`: `LIVE` (on the Settings page; the line is run again when it changes) or `FIXED` (needs a restart, with
+  the reason). `check_5670_settings.py` fails for one that has neither. Use it as `S.X` or `module.X`: never copy it at import,
+  in a default argument or with `from server import X`. If something else has to follow, use `livesettings.on_change`.
+- Only `S.llm_chat` talks to the language model.
 - Node inputs are never guessed. Read them from the running ComfyUI (`/object_info/<Node>`) or the node's source.
 - Notes and warnings on a job are for the person using the console: plain sentences, say what was measured.
 

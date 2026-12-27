@@ -605,22 +605,12 @@ def wan_frames(seconds: float) -> int:
 
 
 def wan_prompt(prompt: str, image: Optional[str] = None) -> str:
-    import httpx
     content = f"Idea: {prompt}"
     if image and S.PROMPT_LLM_VISION and Path(image).is_file():
         mime, b64 = _jpeg_b64(Path(image))
         content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
                    {"type": "text", "text": content + "\nThe attached picture is the first frame."}]
-    body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.6, "max_tokens": 500,
-            "messages": [{"role": "system", "content": WAN_PROMPT_SYSTEM}, {"role": "user", "content": content}]}
-    try:
-        body.update(S.llm_extra())
-    except json.JSONDecodeError:
-        pass
-    headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
-    resp = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(S.PROMPT_LLM_TIMEOUT, 120))
-    resp.raise_for_status()
-    text = re.sub(r"<think>.*?</think>", "", resp.json()["choices"][0]["message"].get("content") or "", flags=re.S)
+    text = S.llm_chat([{"role": "system", "content": WAN_PROMPT_SYSTEM}, {"role": "user", "content": content}], 500, 0.6, 120)
     text = re.sub(r"\s+", " ", text).strip().strip('"')
     if len(text) < 20 or text[:1] in "{[`":
         raise RuntimeError("the answer was not a plain prompt")
@@ -1097,19 +1087,7 @@ class Refused(ValueError):
 
 def _llm(system: str, content, max_tokens: int = 1200, temperature: float = 0.5) -> dict:
     """One JSON answer from the prompt LLM. content is text, or a list of OpenAI content parts (text + image)."""
-    import httpx
-    body = {"model": S.PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
-    try:
-        body.update(S.llm_extra())
-    except json.JSONDecodeError:
-        pass
-    headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
-    resp = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(S.PROMPT_LLM_TIMEOUT, 180))
-    if resp.status_code != 200:
-        raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:160]}")
-    out = resp.json()["choices"][0]["message"].get("content") or ""
-    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+    out = S.llm_chat([{"role": "system", "content": system}, {"role": "user", "content": content}], max_tokens, temperature, 180)
     m = re.search(r"\{.*\}", out, re.S)
     if not m:
         raise RuntimeError("the prompt LLM did not answer with JSON")

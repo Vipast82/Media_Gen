@@ -453,7 +453,7 @@ def register(server) -> None:
     global S
     S = server
     S.LOCAL_RUNNERS["clone_video"] = run_clone_video
-    S.RUN_TIMEOUTS["clone_video"] = max(S.JOB_TIMEOUT, 24 * 3600)
+    S.RUN_TIMEOUTS["clone_video"] = 24 * 3600
     import bodymotion as B
 
     @S.mcp.tool(description=DOC + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)

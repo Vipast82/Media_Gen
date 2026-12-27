@@ -543,7 +543,7 @@ def register(server) -> None:
     S.BUILDERS.update(BUILDERS)
     S.FINISHERS["foley_part"] = finish_audio_part
     S.LOCAL_RUNNERS["foley"] = run_foley
-    S.RUN_TIMEOUTS["foley"] = max(S.JOB_TIMEOUT, 4 * 3600)
+    S.RUN_TIMEOUTS["foley"] = 4 * 3600
     S.MODEL_LICENSES.update(LICENSES)
     try:
         import requirements as rq

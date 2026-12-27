@@ -45,6 +45,9 @@ VIEW_TEXT = {
              "to the sides, clear of the body, hands open; feet apart, flat on the ground",
     "front_bird": "seen straight from the front at eye level, standing upright, both wings spread out to the sides, "
                   "clear of the body; feet apart, flat on the ground",
+    # 5.66.0: wings="as_drawn"
+    "front_bird_as_drawn": "seen straight from the front at eye level, standing upright, its wings held exactly as the "
+                           "sheet's front view shows them (folded wings stay folded); feet apart, flat on the ground",
     # without "on all fours ... not standing upright" Klein drew the four-legged Bear standing upright
     "left4": "seen exactly from its left side, facing left, at eye level, standing ON ALL FOURS like a real {animal} "
              "walking: body horizontal, all four feet flat on the ground, four legs visible and apart, head level and "
@@ -59,6 +62,67 @@ VIEW_TEXT = {
              "body horizontal, all four feet flat on the ground, not standing upright",
     "left": "seen exactly from its left side, facing left, at eye level, in the same pose",
 }
+# 5.66.0: BS-WEDGIE's picture came out with sleeved arms and hands, EN-WOODPECKER's with arms and wings
+NO_ARMS = " Its wings are its only upper limbs: no arms, no hands, no sleeves, no paws. "
+WINGS_AND_ARMS = "; its arms are held down and out, in front of the wings"
+# 5.66.0 (MG-16): "hands open" was asked of characters that hold something, and their props stayed behind in the air
+# when the arms moved (the Baroness's rolling pin, Capo's sack). 5.66.1: every hand is named, because "each hand closed
+# round what it holds" gave the Baroness a lump in each hand for her one rolling pin
+IN_HAND = "its own {side} hand (on the {pic} of the picture) is closed round the {item}, which moves with the hand"
+EMPTY_HAND = "its own {side} hand (on the {pic} of the picture) is empty and open"
+# 5.66.1: a sheet that draws its character crouched or sitting (BS-MATRIARCH was asked to stand and walk)
+POSED = {
+    "left4": "seen exactly from its left side, facing left, at eye level, {pose} on all fours exactly as the character "
+             "sheet shows it: body low, legs folded the way they are drawn, every foot on the ground, head facing "
+             "left, not standing up",
+    "front4": "seen straight from the front at eye level, {pose} on all fours exactly as the character sheet shows it, "
+              "body low, head level and facing the viewer, not standing up",
+    "back4": "seen straight from behind at eye level, looking at its rump and tail (its body runs away from the viewer "
+             "and its face is hidden behind it; not a side view), {pose} on all fours like the {animal} in the first "
+             "image, body low, not standing up",
+    "front": "seen straight from the front at eye level, {pose} exactly as the character sheet shows it, not standing "
+             "up: arms clear of the body, hands open",
+}
+_POSES = ((r"crouch(?:ed|ing|es)?", "crouched"), (r"squat(?:s|ting)?", "squatting"), (r"kneel(?:s|ing)?|knelt", "kneeling"),
+          (r"seated|sitting|sits", "sitting"), (r"lying|lies|curled up", "lying down"))
+# 5.66.2: BS-BISONCHIEF, EL-RHINO and BS-MATRIARCH were drawn with the head turned to the viewer in the side picture, and
+# were built that way: a turned head, or (the rabbit) a second pair of ears where the front picture has none
+PROFILE = (" The head is in strict profile too, in line with the body: the nose points exactly left, only one eye can be "
+           "seen, and the far side of the face{far} hidden behind the near side. ")
+# 5.66.3: naming what must go straightens it; "turn the head" alone left the far horn standing (tried on BS-BISONCHIEF)
+STRAIGHTEN = ("Show the head of this {animal} in exact side profile, in line with the body, like the head on a coin: the nose "
+              "points exactly left, and there is only {one} to be seen. Remove {gone}: the near side of the head hides {them}. "
+              "Keep everything else exactly the same: the body, the legs, everything it wears or carries, the size, the camera "
+              "angle, the colours, the lighting and the white background.")
+# 5.66.3: "its whole tail can be seen" gave BS-MATRIARCH, a rabbit, a long pointed one
+SHORT_TAIL = ("Remove the tail of this {animal} completely, and draw one {tail} tail on the rump instead. It has no other tail. "
+              "Keep everything else exactly the same: the body, the legs, everything it wears or carries, the size, the camera "
+              "angle, the colours, the lighting and the white background.")
+_TAIL_LOOK = ("small", "short", "tiny", "little", "stubby", "stub", "bobbed", "bob", "round", "fluffy", "puffy", "fuzzy",
+              "cotton", "cottonball", "cotton-ball", "puffball", "white", "cream", "grey", "gray", "brown", "black", "tan",
+              "pink", "orange", "red", "blue", "green", "yellow", "purple")
+_TAIL_SHORT = {"small", "short", "tiny", "little", "stubby", "stub", "bobbed", "bob", "cotton", "cottonball", "cotton-ball",
+               "puffball"}
+# 5.66.2: EN-WOODPECKER's crest was drawn beside the hard hat in the front picture and built beside it
+CENTRED = ("Its {what} grows on the middle line of the head: {seen} it is centred, with as much of it to the left as to the "
+           "right. ")
+# 5.66.3: "move it to the middle" drew a red mark on the forehead and left the crest where it was; taking it away and
+# drawing it anew above the head puts it there (tried on EN-WOODPECKER's picture)
+CENTRE_IT = ("Take away the {what} where it is now, so that nothing sticks out beside the head or its hat. Draw the same {what} "
+             "straight above the middle of the head instead, rising from behind the top of the head or its hat: its tallest "
+             "point is exactly in the middle, and its left half is a mirror image of its right half. Keep everything else "
+             "exactly the same: the character, its face, its pose, its hat, the camera angle, the colours, the lighting and "
+             "the white background.")
+_CREST_RX = re.compile(r"\b(?:(red|orange|yellow|blue|green|purple|pink|white|black) )?(crest|mohawk|topknot|quiff|"
+                       r"cockscomb)\b", re.I)
+# 5.66.2: BS-BARONESS's rolling pin was beside her in the front picture and ahead of her chest in the side picture, and
+# came out as two pins grown together
+ARMS_LEVEL = "Its arms are held out to its sides, level with the body, not reaching forward. "
+HELD_FROM_LEFT = {"right": "The {item} is in its right hand, on the far side: the body hides it, except for what is taller or "
+                           "wider than the body. ",
+                  "left": "The {item} is in its left hand, on the near side: it is seen across the middle of the body, not "
+                          "ahead of it. "}
+ON_ITS_BACK = "The {items} on its back can be seen behind the head and shoulders, as far as those do not hide {it}. "
 REF_A = ("Turn the character sheet in the first image into ONE clean reference picture for 3D modelling. Draw the "
          "same character once, full body, {view}. Keep everything identical to the sheet: body proportions, head "
          "shape, ears, face, eyes, colours and markings, clothing, and every item it wears or carries, where the "
@@ -72,8 +136,15 @@ REMOVE = ("Remove {items} from the character completely, and draw what would be 
           "background.")
 OTHER_VIEW = ("The first image shows a character drawn as a clean reference for 3D modelling; the second image is its "
               "character sheet. Draw the same character as in the first image once more, full body, {view}. Same "
-              "proportions, colours, markings and clothing as the first image. Draw nothing the first image does not "
-              "show{without}. " + CLEAN)
+              "proportions, colours, markings and clothing as the first image. What the first image's camera angle "
+              "hides is taken from the character sheet; add nothing that is in neither image{without}. {tail}" + CLEAN)
+# 5.66.1: BS-BARONESS, BS-CAPO and BS-KING lost their tail. The front picture cannot show it, and the side picture was
+# told to draw nothing the front does not show
+TAIL_BEHIND = {
+    "left": "It has a tail, which the first image may hide behind the body: draw the whole tail, leaving the lower back "
+            "and visible behind the body, with the size, shape and markings the character sheet gives it. ",
+    "back": "It has a tail: draw the whole tail, leaving the lower back, with the size, shape and markings the character "
+            "sheet gives it. "}
 # a prop alone: from the sheet this isolated the crown, bedroll, briefcase, fedora, sunglasses and monocle, and drew
 # the character instead of the sack and the canteen; from picture A first (same angle as on the body), sheet second
 KEEP_ONLY = ("Keep only {prop}, exactly as it appears in the {where} (same shape, colours and details). Remove the "
@@ -118,9 +189,128 @@ _WORN_RX = re.compile(r"\b(?:vest|shirt|jacket|cape|cloak|scarf|bandana|bow ?tie
                       r"apron|onesie|harness)\b", re.I)
 
 
-def body_plan(description: Optional[str], expected_legs: Optional[int]) -> str:
+def _count(part: str, description: Optional[str], expected_parts: Optional[dict]) -> Optional[int]:
+    """How many wings or arms the caller asked for: expected_parts first, then the description's count, else None."""
+    v = (expected_parts or {}).get(part, (expected_parts or {}).get(part.rstrip("s")))
+    if v is not None:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            pass
+    import legs
+    return legs.expected_counts(description).get(part)
+
+
+def has_wings(description: Optional[str], expected_parts: Optional[dict] = None) -> bool:
+    n = _count("wings", description, expected_parts)
+    if n is not None:
+        return n > 0
     d = (description or "").lower()
-    if re.search(r"\bwings?\b", d) and (expected_legs in (None, 2)) and not re.search(r"\b(?:four|4) legs\b", d):
+    return bool(re.search(r"\bwing(?:s|ed)\b", d)) and not re.search(r"\bwithout (?:\w+ )?wings\b", d)
+
+
+def has_tail(description: Optional[str], expected_parts: Optional[dict] = None) -> bool:
+    d = re.sub(r"\btail[- ]?(?:coat|suit)s?\b|\bcoat[- ]?tails?\b", "", (description or "").lower())
+    if re.search(r"\bwithout (?:an? |any )?(?:\w+ )?tails?\b", d):       # "without a tail" reads as one tail below
+        d = ""
+    n = _count("tails", d, expected_parts)
+    return n > 0 if n is not None else bool(re.search(r"\btail(?:s|ed)?\b", d))
+
+
+def short_tail(description: Optional[str], animal: Optional[str] = None) -> Optional[str]:
+    """"small, round, fluffy, white": how a short tail looks, in the description's words, or a rabbit's when it only says
+    that there is one. None for any other tail: the sheet shows it, and words such as "long" make the picture model
+    lengthen it."""
+    d = (description or "").lower()
+    for m in re.finditer(r"((?:[a-z-]+,? (?:and )?){1,6})tail\b", d):
+        words = []
+        for w in reversed(re.findall(r"[a-z-]+", m.group(1))):
+            if w == "and":
+                continue
+            if w not in _TAIL_LOOK:
+                break
+            words.insert(0, w)
+        if set(words) & _TAIL_SHORT:
+            return ", ".join(words)
+        if words and set(re.findall(r"[a-z-]+", m.group(1))) & {"long", "bushy", "big", "large", "thick"}:
+            return None
+    if re.search(r"\b(?:rabbit|bunny|hare)s?\b", f"{d} {(animal or '').lower()}") and not \
+            re.search(r"\b(?:long|big|large|bushy|thick|thin)\b[\w ,-]{0,30}\btail\b", d):
+        return "small, round, fluffy"
+    return None
+
+
+def drawn_pose(description: Optional[str]) -> Optional[str]:
+    """"crouched", "sitting" ... when the description says the character is not standing, else None. A hat that sits
+    on a head says nothing about the character."""
+    d = re.sub(r"\b(?:sits|sitting|lies|lying) (?:on|over|across|around|against) (?:its|his|her|their|the) (?:\w+ )?"
+               r"(?:head|nose|face|back|shoulders?|neck|belt|hips?|waist|chest)\b", "", (description or "").lower())
+    hits = [(m.start(), word) for rx, word in _POSES for m in re.finditer(rf"\b(?:{rx})\b", d)]
+    return min(hits)[1] if hits else None
+
+
+def _pairs(description: Optional[str], expected_parts: Optional[dict]) -> list:
+    """"ear", "horn": named only when the character has two, because the picture model draws what it is told about."""
+    d = (description or "").lower()
+    return [w for w, k in (("ear", "ears"), ("horn", "horns"))
+            if (_count(k, description, expected_parts) or 0) > 1 or re.search(rf"\b{w}s\b", d)]
+
+
+def far_side(description: Optional[str], expected_parts: Optional[dict] = None) -> str:
+    """The end of "the far side of the face ..."."""
+    far = _pairs(description, expected_parts)
+    return "".join(f", the far {w}" for w in far[:-1]) + (f" and the far {far[-1]} are" if far else " is")
+
+
+def straighten(animal: str, description: Optional[str], expected_parts: Optional[dict] = None) -> str:
+    seen = ["eye"] + _pairs(description, expected_parts)
+    return STRAIGHTEN.format(animal=animal, gone=_join([f"far {w}" for w in seen]),
+                             one=_join([f"far {w}" for w in seen]).replace("the far", "one"), them="them" if len(seen) > 1 else "it")
+
+
+def crest(description: Optional[str]) -> Optional[str]:
+    """"red crest": something that stands on the middle line of the head, when the description names it."""
+    d = (description or "").lower()
+    m = _CREST_RX.search(d)
+    if not m or re.search(r"\bcrest (?:on|of) (?:its|his|her|the) (?:shield|chest|shirt|jacket|cape)\b", d):
+        return None                              # a coat of arms
+    return " ".join(x for x in m.groups() if x)
+
+
+def hands_of(items: list, description: Optional[str]) -> dict:
+    """{"right" | "left": item name} for what an upright character holds. One item goes in one hand, unless the
+    description gives it more than one."""
+    hands: dict = {}
+    for it in items:
+        at = [a for a in [it["attach"]] + list(it.get("also") or []) if str(a).startswith("hand_")]
+        key = re.escape(it["name"].split()[-1].rstrip("s"))
+        many = re.search(rf"\b(?:two|2|both|pair of|dual|twin)\b(?: [\w-]+){{0,3}}? {key}", (description or "").lower()) \
+            or re.search(r"^(?:two|2|pair of|twin|dual)\b", it["name"])
+        for a in at if many else at[:1]:
+            side = a[5:]
+            if side in hands and not many:            # the vision model put two things in one hand
+                side = "left" if side == "right" else "right"
+            hands.setdefault(side, it["name"])
+    return hands
+
+
+def hands_text(items: list, description: Optional[str]) -> tuple:
+    """What each hand of an upright character does, from the plan. -> (text, {item name: how many}); ("", {}) when it
+    holds nothing."""
+    hands = hands_of(items, description)
+    if not hands:
+        return "", {}
+    pic = {"right": "left", "left": "right"}       # seen from the front its right hand is on the picture's left
+    text = "; ".join(IN_HAND.format(side=s, pic=pic[s], item=hands[s]) if s in hands else
+                     EMPTY_HAND.format(side=s, pic=pic[s]) for s in ("right", "left"))
+    count = {n: list(hands.values()).count(n) for n in hands.values()}
+    one = [n for n, k in count.items() if k == 1]
+    return text + (f"; there is only one {' and only one '.join(one)} in the picture" if one else ""), count
+
+
+def body_plan(description: Optional[str], expected_legs: Optional[int], expected_parts: Optional[dict] = None) -> str:
+    d = (description or "").lower()
+    if has_wings(d, expected_parts) and (expected_legs in (None, 2)) and not re.search(r"\b(?:four|4) legs\b", d):
         return "bird"
     if expected_legs == 4 or re.search(r"\b(?:four|4) (?:short |long )?legs\b|\bon all fours\b|\bquadruped\b", d):
         return "quadruped"
@@ -192,9 +382,10 @@ def normalise_plan(data, description: Optional[str], plan_hint: str) -> dict:
     return out
 
 
-def make_plan(sheet_path: str, description: Optional[str], expected_legs: Optional[int], llm) -> tuple:
+def make_plan(sheet_path: str, description: Optional[str], expected_legs: Optional[int], llm,
+              expected_parts: Optional[dict] = None) -> tuple:
     """-> (plan, note)"""
-    hint = body_plan(description, expected_legs)
+    hint = body_plan(description, expected_legs, expected_parts)
     data, note = None, None
     if llm is not None:
         try:
@@ -209,6 +400,10 @@ def make_plan(sheet_path: str, description: Optional[str], expected_legs: Option
     plan = normalise_plan(data, description, hint)
     if expected_legs == 4:
         plan["body"] = "quadruped"
+    elif hint == "bird" and not (plan["body"] == "quadruped" and expected_legs is None):
+        # 5.66.0: the vision model called winged characters "biped", and the picture was then asked for arms and open
+        # hands. Only a four-legged body with wings, when no leg count says otherwise, stays as the model saw it
+        plan["body"] = "bird"
     return plan, note
 
 
@@ -254,13 +449,129 @@ LOOK = {"front": "its face toward the viewer", "back": "its back and tail toward
         "right": "its head pointing right, one side of the body toward the viewer"}
 
 
-def same_pose(ref_png: str, png: str, view: str, body: str, llm) -> Optional[bool]:
+def _ask(llm, pngs: list, text: str, key: str, max_side: int = 768):
+    """One question about some pictures -> the answer's value for key, or None without an answer."""
+    if llm is None or not all(pngs):
+        return None
+    from mesh3d import _img_part
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(Path(p), max_side) for p in pngs] + [{"type": "text", "text": text}], 200, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: the check for %s gave no answer (%s)", key, exc)
+        return None
+    return data.get(key) if isinstance(data, dict) else None
+
+
+SIDE_ON = 0.70          # a "back" picture whose outline covers the side picture's this well is a side view (5.66.1: the
+                        # Bison Chief 0.82 and the Matriarch 0.79; the Rhino's real back view 0.49)
+
+
+def side_on(side_png: str, back_png: str, llm) -> Optional[bool]:
+    """Is the "back" picture of a four-legged animal really a side view? Measured on the outlines first, then asked as
+    its own question: same_pose let four of seven through."""
+    try:
+        import numpy as np
+        import texproject
+        from PIL import Image
+        b = np.asarray(Image.open(back_png).convert("RGB"))
+        got = [texproject.mirror_agreement(str(side_png), x) for x in (b, b[:, ::-1])]
+        if max((r["iou"] for r in got if r), default=0) >= SIDE_ON:
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: the back picture's outline was not compared (%s)", exc)
+    v = str(_ask(llm, [back_png], "Which way does this animal's head point in the picture: to the left, to the right, toward "
+                 "the viewer, or away from the viewer (we look at its rump)? If you see one whole flank, it points left "
+                 "or right. Answer: {\"head\": \"left\" or \"right\" or \"toward\" or \"away\"}", "head") or "").lower()
+    return True if v in ("left", "right", "toward") else False if v == "away" else None
+
+
+def shows_tail(png: str, llm) -> Optional[bool]:
+    v = _ask(llm, [png], "This character should have a tail. Can you see its tail in the picture, growing out of the lower "
+             "back or rump? A cape, a belt, a strap or a tuft of fur elsewhere is not a tail. Answer: {\"tail\": true "
+             "or false}", "tail")
+    return v if isinstance(v, bool) else None
+
+
+def item_count(png: str, name: str, llm) -> Optional[int]:
+    v = _ask(llm, [png], f"How many of these does the character hold: {name}? Look at both hands. Count a lump or a broken "
+             f"piece of the same colour in the other hand as one more. Answer: {{\"count\": 0}}", "count", 1024)
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def head_turned(png: str, llm) -> Optional[bool]:
+    """Is the head turned to the viewer in what should be an exact side view?"""
+    v = _ask(llm, [png], "This should be an exact side view of an animal. Look only at its head. Is the head turned toward "
+             "the viewer, so that you see the front of the face as well: a second eye, both nostrils, the inside of both "
+             "ears, or a horn or an ear of the far side standing clear of the near one? In a true side view only one eye "
+             "can be seen and the far ear and horn are hidden. Answer: {\"turned\": true or false}", "turned", 1024)
+    return v if isinstance(v, bool) else None
+
+
+def off_centre(png: str, what: str, llm) -> Optional[bool]:
+    v = _ask(llm, [png], f"The {what} of this character should stand on the middle line of its head. Does the picture show it "
+             f"clearly to one side instead, with much more of it to the left of the head than to the right or the other way "
+             f"round? Answer: {{\"off_centre\": true or false}}", "off_centre", 1024)
+    return v if isinstance(v, bool) else None
+
+
+def held_ahead(png: str, item: str, llm) -> Optional[bool]:
+    v = _ask(llm, [png], f"This character is seen from its left side, facing left. Is the {item} held out in front of it, so "
+             f"that it is ahead of the chest and the belly (to the left of the body, clear of it)? Answer: {{\"ahead\": true or "
+             f"false}}", "ahead", 1024)
+    return v if isinstance(v, bool) else None
+
+
+_SECOND_RX = re.compile(r"\b(?:second|third|extra|another|additional|duplicate|two|double)\b", re.I)
+_BODY_RX = re.compile(r"\b(tail|ear|horn|head|face|arm|hand|leg|paw|foot|eye|wing)s?\b", re.I)
+
+
+def _asked_part(what: str, known: str) -> bool:
+    """Is an "added" part one the character should have? BS-CAPO's own tail and BS-MATRIARCH's were called added, and
+    the redraw was told to take them off. A second one of it is still added."""
+    if _SECOND_RX.search(what):
+        return False
+    thing = re.split(r"\b(?:on|at|in|behind|under|around|near|over|of|from|above|below|beside)\b", what.lower())[0]
+    m = _BODY_RX.search(thing)
+    word = m.group(1).lower() if m else (re.findall(r"[a-z]+", thing) or [""])[-1].rstrip("s")
+    return bool(word) and re.search(rf"\b{re.escape(word)}s?\b", known.lower()) is not None
+
+
+def added_parts(sheet_png: str, png: str, view: str, llm, known: str = "") -> list:
+    """Parts the clean picture shows and no drawing on the sheet does (5.66.1: a white puff behind the Matriarch's
+    ears, a spur on Randy's heel). known: the words for what the character should have. Each one is asked about again on
+    its own (5.66.2: 8 of the 10 test models were drawn again over something the sheet does show). [] without an
+    answer."""
+    v = _ask(llm, [sheet_png, png], f"Picture 1 has the concept drawings of a character. Picture 2 is the same character "
+             f"drawn again, {SEEN[view]}. List what was ADDED in picture 2: a whole body part or object that none of the "
+             "drawings has, such as a second tail, a puff of fur, a spur on a heel, an extra strap or buckle. Do not list "
+             "a part that only looks a little different, or that the drawings show from another side. Usually nothing was "
+             "added. Answer: {\"added\": [\"what and where\"]}", "added", 1024)
+    out = []
+    for x in v if isinstance(v, list) else []:
+        x = re.sub(r"^(?:an?|the|some)\s+", "", str(x).strip(), flags=re.I)[:80]
+        if not x or _asked_part(x, known):
+            continue
+        if _ask(llm, [sheet_png, png], f"Picture 1 has the concept drawings of a character, picture 2 the same character drawn "
+                f"again. Look for this: {x}. Is it in picture 2, and does NO drawing in picture 1 show anything like it? "
+                "Answer: {\"new\": true or false}", "new", 1024) is not False:
+            out.append(x)
+    return out[:3]
+
+
+def serious(added: str) -> bool:
+    """A second tail or ear is a wrong model; a bow or a stud nobody drew is a remark."""
+    return bool(_SECOND_RX.search(added) and _BODY_RX.search(added))
+
+
+def same_pose(ref_png: str, png: str, view: str, body: str, llm, pose: Optional[str] = None) -> Optional[bool]:
     """Does the drawn view show the same character as the clean picture, in the same kind of stance?"""
     if llm is None:
         return None
     from mesh3d import _img_part
     stance = {"quadruped": "standing on all four legs", "bird": "standing on two legs",
               "biped": "standing upright on two legs"}[body]
+    if pose:
+        stance = pose + (" on all fours" if body == "quadruped" else "")
     try:
         data = llm(CHECK_SYSTEM, [_img_part(Path(ref_png), 768), _img_part(Path(png), 768), {"type": "text", "text": (
             f"Picture 1 is a character; picture 2 should be the same character {SEEN[view]}, {stance}, in the same "
@@ -272,6 +583,41 @@ def same_pose(ref_png: str, png: str, view: str, body: str, llm) -> Optional[boo
         return None
     v = (data or {}).get("same")
     return bool(v) if isinstance(v, bool) else None
+
+
+SAME_OUTLINE = 0.72      # a corrected picture whose outline covers the first one's less than this is another picture
+
+
+def still_the_same(png: str, changed: str) -> bool:
+    """Is a picture that was asked to change in one place still the same picture everywhere else? By outline, on the same
+    canvas: a head turned straight, a crest moved or a tail made short leaves most of it."""
+    import numpy as np
+    from PIL import Image
+    import texproject as T
+    try:
+        a, b = (T._drawing_mask(np.asarray(Image.open(x).convert("RGB").resize((512, 512), Image.LANCZOS))) for x in
+                (png, changed))
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: the corrected picture could not be compared (%s)", exc)
+        return False
+    return T._iou(a, b) >= SAME_OUTLINE
+
+
+def arms_beside_wings(png: str, llm) -> Optional[bool]:
+    """Does the reference picture of a winged character show arms or hands? None without an answer (5.66.0)."""
+    if llm is None:
+        return None
+    from mesh3d import _img_part
+    try:
+        data = llm(CHECK_SYSTEM, [_img_part(Path(png), 1024), {"type": "text", "text": (
+            "This character should have two wings and no arms. Does the picture show any arm, hand, sleeve or raised paw "
+            "on it, instead of a wing or as well as the wings? Feathers at a wing's tip are not a hand. Answer: "
+            "{\"arms\": true or false}")}], 60, 0.0)
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: arms check gave no answer (%s)", exc)
+        return None
+    v = (data or {}).get("arms")
+    return v if isinstance(v, bool) else None
 
 
 def prop_only(png: str, name: str, llm) -> Optional[bool]:
@@ -402,6 +748,8 @@ def run_parts(client, jid: str) -> None:
     lib, nm, seed = job["library"], job["name"], int(p.get("seed") or 0)
     notes: list = list(p.get("view_notes") or [])
     files: dict = {}
+    from mesh3d import child_checks, failed, verdict_of
+    checks: list = []                            # 5.66.0: what this route found itself; the model's own are added
     if job["status"] != "running":
         S._update(jid, status="running", started=S.now())
 
@@ -436,7 +784,7 @@ def run_parts(client, jid: str) -> None:
     # "both": the kit, and the merged model as glb_merged
     # A job queued before 5.42.0 has no assembly and was asked as the kit (new requests always carry one)
     assembly = p.get("assembly") or "kit"
-    sheet = p["sheet_ref"]                       # the sheet (or the framed views side by side) as Klein's reference
+    sheet = p["sheet_ref"]                       # the cut-out views side by side, as Klein's reference
     description = p.get("description") or ""
     # 1. the plan
     if prod.get("plan"):
@@ -445,7 +793,8 @@ def run_parts(client, jid: str) -> None:
         S._update(jid, progress="listing the items to build as separate parts (vision model)")
         # 5.40.1: from the character's own views, not the whole sheet (the King's sheet gave a backpack and a pipe
         # from its other drawings)
-        plan, pnote = make_plan(p.get("views_path") or p["sheet_path"], description, p.get("expected_legs"), llm)
+        plan, pnote = make_plan(p.get("views_path") or p["sheet_path"], description, p.get("expected_legs"), llm,
+                                p.get("expected_parts"))
         if pnote:
             notes.append(pnote)
         prod["plan"] = plan
@@ -455,11 +804,120 @@ def run_parts(client, jid: str) -> None:
     items = plan["items"] if assembly != "merged" else []        # merged: everything stays on
     off = [it["name"] for it in items]
     anchor_view = "left" if body == "quadruped" else "front"
-    vtext = VIEW_TEXT["left4"].format(animal=animal) if body == "quadruped" else \
-        VIEW_TEXT["front_bird"] if body == "bird" else VIEW_TEXT["front"]
+    pose = drawn_pose(description) if body != "bird" else None
+
+    def view_text(key: str) -> str:              # a crouched or sitting character keeps the sheet's pose
+        return (POSED[key].format(pose=pose, animal=animal) if pose and key in POSED else
+                VIEW_TEXT[key].format(animal=animal))
+    vtext = view_text("left4") if body == "quadruped" else \
+        VIEW_TEXT["front_bird_as_drawn" if p.get("wings") == "as_drawn" else "front_bird"] if body == "bird" else \
+        view_text("front")
+    armless = body == "bird" and not _count("arms", description, p.get("expected_parts"))
+    if body == "bird" and not armless:           # a winged character that was said to have arms too
+        vtext += WINGS_AND_ARMS
+    hands, held = hands_text(plan["items"], description) if body == "biped" else ("", {})
+    if hands:
+        vtext = vtext.replace("hands open", hands)
+    tail = has_tail(description, p.get("expected_parts"))
+    in_hand = hands_of(plan["items"], description) if body == "biped" else {}
+    top = crest(description)
+    far = far_side(description, p.get("expected_parts"))
+    known = " ".join([description, " ".join(it["name"] for it in plan["items"]), "tail" if tail else "",
+                      " ".join(str(k) for k, v in (p.get("expected_parts") or {}).items() if v)])
+    on_back = [it["name"] for it in plan["items"] if str(it.get("attach")).startswith("back") and it.get("kind") == "prop"]
+    if body == "quadruped":
+        vtext += "." + PROFILE.format(far=far)
+        if tail:                                 # the rabbit's side picture had none, and its tail came out as a slab
+            vtext += (f"Its tail can be seen at the rump: {short_tail(description, animal)}. "
+                      if short_tail(description, animal) else
+                      "Its whole tail can be seen at the rump, with the size and shape the sheet gives it. ")
+    elif top:
+        vtext += ". " + CENTRED.format(what=top, seen="seen from the front")
+
+    def judged(key: str, ask):                   # a check's answer, kept: a restart must not decide otherwise
+        if key not in prod:
+            prod[key] = ask()
+            S._update(jid, prod=prod)
+        return prod[key]
+
+    def _report(check: str, where: str, bad: list) -> None:
+        """What a second drawing still has wrong: a small thing the sheet does not show is a note, the rest a check."""
+        small = [b for b in bad if b.startswith("no ") and not serious(b)]
+        rest = [b for b in bad if b not in small]
+        if rest:
+            checks.append(failed(check, "needs_review", f"{where}: " + "; ".join(rest)))
+        if small:
+            notes.append(f"{where} may show something the sheet does not: "
+                         + "; ".join(b[3:].split(": the character sheet")[0] for b in small))
     # 2. picture A: one clean reference picture with the items on
-    a_cj, a_png = edit("ref_a", "drawing the reference picture with the items on (FLUX Klein)",
-                       REF_A.format(view=vtext) + CLEAN, [sheet], seed)
+    ask_a = REF_A.format(view=vtext) + (NO_ARMS if armless else "") + CLEAN
+    a_cj, a_png = edit("ref_a", "drawing the reference picture with the items on (FLUX Klein)", ask_a, [sheet], seed)
+    if armless and a_png:
+        # everything after this is drawn from picture A: arms on it are built (all 6 winged models of 2026-12-24)
+        if "arms_a" not in prod:
+            prod["arms_a"] = arms_beside_wings(a_png, llm)
+            S._update(jid, prod=prod)
+        if prod["arms_a"]:
+            a_cj, a_png = edit("ref_a_2", "drawing the reference picture again, without arms (FLUX Klein)",
+                               ask_a + " The character has NO ARMS: where arms would be there are only its two wings.",
+                               [sheet], seed + SEED_STEP)
+            if "arms_a2" not in prod:
+                prod["arms_a2"] = arms_beside_wings(a_png, llm) if a_png else None
+                S._update(jid, prod=prod)
+            notes.append("the reference picture showed arms on a winged character, so it was drawn again"
+                         + (", and the second one shows arms too: look at reference_png" if prod["arms_a2"] else ""))
+            if prod["arms_a2"]:
+                checks.append(failed("reference_picture", "needs_review", "arms drawn on a winged character, twice"))
+    elif a_png:
+        # 5.66.1: the picture everything is drawn from, checked for what it holds and for parts nobody drew
+        def faults_a(png: str) -> list:
+            out = []
+            for n, want in held.items():
+                got = item_count(png, n, llm)
+                if got is not None and got != want:
+                    out.append(f"it must hold exactly {want} {n}, not {got}")
+            if tail and anchor_view == "left" and shows_tail(png, llm) is False:
+                out.append("its tail must be visible at the rump")
+            return out + [f"no {x}: the character sheet does not show it" for x in
+                          added_parts(p.get("views_path") or p["sheet_path"], png, anchor_view, llm, known)]
+        bad = judged("faults_a", lambda: faults_a(a_png))
+        if bad:
+            cj2, png2 = edit("ref_a_2", "drawing the reference picture again (FLUX Klein)",
+                             ask_a + " Take care: " + "; ".join(bad) + (f". {hands}." if hands else "."), [sheet],
+                             seed + SEED_STEP)
+            bad2 = judged("faults_a2", lambda: faults_a(png2) if png2 else bad)
+            if png2 and len(bad2) < len(bad):
+                a_cj, a_png, bad = cj2, png2, bad2
+                notes.append("the reference picture was drawn again: the first one had something the sheet does not")
+            _report("reference_picture", "the reference picture", bad)
+    # 5.66.2: one thing wrong with a good picture is changed in that picture, not drawn anew. 5.66.3: the head
+    # and a short tail always, because the vision model did not see them (Bison Chief's turned head and Matriarch's long
+    # tail both passed); the crest only when it is off the middle, which the vision model did see. The changed picture
+    # is used unless it is another picture altogether
+    fixes = []
+    if body == "quadruped":
+        fixes.append(("head", lambda png: head_turned(png, llm), straighten(animal, description, p.get("expected_parts")),
+                      "the head turned to the viewer in the side picture"))
+        if tail and short_tail(description, animal):
+            fixes.append(("tail", None, SHORT_TAIL.format(animal=animal, tail=short_tail(description, animal)), ""))
+    elif top:
+        fixes.append(("crest", lambda png: off_centre(png, top, llm), CENTRE_IT.format(what=top),
+                      f"the {top} to one side of the head"))
+    done = []
+    for key, wrong, ask, said in fixes if a_png else []:
+        if key == "crest" and not judged("crest_a", lambda: wrong(a_png)):
+            continue
+        cj2, png2 = edit(f"ref_a_{key}", f"correcting the reference picture: the {key} (FLUX Klein)", ask, [a_cj],
+                         seed + 3 * SEED_STEP)
+        if judged(f"{key}_kept", lambda: bool(png2) and still_the_same(a_png, png2)):
+            a_cj, a_png = cj2, png2
+            done.append({"head": "the head in line with the body", "tail": f"the tail {short_tail(description, animal)}",
+                         "crest": f"the {top} on the middle line of the head"}[key])
+        if wrong and judged(f"{key}_a2", lambda: wrong(a_png)):
+            checks.append(failed("reference_picture", "needs_review", f"the reference picture shows {said}, and correcting it "
+                                 "did not work: look at the model from the front and the top"))
+    if done:
+        notes.append(f"the reference picture was gone over once more before anything was built from it: {_join(done)}")
     files["reference_png"] = (S._get(a_cj).get("files") or {}).get("png")
     if off and a_png and not prod.get("checked_a"):
         seen = still_visible(a_png, off, llm)  # an item the reference picture doesn't show is not built
@@ -515,21 +973,55 @@ def run_parts(client, jid: str) -> None:
         for v in ("front", "left", "back"):
             if v == anchor_view:
                 continue
-            vt = (VIEW_TEXT["front4"] if v == "front" else VIEW_TEXT["back4"].format(animal=animal)) \
-                if body == "quadruped" else VIEW_TEXT[v]
+            vt = view_text(f"{v}4") if body == "quadruped" else VIEW_TEXT[v]
             what = "clean " if off else ""
-            cj, cpng = edit(f"{pre}view_{v}", f"drawing the {what}{v} view (FLUX Klein)",
-                            OTHER_VIEW.format(view=vt, without=without), [base_cj, sheet], seed + 7)
-            good = same_pose(base_png, cpng, v, body, llm) if (base_png and cpng) else None
-            if good is False:                     # e.g. a four-legged bear drawn upright from behind: draw it again
-                cj, cpng = edit(f"{pre}view_{v}_2", f"drawing the {what}{v} view again (FLUX Klein)",
-                                OTHER_VIEW.format(view=vt, without=without), [base_cj, sheet], seed + 57)
-                good = same_pose(base_png, cpng, v, body, llm) if cpng else False
-                if good is False and v != "front":
-                    notes.append(f"the {what}{v} view came out in another pose twice: the model is built without it")
+            more = TAIL_BEHIND.get(v, "") if tail else ""
+            held_here = {s: n for s, n in in_hand.items() if n not in off}
+            if v == "left" and held_here:
+                more += ARMS_LEVEL + "".join(HELD_FROM_LEFT[s].format(item=n) for s, n in sorted(held_here.items()))
+            if v == "back" and top and body != "quadruped":
+                more += CENTRED.format(what=top, seen="seen from behind")
+            up = [n for n in on_back if n not in off]
+            if v == "front" and body == "quadruped" and up:
+                more += ON_ITS_BACK.format(items=_join(up), it="them" if len(up) > 1 else "it")
+            ask = OTHER_VIEW.format(view=vt, without=without, tail=more)
+
+            def look(png: Optional[str]) -> dict:
+                """What is wrong with a drawn view: "pose" (it cannot be used) and "parts" (it can, if need be)."""
+                if not (base_png and png):
+                    return {"pose": None if png else "nothing was drawn", "parts": []}
+                bad = None
+                if same_pose(base_png, png, v, body, llm, pose) is False:
+                    bad = f"it must be the same pose, {SEEN[v]}"     # a four-legged bear drawn upright from behind
+                elif body == "quadruped" and v == "back" and side_on(base_png, png, llm):
+                    bad = ("that was a side view: turn the animal so that its rump faces the viewer and its head points "
+                           "away, hidden behind the body")
+                parts = ["its tail must be visible"] if tail and v in TAIL_BEHIND and shows_tail(png, llm) is False else []
+                if v == "left":
+                    # an item of the near hand seen across the body is where it should be; only one ahead of it is built twice
+                    parts += [f"the {n} must not be ahead of the chest: the arm is held out to the side" for n in
+                              dict.fromkeys(held_here.values()) if held_ahead(png, n, llm)]
+                return {"pose": bad, "parts": parts + [f"no {x}" for x in added_parts(
+                    p.get("views_path") or p["sheet_path"], png, v, llm, known)]}
+            cj, cpng = edit(f"{pre}view_{v}", f"drawing the {what}{v} view (FLUX Klein)", ask, [base_cj, sheet], seed + 7)
+            seen = judged(f"{pre}look_{v}", lambda: look(cpng))
+            if seen["pose"] or seen["parts"]:
+                cj2, png2 = edit(f"{pre}view_{v}_2", f"drawing the {what}{v} view again (FLUX Klein)",
+                                 ask + " Take care: " + "; ".join([x for x in [seen["pose"]] if x] + seen["parts"]) + ".",
+                                 [base_cj, sheet], seed + 57)
+                seen2 = judged(f"{pre}look_{v}_2", lambda: look(png2))
+                if (bool(seen2["pose"]), len(seen2["parts"])) <= (bool(seen["pose"]), len(seen["parts"])):
+                    cj, cpng, seen = cj2, png2, seen2
+                if seen["pose"] and v != "front":
+                    notes.append(f"the {what}{v} view came out wrong twice ({seen['pose'].split(':')[0]}): the model is "
+                                 "built without it")
+                    checks.append(failed("drawing_left_out", "needs_review",
+                                         f"the {v} view could not be drawn, so that side of the model is a guess"))
                     continue
-                if good is False:                 # the build needs a front picture (the Elephant failed without one)
+                if seen["pose"]:                  # the build needs a front picture (the Elephant failed without one)
                     notes.append(f"the {what}front view came out in another pose twice: the second one is used anyway")
+                if seen["parts"]:
+                    _report("drawn_view", f"the {v} view", seen["parts"])
             if off and cpng:
                 left = still_visible(cpng, off, llm)
                 if left:
@@ -545,40 +1037,83 @@ def run_parts(client, jid: str) -> None:
     S._update(jid, progress="building the model from the views" if assembly == "merged" else
               "building the body from the clean views")
     body_desc = body_description(description, off)
-    # the clean views are drawn from one picture, so they agree: all of them shape the body (the King's tail came
-    # out thin and hidden behind the cape from front + back alone)
+    # every clean view shapes the body (the King's tail came out thin and hidden behind the cape from front + back
+    # alone), except one that disagrees with its mirror partner. 5.66.0: they are drawn from one picture but do not
+    # always agree (15 of 46 jobs), and "all" forced those in: EN-MOLE got 6 legs twice from a clean picture
+    x_parts = dict(p.get("expected_parts") or {})
+    if off:                                      # the bare body is not checked for what was taken off it
+        x_parts = {k: v for k, v in x_parts.items() if k not in ("held_props", "worn")}
+
+    def legs_wrong(j: Optional[dict]) -> bool:
+        return any(c["check"] == "legs" and c["level"] == "fail" for c in child_checks(j))
+
     def build(views: dict, desc: str, ref_png, key: str, what: str) -> tuple:
         """The model from the drawn views, checked against the clean picture it was built from (5.41.2): under
-        BODY_FIT_MIN built again from that picture alone and the better one kept. -> (job, files, glb path)."""
-        kw = dict(views=views, library=lib, route="single", shape_views=["all"],
+        BODY_FIT_MIN, or with its leg count still wrong after its own retry (5.66.0), built again from that picture
+        alone and the better one kept. -> (job, files, glb path)."""
+        # 5.66.2: a tail is drawn raised from the side and hanging from behind, and both were built: a second lump under
+        # the Baroness's tail, a stub under the King's. The side picture shows the whole tail, so it shapes the model with
+        # the front; the back picture paints and checks it. A bird's tail fan is the same from both
+        side_tail = tail and body == "biped" and anchor_view == "front" and bool(views.get("left"))
+        used = "the front and left pictures" if side_tail else "all the views"
+        if side_tail and views.get("back"):
+            notes.append("the back drawing paints and checks the model but does not shape it: the tail takes its shape from the "
+                         "side drawing alone, so that it is not built twice")
+        kw = dict(views=views, library=lib, route="single", shape_views=["left"] if side_tail else ["agree"],
                   wings="as_drawn",   # the clean front already has the wings spread; a second redraw folded them
                   description=desc, expected_legs=p.get("expected_legs"), seed=seed, name=f"{nm}_{key}",
                   game_faces=p["game_faces"], texture=p["texture"], texture_size=p["texture_size"],
                   keep_detail=False, refiner=p.get("refiner_arg") or "auto", qa=p.get("qa", True),
                   texture_model=p.get("texture_model_arg") or "auto", part_check=False, check_views=False,
+                  expected_parts=x_parts or None, other_ground_contacts=p.get("other_ground_contacts"),
                   fix_pose=False, **__import__("mesh3d").quality_kw(p))
         _, bj = run(key, "generate_3d_model", f"the {what}", **kw)
         bf = dict(bj.get("files") or {})
         glb = S._url_to_path(bf["glb"])
+        # 5.66.1: with a side picture as the anchor, the front is compared as well (EL-RHINO: the second build matched
+        # the side better, 0.84 against 0.72, with its head turned)
+        front_png = png_of(S._get(views["front"]) or {}) if anchor_view != "front" and views.get("front") else None
+
+        def both(g, side_fit):
+            ff = body_fit(g, front_png, "front") if front_png and side_fit is not None else None
+            return side_fit if ff is None else (side_fit + ff) / 2
+        # what the anchor picture cannot show is not left to the shape model: the front of a four-legged animal (its
+        # face and both horns), the side of an upright one with a tail
+        second = ["front"] if anchor_view != "front" and views.get("front") else \
+            ["left"] if tail and anchor_view == "front" and views.get("left") else ["none"]
+        alone = "the clean picture alone" if second == ["none"] else f"the clean {anchor_view} and {second[0]} pictures"
         fit = body_fit(glb, ref_png, anchor_view)
-        if fit is not None and fit < BODY_FIT_MIN:
-            S._update(jid, progress=f"the {what} matches the clean picture only {fit:.2f}: building it again from "
-                                    "that picture alone")
+        poor, bad_legs = fit is not None and fit < BODY_FIT_MIN, legs_wrong(bj)
+        if poor or bad_legs:
+            S._update(jid, progress=(f"the {what} matches the clean picture only {fit:.2f}" if poor else
+                                     f"the {what} has the wrong number of legs")
+                      + f": building it again from {alone}")
+            bj2, b2, fit2 = None, {}, None
             try:
-                _, bj2 = run(f"{key}_2", "generate_3d_model", f"the {what} again, from the clean picture alone",
-                             **dict(kw, shape_views=["none"], seed=seed + 1, name=f"{nm}_{key}2"))
+                _, bj2 = run(f"{key}_2", "generate_3d_model", f"the {what} again, from {alone}",
+                             **dict(kw, shape_views=second, seed=seed + 1, name=f"{nm}_{key}2"))
                 b2 = dict(bj2.get("files") or {})
                 fit2 = body_fit(S._url_to_path(b2["glb"]), ref_png, anchor_view) if b2.get("glb") else None
             except RuntimeError as exc:
-                bj2, b2, fit2 = None, {}, None
+                bj2 = None
                 notes.append(f"the second {what} build failed ({str(exc)[:120]})")
-            if fit2 is not None and fit2 > fit:
-                notes.append(f"the first {what} matched the clean picture's outline only {fit:.2f} (built from all "
-                             f"the views): built again from the clean picture alone, {fit2:.2f}, and that one is used")
+            if bad_legs:
+                # the legs decide; a second build that lost the picture's outline is no better
+                ok2 = bool(b2.get("glb")) and not legs_wrong(bj2) and (fit2 is None or poor or fit2 >= BODY_FIT_MIN)
+                if ok2:
+                    notes.append(f"the first {what} had the wrong number of legs (built from {used}): built "
+                                 f"again from {alone}, and that one is used")
+                    bj, bf, glb = bj2, b2, S._url_to_path(b2["glb"])
+                elif bj2 is not None:
+                    notes.append(f"the {what} has the wrong number of legs, and a second build from {alone} "
+                                 "was no better: the first is kept")
+            elif fit2 is not None and both(S._url_to_path(b2["glb"]), fit2) > both(glb, fit) and not legs_wrong(bj2):
+                notes.append(f"the first {what} matched the clean picture's outline only {fit:.2f} (built from {used}"
+                             f"): built again from {alone}, {fit2:.2f}, and that one is used")
                 bj, bf, glb = bj2, b2, S._url_to_path(b2["glb"])
             elif fit2 is not None:
-                notes.append(f"the {what} matches the clean picture's outline only {fit:.2f}; a second build from that "
-                             f"picture alone matched {fit2:.2f}, so the first is kept: check its shape")
+                notes.append(f"the {what} matches the clean picture's outline only {fit:.2f}; a second build from {alone} "
+                             f"matched {fit2:.2f}, so the first is kept: check its shape")
         elif fit is not None:
             notes.append(f"{what}: matches the clean picture's outline {fit:.2f}")
         return bj, bf, glb
@@ -592,7 +1127,7 @@ def run_parts(client, jid: str) -> None:
                  "the items as separate parts)"] + notes + \
                 [f"model: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
         S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
-                  warning=bjob.get("warning"), model=bjob.get("model"))
+                  warning=bjob.get("warning"), model=bjob.get("model"), **verdict_of(checks + child_checks(bjob)))
         log.info("job %s done: parts route, merged model %s", jid, prod.get("body"))
         return
     notes += [f"body: {n}" for n in (bjob.get("notes") or []) if not str(n).startswith("views given")]
@@ -654,6 +1189,7 @@ def run_parts(client, jid: str) -> None:
         if ok is False:
             notes.append(f"the {name} could not be drawn on its own (the picture model kept drawing the character): "
                          "it was left off")
+            checks.append(failed("prop_missing", "fail", f"the {name} was left off"))
             continue
         files[f"prop_{tag}_png"] = (S._get(cj).get("files") or {}).get("png")
         S._update(jid, progress=f"building the {name} ({k + 1} of {len(props)})")
@@ -679,6 +1215,7 @@ def run_parts(client, jid: str) -> None:
                     exc = exc2
             if pjob is None:
                 notes.append(f"the {name} failed to build ({str(exc)[:160]}): it was left off")
+                checks.append(failed("prop_missing", "fail", f"the {name} was left off"))
                 if ppng:     # its colours still claim its place in the picture, near where it hangs (placefit)
                     unbuilt_pics[name] = {"picture": ppng, "attach": [it["attach"]] + list(it.get("also") or [])}
                 continue
@@ -712,9 +1249,11 @@ def run_parts(client, jid: str) -> None:
             parts_info["props"] = r.get("placed") or []
             for sk in r.get("skipped") or []:
                 notes.append(f"not attached: {sk}")
+                checks.append(failed("prop_missing", "fail", f"not attached: {sk}"))
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: assembly failed: %s", jid, exc)
             notes.append(f"the props could not be attached ({str(exc)[:120]}); they are in the glb_prop_* files")
+            checks.append(failed("prop_missing", "fail", "the props could not be attached"))
     S._update(jid, progress="drawing the review views of the assembled model")
     try:                                          # the body's own review saw it without its props: draw them all
         import shutil
@@ -744,6 +1283,8 @@ def run_parts(client, jid: str) -> None:
             aviews = draw_views(a_cj, a_png, [], [], pre="m_")
             mjob, mfiles, mglb = build(aviews, description, a_png, "merged", "merged model")
             files["glb_merged"] = mfiles.get("glb")
+            notes.append(f"glb_merged was checked on its own: {mjob.get('verdict') or 'no verdict'} (this job's verdict "
+                         "is the kit's)")
             if mfiles.get("review_png"):
                 files["merged_review_png"] = mfiles["review_png"]
         except Exception as exc:  # noqa: BLE001 - the kit is already done: the merged model is extra
@@ -755,7 +1296,7 @@ def run_parts(client, jid: str) -> None:
             ([f"eyewear built on the body: {', '.join(eyewear_built)}"] if eyewear_built else []) + \
             removed_note + notes
     S._update(jid, status="done", finished=S.now(), progress=None, files=files, notes=notes, prod=prod,
-              warning=bjob.get("warning"), model=bjob.get("model"))
+              warning=bjob.get("warning"), model=bjob.get("model"), **verdict_of(checks + child_checks(bjob)))
     log.info("job %s done: parts route, body %s, %d prop(s)", jid, prod.get("body"), len(built))
 
 
@@ -763,4 +1304,4 @@ def register(server) -> None:
     global S
     S = server
     S.LOCAL_RUNNERS["mesh3d_parts"] = run_parts
-    S.RUN_TIMEOUTS["mesh3d_parts"] = max(S.JOB_TIMEOUT, 6 * 3600)
+    S.RUN_TIMEOUTS["mesh3d_parts"] = 6 * 3600
