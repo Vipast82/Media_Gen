@@ -65,6 +65,17 @@ CLUB_DRAWN = 2.5        # a neck is the model's fault unless the drawing is this
                         # along the stalk
 SEPARATE_IN_BODY = 0.35 # at most this share of the part taken out may lie where the side drawing has the body
 TUBE_MAX_GROW = 1.8     # the drawn tail at most this many times as thick as the model's thickest tail band
+STUB_FIT = 0.7          # no separate tail on the model: the side drawing fits the whole model this well, ...
+STUB_OPEN = 0.05        # ... the drawn tail beyond the model is thicker than this (share of the picture), ...
+STUB_DRAWN = 0.04       # ... covers this share of the drawn figure ...
+STUB_SHORT = 0.08       # ... and reaches this much further back than the model (share of the size)
+RING_TONE = 18.0        # a ring is this much lighter or darker (0-255) than its neighbour
+RING_DRAWN = 2          # the side drawing changes tone at least this often along a ringed tail ...
+RING_MODEL = 1          # ... and a model's tail that does so at most this often has lost its rings
+NOTCH_SPAN = 0.025      # the drawing's outline turns inward by NOTCH_TURN degrees within this (share of the picture)
+NOTCH_TURN = 40.0       # ... where a tail leaves the body
+STUB_HUE = 18.0         # a drawn colour this far in hue from the tail's outer half is another part's (a cape's hem)
+STUB_ROOT = 0.7         # the new tail's root on the rump, as a share of its thickness where it comes into view
 MAX_HOLES = 2           # taking the old tail off may open at most this many holes
 ATTACH_REACH = 1.5      # the old tail's hole lies within this many root radii of the new tail's centreline
 BACK_CENTRED = 0.04     # a tail the back drawing shows this close to the midline (share of the size) is centred
@@ -80,6 +91,8 @@ STRIP_MARGIN = 3        # the strip keeps this many texels from every texel a tr
 FLAT_NORMAL = (128, 128, 255)
 CAP_DIMPLE = 0.3        # the old hole's cap is pushed this share of its radius into the body
 
+_RINGED = re.compile(r"\b(?:ring(?:ed|s)?|strip(?:ed|es|y)|band(?:ed|s))\b[^.;]{0,40}\btails?\b|"
+                     r"\btail\b[^.;]{0,40}\b(?:rings?|ringed|stripes?|striped|bands?|banded)\b", re.I)
 _TAIL_WORD = re.compile(r"\btails?\b|\btailed\b", re.I)
 
 
@@ -757,216 +770,41 @@ def _is_leg(glb: Path, m: dict, c: dict, expected_legs: int) -> bool:
     return bool(left) and int(left.get("reaching") or 0) < min(n, expected_legs)
 
 
-def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = None,
-                 back_drawing: Optional[Path] = None, out: Optional[Path] = None, description: str = "",
-                 expected_legs: Optional[int] = None) -> dict:
-    """Replace a clearly wrong tail with a tube swept along the tail the side drawing shows (see the module note and
-    the TAIL_* / TUBE_* constants). front_drawing is accepted for the pipeline's call but not used: a one-drawing
-    build already follows it, and it shows the tail at the side, where the back drawing hangs it straight down. Writes
-    out (default: in place) only when it rebuilds. expected_legs: with it, a leg is never taken for the tail (see
-    _is_leg). -> {"rebuilt": bool, "note": str or None, "skipped": reason or
-    None, plus measurements}."""
-    import cv2
-    glb = Path(glb)
-    res: dict = {"rebuilt": False, "note": None, "skipped": None}
-    want = _wants_tail(description)
-    if want is False:
-        return _skip(res, "the description says there is no tail")
-    side = _load_drawing(side_drawing)
-    if side is None:
-        return _skip(res, "no side drawing")
-    try:
-        m = _mesh(glb)
-    except Exception as exc:  # noqa: BLE001
-        return _skip(res, f"the model can't be read ({exc})")
-    cands = find_tail(glb, m)
-    if not cands:
-        return _skip(res, "no tail-like part found low behind the body")
-    R = T.RES
-    pick, legs_met = None, 0
-    for c in cands:
-        dt = _drawn_tail(m, ~c["faces"], side)
-        if dt is None:
-            continue
-        xy, depth = dt["xy"], dt["depth"]
-        tsil = T._render(xy * dt["sc"] + dt["t"], depth, m["faces"][c["faces"]], R)[0] >= 0
-        near = cv2.dilate(dt["mask"].astype(np.uint8), np.ones((31, 31), np.uint8)).astype(bool)
-        overlap = float((tsil & near).sum() / max(tsil.sum(), 1))
-        if overlap < 0.3:
-            continue                                   # not where the drawing has its tail: a leg, a hem
-        if expected_legs and _is_leg(glb, m, c, expected_legs):
-            legs_met += 1
-            continue
-        pick = (c, dt, tsil, overlap)
-        break
-    if pick is None and legs_met:
-        return _skip(res, "the only tail-like part where the drawing has its tail is a leg")
-    if pick is None:
-        return _skip(res, "no tail-like part of the model lies where the side drawing has its tail (or none comes off "
-                          "on its own)")
-    c, dt, tsil, overlap = pick
-    cl = _centreline(dt["mask"], dt["body"])
-    if cl is None:
-        return _skip(res, "the drawn tail's centreline could not be traced")
-    P2, Rpx = cl
-    seg2 = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P2, axis=0), axis=1))]
-    if want is None:
-        # nothing said: the drawing must show a tail plainly (longer than wide, in alternating bands)
-        lum = _sample_colours(side, dt["mask"], P2, Rpx) @ np.array([0.299, 0.587, 0.114])
-        swings = int(np.sum(np.abs(np.diff(np.sign(lum - np.median(lum)))) > 0))
-        if seg2[-1] < 1.5 * float(Rpx.max()) or swings < 2:
-            return _skip(res, "the description names no tail and the drawing shows no plain one")
-    # into the model: picture (x, y) = xy * sc + t, xy = (pos . right, pos . down); X along the view's toward axis
-    right, down, toward = T._basis("left")
-    sc, t = dt["sc"], dt["t"]
-    xy = (P2 - t) / sc
-    rad = Rpx / float(np.sqrt(sc[0] * sc[1]))
-    wpos, size, y0, h = m["wpos"], m["size"], m["y0"], m["h"]
-    kept_v = np.unique(m["wf"][~c["faces"]])
-    C0 = xy[:, :1] * right + xy[:, 1:] * down           # in the picture plane; X (toward the camera) comes next
-    Ys = C0[:, 1]
-    # the body's midline: the middle of its width, slice by slice over the trunk and head (the median of those;
-    # an arm held out or a staff moves one slice, the old tail moved the box)
-    kx, ky = wpos[kept_v] @ toward, wpos[kept_v, 1]
-    mids = []
-    for a in np.linspace(0.35, 0.95, 13)[:-1]:
-        sl = (ky >= y0 + a * h) & (ky < y0 + (a + 0.05) * h)
-        if sl.sum() > 10:
-            mids.append(0.5 * (kx[sl].min() + kx[sl].max()))
-    mid = float(np.median(mids)) if mids else float(np.median(kx))
-    off = _back_offset(m, ~c["faces"], _load_drawing(back_drawing), float((Ys - rad).min()), float((Ys + rad).max()),
-                       mid)
-    along2 = seg2 / max(seg2[-1], 1e-12)
-    C = C0 + (mid + along2 * (off or 0.0))[:, None] * toward
-    # --- clearly wrong? Only a fault in the tail's build counts (5.38.x also acted on a poor side outline match
-    # alone, and replaced the Weasel's good long tail): a neck the drawing does not have, lying on the ground where
-    # the drawing holds it clear, or swung to one side where the back drawing has it centred
-    drawn_low = float(((C[:, 1] - rad).min() - y0) / h)
-    dm = dt["drawing"]
-    dtd = cv2.distanceTransform(dm.astype(np.uint8), cv2.DIST_L2, 5)
-
-    def drawn_thickness(p3):
-        """The drawing's thickness (distance to its background, the largest in a small window) at a model point."""
-        q = (np.array([p3 @ right, p3 @ down]) * sc + t).round().astype(int)
-        x0_, y0_ = np.clip(q - 4, 0, R - 1)
-        return float(dtd[y0_: y0_ + 9, x0_: x0_ + 9].max()) if dm.any() else 0.0
-    why = []
-    club_drawn = None
-    if c["neck"] is not None and c["stalk_at"] and c["club_at"] is not None:
-        # a club or tuft at the tip is a fault only when the drawing has none there: the drawing is about as thick
-        # at the model's club as along its stalk (the King's drumstick lies inside his fat drawn tail), not much
-        # thicker (the Elephant's thin drawn tail with its drawn tuft)
-        tn = float(np.median([drawn_thickness(p_) for p_ in c["stalk_at"]]))
-        tc = drawn_thickness(c["club_at"])
-        club_drawn = bool(tc >= CLUB_DRAWN * max(tn, 1.0))
-        res["club_to_stalk_drawn"] = round(tc / max(tn, 1.0), 2)
-        if not club_drawn:
-            why.append(f"a thin neck ({c['neck']:.2f} of the club's thickness) between the body and a lump the drawing "
-                       f"does not have")
-    if c["lowest"] < GROUND and drawn_low > DRAWN_CLEAR:
-        why.append("lying on the ground where the drawing holds it clear")
-    side_off = float(c["centre"] @ toward - mid)
-    if off is not None and abs(side_off - off) > SIDEWAYS * size:
-        why.append(f"{abs(side_off) / size:.0%} of its size to one side, where the back drawing has it "
-                   f"{'centred' if abs(off) < 0.02 * size else 'nearer the middle'}")
-    side_iou = T._iou(tsil, dt["mask"])
-    # --- the old tail must come off cleanly: what is taken out lies beyond the drawn body (not a sack or the hips
-    # fused to it: Capo), and what stays has no tail-like piece left at the cut (a tail cut short: Capo in 5.38.x
-    # kept most of his old tail beside the new one)
-    dbody = dm & ~cv2.dilate(dt["mask"].astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
-    dbody = cv2.erode(dbody.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
-    in_body = float((tsil & dbody).sum() / max(tsil.sum(), 1))
-    # what stays must not still hold a tail-like piece next to the cut (the rest of a tail cut short)
-    rim = np.zeros(len(m["wpos"]), bool)
-    for loop in _hole_loops(m, c["faces"]):
-        rim[[v_ for ab in loop for v_ in ab]] = True
-    leftover = None
-    if rim.any():
-        # ... reaching further out from the trunk than the cut does (a cape's edge or a hem next to the cut is no
-        # tail: they hang closer in)
-        ax = m["torso"][[0, 2]]
-        rim_out = float(np.linalg.norm(wpos[rim][:, [0, 2]] - ax, axis=1).mean())
-        for c2 in find_tail(glb, _restrict(m, ~c["faces"])):
-            if (c2["vert"] & rim).any() and \
-                    float(np.linalg.norm(c2["tip"][[0, 2]] - ax)) > rim_out + TAIL_TIP_GAP * size:
-                leftover = c2
-                break
-    res.update(model_tail={"length": c["length"], "neck": c["neck"], "lowest": c["lowest"], "share": c["share"],
-                           "sideways": round(side_off / size, 3), "radius": round(c["thickest"] / size, 3)},
-               drawn_tail={"length": round(float(seg2[-1] / np.sqrt(sc[0] * sc[1])) / size, 3),
-                           "radius": round(float(rad.max()) / size, 3), "lowest": round(drawn_low, 3),
-                           "offset": None if off is None else round(off / size, 3), "club": club_drawn},
-               side_iou=round(side_iou, 3), fit=dt["iou"], removed_in_body=round(in_body, 2),
-               leftover=None if leftover is None else round(leftover["length"], 3))
-    if not why:
-        return _skip(res, "the model's tail has no fault the drawings show (no undrawn neck, not lying on the ground "
-                          "or swung aside against the drawings)")
-    if in_body > SEPARATE_IN_BODY:
-        return _skip(res, f"the old tail is not cleanly separable: {in_body:.0%} of what would come off is where the "
-                          f"drawing has the body (fused with another part?)")
-    if leftover is not None:
-        return _skip(res, f"the old tail would not be fully removed: a tail-like piece {leftover['length']:.0%} of the "
-                          f"model's size long would stay at the cut")
-    if float(rad.max()) > TUBE_MAX_GROW * c["thickest"]:
-        return _skip(res, f"the drawn tail reads {float(rad.max()) / c['thickest']:.1f} times as thick as the model's: "
-                          f"the drawing's tail was probably not read cleanly")
-    # --- the layout must allow rewriting
+def _rewritable(glb: Path, m: dict) -> tuple:
+    """(gltf, binary, primitive, None) when the model's file can take new triangles, else (None, None, None, why)."""
     gltf, binary = T._read_glb(glb)
     found = _primitive(gltf, len(m["pos"]))
     if found is None:
-        return _skip(res, "the textured primitive could not be found again")
+        return None, None, None, "the textured primitive could not be found again"
     mesh_i, P = found
     if not np.allclose(T._node_matrices(gltf).get(mesh_i, np.eye(4)), np.eye(4)):
-        return _skip(res, "the model carries a node transform")
+        return None, None, None, "the model carries a node transform"
     prob = _layout_problem(gltf, P)
     if prob:
+        return None, None, None, prob
+    return gltf, binary, P, None
+
+
+def _write_tail(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, dt: dict, P2: np.ndarray, Rpx: np.ndarray,
+                Cfull: np.ndarray, rfull: np.ndarray, n_start: int, gone: np.ndarray, why: list, res: dict,
+                cols: Optional[np.ndarray] = None) -> dict:
+    """Write the model with the tube along Cfull / rfull in it (its first n_start points lie inside the body), the
+    faces `gone` taken out and their holes capped, and the drawing's colours along the tube."""
+    gltf, binary, P, prob = _rewritable(glb, m)
+    if prob:
         return _skip(res, prob)
-    # --- the old tail's hole, and where the new tube starts
-    loops = _hole_loops(m, c["faces"])
-    removed_v = np.unique(m["wf"][c["faces"]])
-    r0 = float(rad[0])
-    d0 = C[min(2, len(C) - 1)] - C[0]
-    d0 /= max(np.linalg.norm(d0), 1e-12)
-    start = [C[0] - d0 * TUBE_SINK * r0]
-    hole_c = None
-    if loops:
-        big = max(loops, key=len)
-        lv = np.array([a for a, _b in big])
-        hole_c = wpos[lv].mean(0)
-        near_rm = removed_v[np.linalg.norm(wpos[removed_v] - hole_c, axis=1) < 3 * r0]
-        out_dir = (wpos[near_rm].mean(0) - hole_c) if len(near_rm) else d0
-        out_dir /= max(np.linalg.norm(out_dir), 1e-12)
-        sink = hole_c - out_dir * 0.5 * r0
-        to_root = C[0] - sink
-        if np.linalg.norm(hole_c - C[0]) < 2.5 * r0 and to_root @ d0 > max(0.3 * r0, ROOT_BEND *
-                                                                           float(np.linalg.norm(to_root))):
-            # the tube grows out of the old tail's root: it covers the hole and is joined where the old one was
-            start = [sink]
-    Cfull = np.concatenate([np.array(start), C])
-    rfull = np.concatenate([np.full(len(start), r0), rad])
-    rfull = np.maximum(rfull, 0.0)
-    rfull[:-1] = np.maximum(rfull[:-1], TUBE_MIN_R * size)
-    # the old tail must have joined the body where the new one does: its hole lies at the new tail's root, under it
-    # (a tail joined to something else, or several holes, is not a clean swap)
-    if len(loops) > MAX_HOLES:
-        return _skip(res, f"taking the old tail off would leave {len(loops)} holes: it is not one clean piece")
-    if hole_c is not None:
-        seg_d = []
-        for a_, b_ in zip(Cfull[:-1], Cfull[1:]):
-            ab = b_ - a_
-            tt_ = float(np.clip((hole_c - a_) @ ab / max(ab @ ab, 1e-12), 0, 1))
-            seg_d.append(float(np.linalg.norm(hole_c - (a_ + tt_ * ab))))
-        res["hole_from_root"] = round(min(seg_d) / max(r0, 1e-9), 2)
-        if min(seg_d) > ATTACH_REACH * r0:
-            return _skip(res, "the old tail joins the body away from where the drawn tail does: swapping it would "
-                              "leave a patched hole in plain view")
+    wpos, size, r0 = m["wpos"], m["size"], float(rfull[n_start])
+    loops = _hole_loops(m, gone)
+    removed_v = np.unique(m["wf"][gone])
+    hole_c = wpos[np.array([a for a, _b in max(loops, key=len)])].mean(0) if loops else None
     V, Nv, Tv, along, F = _tube(Cfull, rfull)
     # colour along the tube: the drawing's, root to tip (the sunk part takes the root's), by arc length
-    cols = _sample_colours(side, dt["mask"], P2, Rpx)
+    if cols is None:
+        cols = _sample_colours(side, dt["mask"], P2, Rpx)
     segf = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(Cfull, axis=0), axis=1))]
     total = float(along.max())
     at_cols = (np.arange(STRIP_RING_W) + 0.5) / STRIP_RING_W * total
-    ring_cols = np.stack([np.interp(at_cols, segf[len(start):], cols[:, k]) for k in range(3)], axis=1)
+    ring_cols = np.stack([np.interp(at_cols, segf[n_start:], cols[:, k]) for k in range(3)], axis=1)
     along = along / max(total, 1e-12)
     # --- the cap over the old hole (hidden under the new tail when it starts there)
     cap_V, cap_F = [], []
@@ -994,7 +832,7 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     base_img = T._image_array(gltf, binary, m["img_i"])
     rgb = np.asarray(base_img.convert("RGB")).copy()
     tsize = rgb.shape[0]
-    kept_faces = m["faces"][~c["faces"]]
+    kept_faces = m["faces"][~gone]
     spot = _free_strip(m["uv"], kept_faces, tsize, STRIP_W, STRIP_H) if rgb.shape[0] == rgb.shape[1] else None
     if spot is None:
         return _skip(res, "no free room in the colour map for the tail's rings")
@@ -1062,7 +900,7 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
             acc["min"] = [float(v) for v in allv.min(axis=0)]
             acc["max"] = [float(v) for v in allv.max(axis=0)]
     iacc = gltf["accessors"][P["indices"]]
-    allidx = np.concatenate([m["faces"][~c["faces"]].reshape(-1), newF.reshape(-1)])
+    allidx = np.concatenate([m["faces"][~gone].reshape(-1), newF.reshape(-1)])
     dt_ = np.uint32 if allidx.max() > 65535 or iacc["componentType"] == 5125 else np.uint16
     iacc["componentType"] = 5125 if dt_ == np.uint32 else 5123
     iacc["count"] = len(allidx)
@@ -1080,10 +918,469 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     from scipy.spatial import cKDTree
     kp = m["pos"][kept_faces].mean(1)
     gap = float(cKDTree(np.concatenate([kp, m["pos"][np.unique(kept_faces)]])).query(V[:TUBE_SIDES * 3])[0].min())
-    res.update(rebuilt=True, removed_faces=int(c["faces"].sum()), added_faces=int(len(newF)), tube_faces=int(len(F)),
+    res.update(rebuilt=True, removed_faces=int(gone.sum()), added_faces=int(len(newF)), tube_faces=int(len(F)),
                holes_capped=len(loops), strip=[sx, sy, STRIP_W, STRIP_H], root_gap=round(gap / size, 4),
                covers_hole=covers,
                note=f"tail rebuilt from the side drawing: the model's was {'; '.join(why)}; now one ringed tail "
                     f"{res['drawn_tail']['length']:.0%} of the model's size long joined to the lower back "
-                    f"({int(c['faces'].sum())} triangles out, {len(newF)} in)")
+                    f"({int(gone.sum())} triangles out, {len(newF)} in)")
     return res
+
+
+def _midline(m: dict, kept_v: np.ndarray, toward: np.ndarray) -> float:
+    """The body's midline: the middle of its width, slice by slice over the trunk and head (the median of those;
+    an arm held out or a staff moves one slice, the old tail moved the box)."""
+    y0, h = m["y0"], m["h"]
+    kx, ky = m["wpos"][kept_v] @ toward, m["wpos"][kept_v, 1]
+    mids = []
+    for a in np.linspace(0.35, 0.95, 13)[:-1]:
+        sl = (ky >= y0 + a * h) & (ky < y0 + (a + 0.05) * h)
+        if sl.sum() > 10:
+            mids.append(0.5 * (kx[sl].min() + kx[sl].max()))
+    return float(np.median(mids)) if mids else float(np.median(kx))
+
+
+def _rump(m: dict, x: float, y: float) -> Optional[float]:
+    """Z of the body's own back at (x, y): the first surface met going back from the trunk's centre, when the centre
+    is inside the body there (a cape hangs behind it and is met later)."""
+    p = m["pos"][m["faces"]]
+    a, b, c = p[:, 0], p[:, 1], p[:, 2]
+    d = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
+    d = np.where(np.abs(d) < 1e-14, np.nan, d)
+    w1 = ((x - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (y - a[:, 1])) / d
+    w2 = ((b[:, 0] - a[:, 0]) * (y - a[:, 1]) - (x - a[:, 0]) * (b[:, 1] - a[:, 1])) / d
+    hit = (w1 >= 0) & (w2 >= 0) & (w1 + w2 <= 1)
+    if not hit.any():
+        return None
+    z = (a[:, 2] + w1 * (b[:, 2] - a[:, 2]) + w2 * (c[:, 2] - a[:, 2]))[hit]
+    faces_back = d[hit] < 0                      # counter-clockwise from outside: its normal's Z has d's sign
+    behind = z < m["torso"][2]
+    if not behind.any():
+        return None
+    k = int(np.argmax(np.where(behind, z, -np.inf)))
+    return float(z[k]) if faces_back[k] else None
+
+
+def _between_notches(dm: np.ndarray, red: np.ndarray) -> Optional[np.ndarray]:
+    """The whole drawn tail, from the part of it, `red`, that shows beyond the model: the drawing's outline is walked
+    from the tail's rearmost point both ways to the first inward corner (under the cape's hem, over the heel), and the
+    drawing is cut from corner to corner. None without two such corners."""
+    import cv2
+    cs, _h = cv2.findContours(dm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        return None
+    p = max(cs, key=cv2.contourArea)[:, 0].astype(np.float64)
+    n, k = len(p), max(8, int(NOTCH_SPAN * T.RES))
+    if n < 8 * k:
+        return None
+    ker = np.ones(9) / 9
+    ps = np.stack([np.convolve(np.r_[p[-4:, j], p[:, j], p[:4, j]], ker, mode="valid") for j in range(2)], axis=1)
+    a, b = ps - np.roll(ps, k, 0), np.roll(ps, -k, 0) - ps
+    turn = np.degrees(np.arctan2(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], (a * b).sum(1)))
+    x_, y_ = ps[:, 0], ps[:, 1]
+    if 0.5 * float((x_ * np.roll(y_, -1) - np.roll(x_, -1) * y_).sum()) < 0:
+        turn = -turn                                        # inward corners are the negative ones, either way round
+    on = red[p[:, 1].astype(int), p[:, 0].astype(int)]
+    if not on.any():
+        return None
+    tip = int(np.argmax(np.where(on, p[:, 0], -1)))
+    ends = []
+    for step in (1, -1):
+        for d in range(1, n // 2):
+            i = (tip + step * d) % n
+            if turn[i] <= -NOTCH_TURN and turn[i] <= min(turn[(i + step * e) % n] for e in range(1, k)):
+                ends.append(p[i])
+                break
+    if len(ends) < 2 or np.linalg.norm(ends[0] - ends[1]) < 0.03 * T.RES:
+        return None
+    A, B = ends
+    u = (B - A) / np.linalg.norm(B - A)
+    cut = dm.astype(np.uint8).copy()
+    cv2.line(cut, tuple(int(v) for v in A - 6 * u), tuple(int(v) for v in B + 6 * u), 0, 3)
+    _n, lab = cv2.connectedComponents(cut, connectivity=4)
+    ids, cnt = np.unique(lab[red & (lab > 0)], return_counts=True)
+    if not len(ids):
+        return None
+    full = lab == ids[int(np.argmax(cnt))]
+    return full if (full & red).sum() > 0.7 * red.sum() and full.sum() < 0.35 * dm.sum() else None
+
+
+def _ring_swings(tones: np.ndarray) -> int:
+    """How often the tone turns from light to dark or back along a tail, counting only swings of RING_TONE or more."""
+    n, up, ref = 0, 0, None
+    for v in tones:
+        if ref is None:
+            lo = hi = ref = float(v)
+            continue
+        lo, hi = min(lo, float(v)), max(hi, float(v))
+        if up <= 0 and v - lo >= RING_TONE:
+            n, up, hi = n + 1, 1, float(v)
+        elif up >= 0 and hi - v >= RING_TONE:
+            n, up, lo = n + 1, -1, float(v)
+    return n
+
+
+def _band_tones(m: dict, c: dict) -> np.ndarray:
+    """The model's own tone along its tail: the median over each band of the way from the tip (a ring goes all the way
+    round, a blotch does not move the median)."""
+    fd, _rs = _profile(m, int(np.argmin(np.linalg.norm(m["wpos"] - c["tip"], axis=1))))
+    img = np.asarray(T._image_array(m["gltf"], m["binary"], m["img_i"]).convert("L")).astype(np.float32)
+    uv = m["uv"][m["faces"]].mean(1)
+    tone = img[np.clip((uv[:, 1] * img.shape[0]).astype(int), 0, img.shape[0] - 1),
+               np.clip((uv[:, 0] * img.shape[1]).astype(int), 0, img.shape[1] - 1)]
+    bw, out = TAIL_BAND * m["size"], []
+    for k in range(int(c["length"] / TAIL_BAND) + 1):
+        b = c["faces"] & (fd >= k * bw) & (fd < (k + 1) * bw)
+        if b.sum() >= 4:
+            o = np.argsort(tone[b])
+            w = np.cumsum(m["fa"][b][o])
+            out.append(float(tone[b][o][int(np.searchsorted(w, 0.5 * w[-1]))]))
+    return np.array(out)
+
+
+def _paint_rings(glb: Path, out: Optional[Path], m: dict, c: dict, cols: np.ndarray, drawn_len: float,
+                 res: dict) -> dict:
+    """Paint the drawn rings on a tail whose shape is right. A place on the tail is known by its share of the way from
+    the cut at the body to the tip; from the tip inward the rings follow the drawing's, and where the drawing hides
+    the root (a skirt over it) they go on as its mirror image. Only the tail's own fur is painted: a bow on it stays."""
+    from scipy.sparse.csgraph import dijkstra
+    rim = np.unique([v for loop in _hole_loops(m, c["faces"]) for ab in loop for v in ab]).astype(int)
+    if not len(rim):
+        return _skip(res, "the tail's rings could not be placed: where it leaves the body is not clear")
+    tail_only = _restrict(m, c["faces"])
+    tip = int(np.argmin(np.linalg.norm(m["wpos"] - c["tip"], axis=1)))
+    d_tip = dijkstra(tail_only["G"], indices=tip)
+    d_rim = dijkstra(tail_only["G"], indices=rim, min_only=True)
+    ok = np.isfinite(d_tip) & np.isfinite(d_rim)
+    d_tip, d_rim = np.where(ok, d_tip, 1.0), np.where(ok, d_rim, 0.0)
+    u = d_rim / np.maximum(d_rim + d_tip, 1e-12)                            # 0 at the body, 1 at the tip
+    gltf, binary = T._read_glb(glb)
+    base = T._image_array(gltf, binary, m["img_i"])
+    rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+    if rgb.shape[0] != rgb.shape[1]:
+        return _skip(res, "the colour map is not square")
+    ts = rgb.shape[0]
+    ys, xs, f, bary = T._texel_map(m["uv"], m["faces"], ts)
+    on = c["faces"][f]
+    ys, xs, f, bary = ys[on], xs[on], f[on], bary[on]
+    if len(ys) < 200:
+        return _skip(res, "the tail has too little room in the colour map for rings")
+    old = rgb[ys, xs]
+    ab = T._lab(old)[:, 1:]
+    fur = np.linalg.norm(ab - np.median(ab, axis=0), axis=1) < STUB_HUE
+    if fur.mean() < 0.6:
+        return _skip(res, "the tail's paint is not one fur: its rings are left alone")
+    at = (u[m["wf"][f]] * bary).sum(1)
+    length = c["length"] * m["size"]
+    from_tip = (1.0 - at) * max(length, 1e-9) / max(drawn_len, 1e-9)          # in drawn tail lengths
+    x = np.abs(((from_tip + 1.0) % 2.0) - 1.0)                              # 0..1 and back: the mirror image
+    grid = np.linspace(1.0, 0.0, len(cols))
+    ring = np.stack([np.interp(x, grid[::-1], cols[::-1, k]) for k in range(3)], axis=1)
+    p = m["pos"][m["faces"][f]]
+    n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    ring *= (0.95 + 0.07 * n[:, 1:2])                                       # the facets still read, as in the drawing
+    rgb[ys[fur], xs[fur]] = ring[fur]
+    ins = np.zeros((ts, ts), bool)
+    ay, ax, _f, _b = T._texel_map(m["uv"], m["faces"], ts)
+    ins[ay, ax] = True
+    rgb = T._fill_gutters(rgb, ins, reach=max(4, round(8 * ts / 1024.0)))
+    img = Image.fromarray(np.clip(rgb + 0.5, 0, 255).astype(np.uint8))
+    if base.mode in ("RGBA", "LA"):
+        img.putalpha(base.getchannel("A"))
+    T._write_glb(Path(out) if out else glb, gltf, binary, {m["img_i"]: (T._png_bytes(img), "image/png")})
+    res.update(rebuilt=True, repainted=True, removed_faces=0, added_faces=0,
+               note="the tail had lost the rings the side drawing shows: they were painted on, its shape was kept")
+    return res
+
+
+def _cover_stub(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, back_drawing, want: Optional[bool],
+                res: dict, no_tail: str) -> dict:
+    """The model has no tail that comes off on its own, and the side drawing shows a long one: put the drawn tail over
+    what is there (5.66.3: the King's tail was a stub fused to the notch in his cape, ending 0.14 of his size short of
+    the drawn one). Nothing is taken out: the new tail starts in the rump and must hold the stub inside it, else there
+    would be two. Only for an upright character whose description names the tail. no_tail: the reason given when this does not apply."""
+    import cv2
+    if want is not True:
+        return _skip(res, no_tail)
+    whole = np.ones(len(m["faces"]), bool)
+    reg = _register(m, whole, side, "left")
+    if reg is None or reg["iou"] < STUB_FIT:
+        return _skip(res, no_tail)
+    R, sil, dm = T.RES, reg["sil"], reg["drawing"]
+    # the drawn tail beyond the model's outline, without the slabs a leg or the back standing elsewhere leaves
+    rest = dm & ~cv2.dilate(sil.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    k = int(STUB_OPEN * R) | 1
+    rest = cv2.morphologyEx(rest.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(rest, connectivity=8)
+    ys_, xs_ = np.nonzero(sil)
+    top, bot, sx = float(ys_.min()), float(ys_.max()), float(xs_.mean())
+    low = [i for i in range(1, n) if cen[i][0] > sx and cen[i][1] > top + 0.4 * (bot - top)
+           and st[i, 4] >= STUB_DRAWN * dm.sum()]
+    if not low:
+        return _skip(res, no_tail)
+    i = max(low, key=lambda j: st[j, 4])
+    red = lab == i
+    sc, t = reg["sc"], reg["t"]
+    px = float(np.sqrt(sc[0] * sc[1]))
+    size, h, y0 = m["size"], m["h"], m["y0"]
+    right, down, toward = T._basis("left")
+    # it must stick out well past the model, not follow its outline a little further out
+    rows = np.nonzero(red.any(1))[0]
+    past = (np.nonzero(red.any(0))[0].max() - np.nonzero(sil[rows].any(0))[0].max()) / px / size
+    if past < STUB_SHORT:
+        return _skip(res, no_tail)
+    tail = _between_notches(dm, red)
+    if tail is None:
+        return _skip(res, "where the drawn tail leaves the body could not be read from the side drawing")
+    body = dm & ~cv2.dilate(tail.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    cl = _centreline(tail, body)
+    if cl is None:
+        return _skip(res, "the drawn tail's centreline could not be traced")
+    P2, Rpx = cl
+    xy, rad = (P2 - t) / sc, Rpx / px
+    mid = _midline(m, np.arange(len(m["wpos"])), toward)
+    off = _back_offset(m, whole, _load_drawing(back_drawing), float((-xy[:, 1] - rad).min()),
+                       float((-xy[:, 1] + rad).max()), mid)
+    off = 0.0 if off is None or abs(off) > SIDEWAYS * size else off
+    seg = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+    C = xy[:, :1] * right + xy[:, 1:] * down + (mid + seg / max(seg[-1], 1e-12) * off)[:, None] * toward
+    r0 = float(rad[0])
+    # the root: on the rump, a little above where the tail comes into view
+    root = None
+    for up in np.arange(0.5, 3.0, 0.25):
+        y = float(C[0, 1] + up * r0)
+        if y > y0 + 0.6 * h:
+            break
+        z = _rump(m, mid * float(toward[0]), y)
+        if z is not None:
+            root = np.array([0.0, y, z]) + mid * np.array([toward[0], 0.0, 0.0])
+            break
+    if root is None:
+        return _skip(res, "the drawn tail's root could not be placed on the model's rump")
+    a = root + np.array([0.0, 0.0, 0.9 * STUB_ROOT * r0])          # inside the body
+    way = C[0] - root
+    start = [a] + [root + s_ * way for s_ in (0.0, 0.25, 0.5, 0.75)]
+    Cfull = np.concatenate([np.array(start), C])
+    rfull = np.concatenate([r0 * np.array([STUB_ROOT, STUB_ROOT, 0.5 * (STUB_ROOT + 1), 0.9, 0.95]), rad])
+    rfull[:-1] = np.maximum(rfull[:-1], TUBE_MIN_R * size)
+    # what the model has there now (its rearmost surface near the midline, over the tail's height) must end up inside
+    w = m["wpos"]
+    strip = np.nonzero((np.abs(w @ toward - mid) < 0.05 * size) & (w[:, 1] > C[0, 1] - r0) & (w[:, 1] < root[1])
+                       & (w[:, 2] < root[2]))[0]
+    if len(strip):
+        tip = w[strip[int(np.argmin(w[strip, 2]))]]
+        dd = [np.linalg.norm(tip - (p_ + np.clip((tip - p_) @ (q_ - p_) / max((q_ - p_) @ (q_ - p_), 1e-12), 0, 1)
+                                    * (q_ - p_))) - max(r_, s_)
+              for p_, q_, r_, s_ in zip(Cfull[:-1], Cfull[1:], rfull[:-1], rfull[1:])]
+        if min(dd) > 0:
+            return _skip(res, "the model's own tail stub would stay beside the drawn tail")
+    # a cape's hem drawn over the tail's root gives the root the cape's colour: it takes the tail's own light fur
+    cols = _sample_colours(side, tail, P2, Rpx)
+    ab = T._lab(cols.astype(np.float32))[:, 1:]
+    odd = np.linalg.norm(ab - np.median(ab[len(ab) // 2:], axis=0), axis=1) > STUB_HUE
+    if odd[: len(odd) // 2].any():
+        k = int(np.nonzero(odd[: len(odd) // 2])[0].max()) + 2          # one more: the hem's shadow
+        lum = cols[k:].mean(1)
+        cols[:k] = np.median(cols[k:][lum >= np.median(lum)], axis=0)
+    res.update(drawn_tail={"length": round(float(seg[-1] + np.linalg.norm(way)) / size, 3),
+                           "radius": round(float(rad.max()) / size, 3)}, short_by=round(float(past), 3), fit=reg["iou"])
+    return _write_tail(glb, out, m, side, {"mask": tail, "body": body}, P2, Rpx, Cfull, rfull, len(start),
+                       np.zeros(len(m["faces"]), bool),
+                       [f"a stub that ends {past:.0%} of the model's size short of the drawn one"], res, cols)
+
+
+def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = None,
+                 back_drawing: Optional[Path] = None, out: Optional[Path] = None, description: str = "",
+                 expected_legs: Optional[int] = None) -> dict:
+    """Replace a clearly wrong tail with a tube swept along the tail the side drawing shows (see the module note and
+    the TAIL_* / TUBE_* constants). front_drawing is accepted for the pipeline's call but not used: a one-drawing
+    build already follows it, and it shows the tail at the side, where the back drawing hangs it straight down. Writes
+    out (default: in place) only when it rebuilds. expected_legs: with it, a leg is never taken for the tail (see
+    _is_leg). -> {"rebuilt": bool, "note": str or None, "skipped": reason or
+    None, plus measurements}."""
+    import cv2
+    glb = Path(glb)
+    res: dict = {"rebuilt": False, "note": None, "skipped": None}
+    want = _wants_tail(description)
+    if want is False:
+        return _skip(res, "the description says there is no tail")
+    side = _load_drawing(side_drawing)
+    if side is None:
+        return _skip(res, "no side drawing")
+    try:
+        m = _mesh(glb)
+    except Exception as exc:  # noqa: BLE001
+        return _skip(res, f"the model can't be read ({exc})")
+    cands = find_tail(glb, m)
+    if not cands:
+        return _cover_stub(glb, out, m, side, back_drawing, want and (expected_legs or 2) == 2, res,
+                           "no tail-like part found low behind the body")
+    R = T.RES
+    pick, legs_met = None, 0
+    for c in cands:
+        dt = _drawn_tail(m, ~c["faces"], side)
+        if dt is None:
+            continue
+        xy, depth = dt["xy"], dt["depth"]
+        tsil = T._render(xy * dt["sc"] + dt["t"], depth, m["faces"][c["faces"]], R)[0] >= 0
+        near = cv2.dilate(dt["mask"].astype(np.uint8), np.ones((31, 31), np.uint8)).astype(bool)
+        overlap = float((tsil & near).sum() / max(tsil.sum(), 1))
+        if overlap < 0.3:
+            continue                                   # not where the drawing has its tail: a leg, a hem
+        if expected_legs and _is_leg(glb, m, c, expected_legs):
+            legs_met += 1
+            continue
+        pick = (c, dt, tsil, overlap)
+        break
+    if pick is None and legs_met:
+        return _skip(res, "the only tail-like part where the drawing has its tail is a leg")
+    if pick is None:
+        return _cover_stub(glb, out, m, side, back_drawing, want and (expected_legs or 2) == 2, res,
+                           "no tail-like part of the model lies where the side drawing has its tail (or none comes "
+                           "off on its own)")
+    c, dt, tsil, overlap = pick
+    cl = _centreline(dt["mask"], dt["body"])
+    if cl is None:
+        return _skip(res, "the drawn tail's centreline could not be traced")
+    P2, Rpx = cl
+    seg2 = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P2, axis=0), axis=1))]
+    if want is None:
+        # nothing said: the drawing must show a tail plainly (longer than wide, in alternating bands)
+        lum = _sample_colours(side, dt["mask"], P2, Rpx) @ np.array([0.299, 0.587, 0.114])
+        swings = int(np.sum(np.abs(np.diff(np.sign(lum - np.median(lum)))) > 0))
+        if seg2[-1] < 1.5 * float(Rpx.max()) or swings < 2:
+            return _skip(res, "the description names no tail and the drawing shows no plain one")
+    # into the model: picture (x, y) = xy * sc + t, xy = (pos . right, pos . down); X along the view's toward axis
+    right, down, toward = T._basis("left")
+    sc, t = dt["sc"], dt["t"]
+    xy = (P2 - t) / sc
+    rad = Rpx / float(np.sqrt(sc[0] * sc[1]))
+    wpos, size, y0, h = m["wpos"], m["size"], m["y0"], m["h"]
+    kept_v = np.unique(m["wf"][~c["faces"]])
+    C0 = xy[:, :1] * right + xy[:, 1:] * down           # in the picture plane; X (toward the camera) comes next
+    Ys = C0[:, 1]
+    mid = _midline(m, kept_v, toward)
+    off = _back_offset(m, ~c["faces"], _load_drawing(back_drawing), float((Ys - rad).min()), float((Ys + rad).max()),
+                       mid)
+    along2 = seg2 / max(seg2[-1], 1e-12)
+    C = C0 + (mid + along2 * (off or 0.0))[:, None] * toward
+    # --- clearly wrong? Only a fault in the tail's build counts (5.38.x also acted on a poor side outline match
+    # alone, and replaced the Weasel's good long tail): a neck the drawing does not have, lying on the ground where
+    # the drawing holds it clear, or swung to one side where the back drawing has it centred
+    drawn_low = float(((C[:, 1] - rad).min() - y0) / h)
+    dm = dt["drawing"]
+    dtd = cv2.distanceTransform(dm.astype(np.uint8), cv2.DIST_L2, 5)
+
+    def drawn_thickness(p3):
+        """The drawing's thickness (distance to its background, the largest in a small window) at a model point."""
+        q = (np.array([p3 @ right, p3 @ down]) * sc + t).round().astype(int)
+        x0_, y0_ = np.clip(q - 4, 0, R - 1)
+        return float(dtd[y0_: y0_ + 9, x0_: x0_ + 9].max()) if dm.any() else 0.0
+    why = []
+    club_drawn = None
+    if c["neck"] is not None and c["stalk_at"] and c["club_at"] is not None:
+        # a club or tuft at the tip is a fault only when the drawing has none there: the drawing is about as thick
+        # at the model's club as along its stalk (the King's drumstick lies inside his fat drawn tail), not much
+        # thicker (the Elephant's thin drawn tail with its drawn tuft)
+        tn = float(np.median([drawn_thickness(p_) for p_ in c["stalk_at"]]))
+        tc = drawn_thickness(c["club_at"])
+        club_drawn = bool(tc >= CLUB_DRAWN * max(tn, 1.0))
+        res["club_to_stalk_drawn"] = round(tc / max(tn, 1.0), 2)
+        if not club_drawn:
+            why.append(f"a thin neck ({c['neck']:.2f} of the club's thickness) between the body and a lump the drawing "
+                       f"does not have")
+    if c["lowest"] < GROUND and drawn_low > DRAWN_CLEAR:
+        why.append("lying on the ground where the drawing holds it clear")
+    side_off = float(c["centre"] @ toward - mid)
+    if off is not None and abs(side_off - off) > SIDEWAYS * size:
+        why.append(f"{abs(side_off) / size:.0%} of its size to one side, where the back drawing has it "
+                   f"{'centred' if abs(off) < 0.02 * size else 'nearer the middle'}")
+    side_iou = T._iou(tsil, dt["mask"])
+    # --- the old tail must come off cleanly: what is taken out lies beyond the drawn body (not a sack or the hips
+    # fused to it: Capo), and what stays has no tail-like piece left at the cut (a tail cut short: Capo in 5.38.x
+    # kept most of his old tail beside the new one)
+    dbody = dm & ~cv2.dilate(dt["mask"].astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    dbody = cv2.erode(dbody.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    in_body = float((tsil & dbody).sum() / max(tsil.sum(), 1))
+    # what stays must not still hold a tail-like piece next to the cut (the rest of a tail cut short)
+    rim = np.zeros(len(m["wpos"]), bool)
+    for loop in _hole_loops(m, c["faces"]):
+        rim[[v_ for ab in loop for v_ in ab]] = True
+    leftover = None
+    if rim.any():
+        # ... reaching further out from the trunk than the cut does (a cape's edge or a hem next to the cut is no
+        # tail: they hang closer in)
+        ax = m["torso"][[0, 2]]
+        rim_out = float(np.linalg.norm(wpos[rim][:, [0, 2]] - ax, axis=1).mean())
+        for c2 in find_tail(glb, _restrict(m, ~c["faces"])):
+            if (c2["vert"] & rim).any() and \
+                    float(np.linalg.norm(c2["tip"][[0, 2]] - ax)) > rim_out + TAIL_TIP_GAP * size:
+                leftover = c2
+                break
+    res.update(model_tail={"length": c["length"], "neck": c["neck"], "lowest": c["lowest"], "share": c["share"],
+                           "sideways": round(side_off / size, 3), "radius": round(c["thickest"] / size, 3)},
+               drawn_tail={"length": round(float(seg2[-1] / np.sqrt(sc[0] * sc[1])) / size, 3),
+                           "radius": round(float(rad.max()) / size, 3), "lowest": round(drawn_low, 3),
+                           "offset": None if off is None else round(off / size, 3), "club": club_drawn},
+               side_iou=round(side_iou, 3), fit=dt["iou"], removed_in_body=round(in_body, 2),
+               leftover=None if leftover is None else round(leftover["length"], 3))
+    # rings the description names and the side drawing shows, and the model's paint does not (5.66.3: the Baroness's
+    # back drawing had a plain tail, so hers came out brown with a few pale blotches): the shape stays, they are painted
+    if not why and _RINGED.search(description or ""):
+        cols = _sample_colours(side, dt["mask"], P2, Rpx)
+        res["rings"] = {"drawn": _ring_swings(cols.mean(1)), "model": _ring_swings(_band_tones(m, c))}
+        if res["rings"]["drawn"] >= RING_DRAWN and res["rings"]["model"] <= RING_MODEL:
+            return _paint_rings(glb, out, m, c, cols, float(seg2[-1] / np.sqrt(sc[0] * sc[1])), res)
+    if not why:
+        return _skip(res, "the model's tail has no fault the drawings show (no undrawn neck, not lying on the ground "
+                          "or swung aside against the drawings)")
+    if in_body > SEPARATE_IN_BODY:
+        return _skip(res, f"the old tail is not cleanly separable: {in_body:.0%} of what would come off is where the "
+                          f"drawing has the body (fused with another part?)")
+    if leftover is not None:
+        return _skip(res, f"the old tail would not be fully removed: a tail-like piece {leftover['length']:.0%} of the "
+                          f"model's size long would stay at the cut")
+    if float(rad.max()) > TUBE_MAX_GROW * c["thickest"]:
+        return _skip(res, f"the drawn tail reads {float(rad.max()) / c['thickest']:.1f} times as thick as the model's: "
+                          f"the drawing's tail was probably not read cleanly")
+    # --- the old tail's hole, and where the new tube starts
+    loops = _hole_loops(m, c["faces"])
+    removed_v = np.unique(m["wf"][c["faces"]])
+    r0 = float(rad[0])
+    d0 = C[min(2, len(C) - 1)] - C[0]
+    d0 /= max(np.linalg.norm(d0), 1e-12)
+    start = [C[0] - d0 * TUBE_SINK * r0]
+    hole_c = None
+    if loops:
+        big = max(loops, key=len)
+        lv = np.array([a for a, _b in big])
+        hole_c = wpos[lv].mean(0)
+        near_rm = removed_v[np.linalg.norm(wpos[removed_v] - hole_c, axis=1) < 3 * r0]
+        out_dir = (wpos[near_rm].mean(0) - hole_c) if len(near_rm) else d0
+        out_dir /= max(np.linalg.norm(out_dir), 1e-12)
+        sink = hole_c - out_dir * 0.5 * r0
+        to_root = C[0] - sink
+        if np.linalg.norm(hole_c - C[0]) < 2.5 * r0 and to_root @ d0 > max(0.3 * r0, ROOT_BEND *
+                                                                           float(np.linalg.norm(to_root))):
+            # the tube grows out of the old tail's root: it covers the hole and is joined where the old one was
+            start = [sink]
+    Cfull = np.concatenate([np.array(start), C])
+    rfull = np.concatenate([np.full(len(start), r0), rad])
+    rfull = np.maximum(rfull, 0.0)
+    rfull[:-1] = np.maximum(rfull[:-1], TUBE_MIN_R * size)
+    # the old tail must have joined the body where the new one does: its hole lies at the new tail's root, under it
+    # (a tail joined to something else, or several holes, is not a clean swap)
+    if len(loops) > MAX_HOLES:
+        return _skip(res, f"taking the old tail off would leave {len(loops)} holes: it is not one clean piece")
+    if hole_c is not None:
+        seg_d = []
+        for a_, b_ in zip(Cfull[:-1], Cfull[1:]):
+            ab = b_ - a_
+            tt_ = float(np.clip((hole_c - a_) @ ab / max(ab @ ab, 1e-12), 0, 1))
+            seg_d.append(float(np.linalg.norm(hole_c - (a_ + tt_ * ab))))
+        res["hole_from_root"] = round(min(seg_d) / max(r0, 1e-9), 2)
+        if min(seg_d) > ATTACH_REACH * r0:
+            return _skip(res, "the old tail joins the body away from where the drawn tail does: swapping it would "
+                              "leave a patched hole in plain view")
+    return _write_tail(glb, out, m, side, dt, P2, Rpx, Cfull, rfull, len(start), c["faces"], why, res)

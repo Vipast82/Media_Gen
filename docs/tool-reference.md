@@ -1133,6 +1133,7 @@ Part fixes (5.39.0), after the paint, on `glb` and `glb_hi3d`, each skipped when
 - **eyes** the front drawing shows are repainted sharp from it (not behind dark lenses);
 - **eyewear** seen in the front drawing (glasses, sunglasses; half-moon reading glasses when the description names them) is rebuilt as a clean frame, lens sheets, bridge and level temple arms, and the model's own lumpy eyewear is deleted; a monocle the model has is kept. When lenses are built here, the lens caps above are skipped;
 - a **tail** that came out wrong (a thin neck and a club the drawing lacks, lying on the ground where the drawing holds it clear, or swung to one side where the back drawing has it centred) is replaced by a tube swept along the side drawing's tail, with its rings painted; only when the old tail comes off cleanly (a tail fused to a prop is left alone). Needs a side drawing.
+- a tail that is only a **stub** of the drawn one is covered by the drawn tail (5.66.3), and a **ringed** tail whose paint has no rings gets the side drawing's; both only when the description names that tail (for rings: "ringed tail", "striped tail");
 - `game_faces` keeps 5% (at most 1000 triangles) free for these parts on textured builds; a note says so if the parts still take the model over the budget.
 
 `media_cancel_job` now cancels every step under a job (a 3D rebuild has steps of its own) and a cancelled build no longer goes on to paint.

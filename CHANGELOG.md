@@ -1,5 +1,38 @@
 # Changelog
 
+## 5.66.3 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the eight test builds on 5.66.2 looked at from all 16 views.
+
+**What 5.66.2 did on the server:** EL-RHINO, BS-BARONESS, BS-CAPO and EN-MOLE have the shape they should, and the check can
+say pass again (EN-MOLE). Still wrong: BS-KING (his tail a stub), BS-MATRIARCH (a long pointed tail), BS-BISONCHIEF (head
+turned; the check passed it), EN-WOODPECKER (crest beside the hat). Also seen: red paint on the Rhino's rump, no clear rings
+on the Baroness's tail.
+
+**What has run.** The tail and paint steps were run on the real models of the King, the Rhino and the Baroness from those
+builds, copied from the server with a smaller colour map. The three corrections of the clean picture were run on the server
+with the picture model, on the pictures of the Bison Chief, the Matriarch and the Woodpecker, and did what they ask for.
+**Not run yet:** a whole build on 5.66.3. Rebuild first: BS-KING, BS-MATRIARCH, BS-BISONCHIEF, EN-WOODPECKER, EL-RHINO, BS-BARONESS.
+
+**Changed**
+- **A tail that is only a stub** (the King's ended 14% of his size short of the drawn one, fused to the notch in his cape) is
+  covered by the drawn tail, from the rump out, with the drawing's rings. Nothing is taken out of the model. Only for an
+  upright character whose description names the tail, and only when the stub ends up inside the new one.
+- **Rings on a ringed tail.** When the description names rings, the side drawing shows them and the model's tail has none,
+  they are painted on; the tail keeps its shape, and a bow on it stays.
+- **Patches of a colour no drawing shows there** (three red ones on the Rhino's grey rump) are painted over. Only small ones
+  inside one plain surface, and never where some drawing shows that colour.
+- **The head of a four-legged animal** is always straightened in the clean side picture; the vision model did not see the
+  turned one. The prompt now names what must go (the far eye, ear and horn).
+- **Short tails.** The clean picture of an animal whose description says it has a small or short tail, and of any rabbit, gets
+  that tail in place of the one it was drawn with.
+- **Crests.** The correction now takes the crest away and draws it anew above the head; "move it" had drawn a mark on the
+  Woodpecker's forehead and left the crest where it was.
+- A corrected picture that is no longer the same picture (outline under 0.72) is not used.
+
+A four-legged character takes one more picture edit, a short-tailed one two.
+
+**Open:** as under 5.66.1. The dents under the Rhino's red patches are in the shape and stay.
+
 ## 5.66.2 (2026-12-25)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from ten test builds on 5.66.1 looked at from all 16 views.
 
@@ -8,9 +41,7 @@ and EL-RHINO one bow. Still wrong: BS-KING (short tail, slits in the cape), BS-B
 rings, the rolling pin built twice), BS-MATRIARCH (a second pair of ears), the heads of BS-BISONCHIEF and EL-RHINO (turned),
 the Bison Chief's chair (two pieces), EN-WOODPECKER's crest (beside the hat). The model check said needs_review ten times.
 
-**5.66.2 has not run on the server yet.** The causes were read from the clean pictures of those ten jobs; what the picture
-model draws from the new prompts, and what the vision model answers, is not known. Rebuild first: BS-KING, BS-BARONESS,
-BS-MATRIARCH, BS-BISONCHIEF, EL-RHINO, EN-WOODPECKER; then BS-CAPO and EN-MOLE.
+Deployed 2026-12-26; what it did on the server is under 5.66.3.
 
 **Changed**
 - **One drawing for the tail of an upright character.** The side picture draws it raised, the back picture hanging, and both

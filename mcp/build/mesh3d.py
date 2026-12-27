@@ -1377,6 +1377,15 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
                 f"{'s' if len(cm['views']) != 1 else ''})")
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: colour match failed: %s", jid, exc)
+    try:                                         # a patch of another part's colour on a plain surface (Rhino, 5.66.3)
+        import texproject
+        st_ = texproject.drop_stray_colour(glb_path, {k: v for k, v in drawn_.items() if v})
+        if st_.get("patches"):
+            hy_note = ((hy_note + "; ") if hy_note else "") + (
+                f"{st_['patches']} small patch{'es' if st_['patches'] != 1 else ''} of a colour no drawing shows there "
+                f"(seen from the {', '.join(st_['views'])}) painted over")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: stray-colour check failed: %s", jid, exc)
     S._update(jid, progress="UltraTex: mending the texture seams")
     try:                                         # pale or dark one-texel rims the bake leaves along the UV seams
         import texproject

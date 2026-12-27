@@ -89,17 +89,30 @@ _POSES = ((r"crouch(?:ed|ing|es)?", "crouched"), (r"squat(?:s|ting)?", "squattin
 # were built that way: a turned head, or (the rabbit) a second pair of ears where the front picture has none
 PROFILE = (" The head is in strict profile too, in line with the body: the nose points exactly left, only one eye can be "
            "seen, and the far side of the face{far} hidden behind the near side. ")
-STRAIGHTEN = ("Turn only the head of this {animal}, so that it is in strict profile and in line with the body: the nose "
-              "points exactly left, only one eye can be seen, and the far side of the face{far} hidden behind the near side. "
+# 5.66.3: naming what must go straightens it; "turn the head" alone left the far horn standing (tried on BS-BISONCHIEF)
+STRAIGHTEN = ("Show the head of this {animal} in exact side profile, in line with the body, like the head on a coin: the nose "
+              "points exactly left, and there is only {one} to be seen. Remove {gone}: the near side of the head hides {them}. "
               "Keep everything else exactly the same: the body, the legs, everything it wears or carries, the size, the camera "
               "angle, the colours, the lighting and the white background.")
+# 5.66.3: "its whole tail can be seen" gave BS-MATRIARCH, a rabbit, a long pointed one
+SHORT_TAIL = ("Remove the tail of this {animal} completely, and draw one {tail} tail on the rump instead. It has no other tail. "
+              "Keep everything else exactly the same: the body, the legs, everything it wears or carries, the size, the camera "
+              "angle, the colours, the lighting and the white background.")
+_TAIL_LOOK = ("small", "short", "tiny", "little", "stubby", "stub", "bobbed", "bob", "round", "fluffy", "puffy", "fuzzy",
+              "cotton", "cottonball", "cotton-ball", "puffball", "white", "cream", "grey", "gray", "brown", "black", "tan",
+              "pink", "orange", "red", "blue", "green", "yellow", "purple")
+_TAIL_SHORT = {"small", "short", "tiny", "little", "stubby", "stub", "bobbed", "bob", "cotton", "cottonball", "cotton-ball",
+               "puffball"}
 # 5.66.2: EN-WOODPECKER's crest was drawn beside the hard hat in the front picture and built beside it
 CENTRED = ("Its {what} grows on the middle line of the head: {seen} it is centred, with as much of it to the left as to the "
            "right. ")
-CENTRE_IT = ("Move the {what} of this character to the middle line of its head, so that it is centred, with as much of it to "
-             "the left as to the right (behind a hat only its tip shows above the middle of the hat). Keep everything else "
-             "exactly the same: the character, its pose, the hat, the camera angle, the colours, the lighting and the white "
-             "background.")
+# 5.66.3: "move it to the middle" drew a red mark on the forehead and left the crest where it was; taking it away and
+# drawing it anew above the head puts it there (tried on EN-WOODPECKER's picture)
+CENTRE_IT = ("Take away the {what} where it is now, so that nothing sticks out beside the head or its hat. Draw the same {what} "
+             "straight above the middle of the head instead, rising from behind the top of the head or its hat: its tallest "
+             "point is exactly in the middle, and its left half is a mirror image of its right half. Keep everything else "
+             "exactly the same: the character, its face, its pose, its hat, the camera angle, the colours, the lighting and "
+             "the white background.")
 _CREST_RX = re.compile(r"\b(?:(red|orange|yellow|blue|green|purple|pink|white|black) )?(crest|mohawk|topknot|quiff|"
                        r"cockscomb)\b", re.I)
 # 5.66.2: BS-BARONESS's rolling pin was beside her in the front picture and ahead of her chest in the side picture, and
@@ -204,6 +217,29 @@ def has_tail(description: Optional[str], expected_parts: Optional[dict] = None) 
     return n > 0 if n is not None else bool(re.search(r"\btail(?:s|ed)?\b", d))
 
 
+def short_tail(description: Optional[str], animal: Optional[str] = None) -> Optional[str]:
+    """"small, round, fluffy, white": how a short tail looks, in the description's words, or a rabbit's when it only says
+    that there is one. None for any other tail: the sheet shows it, and words such as "long" make the picture model
+    lengthen it."""
+    d = (description or "").lower()
+    for m in re.finditer(r"((?:[a-z-]+,? (?:and )?){1,6})tail\b", d):
+        words = []
+        for w in reversed(re.findall(r"[a-z-]+", m.group(1))):
+            if w == "and":
+                continue
+            if w not in _TAIL_LOOK:
+                break
+            words.insert(0, w)
+        if set(words) & _TAIL_SHORT:
+            return ", ".join(words)
+        if words and set(re.findall(r"[a-z-]+", m.group(1))) & {"long", "bushy", "big", "large", "thick"}:
+            return None
+    if re.search(r"\b(?:rabbit|bunny|hare)s?\b", f"{d} {(animal or '').lower()}") and not \
+            re.search(r"\b(?:long|big|large|bushy|thick|thin)\b[\w ,-]{0,30}\btail\b", d):
+        return "small, round, fluffy"
+    return None
+
+
 def drawn_pose(description: Optional[str]) -> Optional[str]:
     """"crouched", "sitting" ... when the description says the character is not standing, else None. A hat that sits
     on a head says nothing about the character."""
@@ -213,13 +249,23 @@ def drawn_pose(description: Optional[str]) -> Optional[str]:
     return min(hits)[1] if hits else None
 
 
-def far_side(description: Optional[str], expected_parts: Optional[dict] = None) -> str:
-    """The end of "the far side of the face ...": a horn or an ear is only named when the character has one, because
-    the picture model draws what it is told about."""
+def _pairs(description: Optional[str], expected_parts: Optional[dict]) -> list:
+    """"ear", "horn": named only when the character has two, because the picture model draws what it is told about."""
     d = (description or "").lower()
-    far = [w for w, k in (("ear", "ears"), ("horn", "horns"))
-           if (_count(k, description, expected_parts) or 0) > 1 or re.search(rf"\b{w}s\b", d)]
+    return [w for w, k in (("ear", "ears"), ("horn", "horns"))
+            if (_count(k, description, expected_parts) or 0) > 1 or re.search(rf"\b{w}s\b", d)]
+
+
+def far_side(description: Optional[str], expected_parts: Optional[dict] = None) -> str:
+    """The end of "the far side of the face ..."."""
+    far = _pairs(description, expected_parts)
     return "".join(f", the far {w}" for w in far[:-1]) + (f" and the far {far[-1]} are" if far else " is")
+
+
+def straighten(animal: str, description: Optional[str], expected_parts: Optional[dict] = None) -> str:
+    seen = ["eye"] + _pairs(description, expected_parts)
+    return STRAIGHTEN.format(animal=animal, gone=_join([f"far {w}" for w in seen]),
+                             one=_join([f"far {w}" for w in seen]).replace("the far", "one"), them="them" if len(seen) > 1 else "it")
 
 
 def crest(description: Optional[str]) -> Optional[str]:
@@ -539,6 +585,24 @@ def same_pose(ref_png: str, png: str, view: str, body: str, llm, pose: Optional[
     return bool(v) if isinstance(v, bool) else None
 
 
+SAME_OUTLINE = 0.72      # a corrected picture whose outline covers the first one's less than this is another picture
+
+
+def still_the_same(png: str, changed: str) -> bool:
+    """Is a picture that was asked to change in one place still the same picture everywhere else? By outline, on the same
+    canvas: a head turned straight, a crest moved or a tail made short leaves most of it."""
+    import numpy as np
+    from PIL import Image
+    import texproject as T
+    try:
+        a, b = (T._drawing_mask(np.asarray(Image.open(x).convert("RGB").resize((512, 512), Image.LANCZOS))) for x in
+                (png, changed))
+    except Exception as exc:  # noqa: BLE001
+        log.info("parts: the corrected picture could not be compared (%s)", exc)
+        return False
+    return T._iou(a, b) >= SAME_OUTLINE
+
+
 def arms_beside_wings(png: str, llm) -> Optional[bool]:
     """Does the reference picture of a winged character show arms or hands? None without an answer (5.66.0)."""
     if llm is None:
@@ -764,7 +828,9 @@ def run_parts(client, jid: str) -> None:
     if body == "quadruped":
         vtext += "." + PROFILE.format(far=far)
         if tail:                                 # the rabbit's side picture had none, and its tail came out as a slab
-            vtext += "Its whole tail can be seen at the rump, with the size and shape the sheet gives it. "
+            vtext += (f"Its tail can be seen at the rump: {short_tail(description, animal)}. "
+                      if short_tail(description, animal) else
+                      "Its whole tail can be seen at the rump, with the size and shape the sheet gives it. ")
     elif top:
         vtext += ". " + CENTRED.format(what=top, seen="seen from the front")
 
@@ -824,23 +890,34 @@ def run_parts(client, jid: str) -> None:
                 a_cj, a_png, bad = cj2, png2, bad2
                 notes.append("the reference picture was drawn again: the first one had something the sheet does not")
             _report("reference_picture", "the reference picture", bad)
-    # 5.66.2: one thing wrong with a good picture is changed in that picture, not drawn anew
-    for key, wrong, ask, said in (
-            ("head", lambda png: head_turned(png, llm), STRAIGHTEN.format(animal=animal, far=far),
-             "the head was turned to the viewer in the side picture") if body == "quadruped" else (None,) * 4,
-            ("crest", lambda png: off_centre(png, top, llm), CENTRE_IT.format(what=top),
-             f"the {top} was drawn to one side of the head") if top and body != "quadruped" else (None,) * 4):
-        if not (key and a_png and judged(f"{key}_a", lambda: wrong(a_png))):
+    # 5.66.2: one thing wrong with a good picture is changed in that picture, not drawn anew. 5.66.3: the head
+    # and a short tail always, because the vision model did not see them (Bison Chief's turned head and Matriarch's long
+    # tail both passed); the crest only when it is off the middle, which the vision model did see. The changed picture
+    # is used unless it is another picture altogether
+    fixes = []
+    if body == "quadruped":
+        fixes.append(("head", lambda png: head_turned(png, llm), straighten(animal, description, p.get("expected_parts")),
+                      "the head turned to the viewer in the side picture"))
+        if tail and short_tail(description, animal):
+            fixes.append(("tail", None, SHORT_TAIL.format(animal=animal, tail=short_tail(description, animal)), ""))
+    elif top:
+        fixes.append(("crest", lambda png: off_centre(png, top, llm), CENTRE_IT.format(what=top),
+                      f"the {top} to one side of the head"))
+    done = []
+    for key, wrong, ask, said in fixes if a_png else []:
+        if key == "crest" and not judged("crest_a", lambda: wrong(a_png)):
             continue
         cj2, png2 = edit(f"ref_a_{key}", f"correcting the reference picture: the {key} (FLUX Klein)", ask, [a_cj],
                          seed + 3 * SEED_STEP)
-        still = judged(f"{key}_a2", lambda: wrong(png2)) if png2 else True
-        if png2 and not still:
+        if judged(f"{key}_kept", lambda: bool(png2) and still_the_same(a_png, png2)):
             a_cj, a_png = cj2, png2
-            notes.append(f"{said}: corrected before anything was built from it")
-        else:
-            checks.append(failed("reference_picture", "needs_review", f"{said}, and correcting it did not work: look at "
-                                                                      "the model from the front and the top"))
+            done.append({"head": "the head in line with the body", "tail": f"the tail {short_tail(description, animal)}",
+                         "crest": f"the {top} on the middle line of the head"}[key])
+        if wrong and judged(f"{key}_a2", lambda: wrong(a_png)):
+            checks.append(failed("reference_picture", "needs_review", f"the reference picture shows {said}, and correcting it "
+                                 "did not work: look at the model from the front and the top"))
+    if done:
+        notes.append(f"the reference picture was gone over once more before anything was built from it: {_join(done)}")
     files["reference_png"] = (S._get(a_cj).get("files") or {}).get("png")
     if off and a_png and not prod.get("checked_a"):
         seen = still_visible(a_png, off, llm)  # an item the reference picture doesn't show is not built
