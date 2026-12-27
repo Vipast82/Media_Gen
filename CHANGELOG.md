@@ -1,5 +1,40 @@
 # Changelog
 
+## 5.67.0 (2026-12-27)
+Deploy: `bash deploy.sh mcp`, once. After that, settings change on the console's new **Settings** page, without a restart.
+
+**What has run.** On a test machine, not on the server: a real Foundry-Router (0.181.410) with a stand-in model server behind
+it, and Media_Gen beside it. The page listed the personas, tested writing and pictures, saved, and kept the values over a
+restart; changing a persona's model in Foundry-Router changed who answered the next request with nothing done in Media_Gen.
+The new test changes every setting live and compares each module with what a restart gives.
+**Not run yet:** anything on the server, a real job through Foundry-Router, and a real model behind it.
+
+**Added**
+- **Settings page** (System, Settings): the language model, engines, checks and retries, lengths, loudness, queue, memory,
+  uploads, clean-up, the other services' addresses, and access. A saved value is used at once (a running job takes it from its
+  next step), wins over the app's YAML, and stays after a restart. "Undo" goes back to the YAML. Kept in
+  `state/settings.json`, readable by the server only.
+- **Foundry-Router as the language model.** Enter `http://<router>:11435` and a client key made there (Access, Clients &
+  keys); its personas are listed to pick from. The model behind a persona is changed in Foundry-Router only. The page warns
+  when a persona may use cloud models, because prompts and pictures of private libraries go there too.
+- **A second model for pictures** (`PROMPT_LLM_VISION_MODEL`), for when the one that writes cannot see. Blank: the same one.
+- A Test button (one short answer, one picture) that works before saving. Health shows which model last answered.
+
+**Changed**
+- One function talks to the language model; four copies of it are gone. An error that arrives inside a normal reply
+  (Foundry-Router's late errors) counts as an error, and a step waits while the router has no model to offer.
+- "Defaults for new jobs" moved from Health to Settings.
+- A general job time limit raised on the page now also raises the heavy tools' own limits.
+
+**Safety**
+- A saved key goes only to the address it was given for. A new address starts without one.
+- Changing where prompts go or a service's address needs the private PIN when one is set. Service addresses do not change while a job runs.
+- Password, token and host names ask for the current password, count as sign-in attempts, and refuse a change that would lock this browser out.
+- Secrets are never shown again or logged.
+
+**Still needs a restart:** a new version, ports, mounted folders, ComfyUI's version and start options, and which graphics card
+a container gets. The page lists them with the reason.
+
 ## 5.66.3 (2026-12-27)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the eight test builds on 5.66.2 looked at from all 16 views.
 

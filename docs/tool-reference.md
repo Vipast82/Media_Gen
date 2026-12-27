@@ -1286,6 +1286,9 @@ most 0.25 s). Needs the singer service; without it the plan is unchanged.
 - `segment_image(engine="sam3")`: SAM 3.1 cuts out what a short noun phrase names, with crisp object edges.
   `"wevisone"` understands longer descriptions; `"auto"` follows the server default.
 - Direct3D-V3 1.1 on the built-in refiner (`refiner="direct3d_native"`): its stage files are used once installed.
+- Server settings (5.67.0; `GET /api/settings`, `POST /api/settings {"changes": {"MAX_QUEUE": "30"}}`, `null` goes back to the
+  YAML): every setting that changes without a restart, all or nothing. `POST /api/settings/llm/models` and `/api/settings/llm/test`
+  list and try language models at an address that is not saved yet. Secrets are write-only.
 - Server defaults (`GET/POST /api/prefs`): `bgm_quality` (standard/high), `segment_engine` (wevisone/sam3),
   `d3d_version` (1.0/1.1) and `refiner_auto` (direct3d/direct3d_native, the refiner "auto" picks for several views), `refiner_single` (direct3d_native/hi3d, the one for a single picture, 5.62.1) and `d3d_precision` (int8/bf16, the Direct3D-V3 1.1 stage files).
 - Consent flags default to true. The model trash is emptied after `TRASH_KEEP_DAYS` (7).

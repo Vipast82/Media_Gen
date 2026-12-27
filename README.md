@@ -85,12 +85,17 @@ To update: unpack the release (or pull) and run `bash deploy.sh` from its folder
 
 ### Main settings (environment variables of `media-mcp`)
 
+Nearly all of these can be changed on the console's **Settings** page while the server runs. A value saved there wins over the
+variable and is kept in `state/settings.json`; "Undo" goes back to the variable. Ports, folders and the few others listed
+under "Needs a restart" on that page stay in the compose file.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `PUBLIC_BASE_URL` | `http://localhost:8190` | The address clients use; download links are built from it |
 | `COMFY_URL` | `http://comfyui:8188` | ComfyUI |
 | `LEVO_URL`, `SINGER_URL`, `RIG_URL` | empty | The helper services (their tools are off when empty); `SINGER_DIR` and `RIG_DIR` are the folders shared with them |
-| `PROMPT_LLM_URL`, `PROMPT_LLM_MODEL`, `PROMPT_LLM_KEY` | empty | OpenAI-compatible LLM for scripts, plans and prompt rewriting |
+| `PROMPT_LLM_URL`, `PROMPT_LLM_MODEL`, `PROMPT_LLM_KEY` | empty | OpenAI-compatible LLM for scripts, plans and prompt rewriting. With Foundry-Router: `http://ROUTER_IP:11435/v1`, a persona's name as the model, and a client key made there; the model behind the persona is then chosen in Foundry-Router |
+| `PROMPT_LLM_VISION_MODEL` | empty | Another model for looking at pictures. Empty: the same one |
 | `GUI_PASSWORD` | empty | Console password. Empty means anyone who can reach the port can use the console |
 | `MCP_TOKEN` | empty | Bearer token for `/mcp`. With a token and no `GUI_PASSWORD`, the console asks for the token as its password, and scripts send it to `/api/*` as `Authorization: Bearer` (otherwise the console API would run the same tools without it). `CONSOLE_OPEN=1` leaves the console open anyway |
 | `UI_HOSTS` | empty | Extra host names the console answers on (for a reverse proxy) |
@@ -115,6 +120,7 @@ This is built for a trusted home or lab network.
 - `/mcp`, `/upload` and `/files` have no authentication. Do not expose the port to the internet.
 - Set `GUI_PASSWORD` if other people share the network: the console can delete files and models and holds your Hugging Face token.
 - The console never needs the Docker socket. Mounting it (for the log viewer and restart buttons) gives the container root-equivalent access to the host; leave it out unless you want that.
+- Settings saved on the console live in `state/settings.json` (mode 600), the language model's key and the console password among them. A saved key is sent only to the address it was saved with.
 - Saved tokens live in `state/secrets/` (mode 600) and are never shown again or logged.
 - ComfyUI itself has no login. Keep it on the LAN, and see "Ports the compose file publishes" below.
 - `MCP_TOKEN` guards `/mcp` only. Links to files in the ordinary (non-private) libraries are open by design: whoever has a link can fetch the file, with or without the token or the console password, so that chat clients can show results.

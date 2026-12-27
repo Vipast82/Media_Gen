@@ -103,18 +103,7 @@ def _parts_dir(job: dict) -> Path:
 
 
 def _llm_json(system: str, user: str, max_tokens: int = 5000, temperature: float = 0.6, _retry: bool = True) -> dict:
-    import httpx
-    body = {"model": S.PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-    try:
-        body.update(S.llm_extra())                 # 5.51: only a JSON object, never the messages
-    except json.JSONDecodeError:
-        pass
-    headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
-    resp = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(S.PROMPT_LLM_TIMEOUT, 300))
-    if resp.status_code != 200:
-        raise RuntimeError(f"local LLM HTTP {resp.status_code}: {resp.text[:200]}")
-    out = resp.json()["choices"][0]["message"].get("content") or ""
+    out = S.llm_chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens, temperature, 300)
     try:
         return S.parse_llm_json(out)
     except ValueError as exc:

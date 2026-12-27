@@ -341,7 +341,7 @@ def register(server) -> None:
     global S
     S = server
     S.LOCAL_RUNNERS["duet"] = run_duet
-    S.RUN_TIMEOUTS["duet"] = max(S.JOB_TIMEOUT, 3 * 3600)
+    S.RUN_TIMEOUTS["duet"] = 3 * 3600
 
     @S.mcp.tool(description=DOC_DUET + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE)
     def make_duet_song(caption: str, lyrics: str, voice_b: str, voice_consent: bool = True,

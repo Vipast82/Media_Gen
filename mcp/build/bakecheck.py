@@ -240,10 +240,11 @@ def check(glb, repair: bool = False) -> dict:
 AO_IN_COLOUR = float(__import__("os").environ.get("AO_IN_COLOUR", "0.6"))
 
 
-def ao_into_colour(glb, strength: float = AO_IN_COLOUR) -> Optional[str]:
+def ao_into_colour(glb, strength: Optional[float] = None) -> Optional[str]:
     """5.51: Roblox's SurfaceAppearance has no ambient-occlusion slot (colour, normal, roughness, metalness only), so
     the baked AO was dropped on import and creases rendered flat. Multiply it into the colour map (1 - strength *
     (1 - ao)) and take the AO map off the material, so no viewer darkens the model twice. -> a note, or None."""
+    strength = AO_IN_COLOUR if strength is None else strength          # read per call: it can change while running
     if strength <= 0:
         return None
     import texproject as T

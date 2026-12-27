@@ -1304,4 +1304,4 @@ def register(server) -> None:
     global S
     S = server
     S.LOCAL_RUNNERS["mesh3d_parts"] = run_parts
-    S.RUN_TIMEOUTS["mesh3d_parts"] = max(S.JOB_TIMEOUT, 6 * 3600)
+    S.RUN_TIMEOUTS["mesh3d_parts"] = 6 * 3600

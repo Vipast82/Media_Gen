@@ -49,6 +49,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
+import livesettings   # 5.67.0: what was saved on the Settings page goes into the environment before anything reads it
+livesettings.load()
+
 try:
     import freevram  # unload VRAM before the big decodes (freevram.py)
 except ImportError:  # pragma: no cover
@@ -59,7 +62,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.66.3"
+SERVER_VERSION = "5.67.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -97,6 +100,8 @@ LIB_RESERVED = {"comfyui", "files", "api", "mcp", "upload", "uploads", "state", 
 # Gemma 12B enhancer, which barely fits next to LTX on the 4060 Ti and takes ~10 minutes.
 PROMPT_LLM_URL = os.environ.get("PROMPT_LLM_URL", "").rstrip("/")          # e.g. http://<llm-host>:8080/v1
 PROMPT_LLM_MODEL = os.environ.get("PROMPT_LLM_MODEL", "")
+# 5.67.0: a model of its own for looking at pictures (Foundry-Router: another persona); empty = the one above
+PROMPT_LLM_VISION_MODEL = os.environ.get("PROMPT_LLM_VISION_MODEL", "").strip()
 PROMPT_LLM_KEY = os.environ.get("PROMPT_LLM_KEY", "")
 PROMPT_LLM_TIMEOUT = int(os.environ.get("PROMPT_LLM_TIMEOUT", "240"))
 PROMPT_LLM_VISION = os.environ.get("PROMPT_LLM_VISION", "true").lower() in ("1", "true", "yes")
@@ -122,7 +127,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 # 5.63.1: one line per status poll (up to four a second) pushed everything else out of the 400 lines the console shows
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("media-mcp")
-LOG_BUFFER: "deque[str]" = deque(maxlen=int(os.environ.get("LOG_BUFFER_LINES", "3000")))
+# the lines kept so far go along when the setting changes (livesettings runs this line again)
+LOG_BUFFER: "deque[str]" = deque(list(globals().get("LOG_BUFFER") or ()), maxlen=int(os.environ.get("LOG_BUFFER_LINES", "3000")))
 
 
 _redact_cache: dict = {"t": 0.0, "names": set()}
@@ -837,7 +843,7 @@ BUILDERS = {
 }
 AUDIO_KINDS = ("music", "bgm", "sfx")
 FINISHERS: dict = {}             # job kind -> function(jid, history entry) for kinds added by modules (mesh3d: model3d)
-RUN_TIMEOUTS: dict = {}          # workflow -> seconds one ComfyUI run may take (default JOB_TIMEOUT)
+RUN_TIMEOUTS: dict = {}          # workflow -> seconds one ComfyUI run may take at least (JOB_TIMEOUT when that is longer)
 HEALTH_EXTRA: list = []          # functions(info) that add lines to /health (run in a worker thread)
 PROMPT_REWRITERS: dict = {}      # workflow name -> function(prompt, start picture path or None) -> prompt (other video engines)
 
@@ -2345,18 +2351,69 @@ def _llm_ready() -> bool:
     return bool(PROMPT_LLM_URL and PROMPT_LLM_MODEL)
 
 
-_VISION = {"state": "not checked yet", "at": 0.0, "busy": False}
+class LLMDown(RuntimeError):
+    """The prompt LLM, or the model behind Foundry-Router, is not there right now: worth waiting for (with_llm)."""
 
 
-def _vision_probe() -> None:
+LLM_LAST: dict = {}              # "text" / "pictures" -> {"at", "model", "served_by"} of the last answer (Health page)
+
+
+def has_pictures(messages: list) -> bool:
+    return any(isinstance(p, dict) and p.get("type") == "image_url"
+               for m in messages for p in (m.get("content") if isinstance(m.get("content"), list) else ()))
+
+
+def llm_target(pictures: bool = False) -> dict:
+    """Where the next request goes. Read afresh for every request, and together: a change on the Settings page never
+    sends one server's key or model name to another."""
+    with livesettings.LOCK:
+        return {"url": PROMPT_LLM_URL, "key": PROMPT_LLM_KEY, "timeout": PROMPT_LLM_TIMEOUT,
+                "model": (PROMPT_LLM_VISION_MODEL if pictures else "") or PROMPT_LLM_MODEL}
+
+
+def llm_headers(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def llm_chat(messages: list, max_tokens: int, temperature: float, timeout: float = 0, target: Optional[dict] = None) -> str:
+    """5.67.0: the one place that talks to the prompt LLM (there were seven copies). The answer's text, thinking cut off.
+    timeout: at least this many seconds, whatever PROMPT_LLM_TIMEOUT says. Raises httpx errors when the server cannot
+    be reached, LLMDown when it says the model is not there, RuntimeError for any other refusal."""
+    pictures = has_pictures(messages)
+    t = target or llm_target(pictures)
+    body = {"model": t["model"], "temperature": temperature, "max_tokens": max_tokens, "messages": messages, **llm_extra()}
+    resp = httpx.post(f"{t['url']}/chat/completions", json=body, headers=llm_headers(t["key"]),
+                      timeout=max(t["timeout"], timeout))
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    err = data.get("error") if isinstance(data, dict) else None
+    # Foundry-Router holds a slow request open with status 200, so a failure can also come in a 200 answer's body
+    if resp.status_code != 200 or err or not isinstance(data, dict) or not data.get("choices"):
+        code = str(err.get("code") or "") if isinstance(err, dict) else ""
+        said = str((err.get("message") if isinstance(err, dict) else err) or resp.text)[:200]
+        down = resp.status_code in (502, 503, 504) or code in ("route_unavailable", "list_unavailable")
+        raise (LLMDown if down else RuntimeError)(
+            f"prompt LLM HTTP {resp.status_code}: {said}" if resp.status_code != 200 else f"prompt LLM: {said}")
+    if target is None:
+        LLM_LAST["pictures" if pictures else "text"] = {"at": time.time(), "model": t["model"],
+                                                        "served_by": str(data.get("served_by") or "")[:200]}
+    out = (data["choices"][0].get("message") or {}).get("content") or ""
+    return re.sub(r"<think>.*?</think>", "", out, flags=re.S)
+
+
+_VISION = {"state": "not checked yet", "at": 0.0, "busy": False, "round": 0}
+
+
+def vision_test(target: Optional[dict] = None) -> str:
     """Ask the prompt LLM about a panel-size test picture the way the comic check does (system prompt, picture, JSON
     answer, the same request code): answers that, or why not. Round 9: the comic picture checks got no answer and
-    nobody could tell."""
+    nobody could tell. target: another address or model than the one in use (the Settings page's test)."""
     import base64
     import io
     import random as _r
     from PIL import Image, ImageDraw
-    import producer as _producer
     try:
         rnd = _r.Random(7)
         im = Image.new("RGB", (1216, 832), (90, 120, 150))
@@ -2369,18 +2426,24 @@ def _vision_probe() -> None:
         buf = io.BytesIO()
         im.save(buf, "PNG")
         t0 = time.time()
-        data = _producer._llm_json("You check pictures. Answer only with JSON: {\"colour\": \"<the colour of the big "
-                                   "square in the middle>\"}",
-                                   [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"
-                                                                        + base64.b64encode(buf.getvalue()).decode()}},
-                                    {"type": "text", "text": "What colour is the square in the middle?"}], 200, 0.0)
+        data = _llm_json("You check pictures. Answer only with JSON: {\"colour\": \"<the colour of the big "
+                         "square in the middle>\"}",
+                         [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                              + base64.b64encode(buf.getvalue()).decode()}},
+                          {"type": "text", "text": "What colour is the square in the middle?"}], 200, 0.0, target=target)
         said = str(data.get("colour") or data).lower()
         took = time.time() - t0
-        state = (f"ok ({took:.0f} s for a panel-size picture)" if "red" in said else
-                 f"answers, but doesn't see the picture (said: {said[:40]!r})")
+        return (f"ok ({took:.0f} s for a panel-size picture)" if "red" in said else
+                f"answers, but doesn't see the picture (said: {said[:40]!r})")
     except Exception as exc:  # noqa: BLE001
-        state = f"not answering pictures ({str(exc)[:160] or type(exc).__name__})"
-    _VISION.update(state=state, at=time.time(), busy=False)
+        return f"not answering pictures ({str(exc)[:160] or type(exc).__name__})"
+
+
+def _vision_probe() -> None:
+    mine = _VISION["round"]
+    state = vision_test()
+    if mine == _VISION["round"]:               # the model was changed meanwhile: this answer is about the old one
+        _VISION.update(state=state, at=time.time(), busy=False)
 
 
 def note_comic_vision(missed: int, total: int, why: str) -> None:
@@ -2419,18 +2482,8 @@ def _llm_video_prompt(prompt: str, image: Optional[str] = None) -> str:
         content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}, {"type": "text", "text": text}]
     else:
         content = text
-    body = {"model": PROMPT_LLM_MODEL, "temperature": 0.7, "max_tokens": 3000,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
-    try:
-        body.update(llm_extra())
-    except json.JSONDecodeError:
-        log.warning("PROMPT_LLM_EXTRA is not valid JSON; ignored")
-    headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
-    resp = httpx.post(f"{PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=PROMPT_LLM_TIMEOUT)
-    if resp.status_code != 200:
-        raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:200]}")
-    out = resp.json()["choices"][0]["message"].get("content") or ""
-    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip().strip('"').strip()
+    out = llm_chat([{"role": "system", "content": system}, {"role": "user", "content": content}], 3000, 0.7)
+    out = out.strip().strip('"').strip()
     if len(out) < 20:
         raise RuntimeError("prompt LLM returned an empty answer")
     return out[:4000]
@@ -2531,7 +2584,7 @@ def _run_timeout(job: dict) -> int:
         chars = sum(len(str(l.get("text") or "")) for l in p.get("lines") or [])
         per = 6.0 if p["engine"] == "drama" else 2.0          # seconds of work per second of speech (generous)
         return int(max(JOB_TIMEOUT, 600 + chars / 14.0 * per))
-    return RUN_TIMEOUTS.get(job.get("workflow"), JOB_TIMEOUT)
+    return max(JOB_TIMEOUT, RUN_TIMEOUTS.get(job.get("workflow"), 0))       # 5.67.0: compared here, as JOB_TIMEOUT can change
 
 
 # How long a job waits for ComfyUI to come back when it goes away mid-job (a crash or a restart): it restarts on its
@@ -5975,27 +6028,20 @@ def parse_llm_json(out: str) -> dict:
         return json.loads(repair(text.replace("\u201c", '"').replace("\u201d", '"')))
 
 
-def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float = 0.5, _retry: bool = True) -> dict:
+def _llm_json(system: str, content, max_tokens: int = 1200, temperature: float = 0.5, _retry: bool = True,
+              timeout: float = 180, target: Optional[dict] = None) -> dict:
     """One JSON object from the prompt LLM. content is text, or a list of OpenAI content parts (text + image).
     An answer that isn't valid JSON even after repair is asked for once more, cooler."""
-    body = {"model": PROMPT_LLM_MODEL, "temperature": temperature, "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
-    try:
-        body.update(llm_extra())
-    except json.JSONDecodeError:
-        pass
-    headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
-    resp = httpx.post(f"{PROMPT_LLM_URL}/chat/completions", json=body, headers=headers, timeout=max(PROMPT_LLM_TIMEOUT, 180))
-    if resp.status_code != 200:
-        raise RuntimeError(f"prompt LLM HTTP {resp.status_code}: {resp.text[:160]}")
-    out = resp.json()["choices"][0]["message"].get("content") or ""
+    out = llm_chat([{"role": "system", "content": system}, {"role": "user", "content": content}], max_tokens, temperature,
+                   timeout, target)
     try:
         return parse_llm_json(out)
     except ValueError as exc:                     # JSONDecodeError is a ValueError
         if _retry:
             log.info("prompt LLM answer was not valid JSON (%s); asking once more", str(exc)[:80])
             return _llm_json(system + "\nAnswer with one valid JSON object only: double quotes, commas between "
-                             "items, no comments.", content, max_tokens, min(temperature, 0.3), _retry=False)
+                             "items, no comments.", content, max_tokens, min(temperature, 0.3), _retry=False,
+                             timeout=timeout, target=target)
         raise RuntimeError("the prompt LLM did not answer with valid JSON") from exc
 
 
@@ -6008,7 +6054,7 @@ def with_llm(jid: str, ask):
     of failing on "Connection refused". Steps with a fallback do not use this: they carry on without the LLM."""
     try:
         return ask()
-    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, LLMDown) as exc:
         log.warning("job %s: the prompt LLM is not reachable (%s); waiting up to %d s", jid, exc, LLM_DOWN_WAIT)
     prog, start = (_get(jid) or {}).get("progress"), time.time()
     while time.time() - start < LLM_DOWN_WAIT:
@@ -6016,13 +6062,16 @@ def with_llm(jid: str, ask):
             raise JobCancelled()
         _update(jid, progress=f"the prompt LLM is not reachable; waiting for it ({int(time.time() - start)} s)")
         time.sleep(5)
+        t = llm_target()
         try:
-            httpx.get(f"{PROMPT_LLM_URL}/models", timeout=5,
-                      headers={"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}).raise_for_status()
+            httpx.get(f"{t['url']}/models", timeout=5, headers=llm_headers(t["key"])).raise_for_status()
         except Exception:  # noqa: BLE001
             continue
         _update(jid, progress=prog)
-        return ask()
+        try:
+            return ask()
+        except LLMDown:                  # 5.67.0: Foundry-Router answers, the model behind it does not yet
+            time.sleep(10)
     raise RuntimeError(f"the prompt LLM did not come back within {LLM_DOWN_WAIT // 60} minutes; start it and Retry")
 
 
@@ -8732,25 +8781,26 @@ async def _llm_probe() -> Optional[str]:
         return None
     if time.time() - _LLM_PROBE["at"] < 60:
         return _LLM_PROBE["state"]
-    state = None
+    state, t = None, llm_target()
     try:
-        headers = {"Authorization": f"Bearer {PROMPT_LLM_KEY}"} if PROMPT_LLM_KEY else {}
         async with httpx.AsyncClient(timeout=5) as lc:
-            r = await lc.get(PROMPT_LLM_URL.rstrip("/") + "/models", headers=headers)
+            r = await lc.get(t["url"] + "/models", headers=llm_headers(t["key"]))
         if r.status_code in (401, 403):
-            state = f"wrong or missing API key (HTTP {r.status_code}): check PROMPT_LLM_KEY in the app's settings"
+            state = f"wrong or missing API key (HTTP {r.status_code}): check the key on the console's Settings page"
         elif r.status_code >= 500:
             state = f"not answering (HTTP {r.status_code})"
     except Exception as exc:  # noqa: BLE001
         state = f"not reachable ({type(exc).__name__})"
-    _LLM_PROBE.update(at=time.time(), state=state)
+    if t == llm_target():                      # not when the address was changed while this one was being asked
+        _LLM_PROBE.update(at=time.time(), state=state)
     return state
 
 
 async def health_info() -> tuple[dict, bool]:
     llm_problem = await _llm_probe()
     info: dict = {"comfyui": "unknown", "workflows": {}, "active_jobs": _active_count(),
-                  "prompt_llm": (f"{PROMPT_LLM_MODEL} at {PROMPT_LLM_URL}" + (f" - {llm_problem}" if llm_problem else "")
+                  "prompt_llm": (f"{PROMPT_LLM_MODEL}" + (f", pictures {PROMPT_LLM_VISION_MODEL}" if PROMPT_LLM_VISION_MODEL else "")
+                                 + f" at {PROMPT_LLM_URL}" + (f" - {llm_problem}" if llm_problem else "")
                                  if _llm_ready() else "not configured"),
                   "picture_check": vision_status()}
     try:
@@ -8992,23 +9042,92 @@ def _install_structured() -> None:
     srv.request_handlers[mt.CallToolRequest] = handler
 
 
+def _retext(pairs: list) -> None:
+    """5.67.0: tool descriptions and the server's instructions name a few settings (the upload address, clip lengths,
+    licence limits). They are written once at start, so a change is carried into them here."""
+    pairs = [(a, b) for a, b in pairs if a and a != b]
+    if not pairs:
+        return
+
+    def put(x):
+        if isinstance(x, str):
+            for a, b in pairs:
+                x = x.replace(a, b)
+            return x
+        if isinstance(x, dict):
+            return {k: put(v) for k, v in x.items()}
+        return [put(v) for v in x] if isinstance(x, list) else x
+    mcp._mcp_server.instructions = put(mcp._mcp_server.instructions)
+    for tool in mcp._tool_manager.list_tools():
+        tool.description, tool.parameters = put(tool.description), put(tool.parameters)
+    for mod, attr in (("mcp_compat", "FULL_DOCS"), ("mcp_compat", "FULL_SCHEMAS"), ("private", "CONSOLE_DOC")):
+        d = getattr(sys.modules.get(mod), attr, None)
+        if isinstance(d, dict):
+            d.update(put(d))
+
+
+_COMMERCIAL_TEXT = (("every model works in every library. ", "commercial ones only use commercially licensed models. "),
+                    ("Every model works in every library (the game is a personal, in-house project).",
+                     "Commercial libraries (game = Animal Uprising) only use commercially licensed models."))
+_BAKED = {"base": PUBLIC_BASE_URL, "clip": LTX_MAX_SECONDS, "long": LONG_MAX_SECONDS, "limits": COMMERCIAL_LIMITS}
+
+
+@livesettings.on_change
+def _settings_changed(names: set, before: dict) -> None:
+    """What a new value needs beyond being read: remembered answers forgotten, texts and lists that carry it redone."""
+    if any(n.startswith("PROMPT_LLM_") for n in names):
+        _LLM_PROBE.update(at=0.0, state=None)
+        _VISION.update(state="not checked yet", at=0.0, busy=False, round=_VISION["round"] + 1)
+        LLM_LAST.clear()
+    if "COMFY_URL" in names:
+        _MODEL_LIST_CACHE.clear()
+        _ltx25_blank_name.clear()                 # the blank picture was uploaded to the other ComfyUI
+    _HEALTH_ANSWER["t"] = 0.0
+    if names & {"ALLOWED_HOSTS"} and mcp.settings.transport_security is not None:
+        new = _security()                         # the MCP transport keeps this object, so it is filled in, not replaced
+        for k in ("allowed_hosts", "allowed_origins", "enable_dns_rebinding_protection"):
+            setattr(mcp.settings.transport_security, k, getattr(new, k))
+    if "PUBLIC_BASE_URL" in names:
+        _CLIENT_BASES.add(_BAKED["base"])         # links given out before still resolve as ours
+    if "CAPTION_THREADS" in names and studio:
+        with studio._whisper_lock:                # loaded models keep the thread count they were loaded with
+            studio._whisper_models.clear()
+            studio._whisper.update(model=None, name=None)
+    was, _now = dict(_BAKED), {"base": PUBLIC_BASE_URL, "clip": LTX_MAX_SECONDS, "long": LONG_MAX_SECONDS, "limits": COMMERCIAL_LIMITS}
+    _BAKED.update(_now)
+    clip = "2-{:g} for one clip (default 5). Longer, up to {:g}"
+    pairs = [(was["base"] + "/upload", _now["base"] + "/upload"),
+             (clip.format(was["clip"], was["long"]), clip.format(_now["clip"], _now["long"]))]
+    if was["limits"] != _now["limits"]:
+        pairs += [(a, b) if _now["limits"] else (b, a) for a, b in _COMMERCIAL_TEXT]
+    _retext(pairs)
+    if was["limits"] != _now["limits"] and mcp_compat:
+        mcp_compat.set_libraries(sys.modules[__name__])
+    if (was["clip"], was["long"]) != (_now["clip"], _now["long"]) and private:
+        private.refresh_listing()
+
+
 class _TokenGate:
     """Optional bearer token for the MCP endpoints (/mcp, /sse, /messages/): set MCP_TOKEN and send
     'Authorization: Bearer <token>' (Foundry Router: the server's token field). Unset = open, as before. The console,
-    /files, /upload and /health keep their own rules."""
+    /files, /upload and /health keep their own rules. 5.67.0: always there and read per call, so the token can be set,
+    changed and removed while the server runs."""
 
-    def __init__(self, app, token: str):
+    def __init__(self, app):
         self.app = app
-        self.token = token.encode()
 
     async def __call__(self, scope, receive, send):
+        token = os.environ.get("MCP_TOKEN", "").strip().encode()
+        if not token:
+            await self.app(scope, receive, send)
+            return
         if scope.get("type") == "http" and (scope.get("path") or "").rstrip("/") in ("/mcp", "/sse") \
                 or (scope.get("path") or "").startswith("/messages"):
             import hmac
             hdr = dict(scope.get("headers") or [])
             auth = hdr.get(b"authorization", b"")
             given = auth[7:].strip() if auth[:7].lower() == b"bearer " else hdr.get(b"x-api-key", b"")
-            if not given or not hmac.compare_digest(given, self.token):
+            if not given or not hmac.compare_digest(given, token):
                 body = b'{"error": "unauthorized: this media server needs its MCP token (Authorization: Bearer ...)"}'
                 await send({"type": "http.response.start", "status": 401,
                             "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")]})
@@ -9028,8 +9147,7 @@ def build_app():
                 app.router.routes.append(route)
     _install_structured()
     app = mcp_compat.McpPathFix(app) if mcp_compat else app
-    token = os.environ.get("MCP_TOKEN", "").strip()
-    return _TokenGate(app, token) if token else app
+    return _TokenGate(app)
 
 
 # ---------------------------------------------------------------- studio: editing, captions, graphics (studio.py)

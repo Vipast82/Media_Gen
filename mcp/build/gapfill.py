@@ -606,10 +606,10 @@ def register(server) -> None:
     # 5.65.1: both run on the CPU in the singer service, so they go in the lane beside the GPU queue (a 5-second beat
     # job waited behind an hour of dance videos); while the singer service is busy with another job they wait for it
     S.LIGHT_WORKFLOWS.update({"beat_grid", "voice_isolate"})
-    S.RUN_TIMEOUTS["beat_grid"] = max(S.JOB_TIMEOUT, 3600)
-    S.RUN_TIMEOUTS["voice_isolate"] = max(S.JOB_TIMEOUT, 6 * 3600)
-    S.RUN_TIMEOUTS["video_matte"] = max(S.JOB_TIMEOUT, 4 * 3600)
-    S.RUN_TIMEOUTS["image_layers"] = max(S.JOB_TIMEOUT, 3600)
+    S.RUN_TIMEOUTS["beat_grid"] = 3600
+    S.RUN_TIMEOUTS["voice_isolate"] = 6 * 3600
+    S.RUN_TIMEOUTS["video_matte"] = 4 * 3600
+    S.RUN_TIMEOUTS["image_layers"] = 3600
     S.MODEL_LICENSES.update(LICENSES)
     try:
         import requirements as rq

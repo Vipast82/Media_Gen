@@ -491,8 +491,8 @@ def register(server) -> None:
     global S
     S = server
     S.BUILDERS.update({"longcat": build_longcat, "retake": build_retake})
-    S.RUN_TIMEOUTS["longcat"] = max(S.JOB_TIMEOUT, 4 * 3600)
-    S.RUN_TIMEOUTS["retake"] = max(S.JOB_TIMEOUT, 3600)
+    S.RUN_TIMEOUTS["longcat"] = 4 * 3600
+    S.RUN_TIMEOUTS["retake"] = 3600
     S.MODEL_LICENSES.update(LICENSES)
     S.EXPECTED_NODES[DFR_FILE] = DFR_NODES
     try:

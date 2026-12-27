@@ -289,8 +289,8 @@ def register(server) -> None:
     global S
     S = server
     S.BUILDERS.update(BUILDERS)
-    S.RUN_TIMEOUTS["remove_object"] = max(S.JOB_TIMEOUT, 3600)
-    S.RUN_TIMEOUTS["ace_flash"] = max(S.JOB_TIMEOUT, 3600)
+    S.RUN_TIMEOUTS["remove_object"] = 3600
+    S.RUN_TIMEOUTS["ace_flash"] = 3600
     S.MODEL_LICENSES.update(LICENSES)
     try:
         import requirements as rq

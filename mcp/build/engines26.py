@@ -728,15 +728,7 @@ QWEN_EDIT_SYSTEM = (
 
 def _qwen_rewriter(system: str):
     def rewrite(prompt: str, image=None) -> str:
-        import httpx
-        body = {"model": S.PROMPT_LLM_MODEL, "temperature": 0.5, "max_tokens": 600,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
-        body.update(S.llm_extra())
-        headers = {"Authorization": f"Bearer {S.PROMPT_LLM_KEY}"} if S.PROMPT_LLM_KEY else {}
-        r = httpx.post(f"{S.PROMPT_LLM_URL}/chat/completions", json=body, headers=headers,
-                       timeout=max(S.PROMPT_LLM_TIMEOUT, 120))
-        r.raise_for_status()
-        text = re.sub(r"<think>.*?</think>", "", r.json()["choices"][0]["message"].get("content") or "", flags=re.S)
+        text = S.llm_chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}], 600, 0.5, 120)
         text = re.sub(r"\s+", " ", text).strip().strip('"')
         if len(text) < 10 or text[:1] in "{[`":
             raise RuntimeError("the answer was not a plain prompt")
@@ -759,8 +751,8 @@ def register(server) -> None:
     S.PROMPT_REWRITERS.setdefault("qwen21_edit", _qwen_rewriter(QWEN_EDIT_SYSTEM))
     S.FINISHERS["it_frames"] = finish_frames
     S.LOCAL_RUNNERS["it_long"] = run_it_long
-    S.RUN_TIMEOUTS["it_long"] = max(S.JOB_TIMEOUT, 12 * 3600)
-    S.RUN_TIMEOUTS["infinitetalk"] = max(S.JOB_TIMEOUT, 3600)
+    S.RUN_TIMEOUTS["it_long"] = 12 * 3600
+    S.RUN_TIMEOUTS["infinitetalk"] = 3600
     S.MODEL_LICENSES.update(LICENSES)
     try:
         import requirements as rq

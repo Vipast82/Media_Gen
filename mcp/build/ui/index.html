@@ -394,6 +394,12 @@ details.more>summary{cursor:pointer;color:var(--muted);font-weight:550;margin-bo
 .prefs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));gap:4px 26px}
 .prefs .f{margin-bottom:14px}
 .prefs .help{margin:0 0 7px}
+.setgrid{display:grid;grid-template-columns:210px minmax(0,1fr);gap:24px;align-items:start}
+.setgrid .prefs .f{margin-bottom:20px}
+.setgrid .prefs .help{margin:5px 0 0}
+.setgrid #prefs .help{margin:0 0 7px}
+.setgrid section{scroll-margin-top:12px}
+@media (max-width:1000px){.setgrid section{scroll-margin-top:72px}.setgrid{grid-template-columns:minmax(0,1fr)}.setgrid .toolnav{display:none}}
 /* modal + toast */
 .scrim{position:fixed;inset:0;background:rgba(8,9,11,.72);display:grid;place-items:center;z-index:50;padding:20px}
 .modal{background:var(--panel);border:1px solid var(--line2);border-radius:12px;width:min(880px,100%);max-height:88vh;display:flex;flex-direction:column}
@@ -1324,7 +1330,7 @@ function lightbox(item, items, index = 0) {
 const NAV = [
   ["dashboard","Dashboard"],["create","Create"],["parody","Parody studio"],["playthrough","Playthroughs"],["jobs","Jobs"],
   "Library",["projects","Projects"],["files","Files"],["characters","Characters"],["brands","Brand kits"],["voices","Voices"],["uploads","Uploads"],["libraries","Libraries"],["private","Private"],
-  "System",["models","Models"],["compare","Compare"],["stats","Stats"],["health","Health"],["logs","Logs"],["connect","Connect"],
+  "System",["models","Models"],["compare","Compare"],["stats","Stats"],["settings","Settings"],["health","Health"],["logs","Logs"],["connect","Connect"],
 ];
 const navGroups = () => { const out = [{key: "main", title: null, items: []}]; for (const n of NAV) typeof n === "string" ? out.push({key: n.toLowerCase(), title: n, items: []}) : out[out.length - 1].items.push(n); return out; };
 const navShut = () => { try { return new Set(JSON.parse(localStorage.getItem("mg_navshut") || "[]")); } catch { return new Set(); } };
@@ -1497,7 +1503,7 @@ async function route() {
   main.tabIndex = -1;
   const firstDraw = state.drawn !== true;
   const pages = {dashboard: pgDashboard, create: pgCreate, parody: pgParody, playthrough: pgPlaythrough, jobs: pgJobs, job: pgJob, files: pgFiles, uploads: pgUploads,
-                 voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, private: pgPrivate, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, compare: pgCompare, stats: pgStats, health: pgHealth,
+                 voices: pgVoices, characters: pgCharacters, libraries: pgLibraries, private: pgPrivate, models: pgModels, projects: pgProjects, project: pgProject, brands: pgBrands, compare: pgCompare, stats: pgStats, settings: pgSettings, health: pgHealth,
                  logs: pgLogs, connect: pgConnect};
   try { await (pages[page] || pgDashboard)(main, rest.map(decodeURIComponent)); }
   catch (err) {
@@ -2666,7 +2672,7 @@ async function pgParody(main, [jid]) {
         <label class="f" style="margin:0;width:220px"><span class="l">Tone <span class="t">optional</span></span><input type="text" id="tone" placeholder="silly, deadpan…" value="${esc(dr.style)}"></label>
         <button type="button" class="btn" id="draftEmpty" ${d.llm ? "" : "disabled title='no local LLM configured'"}>Draft empty lines</button>
         <button type="button" class="btn ghost" id="draftAll" ${d.llm ? "" : "disabled"}>Redraft all</button></div>
-        <p class="help" style="margin-bottom:0">Strata writes a line for each number with the same syllable count. Edit anything you like; the badge shows the fit (green within one syllable). Leave a line empty to keep its original words, or type <code>-</code> to mute it. Click a time to hear the original line.</p></section>
+        <p class="help" style="margin-bottom:0">The language model writes a line for each number with the same syllable count. Edit anything you like; the badge shows the fit (green within one syllable). Leave a line empty to keep its original words, or type <code>-</code> to mute it. Click a time to hear the original line.</p></section>
       <div class="panel" style="padding:0"><div class="tw"><table class="plines"><thead><tr><th>#</th><th>Time</th><th>Original</th><th style="width:46%">New line</th><th>Fit</th></tr></thead><tbody>
         ${lines.map(l => `<tr data-n="${l.n}"><td class="faint">${l.n}</td>
           <td class="t"><button type="button" class="playt" data-play="${l.n}" aria-label="Play original line ${l.n}, at ${mmss(l.start)}">${mmss(l.start)}</button></td>
@@ -2743,11 +2749,11 @@ async function pgParody(main, [jid]) {
     if (only && !only.length) { toast("Every line already has words; use Redraft all to replace them"); return; }
     const btns = ["#draftEmpty", "#draftAll"].map(x => $(x));
     btns.forEach(b => b.disabled = true);
-    $("#saved").textContent = "Strata is writing… (up to a minute)";
+    $("#saved").textContent = "Writing… (up to a minute)";
     try {
       const r = await api(`/api/parody/${jid}/suggest`, {method: "POST", body: {topic: dr.topic, style: dr.style, only}});
       Object.entries(r.lines).forEach(([n, t]) => { const inp = $(`[data-line="${n}"]`); if (inp) { inp.value = t; $(`[data-fit="${n}"]`).innerHTML = fitBadge(t, byN[n].syllables); } });
-      toast(`Strata wrote ${Object.keys(r.lines).length} line(s)` + (r.missing.length ? `, skipped ${r.missing.length}` : ""));
+      toast(`Wrote ${Object.keys(r.lines).length} line(s)` + (r.missing.length ? `, skipped ${r.missing.length}` : ""));
       save();
     } catch (err) { if (err.status !== 0 && err.status !== 401) toast("The lines couldn't be drafted: " + err.message, true); $("#saved") && ($("#saved").textContent = ""); }
     finally { btns.forEach(b => b.disabled = false); }
@@ -4747,6 +4753,180 @@ function drawToolTimes(el, rows) {
     rows.slice(0, 8).map(r => `${toolName(r.name)}: ${fmtDur(r.run_median_s)}`).join("; ") + (rows.length > 8 ? `; and ${rows.length - 8} more` : ""));
 }
 
+/* ------------------------------------------------------------------ settings (5.67.0)
+   Every setting the server can change while it runs, in the groups the server names (GET /api/settings). Changes are
+   collected and saved together, so an address, its key and its model always arrive as one. */
+async function pgSettings(main, rest) {
+  let d = await api("/api/settings");
+  if (!main.isConnected) return;
+  const pend = {};                       // name -> new value; null = back to the app's YAML
+  let models = null, listNote = "", testNote = "", q = "";
+  const row = n => d.settings.find(s => s.name === n);
+  const val = s => s.name in pend ? (pend[s.name] === null ? (s.yaml ?? s.default ?? "") : pend[s.name]) : (s.value ?? "");
+  const n = () => Object.keys(pend).length;
+  const id = s => "st_" + s.name;
+  const words = (s, v) => s.kind === "switch" ? (v === "1" ? "on" : "off") : (((s.choices || []).find(c => c.value === v) || {}).label || v || "blank") + (s.unit && v !== "" ? " " + s.unit : "");
+  state.leaveGuard = () => n() > 0;
+  state.leaveText = "The changes on this page are not saved yet.";
+
+  const control = s => {
+    const v = val(s), at = `id="${id(s)}" data-set="${s.name}" aria-describedby="${id(s)}_h"`;
+    if (s.kind === "switch") return `<label class="toggle"><input type="checkbox" ${at} ${v === "1" ? "checked" : ""}><span class="muted">${v === "1" ? "On" : "Off"}</span></label>`;
+    if (s.kind === "choice") return `<select ${at}>${(s.choices.some(c => c.value === v) ? s.choices : [{value: v, label: v + " (from the YAML)"}, ...s.choices]).map(c => `<option value="${esc(c.value)}" ${c.value === v ? "selected" : ""}>${esc(c.label)}</option>`).join("")}</select>`;
+    if (s.kind === "secret") {
+      const typed = s.name in pend && pend[s.name];
+      return `<div class="row" style="flex-wrap:nowrap"><input type="password" autocomplete="new-password" ${at} value="${esc(typed || "")}" placeholder="${pend[s.name] === "" ? "will be removed" : s.set ? "set; type a new one to replace it" : "none"}">${s.set && pend[s.name] !== "" ? `<button type="button" class="btn sm" data-clear="${s.name}" aria-label="Remove: ${esc(s.label)}">Remove</button>` : ""}</div>`;
+    }
+    if (s.kind === "model" && models && models.length) {
+      const blank = s.name === "PROMPT_LLM_VISION_MODEL";
+      return `<select ${at}>${blank ? `<option value="">Same as for writing</option>` : v ? "" : `<option value="" selected disabled>choose…</option>`}${v && !models.some(m => m.id === v) ? `<option value="${esc(v)}" selected>${esc(v)} (not offered there)</option>` : ""}${models.map(m => `<option value="${esc(m.id)}" ${m.id === v ? "selected" : ""}>${esc(m.id)}${m.pictures === false ? " (cannot see pictures)" : ""}</option>`).join("")}</select>`;
+    }
+    if (s.kind === "json") return `<textarea ${at} rows="2" spellcheck="false" class="mono">${esc(v)}</textarea>`;
+    if (s.kind === "int" || s.kind === "float") return `<div class="row" style="flex-wrap:nowrap"><input type="number" ${at} value="${esc(v)}" min="${s.min}" max="${s.max}" step="${s.kind === "int" ? 1 : "any"}" placeholder="${s.default === null ? "automatic" : ""}" style="max-width:160px">${s.unit ? `<span class="muted">${esc(s.unit)}</span>` : ""}</div>`;
+    return `<input type="text" ${at} value="${esc(v)}" spellcheck="false" ${s.kind === "url" ? 'inputmode="url" placeholder="http://name:port"' : ""}>`;
+  };
+  const modelNote = s => {
+    if (s.kind !== "model" || !models) return "";
+    const m = models.find(x => x.id === (val(s) || (s.name === "PROMPT_LLM_VISION_MODEL" ? val(row("PROMPT_LLM_MODEL")) : "")));
+    if (!m) return "";
+    const bits = [m.served_model ? `Answers with ${m.served_model} at the moment.` : "", m.description];
+    const warn = m.routing === "flexible" ? "Foundry-Router may pick any model this persona allows, a cloud one included. Prompts and pictures go there, those of private libraries too. For local only, limit the persona to local models in Foundry-Router." : "";
+    const blind = s.name === "PROMPT_LLM_VISION_MODEL" && m.pictures === false ? "This one cannot see pictures: picture checks would fail, and private libraries would keep nothing." : "";
+    return bits.filter(Boolean).map(b => `<div class="help">${esc(b)}</div>`).join("") + [warn, blind].filter(Boolean).map(w => `<div class="warn" style="margin-top:8px;font-size:13px">${esc(w)}</div>`).join("");
+  };
+  const from = s => {
+    if (s.name in pend) return pend[s.name] === null ? "Goes back to the app's YAML when you save." : "Not saved yet.";
+    if (s.source !== "page") return "";
+    const back = s.kind === "secret" ? (s.yaml_set ? "the app's YAML has another one" : "") : s.yaml != null ? `the app's YAML says ${words(s, s.yaml)}` : s.default !== null ? `the default is ${words(s, s.default)}` : "the default is automatic";
+    return `Set here${back ? "; " + esc(back) : ""}. <button type="button" class="btn ghost sm" data-back="${s.name}" aria-label="Undo what was set here: ${esc(s.label)}">Undo</button>`;
+  };
+  const field = s => `<div class="f" data-row="${s.name}"><label class="l" for="${id(s)}">${esc(s.label)}</label>${control(s)}
+      <div class="help" id="${id(s)}_h">${esc(s.help)}</div>${modelNote(s)}${from(s) ? `<div class="help">${from(s)}</div>` : ""}${s.name === "PROMPT_LLM_KEY" ? `<div class="help" data-keynote="PROMPT_LLM_KEY"></div>` : ""}</div>`;
+  const llmBar = () => `<div class="row" style="margin-top:4px"><button type="button" class="btn" id="st_list">Get the list of models</button><button type="button" class="btn" id="st_test">Test</button>
+      <span class="muted" role="status" id="st_msg" style="font-size:13.5px;flex:1;min-width:220px">${testNote || esc(listNote)}</span></div>`;
+  const hit = s => !q || [s.label, s.help, s.name, ...(s.choices || []).map(c => c.label)].join(" ").toLowerCase().includes(q);
+  const shown = () => d.groups.map(g => ({...g, rows: d.settings.filter(s => s.group === g.key && hit(s))})).filter(g => g.rows.length);
+
+  const paint = () => {
+    const refocus = keepFocus($("#st_groups", main));
+    const gs = shown();
+    $("#st_groups", main).innerHTML = gs.map(g => `<section class="panel" id="set-${g.key}" tabindex="-1" aria-labelledby="sh_${g.key}" style="margin-bottom:18px"><h2 id="sh_${g.key}">${esc(g.title)}</h2>
+        <p class="muted" style="margin:-4px 0 14px;max-width:80ch">${esc(g.help)}</p><div class="prefs">${g.rows.map(field).join("")}</div>${g.key === "llm" && !q ? llmBar() : ""}</section>`).join("")
+      || `<div class="empty">No setting matches. The ones that need a restart are listed below.</div>`;
+    $("#st_nav", main).innerHTML = gs.map(g => `<a href="#/settings/${g.key}" data-g="${g.key}">${esc(g.title)}</a>`).join("");
+    refocus();
+    // scrolled here, not by the address: that would leave the page and ask about unsaved changes
+    $$("#st_nav a", main).forEach(a => a.onclick = e => { e.preventDefault(); const s = $("#set-" + a.dataset.g, main); s.scrollIntoView({block: "start", behavior: smooth()}); s.focus({preventScroll: true}); });
+    wire();
+    bar();
+  };
+  const origin = u => { try { return new URL(u.includes("://") ? u : "http://" + u).origin; } catch { return u; } };
+  const bar = () => {
+    const b = $("#st_bar", main), kn = $('[data-keynote="PROMPT_LLM_KEY"]', main), u = row("PROMPT_LLM_URL"), k = row("PROMPT_LLM_KEY");
+    if (kn) kn.textContent = k.set && !("PROMPT_LLM_KEY" in pend) && origin(val(u)) !== origin(u.value || "") && val(u) !== (u.yaml ?? "") ? "The saved key belongs to the old address and is not sent to the new one. Type the new address's key, or leave it empty if it needs none." : "";
+    b.hidden = !n();
+    $("b", b).textContent = `${n()} change${n() === 1 ? "" : "s"} not saved`;
+  };
+  // typing repaints nothing: only the note under the field and the bar follow
+  const put = (s, v, redraw) => {
+    const same = s.kind === "secret" ? v === "" && !s.set : String(v) === String(s.value ?? "");
+    if (same) delete pend[s.name]; else pend[s.name] = v;
+    if (redraw) paint(); else bar();
+  };
+  const wire = () => {
+    $$("[data-set]", main).forEach(el => {
+      const s = row(el.dataset.set);
+      if (el.type === "checkbox") el.onchange = () => put(s, el.checked ? "1" : "0", true);
+      else if (el.tagName === "SELECT") el.onchange = () => put(s, el.value, true);
+      else {
+        el.oninput = () => { if (s.kind === "secret" && el.value === "") { delete pend[s.name]; bar(); } else put(s, el.value.trim(), false); };
+        if (s.name === "PROMPT_LLM_URL" || s.name === "PROMPT_LLM_KEY") el.onchange = () => { testNote = ""; if (val(row("PROMPT_LLM_URL"))) list(); };
+      }
+    });
+    $$("[data-back]", main).forEach(b => b.onclick = () => { pend[b.dataset.back] = null; paint(); });
+    $$("[data-clear]", main).forEach(b => b.onclick = () => { pend[b.dataset.clear] = ""; paint(); });
+    const l = $("#st_list", main), t = $("#st_test", main);
+    if (l) l.onclick = () => list();
+    if (t) t.onclick = test;
+  };
+  const asked = () => ({url: val(row("PROMPT_LLM_URL")), key: pend.PROMPT_LLM_KEY || "", model: val(row("PROMPT_LLM_MODEL")), vision_model: val(row("PROMPT_LLM_VISION_MODEL"))});
+  const say = text => { const m = $("#st_msg", main); if (m) m.textContent = text; };
+  let turn = 0;
+  const list = async () => {
+    const mine = ++turn, a = asked();
+    say("Asking for the models…");
+    try {
+      const r = await api("/api/settings/llm/models", {method: "POST", body: a});
+      if (mine !== turn || !main.isConnected) return;
+      models = r.models;
+      listNote = `${r.models.length} ${r.foundry ? "persona" : "model"}${r.models.length === 1 ? "" : "s"} at ${r.url}${r.foundry ? " (Foundry-Router)" : ""}.`;
+    } catch (err) {
+      if (err.status === 0 || err.status === 401 || mine !== turn || !main.isConnected) return;
+      models = null; listNote = "No list: " + err.message;
+    }
+    paint();
+  };
+  const test = async () => {
+    const b = $("#st_test", main);
+    b.disabled = true; testNote = ""; say("Testing: one short answer and one picture. A model that has to load first can take a few minutes…");
+    try {
+      const r = await api("/api/settings/llm/test", {method: "POST", body: asked()});
+      const line = (what, x) => `<span class="dot ${x.ok ? "ok-c" : "bad-c"}"></span>${what}: ${esc(x.says)}`;
+      testNote = `${line("Writing", r.text)}<br>${line("Pictures", r.pictures)}`;
+    } catch (err) { if (err.status === 0 || err.status === 401) return; testNote = `<span class="dot bad-c"></span>${esc(err.message)}`; }
+    if (main.isConnected) { paint(); $("#st_msg", main)?.scrollIntoView({block: "center", behavior: smooth()}); }
+  };
+  const askPassword = () => new Promise(res => {
+    modal({title: "Change who may use the console", small: true, body: `<label class="f"><span class="l">Current console password</span><input type="password" id="st_pw" autocomplete="current-password"></label><div class="help">Without a password of its own, the console uses the token for chat programs.</div>`,
+      foot: `<button type="button" class="btn ghost" data-x>Cancel</button><button type="button" class="btn primary" id="st_pwgo">Save</button>`,
+      onOpen: (el, close) => {
+        const go = () => { const v = $("#st_pw", el).value; close(); res(v); };
+        $("#st_pwgo", el).onclick = go;
+        $("#st_pw", el).onkeydown = e => { if (e.key === "Enter") go(); };
+        const obs = new MutationObserver(() => { if (!el.isConnected) { obs.disconnect(); res(null); } });
+        obs.observe(document.body, {childList: true});
+      }});
+  });
+  const save = async () => {
+    const access = Object.keys(pend).some(k => row(k).group === "access");
+    const body = {changes: {...pend}};
+    // a number box that was emptied means "what it was without this page"
+    for (const k in body.changes) if (["int", "float"].includes(row(k).kind) && body.changes[k] === "") body.changes[k] = null;
+    if (access && d.password_on) { body.password = await askPassword(); if (body.password === null) return; }
+    const b = $("#st_save", main);
+    b.disabled = true;
+    try {
+      d = await api("/api/settings", {method: "POST", body});
+      for (const k in body.changes) delete pend[k];
+      state.tools = null;
+      if (state.session) state.session.auth_required = d.password_on;
+      toast("Saved. It applies from now on, without a restart.");
+      testNote = "";
+      paint();
+    } catch (err) {
+      if (err.status === 403 && /PIN/.test(err.message)) { if (await pinPrompt()) { b.disabled = false; return save(); } }
+      else if (err.status !== 401) toast("Nothing was changed. " + err.message, true);
+    }
+    b.disabled = false;
+  };
+  main.innerHTML = `<div class="head"><div><h1>Settings</h1><p class="sub">What you save here applies at once, to running jobs from their next step on, and stays after a restart. It wins over the app's YAML.</p></div>
+      <input type="search" id="st_q" aria-label="Find a setting" placeholder="Find a setting" style="width:240px"></div>
+    <div class="setgrid"><nav class="toolnav" id="st_nav" aria-label="Groups of settings"></nav><div>
+      <div id="st_groups"></div>
+      <section class="panel" id="defaults" style="margin-bottom:18px" aria-labelledby="defh"><h2 id="defh">Defaults for new jobs</h2><div id="prefs"><p class="muted">Loading…</p></div></section>
+      <details class="panel"><summary><b>Needs a restart</b></summary><p class="muted" style="max-width:80ch">These are tied to the container itself, so they stay in the app's YAML. So do ComfyUI's version, its start options and the graphics card each container gets.</p>
+        <dl class="kv">${d.fixed.map(f => `<dt class="mono">${esc(f.name)}</dt><dd>${f.value ? `<span class="mono">${esc(f.value)}</span>: ` : ""}${esc(f.why)}</dd>`).join("")}</dl></details>
+      <div class="selbar" id="st_bar" role="region" aria-label="Unsaved changes" hidden><b></b><span class="grow"></span><button type="button" class="btn ghost" id="st_drop">Discard</button><button type="button" class="btn primary" id="st_save">Save</button></div>
+    </div></div>`;
+  $("#st_q", main).oninput = e => { q = e.target.value.trim().toLowerCase(); paint(); };
+  $("#st_drop", main).onclick = () => { for (const k in pend) delete pend[k]; testNote = ""; paint(); };
+  $("#st_save", main).onclick = save;
+  paint();
+  await prefsPanel($("#prefs", main));
+  if (rest[0]) { const s = $(rest[0] === "defaults" ? "#defaults" : "#set-" + CSS.escape(rest[0]), main); s && s.scrollIntoView({block: "start"}); }
+  if (val(row("PROMPT_LLM_URL"))) list();
+}
+
 /* ------------------------------------------------------------------ health */
 async function pgHealth(main, rest = [], focusId = "") {
   const d = await api("/api/health");
@@ -4785,9 +4965,10 @@ async function pgHealth(main, rest = [], focusId = "") {
         ${!pp.configured ? `<p class="muted">Not configured (PUPPET_URL is empty). animate_3d_model is off.</p>` : pp.error ? `<div class="err">${esc(pp.error)}</div><p class="muted" style="font-size:13px">Is the media-puppet container running? animate_3d_model is refused until it answers.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${pp.latency_ms} ms</dd><dt>Busy</dt><dd>${pp.busy ? `job <span class="mono">${esc(pp.busy)}</span>` : "no"}</dd>
           ${Object.entries(pp.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on the first job</span>'}</dd>`).join("")}
           <dt>Puppeteer commit</dt><dd class="mono">${esc(String(pp.puppeteer || "?").slice(0, 10))}</dd></dl>`}</section>
-      <section class="panel"><h2><span class="dot ${p.configured ? okc(!p.error) : "off-c"}"></span>Prompt LLM (Strata)</h2>
-        ${!p.configured ? `<p class="muted">Not configured. Video prompts fall back to LTX's own enhancer.</p>` : `<dl class="kv"><dt>Address</dt><dd>${esc(p.url)}</dd><dt>Model</dt><dd>${esc(p.model)}</dd>
-          ${p.error ? `<dt>Status</dt><dd style="color:var(--slag-text)">${esc(p.error)}</dd>` : `<dt>Answer time</dt><dd>${p.latency_ms} ms</dd><dt>Model listed</dt><dd>${p.model_listed ? "yes" : '<span style="color:var(--molten)">no: check PROMPT_LLM_MODEL</span>'}</dd>`}</dl>`}</section>
+      <section class="panel"><h2><span class="dot ${p.configured ? okc(!p.error) : "off-c"}"></span>Language model</h2>
+        ${!p.configured ? `<p class="muted">Not set up. Video prompts fall back to LTX's own enhancer.</p>` : `<dl class="kv"><dt>Address</dt><dd>${esc(p.url)}</dd><dt>Model</dt><dd>${esc(p.model)}</dd>${p.vision_model ? `<dt>For pictures</dt><dd>${esc(p.vision_model)}</dd>` : ""}
+          ${[["text", "Last answer"], ["pictures", "Last look at a picture"]].map(([k, t]) => (p.last || {})[k] ? `<dt>${t}</dt><dd>${ago(p.last[k].at)}${p.last[k].served_by ? ", by " + esc(p.last[k].served_by) : ""}</dd>` : "").join("")}
+          ${p.error ? `<dt>Status</dt><dd style="color:var(--slag-text)">${esc(p.error)}</dd>` : `<dt>Answer time</dt><dd>${p.latency_ms} ms</dd><dt>Model listed</dt><dd>${p.model_listed ? "yes" : '<span style="color:var(--molten)">no: check the model names</span>'}</dd>`}</dl>`}<p style="margin:12px 0 0"><a href="#/settings/llm">Change it</a></p></section>
       <section class="panel"><h2><span class="dot ${okc(!wfBad.length)}"></span>Workflows</h2>
         <p style="margin-top:0">${wf.length - wfBad.length} of ${wf.length} load correctly.</p>${wfBad.map(([k, v]) => `<div class="err" style="margin-bottom:6px"><b>${esc(k)}</b>: ${esc(v)}</div>`).join("")}</section>
       <section class="panel" id="wfc"><h2><span class="dot off-c"></span>Graph check</h2><p class="muted">Loading…</p></section>
@@ -4808,12 +4989,11 @@ async function pgHealth(main, rest = [], focusId = "") {
     ${(d.containers || []).length ? `<section class="panel" style="margin-top:18px;padding:0"><div style="padding:16px 18px 4px"><h2>Containers</h2></div><div class="tw"><table><thead><tr><th>Container</th><th>State</th><th>Status</th><th>Image</th><th></th></tr></thead><tbody>
       ${d.containers.map(k => `<tr><td><b>${esc(k.name)}</b></td><td><span class="dot ${k.state === "running" ? "ok-c" : "bad-c"}"></span>${esc(k.state)}</td><td class="muted">${esc(k.status)}</td><td class="muted mono">${esc(k.image || "")}</td>
         <td class="num"><a class="btn ghost sm" href="#/logs/${esc(k.name)}" aria-label="Logs of ${esc(k.name)}">Logs</a>${k.can_restart ? `<button type="button" class="btn ghost sm" data-rs="${esc(k.name)}" aria-label="Restart ${esc(k.name)}">Restart</button>` : ""}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
-    <section class="panel" id="defaults" style="margin-top:18px" aria-labelledby="defh"><h2 id="defh">Defaults for new jobs</h2><div id="prefs"><p class="muted">Loading…</p></div></section>`;
+`;
   // a re-check can take seconds: the button says it is working, and focus comes back to it
   const again = async id => { const b = $("#" + id, main); if (b) { b.disabled = true; if (id === "rf") b.textContent = "Checking…"; } await pgHealth(main, [], id); };
   $("#rf").onclick = () => again("rf");
   wfCheckPanel($("#wfc"));
-  prefsPanel($("#prefs"));
   $("#pz").onclick = async () => {
     try { await api("/api/queue/pause", {method: "POST", body: {paused: !srv.paused}}); toast(srv.paused ? "Queue resumed" : "Queue paused"); }
     catch (err) { toast(`Couldn't ${srv.paused ? "resume" : "pause"} the queue: ${err.message}`, true); }
@@ -4833,7 +5013,7 @@ async function pgHealth(main, rest = [], focusId = "") {
     again();
   });
   if (focusId) { const f = $("#" + focusId, main); f && f.focus({preventScroll: true}); }
-  if (rest[0] === "defaults") $("#defaults").scrollIntoView({block: "start"});
+  if (rest[0] === "defaults") location.replace("#/settings/defaults");       // where they were until 5.66
 }
 /* The server's defaults for new jobs (the keys and values the server allows: GET /api/prefs). Each says in one line what
    it changes; a value a job sets itself always wins. `dflt` is what the server uses while a key has never been set. */
@@ -5040,7 +5220,7 @@ async function pgConnect(main, [tab]) {
       <section class="panel" style="padding:0"><div style="padding:16px 18px 4px"><h2>Tools clients see</h2></div><div class="tw"><table style="table-layout:fixed"><thead><tr><th style="width:42%">Tool</th><th>What it does</th></tr></thead><tbody>
         ${(d.local.tools || []).map(t => `<tr><td class="mono" style="overflow-wrap:anywhere">${esc(t.name)}${t.read_only ? ' <span class="pill" style="font-size:11px">read-only</span>' : ""}</td><td class="muted">${esc(t.summary)}</td></tr>`).join("")}</tbody></table></div></section>
       <section class="panel"><h2>Settings in effect</h2><dl class="kv">${Object.entries(d.settings || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd class="${/URL|endpoint|page|links|HOSTS/.test(k) ? "mono" : ""}" style="word-break:break-all">${esc(v)}</dd>`).join("")}</dl>
-        <p class="muted" style="font-size:13px;margin-bottom:0">These come from the app's YAML (environment). Change them there and save the app.</p></section>
+        <p class="muted" style="font-size:13px;margin-bottom:0">Change them on the <a href="#/settings">Settings</a> page; no restart is needed.</p></section>
     </div>`;
   if (nf) wireNotify(main, cur);
   $("#rf").onclick = async e => { e.target.disabled = true; e.target.textContent = "Testing…"; try { await pgConnect(main, [cur]); } catch (err) { if (e.target.isConnected) { e.target.disabled = false; e.target.textContent = "Test again"; } toast("The test couldn't run: " + err.message, true); return; } const f = $("#rf", main); f && f.focus({preventScroll: true}); };

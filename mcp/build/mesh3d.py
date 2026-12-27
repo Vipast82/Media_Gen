@@ -3052,9 +3052,9 @@ def register(server) -> None:
     mcp = S.mcp
     S.BUILDERS["mesh3d"] = build_mesh3d
     S.FINISHERS["model3d"] = finish_mesh3d
-    S.RUN_TIMEOUTS["mesh3d"] = max(S.JOB_TIMEOUT, 5400)
+    S.RUN_TIMEOUTS["mesh3d"] = 5400
     S.BUILDERS["mesh3d_d3d"] = build_mesh3d
-    S.RUN_TIMEOUTS["mesh3d_d3d"] = max(S.JOB_TIMEOUT, 4 * 3600)     # four views at 1024: about 40-60 minutes
+    S.RUN_TIMEOUTS["mesh3d_d3d"] = 4 * 3600     # four views at 1024: about 40-60 minutes
     S.LOCAL_RUNNERS["mesh3d_d3d"] = run_mesh3d_d3d
     S.LOCAL_RUNNERS["mesh3d_prep"] = run_mesh3d_prep
     S.LOCAL_RUNNERS["mesh3d_fix"] = run_mesh3d_fix
@@ -3063,7 +3063,7 @@ def register(server) -> None:
     S.LOCAL_RUNNERS["mesh3d_flat"] = run_mesh3d_flat
     S.LOCAL_RUNNERS["mesh3d"] = run_mesh3d_safe
     S.LIGHT_WORKFLOWS.add("mesh3d_flat")
-    S.RUN_TIMEOUTS["mesh3d_fix"] = max(S.JOB_TIMEOUT, 5 * 3600)
+    S.RUN_TIMEOUTS["mesh3d_fix"] = 5 * 3600
     S.MODEL_LICENSES.update(LICENSES)
     S.HEALTH_EXTRA.append(health)
     doc = DOC.replace("{LIBRARY_NOTE}", S.LIBRARY_NOTE).replace("{MEDIA_NOTE}", S.MEDIA_NOTE).replace("{REMOTE_NOTE}", S.REMOTE_NOTE)

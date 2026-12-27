@@ -1199,7 +1199,7 @@ def register(server) -> None:
                             "paint": run_paint})
     S.LIGHT_WORKFLOWS.add("svg")
     for wf in ("dub", "podcast"):
-        S.RUN_TIMEOUTS[wf] = max(S.JOB_TIMEOUT, 4 * 3600)
+        S.RUN_TIMEOUTS[wf] = 4 * 3600
     S.MODEL_LICENSES.update({"vtracer": "MIT"})
     mcp = S.mcp
     lib_note = "\n" + S.LIBRARY_NOTE + "\nseed, name: optional."
