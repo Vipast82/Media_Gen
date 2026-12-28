@@ -512,6 +512,9 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
     py = np.clip(np.round(pq[:, 1]).astype(int), 0, T.RES - 1)
     extent = float(np.ptp(pos, axis=0).max()) or 1.0
     seen = (-(p3 @ toward) <= zb[py, px] + EYE_VIS_TOL * extent) & np.isfinite(zb[py, px])
+    # 5.68.2: the depth image holds one depth per triangle, so a slanted one's far corner counted as hidden: a hole in the white
+    # of BS-BISONCHIEF's right eye. The triangle a pixel shows is seen
+    seen |= _ids[py, px] == f
     face_w = np.clip((cos - EYE_COS_MIN) / (EYE_COS_FULL - EYE_COS_MIN), 0.0, 1.0)
     # rims standing in front of the eyes (glasses, a monocle) take the drawing's colour of the face behind them in
     # the front view: they keep their own paint

@@ -10,7 +10,8 @@ EL-RHINO has one tail, one bow and two ears, but the ears are bent and a small k
 - BS-BISONCHIEF: horns, head, legs and tail right; one eye still unclear, a dark patch on the blanket.
 
 **What has run.** The tail and blanket repairs on copies of those models: the King gets a sloping tail with two broad dark rings, the
-Bison Chief's patch is gone, the other models do not change.
+Bison Chief's patch is gone and the white of his right eye is whole, the Baroness's eyes come a little closer to the drawing, and
+nothing else changes.
 **Not run yet:** any whole build. The change for the Matriarch acts only on a new build and is tested with stand-ins.
 
 **Changed**
@@ -20,10 +21,12 @@ Bison Chief's patch is gone, the other models do not change.
 - **A head correction that takes away what the head wears is not used.** It is tried once more with those things named; when they go
   again, the first picture stays.
 - **Two surfaces on the same piece of the colour map.** The unwrap can fold a surface over another, and then both show one paint. The
-  one a drawing sees is repainted from that drawing, and the notes say where to look.
+  one a drawing sees is repainted from that drawing, and the notes say where to look. (`glb_hi3d` keeps the patch.)
+- **No holes in the white of an eye**: the far corner of a slanted triangle was taken for hidden and kept its old paint.
 
 **Open:** as under 5.68.1. Also the King's tail pokes through the cape at the hem and lacks the thin dark tip, a crown piece low on
-the back of his head (the side drawing tilts the lid), the Rhino's ears and knob, and the Bison Chief's right eye. The unwrap itself
+the back of his head (the side drawing tilts the lid), the Rhino's ears and knob, and the Bison Chief's smeared
+blanket top; his eyes are drawn narrow and stay coarse on a 1024 map. The unwrap itself
 still folds: the repair comes after it.
 
 ## 5.68.1 (2026-12-27)
