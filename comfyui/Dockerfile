@@ -13,7 +13,9 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY addons/ /opt/media-gen-addons/
+# a copy made on Windows can have Windows line endings, which bash does not accept
+RUN sed -i 's/\r$//' /entrypoint.sh /opt/media-gen-addons/install.sh && chmod +x /entrypoint.sh
 
 WORKDIR /data
 EXPOSE 8188

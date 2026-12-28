@@ -162,8 +162,8 @@ def vc_available() -> Optional[bool]:
 
 def vc_missing_text() -> str:
     return (f"voice conversion needs the ComfyUI node pack ComfyUI_Fill-ChatterBox ({VC_PACK}, MIT), which is not "
-            "installed in ComfyUI. Install it once (see the media-gen docs: clone into custom_nodes, pip install with "
-            "the constraints file, restart ComfyUI), then try again.")
+            "installed in ComfyUI. The add-on installer puts it there (comfyui/addons/install.sh; bash deploy.sh addons), "
+            "then try again.")
 
 
 def split_at_pauses(path: str, total: float, limit: float = VC_CHUNK) -> list[tuple[float, float]]:
