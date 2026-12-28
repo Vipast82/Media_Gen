@@ -802,6 +802,10 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
         x0 = min(v["box"][0] for vs in views.values() for v in vs)
         x1 = max(v["box"][2] for vs in views.values() for v in vs)
         title = st["name"]
+        # 5.68.3: every line printed over one of the drawings: a sheet has a name, a subtitle and an id, and the title is only one
+        over = [ln["text"] for ln in lines if not _label_of(ln["text"]) and len(re.findall(r"[A-Za-z]", ln["text"])) >= 3
+                and any(ln["x"] < v["box"][2] and ln["x"] + ln["w"] > v["box"][0]
+                        and ln["y"] + ln["h"] <= v["box"][1] + max(4, 0.5 * ln["h"]) for vs in views.values() for v in vs)]
         if not title:                             # the nearest heading above the drawings
             heads = [ln for ln in lines if not _label_of(ln["text"]) and ln["y"] + ln["h"] <= top + 4
                      and ln["x"] < x1 and ln["x"] + ln["w"] > x0 and len(re.findall(r"[A-Za-z]", ln["text"])) >= 3
@@ -817,7 +821,11 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
             if heads:
                 title = max(heads, key=lambda ln: ln["y"])["text"]
         area = sum(int(v["mask"].sum()) for vs in views.values() for v in vs)
-        objects.append({"title": (title or "").strip(), "views": views, "area": area, "row": st.get("row")})
+        objects.append({"title": (title or "").strip(), "views": views, "area": area, "row": st.get("row"),
+                        "top": top, "over": over})
+    for o in objects:                             # only at the top of the sheet: further down they are captions of the row above
+        first = o["top"] <= min(q["top"] for q in objects) + 0.05 * h
+        o["names"] = o.pop("over") if first else []
     if not labels:                                # no FRONT / SIDE / BACK anywhere: group the drawings by look (MG-10)
         objects = _unlabelled(a, text_mask)
     singles = []
@@ -1091,8 +1099,9 @@ def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = Non
             else:                                # a single labelled drawing: a module, an accessory
                 cands = sorted(((_match(ln["text"], q), k) for k, ln in enumerate(sh["singles"])), reverse=True)
                 # 5.68.3: "DIGBY" is the one object titled with that word, not the drawing labelled DIG
-                named = [o for o in objects if _words(q) and _words(q) <= _words(o["title"])]
-                if len(named) == 1 and (not cands or cands[0][0] < 0.9):
+                named = [o for o in objects if _words(q) and any(_words(q) <= _words(t) for t in
+                                                                 [o["title"], *o.get("names", [])])]
+                if len(named) == 1:
                     pick = named[0]
                 elif cands and cands[0][0] >= 0.6:
                     ln = sh["singles"][cands[0][1]]
@@ -1106,8 +1115,10 @@ def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = Non
                         got = max(found, key=lambda g: int(g[0].sum()))
                     # 5.68.3: a heading over an object's own drawing names that object: BS-MATRIARCH, asked for by the name
                     # printed on her sheet, was built from her front alone, and the side of her head was made up
-                    pick = next((o for o in objects if got for vs in o["views"].values() for v in vs
-                                 if _overlap(got[1], v["box"]) > 0.6 and _overlap(v["box"], got[1]) > 0.6), None)
+                    # (only a heading in line with the drawing's top: a caption beside one part names that part)
+                    pick = next((o for o in objects if got and "names" in o for vs in o["views"].values() for v in vs
+                                 if ln["y"] + ln["h"] / 2 < v["box"][1] + 0.25 * (v["box"][3] - v["box"][1])
+                                 and _overlap(got[1], v["box"]) > 0.6 and _overlap(v["box"], got[1]) > 0.6), None)
                     if got and pick is None:
                         notes.append(f"one drawing used: the one labelled {ln['text'].strip()!r} (no views, so the "
                                      "model is built from this one picture)")

@@ -1,5 +1,34 @@
 # Changelog
 
+## 5.68.3 (2026-12-28)
+Deploy: `bash deploy.sh mcp`. Fixes how a character sheet is read, and `generate_3d_model`. Contains 5.68.1 and 5.68.2.
+
+**What 5.68.2 did on the server** (three builds looked at from 16 views):
+- BS-KING: better. One sloping tail with a dark ring, clean cape, clear eyes. The tail still pokes through the cape at the hem.
+- BS-MATRIARCH: curlers, two ears and one tail; a white ball behind each ear that is on none of her drawings.
+- BS-BISONCHIEF: worse. Five legs and a turned head: 5.68.2's new check refused a good correction of his head.
+
+**Why the Matriarch and the Baroness kept coming out wrong.** Their sheets were read wrongly. Asked for by the name printed on her
+sheet, the Matriarch was built from the front drawing alone, and the side of her head was made up. The Baroness was built from
+her attack poses, which start right under the FRONT, SIDE and BACK labels. **A retry keeps the old cut-outs: both need a new job
+from the sheet.**
+
+**What has run.** The sheet reading on 31 real sheets with another text reader than the server's: without `object`, only the
+Baroness changes, and she gets her real three views. Asked for by the printed name, 29 of 31 give three views (11 before; the other
+two print no name that could be read).
+**Not run yet:** any whole build, and the head check with the real vision model.
+
+**Changed**
+- **The name or subtitle printed over a turnaround picks all its views**, not the one drawing under it. A pose's or part's own caption
+  still picks that drawing.
+- **FRONT, SIDE and BACK labels with drawings on both sides** take the side whose drawings are equally tall.
+- **The check for what a head correction took away** gives no examples any more (the vision model repeated "hair curlers" for a
+  bison), and each thing must be seen in the first picture and be missing in the second, asked one picture at a time.
+- **A head turned to the viewer is corrected even when something small on it is lost**, and the notes say what.
+
+**Open:** as under 5.68.2. A second body that fits the picture badly is refused for one with a wrong number of legs; the job says
+"fail" then, and neither should be used.
+
 ## 5.68.2 (2026-12-28)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the six test builds on 5.68.1 looked at from 16 views. Contains 5.68.1.
 

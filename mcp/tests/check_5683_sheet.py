@@ -57,6 +57,15 @@ for name in ("NANA COTTONTAIL", "Nana", "nanacottontail"):
 got, notes, _l = boxes(path, ocr, "DIG")
 check(set(got) == {"front"} and got["front"][1] > 600, f"a drawing's own label still picks that drawing: {got}")
 
+# the name and the subtitle both name her; words of a pose's caption do not
+path, ocr = sheet("two.png", turn + [((100, 640, 300, 840), FUR)],
+                  [("NANA COTTONTAIL", 60, 10, 280, 24), ("WARREN MATRIARCH", 60, 42, 200, 18), *labels, ("DIGBY RUN", 160, 860, 90, 18)])
+for name in ("matriarch", "NANA"):
+    got, _notes, _l = boxes(path, ocr, name)
+    check(set(got) == set(plain), (name, got))
+got, _notes, _l = boxes(path, ocr, "digby run")
+check(set(got) == {"front"} and got["front"][1] > 600, got)
+
 # a heading that is no title still names the object whose drawing it stands over
 path, ocr = sheet("low.png", turn, [("Warren Matriarch", 100, 52, 200, 18), *labels])
 got, _notes, _l = boxes(path, ocr, "warren matriarch")
