@@ -187,6 +187,6 @@ Voice cloning, face-driven video, parody and the private tools are powerful. Onl
 
 ## Status
 
-Version 5.68.0. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
+Version 5.68.3. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
 
 No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`); the bundled 3D viewer, model-viewer 4.0.0 (`mcp/build/vendor/`), is Apache-2.0.

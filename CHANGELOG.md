@@ -1,5 +1,97 @@
 # Changelog
 
+## 5.68.3 (2026-12-28)
+Deploy: `bash deploy.sh mcp`. Fixes how a character sheet is read, and `generate_3d_model`. Contains 5.68.0 to 5.68.2.
+
+**What 5.68.2 did on the server** (three builds looked at from 16 views):
+- BS-KING: better. One sloping tail with a dark ring, clean cape, clear eyes. The tail still pokes through the cape at the hem.
+- BS-MATRIARCH: curlers, two ears and one tail; a white ball behind each ear that is on none of her drawings.
+- BS-BISONCHIEF: worse. Five legs and a turned head: 5.68.2's new check refused a good correction of his head.
+
+**Why the Matriarch and the Baroness kept coming out wrong.** Their sheets were read wrongly. Asked for by the name printed on her
+sheet, the Matriarch was built from the front drawing alone, and the side of her head was made up. The Baroness was built from
+her attack poses, which start right under the FRONT, SIDE and BACK labels. **A retry keeps the old cut-outs: both need a new job
+from the sheet.**
+
+**What has run.** The sheet reading on 31 real sheets with another text reader than the server's: without `object`, only the
+Baroness changes, and she gets her real three views. Asked for by the printed name, 29 of 31 give three views (11 before; the other
+two print no name that could be read).
+**Not run yet:** any whole build, and the head check with the real vision model.
+
+**Changed**
+- **The name or subtitle printed over a turnaround picks all its views**, not the one drawing under it. A pose's or part's own caption
+  still picks that drawing.
+- **FRONT, SIDE and BACK labels with drawings on both sides** take the side whose drawings are equally tall.
+- **The check for what a head correction took away** gives no examples any more (the vision model repeated "hair curlers" for a
+  bison), and each thing must be seen in the first picture and be missing in the second, asked one picture at a time.
+- **A head turned to the viewer is corrected even when something small on it is lost**, and the notes say what.
+
+**Open:** as under 5.68.2. A second body that fits the picture badly is refused for one with a wrong number of legs; the job says
+"fail" then, and neither should be used.
+
+## 5.68.2 (2026-12-28)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the six test builds on 5.68.1 looked at from 16 views. Contains 5.68.1.
+
+**What 5.68.1 did on the server.** BS-BARONESS (one ringed tail, one rolling pin, clear eyes) and EN-MOLE have what they should.
+EL-RHINO has one tail, one bow and two ears, but the ears are bent and a small knob is left above the tail. The others:
+- BS-KING: clean cape and eyes; the tail is a fat ball on a square stump with one broad ring.
+- BS-MATRIARCH: body, tail, ears and eyes right; most of her hair curlers are gone.
+- BS-BISONCHIEF: horns, head, legs and tail right; one eye still unclear, a dark patch on the blanket.
+
+**What has run.** The tail and blanket repairs on copies of those models: the King gets a sloping tail with two broad dark rings, the
+Bison Chief's patch is gone and the white of his right eye is whole, the Baroness's eyes come a little closer to the drawing, and
+nothing else changes.
+**Not run yet:** any whole build. The change for the Matriarch acts only on a new build and is tested with stand-ins.
+
+**Changed**
+- **A drawn tail starts on the body, not on a cape's hem.** The King's started on the hem and folded back on itself, which lost a
+  quarter of it.
+- **Its rings are read across the whole drawn tail**, not from small spots along its middle.
+- **A head correction that takes away what the head wears is not used.** It is tried once more with those things named; when they go
+  again, the first picture stays.
+- **Two surfaces on the same piece of the colour map.** The unwrap can fold a surface over another, and then both show one paint. The
+  one a drawing sees is repainted from that drawing, and the notes say where to look. (`glb_hi3d` keeps the patch.)
+- **No holes in the white of an eye**: the far corner of a slanted triangle was taken for hidden and kept its old paint.
+
+**Open:** as under 5.68.1. Also the King's tail pokes through the cape at the hem and lacks the thin dark tip, a crown piece low on
+the back of his head (the side drawing tilts the lid), the Rhino's ears and knob, and the Bison Chief's smeared
+blanket top; his eyes are drawn narrow and stay coarse on a 1024 map. The unwrap itself
+still folds: the repair comes after it.
+
+## 5.68.1 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from six test builds on 5.67.2 looked at from 16 views. The installer for
+new machines (5.68.0) is a separate change and is not needed for this one.
+
+**What 5.67.2 did on the server.** EN-MOLE is right (it still ends as "needs review" for its front outline). The others:
+- BS-KING: clean eyes, but still a stub for a tail, and rings painted on his cape, which 5.67.2 itself caused.
+- BS-BARONESS: one tail, one rolling pin, clean eyes; the tail has no rings.
+- BS-BISONCHIEF: two horns, straight head, four legs, one tail; smeared eyes.
+- EL-RHINO: straight head, one bow, no double eye; a second small tail under the real one.
+- BS-MATRIARCH: worse than on 5.66.3. A white ball on each hip, a white patch at the back, a third ear, half-shut eyes.
+
+**What has run.** The tail and eye steps on copies of those models: the King gets one long ringed tail, the Baroness her rings, the
+Bison Chief two clear eyes, and the others do not change.
+**Not run yet:** any whole build. The changes for the Rhino and the Matriarch only act on a new build, so they are tested with
+stand-ins only. The King also needs one, because his cape is already painted. Rebuild: BS-KING, BS-MATRIARCH, BS-BARONESS,
+BS-BISONCHIEF, EL-RHINO, and EN-MOLE to see that it stays right.
+
+**Changed**
+- **A tail finds room in a full colour map.** When the full strip does not fit, narrower ones are tried. When none fits, the notes
+  say so.
+- **Rings go only on a tail**: on a part that covers at least 40% of the drawn one from the side.
+- **A tail is no longer cut just past its tip.** The Baroness's was, at half its length, so its rings were never painted.
+- **Slightly smaller eyes count**: one of the Bison Chief's was just under the limit, and then neither is repainted.
+- **A four-legged animal's tail takes its shape from the side drawing alone**, as an upright character's has since 5.66.2. The back
+  drawing still paints and checks the model.
+- **A head correction that adds an eye, ear or horn is not used.** The Matriarch's side picture had one ear, and correcting it drew
+  the second one. The vision model counts them in both pictures; without an answer the correction is used, as before.
+- **A short tail is asked for behind the rump, off the hip.** It was drawn half on the near hip.
+- "Eyes behind dark lenses" is no longer said of a character whose description names no eyewear.
+
+**Open:** as under 5.67.2. Also dark marks on the King's shoulder trim, the Matriarch's eyes (white on pale cheeks, so they are not
+found in the drawing), the Bison Chief's bell to one side, the Rhino's missing collar front and pink bow ends, and a false "its
+tail must be visible" on the Bison Chief's back view.
+
 ## 5.68.0 (2026-12-28)
 A new install in one step, on Linux and on Windows with Docker Desktop: `install.sh`, `install.bat`, `compose.yaml` and the guide
 `docs/INSTALL.md`. **A server that already runs Media_Gen does not need this version**: no tool changes.

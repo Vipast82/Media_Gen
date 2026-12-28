@@ -36,7 +36,8 @@ EYE_HEAD = 0.55        # eyes are looked for in this top share of the figure's h
 EYE_WHITE_L = 160      # a sclera pixel is at least this light (luminance 0-255; the King's eye behind his monocle
 #                        glass is about 180) ...
 EYE_WHITE_SAT = 0.18   # ... and this grey ((max - min) / max of RGB): fur and skin highlights are tinted
-EYE_SIZE = (0.008, 0.05)   # a sclera's half-width, as a share of the figure's height (a catchlight is smaller)
+EYE_SIZE = (0.007, 0.05)   # a sclera's half-width, as a share of the figure's height (a catchlight is smaller; 5.68.1:
+                           # 0.008 missed one of BS-BISONCHIEF's eyes, 0.0075, and so left both smeared)
 EYE_FILL = 0.40        # a sclera fills at least this share of its convex hull (fur streaks are ragged)
 EYE_ENCLOSED = 0.5     # a sclera is ringed by darker paint (lids, outline, iris) on at least this share of its edge:
 #                        a pale fur patch shades into the fur round it
@@ -511,6 +512,9 @@ def repaint_eyes(glb: Path, front_drawing: Path, out: Optional[Path] = None,
     py = np.clip(np.round(pq[:, 1]).astype(int), 0, T.RES - 1)
     extent = float(np.ptp(pos, axis=0).max()) or 1.0
     seen = (-(p3 @ toward) <= zb[py, px] + EYE_VIS_TOL * extent) & np.isfinite(zb[py, px])
+    # 5.68.2: the depth image holds one depth per triangle, so a slanted one's far corner counted as hidden: a hole in the white
+    # of BS-BISONCHIEF's right eye. The triangle a pixel shows is seen
+    seen |= _ids[py, px] == f
     face_w = np.clip((cos - EYE_COS_MIN) / (EYE_COS_FULL - EYE_COS_MIN), 0.0, 1.0)
     # rims standing in front of the eyes (glasses, a monocle) take the drawing's colour of the face behind them in
     # the front view: they keep their own paint

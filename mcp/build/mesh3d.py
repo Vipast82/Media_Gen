@@ -847,7 +847,11 @@ def _fix_parts(jid: str, p: dict, files: dict, sizes: dict, reviewed: dict) -> l
                 changed = True
                 said.append(r.get("note"))
             elif r.get("skipped") and "already matches" not in r["skipped"]:       # 5.67.2: the Mole's was only in the log
-                said.append(f"the eyes were not repainted from the front drawing: {r['skipped']}")
+                import glasses
+                why = r["skipped"]
+                if "dark lenses" in why and desc and not re.search(rf"\b(?:{glasses.EYEWEAR_WORDS})\b", desc, re.I):
+                    why = "no pair of eyes found in it"       # 5.68.1: said of BS-MATRIARCH, who wears no glasses
+                said.append(f"the eyes were not repainted from the front drawing: {why}")
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s: eye repaint failed on %s: %s", jid, key, exc)
             _skipped(said, "the eye repaint")
@@ -1390,6 +1394,15 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
                 f"(seen from the {', '.join(st_['views'])}) painted over")
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: stray-colour check failed: %s", jid, exc)
+    try:                                         # 5.68.2: two surfaces on the same piece of the colour map
+        import texproject
+        sh = texproject.mend_shared_texels(glb_path, {k: v for k, v in drawn_.items() if v})
+        if sh.get("share"):
+            hy_note = ((hy_note + "; ") if hy_note else "") + (
+                f"{sh['share']:.1%} of the surface shares its place in the colour map with another part: repainted from the "
+                f"{', '.join(sh['views'])} drawing{'s' if len(sh['views']) != 1 else ''}, look there for a patch of the wrong colour")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: shared-texel repair failed: %s", jid, exc)
     S._update(jid, progress="UltraTex: mending the texture seams")
     try:                                         # pale or dark one-texel rims the bake leaves along the UV seams
         import texproject
@@ -3644,13 +3657,20 @@ def register(server) -> None:
                     want = {"front", "back"} if anchor in ("left", "right") else {
                         "front": {"back"}, "back": {"front"}}.get(anchor, set())
                 if want and model == "trellis2":
+                    import parts3d
                     if "all" in want:
                         want = {"front", "left", "right", "back"}
                     if "side" in want:
                         want |= {v for v in ("left", "right") if v in framed}
                     extra_v = [v for v in ("front", "left", "right", "back") if v in want and v in framed and v != anchor]
+                    if (agree and anchor in ("left", "right") and "back" in extra_v and (expected_legs or 0) >= 4
+                            and parts3d.has_tail(description, expected_parts)):
+                        # 5.68.1: as for upright characters since 5.66.2. EL-RHINO's tail is tufted from the side and a
+                        # short straight one from behind, and both were built
+                        extra_v.remove("back")
+                        notes.append("the back drawing paints and checks the model but does not shape it: the tail takes its "
+                                     "shape from the side drawing alone, so that it is not built twice")
                     if extra_v:
-                        import parts3d
                         import texproject
                         try:
                             # 5.66.1: a tail behind an upright body is no conflict; four legs always keep their front
