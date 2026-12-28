@@ -1,0 +1,5 @@
+# Linux line endings everywhere: a checkout on Windows used to turn entrypoint.sh into CRLF, and the container then
+# stopped with "bad interpreter". Only the double-click starter for Windows needs CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+mcp/build/fonts/OFL.txt -text

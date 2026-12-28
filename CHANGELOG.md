@@ -1,7 +1,7 @@
 # Changelog
 
 ## 5.68.3 (2026-12-28)
-Deploy: `bash deploy.sh mcp`. Fixes how a character sheet is read, and `generate_3d_model`. Contains 5.68.1 and 5.68.2.
+Deploy: `bash deploy.sh mcp`. Fixes how a character sheet is read, and `generate_3d_model`. Contains 5.68.0 to 5.68.2.
 
 **What 5.68.2 did on the server** (three builds looked at from 16 views):
 - BS-KING: better. One sloping tail with a dark ring, clean cape, clear eyes. The tail still pokes through the cape at the hem.
@@ -91,6 +91,37 @@ BS-BISONCHIEF, EL-RHINO, and EN-MOLE to see that it stays right.
 **Open:** as under 5.67.2. Also dark marks on the King's shoulder trim, the Matriarch's eyes (white on pale cheeks, so they are not
 found in the drawing), the Bison Chief's bell to one side, the Rhino's missing collar front and pink bow ends, and a false "its
 tail must be visible" on the Bison Chief's back view.
+
+## 5.68.0 (2026-12-28)
+A new install in one step, on Linux and on Windows with Docker Desktop: `install.sh`, `install.bat`, `compose.yaml` and the guide
+`docs/INSTALL.md`. **A server that already runs Media_Gen does not need this version**: no tool changes.
+
+**What has run.** `install.sh` from nothing to a finished start, on a test machine with Docker and **no graphics card**: the console
+came up, ComfyUI 0.49.0 with PyTorch 2.14.1 came up with all 14 node packs loaded, and of the 61 built-in graphs 58 fit it, most
+still lacking their model files. The other three: two VoxCPM2 graphs ask for a graphics card, and one needs LATO.2, which is off by
+default. An install that failed halfway through PyTorch went on at the next start. `install.bat -Check` and the `.env` functions
+ran on Windows 11 with PowerShell 5.1 and Docker Desktop.
+**Not run:** a whole install on Windows, anything on a graphics card in the new setup, the separate environments of the two 3D
+part-splitting packs (the test machine could not download them), and the optional parts. On the test machine PyTorch came from
+PyPI and the browser that draws text graphics was left out, because their usual addresses were blocked there.
+
+**Why a new install did not work before**
+- ComfyUI's first start failed: Docker makes the folders for the models and inputs inside ComfyUI's folder, and `git clone` refuses a
+  folder that is not empty.
+- Four node packs had only ever been installed by hand: ComfyUI-VoxCPM2 (the default voice, so nearly every finished video),
+  ComfyUI-Breeze-TTS-2, ComfyUI_Fill-ChatterBox and ComfyUI-Hi3D (3D models). The add-on installer now puts them in, at the commits
+  the server runs. Copies that are already there are left alone.
+- A first start interrupted during the PyTorch download was taken for finished, and another PyTorch came in with the requirements.
+- A checkout on Windows gave `entrypoint.sh` Windows line endings, which stop the container.
+- The LeVo image was built for RTX 40 cards only.
+
+**Added**
+- `install.sh` and `install.bat` check the card, driver, memory and disk, write `.env`, build, start and wait. Again = update.
+  Optional parts by name (`levo singer rig puppet`), `--lan` / `-Lan`, `--check` / `-Check`.
+- `compose.yaml`: everything on this computer only unless asked; models and ComfyUI in Docker volumes, results in `outputs`.
+- The ComfyUI container installs the node packs itself when `MEDIA_GEN_ADDONS=auto` (only in `compose.yaml`), and tries three times
+  when one fails.
+- `deploy.sh` uses `compose.yaml` when the TrueNAS app's file is not there and the folder has a `.env`.
 
 ## 5.67.2 (2026-12-27)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`: smeared eyes and the Baroness's rings. Contains 5.67.0 and 5.67.1, so

@@ -12,6 +12,7 @@ What it installs, inside the container (`/data` is ComfyUI's dataset):
 | `fillhole_cpp`, `cudavoxelize` wheels | the ComfyUI venv | the node pack's two CUDA extensions, built by media-gen for Python 3.12, torch 2.14 and CUDA 13.0 (the node pack only ships builds for Python 3.13) |
 | `flash_attn_shim.py` | `custom_nodes/ComfyUI-Direct3D-V3/direct3d/models/` | flash-attn has no build for torch 2.14 / CUDA 13; the stand-in runs the same attention on PyTorch's own `varlen_attn` (FlashAttention 2 inside torch) |
 | the node pack's Python packages | the ComfyUI venv | transformers (DINOv3), trimesh, pyfqmr, timm, kornia, scikit-image, einops; torch, torchvision, torchaudio and numpy are held at their installed versions |
+| ComfyUI-VoxCPM2 (Saganaki22) at `0e52a6c`, ComfyUI-Breeze-TTS-2 (Saganaki22) at `53d899b`, ComfyUI_Fill-ChatterBox (filliptm) at `f7d7a16`, ComfyUI-Hi3D (Aero-Ex) at `2593737` | `custom_nodes/` | 5.68.0: the default voice, Breeze voices, `convert_voice` and the default 3D refiner. A copy that is already there is not touched |
 | ComfyUI-MediaGen | `custom_nodes/ComfyUI-MediaGen` | `MediaGenFitMeshBounds`: puts the refined mesh back in the frame the texture bake uses; `MediaGenFreeVRAM`: unloads every model before the big decodes (media-mcp inserts it, FREE_BEFORE_DECODE); `MediaGenD3DGuidance` (5.47.0): frequency-decoupled guidance for Direct3D-V3 |
 | ComfyUI-Ming (Nynxz) at `45cb661` | `custom_nodes/ComfyUI-Ming` | 5.45.0: Ming-3.0 TTS (generate_speech engine "ming"); no extra Python packages |
 | ComfyUI-Drama3 (PedroMarinhoDev) at `cb44d7c` | `custom_nodes/ComfyUI-Drama3` | 5.45.0: Fish Audio Drama 3 and Qwen3-ASR (engine "drama"); no extra Python packages |
@@ -28,6 +29,8 @@ The model files are not installed here: the media-gen console downloads them int
 The DINOv3 ViT-H+ encoder is a gated download: accept Meta's licence on
 https://huggingface.co/facebook/dinov3-vith16plus-pretrain-lvd1689m first and add a Hugging Face token under
 Models > Tokens.
+
+An install made with `install.sh` or `install.bat` runs this by itself when ComfyUI starts (`MEDIA_GEN_ADDONS=auto` in `compose.yaml`).
 
 ## Run it (TrueNAS shell)
 

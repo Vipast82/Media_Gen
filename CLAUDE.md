@@ -15,6 +15,7 @@ to work on it. `docs/HANDOFF.md` holds the current state and the open items. Hos
 | `comfyui/` | ComfyUI image, entrypoint, and `addons/ComfyUI-MediaGen` (our own nodes and patches). |
 | `singer/`, `levo/`, `rig/`, `puppet/` | Helper services, each its own image. |
 | `deploy.sh` | Rebuilds and restarts parts on the server: `mcp comfyui levo singer rig puppet addons all`. |
+| `install.sh`, `install.ps1` (`install.bat`), `compose.yaml`, `.env.example` | New installs on Linux and Windows; the two scripts do the same, change both. `docs/INSTALL.md` is their guide. |
 | `docs/tool-reference.md` | The tool reference for people and LLM clients. Update it when a tool's arguments change. |
 
 A new server module needs three things: `register(server)` called from `server.py` (see `gapfill.py`, the newest

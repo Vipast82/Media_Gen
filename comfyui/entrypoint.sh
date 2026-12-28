@@ -9,6 +9,7 @@ APP="$DATA/ComfyUI"
 VENV="$DATA/venv"
 OUT=/outputs
 TORCH_INDEX="${TORCH_INDEX:-https://download.pytorch.org/whl/cu128}"
+TORCH_PACKAGES="${TORCH_PACKAGES:-torch torchvision torchaudio}"     # compose.yaml pins the version the add-ons need
 COMFYUI_REPO="${COMFYUI_REPO:-https://github.com/Comfy-Org/ComfyUI.git}"
 COMFYUI_REF="${COMFYUI_REF:-}"          # empty = stay on the default branch
 COMFY_ARGS="${COMFY_ARGS:-}"
@@ -30,10 +31,21 @@ if [ -d "$APP/custom_nodes/ComfyUI-Hunyuan3D-Part" ] && [ -z "$(ls -A "$DATA/com
     echo "[boot] the 3D part-splitting environment is not installed: run  bash deploy.sh addons"
 fi
 
+# the data folder may have been made by another user on the host; git refuses such a folder unless told
+git config --global --replace-all safe.directory '*'
+
 # 1. ComfyUI source
+# 5.68.0: the app folder is never empty on a new install (Docker makes ComfyUI/models and ComfyUI/input for the mounts),
+# and "git clone" refuses a folder with something in it, so the first start failed. Clone beside it, then check the
+# files out into the folder; .git moves over last, so an interrupted start begins again.
 if [ ! -d "$APP/.git" ]; then
-    echo "[boot] cloning ComfyUI..."
-    git clone "$COMFYUI_REPO" "$APP"
+    echo "[boot] downloading ComfyUI..."
+    CLONE="$(mktemp -d "$DATA/.comfyui-clone.XXXXXX")"
+    git clone --quiet --no-checkout "$COMFYUI_REPO" "$CLONE"
+    mkdir -p "$APP"
+    git --git-dir="$CLONE/.git" --work-tree="$APP" reset --quiet --hard
+    mv "$CLONE/.git" "$APP/.git"
+    rmdir "$CLONE"
 fi
 if [ -n "$COMFYUI_REF" ]; then
     echo "[boot] checking out ComfyUI ref: $COMFYUI_REF"
@@ -64,12 +76,15 @@ if [ -n "${EXPECT_GPU:-}" ] && ! printf '%s' "$GPU_NAME" | grep -qi -- "$EXPECT_
     exit 1
 fi
 
-# 2. venv + PyTorch (once)
-if [ ! -x "$VENV/bin/python" ]; then
-    echo "[boot] creating venv and installing PyTorch from $TORCH_INDEX (several minutes)..."
-    python -m venv "$VENV"
+# 2. venv + PyTorch (once). 5.68.0: also when an earlier start was interrupted halfway through the download; before, the
+# half-made venv counted as finished and the requirements below then pulled in another PyTorch.
+if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c \
+        'from importlib.metadata import version as v; v("torch"); v("torchvision"); v("torchaudio")' 2>/dev/null; then
+    echo "[boot] installing PyTorch from $TORCH_INDEX (a download of several GB, several minutes)..."
+    [ -x "$VENV/bin/pip" ] || python -m venv --clear "$VENV"
     "$VENV/bin/pip" install --upgrade pip wheel setuptools
-    "$VENV/bin/pip" install torch torchvision torchaudio --index-url "$TORCH_INDEX"
+    # shellcheck disable=SC2086
+    "$VENV/bin/pip" install $TORCH_PACKAGES --index-url "$TORCH_INDEX"
 fi
 
 # 3. ComfyUI requirements (reinstalled only when the file changes)
@@ -106,6 +121,29 @@ if [ -d "$APP/output" ] && [ ! -L "$APP/output" ]; then
     mv "$APP/output" "$old" && echo "[boot] kept the old output folder as $old"
 fi
 [ -e "$APP/output" ] || ln -s "$OUT" "$APP/output"
+
+# 5. The node packs (5.68.0; only with MEDIA_GEN_ADDONS=auto, as in compose.yaml. Elsewhere "deploy.sh addons" does it).
+# Run again when an update changed them. A failure does not keep ComfyUI from starting; the next
+# starts try again, three times in all, so a pack that can never be installed does not slow every start for ever.
+ADDONS=/opt/media-gen-addons
+if [ "${MEDIA_GEN_ADDONS:-off}" = "auto" ] && [ -f "$ADDONS/install.sh" ]; then
+    ADD_HASH=$(cd "$ADDONS" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+    ADD_FAILS=$(grep -cx "$ADD_HASH" "$DATA/.addons_failed" 2>/dev/null || true)
+    if [ "$(cat "$DATA/.addons_hash" 2>/dev/null || true)" = "$ADD_HASH" ]; then
+        :
+    elif [ "${ADD_FAILS:-0}" -ge 3 ]; then
+        echo "[boot] some node packs could not be installed in three tries. To try again:"
+        echo "[boot]   docker compose exec comfyui bash /opt/media-gen-addons/install.sh   then restart comfyui"
+    else
+        echo "[boot] installing the node packs (voices, 3D and more; 10 minutes or longer the first time)..."
+        if MEDIA_GEN_BOOT=1 COMFY_APP="$APP" COMFY_PY="$VENV/bin/python" bash "$ADDONS/install.sh"; then
+            echo "$ADD_HASH" > "$DATA/.addons_hash"
+        else
+            echo "$ADD_HASH" >> "$DATA/.addons_failed"
+            echo "[boot] not every node pack could be installed (see the lines above); the next start tries again"
+        fi
+    fi
+fi
 
 echo "[boot] starting ComfyUI"
 cd "$APP"

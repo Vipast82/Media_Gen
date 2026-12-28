@@ -7,6 +7,9 @@
 #   - 5.55.0: ComfyUI-LongCat-Avatar (long talking videos) and ComfyUI-JoyLTX25 (Retake), each at a tested commit
 #   - 5.45.0: ComfyUI-Ming (Nynxz, Ming-3.0 TTS), ComfyUI-Drama3 (PedroMarinhoDev, Fish Audio Drama 3 + Qwen3-ASR) and
 #     ComfyUI-HunyuanVideo-Foley (phazei), each at a tested commit; ComfyUI's built-in Direct3D-V3 needs nothing here
+#   - 5.68.0: the four packs that had been installed by hand on the first server, at the commits it runs: ComfyUI-VoxCPM2
+#     (the default voice), ComfyUI-Breeze-TTS-2, ComfyUI_Fill-ChatterBox (convert_voice) and ComfyUI-Hi3D (3D models).
+#     A copy that is already there is left as it is.
 # Safe to run again: it resets the node pack to the tested commit and reinstalls the pieces.
 set -euo pipefail
 
@@ -46,6 +49,14 @@ LONGCAT_REPO="https://github.com/PedroMarinhoDev/ComfyUI-LongCat-Avatar"
 LONGCAT_REF="31fbd2209aeaa4c81534a23266f635832336d211"
 JOYLTX_REPO="https://github.com/jlucasmcrell/ComfyUI-JoyLTX25"
 JOYLTX_REF="7aba9294c2b3e2b1d04a36fbf0a774eb97f660e8"
+VOX_REPO="https://github.com/Saganaki22/ComfyUI-VoxCPM2"
+VOX_REF="0e52a6cd006769e030d0e1ae907ffebbbfac4f5f"
+BREEZE_REPO="https://github.com/Saganaki22/ComfyUI-Breeze-TTS-2"
+BREEZE_REF="53d899bfaa1ea37badc58f901900c068a9755116"
+CHATTER_REPO="https://github.com/filliptm/ComfyUI_Fill-ChatterBox"
+CHATTER_REF="f7d7a16187430abcaf91a3039b9c83aa9960816a"
+HI3D_REPO="https://github.com/Aero-Ex/Aero-Ex-ComfyUI-Hi3D"
+HI3D_REF="25937375c81beeee8ad16d8926f7604943651c06"
 
 say() { printf '[media-gen add-ons] %s\n' "$*"; }
 
@@ -109,6 +120,28 @@ if [ "${JOYLTX:-1}" = "1" ]; then
     say "Joy-LTX 2.5 nodes at ${JOYLTX_REF:0:7} (JoyLTX_Retake: redo one stretch of an LTX-2.5 clip)"
     pack ComfyUI-JoyLTX25 "$JOYLTX_REPO" "$JOYLTX_REF"
 fi
+hold() {   # keep the big shared packages at their installed versions
+    "$PY" -m pip freeze | grep -iE '^(torch|torchvision|torchaudio|numpy|transformers|tokenizers|huggingface[-_]hub|safetensors|accelerate|diffusers|einops|kornia|timm|scipy|av)==' > /tmp/media-gen-constraints.txt || true
+}
+# the voice and Hi3D packs. The list of unfinished ones tells an interrupted install from a pack put there by hand.
+hold
+CORE_FAILED=0
+UNFINISHED="$NODES/.media-gen-unfinished"
+touch "$UNFINISHED"
+for pk in "ComfyUI-VoxCPM2 $VOX_REPO $VOX_REF" "ComfyUI-Breeze-TTS-2 $BREEZE_REPO $BREEZE_REF" \
+          "ComfyUI_Fill-ChatterBox $CHATTER_REPO $CHATTER_REF" "ComfyUI-Hi3D $HI3D_REPO $HI3D_REF"; do
+    set -- $pk
+    if [ -d "$NODES/$1" ] && ! grep -qx "$1" "$UNFINISHED"; then continue; fi
+    say "$1 at ${3:0:7}"
+    grep -qx "$1" "$UNFINISHED" || echo "$1" >> "$UNFINISHED"
+    if pack "$1" "$2" "$3" && [ "$(git -C "$NODES/$1" rev-parse HEAD)" = "$3" ] && { [ ! -f "$NODES/$1/requirements.txt" ] || "$PY" -m pip install --quiet \
+            --disable-pip-version-check -r "$NODES/$1/requirements.txt" -c /tmp/media-gen-constraints.txt; }; then
+        sed -i "/^$1\$/d" "$UNFINISHED"
+    else
+        say "  $1 could not be installed; run this again later"
+        CORE_FAILED=1
+    fi
+done
 TAG="$("$PY" -c 'import sys, torch; v=".".join(torch.__version__.split("+")[0].split(".")[:2]); c=(torch.version.cuda or "").replace(".",""); print(f"torch{v}.cu{c}-cp{sys.version_info[0]}{sys.version_info[1]}")')"
 say "ComfyUI Python/torch: $TAG"
 WHEELS=$(ls "$HERE"/wheels/*+"${TAG%-*}"-"${TAG##*-}"-"${TAG##*-}"-linux_x86_64.whl 2>/dev/null || true)
@@ -145,7 +178,7 @@ print("patched", path)
 EOF
 
 say "3/6 Python packages (torch, torchvision, torchaudio and numpy stay as they are)"
-"$PY" -m pip freeze | grep -iE '^(torch|torchvision|torchaudio|numpy|transformers|tokenizers|huggingface[-_]hub|safetensors|accelerate|diffusers|einops|kornia|timm|scipy|av)==' > /tmp/media-gen-constraints.txt || true
+hold
 "$PY" -m pip install --quiet --disable-pip-version-check -r "$D3D/requirements.txt" -c /tmp/media-gen-constraints.txt
 
 say "4/6 CUDA extensions"
@@ -239,6 +272,7 @@ if new not in src:
 PYEOF
             fi
         else
+            [ -z "${MEDIA_GEN_BOOT:-}" ] || CORE_FAILED=1       # the entrypoint tries again at the next start
             say "  $1 setup failed (the rest is installed); create_3d_assembly cuts parts by their place until it works."
             say "  Run it again later with: cd $NODES/$1 && $PY -m pip install -r requirements.txt && $PY install.py"
         fi
@@ -268,4 +302,5 @@ except ImportError:
 print(f"[media-gen add-ons] check: torch {torch.__version__}, transformers {transformers.__version__}, "
       f"CUDA extensions ok, attention: {att}")
 EOF
+[ "$CORE_FAILED" = 0 ] || { say "done, except for the pack(s) named above."; exit 1; }
 say "done. Restart ComfyUI so it loads the new nodes."
