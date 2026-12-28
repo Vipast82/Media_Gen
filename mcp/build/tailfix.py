@@ -72,6 +72,8 @@ STUB_SHORT = 0.08       # ... and reaches this much further back than the model 
 RING_TONE = 18.0        # a ring is this much lighter or darker (0-255) than its neighbour
 RING_DRAWN = 2          # the side drawing changes tone at least this often along a ringed tail ...
 RING_MODEL = 1          # ... and a model's tail that does so at most this often has lost its rings
+RING_ON_TAIL = 0.4      # rings go only on a part that covers the drawn tail this well in the side view (5.67.3: the middle of
+#                         the King's cape was taken for his tail, 0.21, and got the rings; the Baroness's tail has 0.55)
 RING_FAINT = 0.75        # ... or bands this much weaker than the drawn ones
 NOTCH_SPAN = 0.025      # the drawing's outline turns inward by NOTCH_TURN degrees within this (share of the picture)
 NOTCH_TURN = 40.0       # ... where a tail leaves the body
@@ -90,6 +92,8 @@ TUBE_MIN_R = 0.004      # smallest section radius (share of the size) before the
 STRIP_W, STRIP_H = 72, 8     # colour-map strip: 64 texels of rings along the tail and 8 for the old hole's cap
 STRIP_RING_W = 64
 STRIP_MARGIN = 3        # the strip keeps this many texels from every texel a triangle uses
+STRIP_FITS = ((STRIP_H, STRIP_MARGIN), (5, 3), (3, 3), (5, 2), (3, 2), (3, 1))     # (height, margin), the first that fits:
+#                         a full colour map has no 72 x 8 gap (the King's build on 5.67.2 kept his stub for that)
 FLAT_NORMAL = (128, 128, 255)
 CAP_DIMPLE = 0.3        # the old hole's cap is pushed this share of its radius into the body
 
@@ -579,17 +583,18 @@ def _hole_loops(m: dict, removed: np.ndarray) -> list:
     return loops
 
 
-def _free_strip(uv: np.ndarray, faces: np.ndarray, size: int, w: int, h: int) -> Optional[tuple]:
-    """Top-left texel (x, y) of a w x h rectangle of the colour map no triangle uses, STRIP_MARGIN texels clear of
+def _free_strip(uv: np.ndarray, faces: np.ndarray, size: int, w: int, h: int,
+                margin: int = STRIP_MARGIN) -> Optional[tuple]:
+    """Top-left texel (x, y) of a w x h rectangle of the colour map no triangle uses, margin texels clear of
     every used texel (texproject._texel_map), or None."""
     import cv2
     ys, xs, _f, _b = T._texel_map(uv, faces, size)
     used = np.zeros((size, size), np.uint8)
     used[ys, xs] = 1
-    k = 2 * STRIP_MARGIN + 1
+    k = 2 * margin + 1
     used = cv2.dilate(used, np.ones((k, k), np.uint8))
-    used[:STRIP_MARGIN] = used[-STRIP_MARGIN:] = 1
-    used[:, :STRIP_MARGIN] = used[:, -STRIP_MARGIN:] = 1
+    used[:margin] = used[-margin:] = 1
+    used[:, :margin] = used[:, -margin:] = 1
     ii = cv2.integral(used)
     s = ii[h:, w:] - ii[:-h, w:] - ii[h:, :-w] + ii[:-h, :-w]
     fy, fx = np.nonzero(s == 0)
@@ -835,16 +840,20 @@ def _write_tail(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, dt: d
     rgb = np.asarray(base_img.convert("RGB")).copy()
     tsize = rgb.shape[0]
     kept_faces = m["faces"][~gone]
-    spot = _free_strip(m["uv"], kept_faces, tsize, STRIP_W, STRIP_H) if rgb.shape[0] == rgb.shape[1] else None
+    spot = None
+    for sh, margin in STRIP_FITS if rgb.shape[0] == rgb.shape[1] else ():
+        spot = _free_strip(m["uv"], kept_faces, tsize, STRIP_W, sh, margin)
+        if spot is not None:
+            break
     if spot is None:
         return _skip(res, "no free room in the colour map for the tail's rings")
     sx, sy = spot
-    rgb[sy: sy + STRIP_H, sx: sx + STRIP_RING_W] = np.clip(ring_cols + 0.5, 0, 255).astype(np.uint8)[None]
+    rgb[sy: sy + sh, sx: sx + STRIP_RING_W] = np.clip(ring_cols + 0.5, 0, 255).astype(np.uint8)[None]
     # the cap takes the tail root's fur colour: it shows, if at all, round the new tail's root (the old stalk could
     # leave through the cape, whose purple on the cap read as a flat plate under the tail)
     cap_col = ring_cols[0]
-    rgb[sy: sy + STRIP_H, sx + STRIP_RING_W: sx + STRIP_W] = np.clip(cap_col + 0.5, 0, 255).astype(np.uint8)
-    v_mid = (sy + STRIP_H / 2.0) / tsize
+    rgb[sy: sy + sh, sx + STRIP_RING_W: sx + STRIP_W] = np.clip(cap_col + 0.5, 0, 255).astype(np.uint8)
+    v_mid = (sy + sh / 2.0) / tsize
     tube_uv = np.stack([(sx + 0.5 + along * (STRIP_RING_W - 1)) / tsize, np.full(len(V), v_mid)], axis=1)
     cap_uv = np.tile([(sx + STRIP_RING_W + (STRIP_W - STRIP_RING_W) / 2.0) / tsize, v_mid], (len(cap_V), 1))
     replace = {}
@@ -868,7 +877,7 @@ def _write_tail(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, dt: d
         im = T._image_array(gltf, binary, ii)
         arr = np.asarray(im.convert("RGB")).copy()
         f = arr.shape[0] / tsize
-        y0_, y1_ = int(sy * f), int(np.ceil((sy + STRIP_H) * f))
+        y0_, y1_ = int(sy * f), int(np.ceil((sy + sh) * f))
         x0_, x1_ = int(sx * f), int(np.ceil((sx + STRIP_W) * f))
         arr[y0_:y1_, x0_:x1_] = flat
         if ii in replace:
@@ -921,7 +930,7 @@ def _write_tail(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, dt: d
     kp = m["pos"][kept_faces].mean(1)
     gap = float(cKDTree(np.concatenate([kp, m["pos"][np.unique(kept_faces)]])).query(V[:TUBE_SIDES * 3])[0].min())
     res.update(rebuilt=True, removed_faces=int(gone.sum()), added_faces=int(len(newF)), tube_faces=int(len(F)),
-               holes_capped=len(loops), strip=[sx, sy, STRIP_W, STRIP_H], root_gap=round(gap / size, 4),
+               holes_capped=len(loops), strip=[sx, sy, STRIP_W, sh], root_gap=round(gap / size, 4),
                covers_hole=covers,
                note=f"tail rebuilt from the side drawing: the model's was {'; '.join(why)}; now one ringed tail "
                     f"{res['drawn_tail']['length']:.0%} of the model's size long joined to the lower back "
@@ -1358,17 +1367,19 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     # 5.67.1: a stub long enough to be taken for a tail (the King's real file: 0.18 of his size, the drawn one 0.45; a copy
     # with rounded coordinates had none, so 5.66.3 looked right and did nothing on the server). It is not taken out, because
     # part of it is the cape: the drawn tail goes over it
+    uncovered = None
     if not why:
         r = _cover_stub(glb, out, m, side, back_drawing, want and (expected_legs or 2) == 2, dict(res), "")
         if r["rebuilt"]:
             return r
+        uncovered = r["skipped"]
     # the job's notes say why a tail that is not the drawn one was left (5.67.1: 5.66.3 said so in the log only)
     short = want and c["length"] < SHORT_OF_DRAWN * res["drawn_tail"]["length"]
     res["fault"] = "; ".join(why) or (f"{c['length']:.0%} of the model's size long, drawn {res['drawn_tail']['length']:.0%}"
                                       if short else None)
     # rings the description names and the side drawing shows, and the model's paint does not (5.66.3: the Baroness's
     # back drawing had a plain tail, so hers came out brown with a few pale blotches): the shape stays, they are painted
-    if not why and _RINGED.search(description or ""):
+    if not why and _RINGED.search(description or "") and side_iou >= RING_ON_TAIL and in_body <= SEPARATE_IN_BODY:
         cols = _sample_colours(side, dt["mask"], P2, Rpx)
         res["rings"] = {"drawn": _ring_swings(cols.mean(1)), "model": _ring_swings(_band_tones(m, c))}
         # 5.67.2: or bands much fainter than the drawn ones (BS-BARONESS: one dark band and a dark tip on a brown tail
@@ -1378,6 +1389,8 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
                                                     res["rings"]["strength"] < RING_FAINT):
             wide = _whole_rings(cols, side[dt["mask"]])
             return _paint_rings(glb, out, m, c, wide, float(seg2[-1] / np.sqrt(sc[0] * sc[1])) * len(wide) / len(cols), res)
+    if not why and short and uncovered:
+        return _skip(res, uncovered)
     if not why:
         return _skip(res, "the model's tail has no fault the drawings show (no undrawn neck, not lying on the ground "
                           "or swung aside against the drawings)")
