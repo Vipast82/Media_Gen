@@ -16,9 +16,11 @@ keys=$(grep -v '\.onnx$' "$list" | tr '\n' '\0' | xargs -0 grep -I -n -E 'PROMPT
 [ -z "$keys" ] || { echo "a PROMPT_LLM_KEY value is in a tracked file:"; echo "$keys" | cut -c1-80; exit 1; }
 mkdir -p dist
 out="dist/media-gen-v$ver.tar.gz"
-tar czf "$out" -T "$list"
+# the showcase's demo files (about 45 MB) are for GitHub only; the server does not need them
+grep -v '^docs/demos/' "$list" > "$list.pack"
+tar czf "$out" -T "$list.pack"
 chk=$(mktemp -d); tar xzf "$out" -C "$chk"
 hits=$(grep -r -I -l -E "$pat" "$chk" --exclude='*.onnx' || true)
-rm -rf "$chk" "$list"
+rm -rf "$chk" "$list" "$list.pack"
 [ -z "$hits" ] || { rm -f "$out"; echo "private strings in the package:"; echo "$hits"; exit 1; }
 echo "$out ($(du -h "$out" | cut -f1)): scans clean"
