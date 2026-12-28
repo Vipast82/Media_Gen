@@ -67,7 +67,7 @@ Then run `wsl --shutdown` in a terminal and start Docker Desktop again.
    ```
 
    Useful options: `--models /mnt/big/models` keeps the models on another disk, `--lan` opens it to the network,
-   `--check` only looks at the computer and changes nothing. All of them: `bash install.sh --help`.
+   `--check` only looks at the computer. All of them: `bash install.sh --help`.
 3. Open <http://localhost:8190>, or use `--lan` on a server without a screen. Go on with [First models](#first-models).
 
 **TrueNAS SCALE:** use `compose/media-gen.example.yaml` as a custom app and `deploy.sh` for updates; see the

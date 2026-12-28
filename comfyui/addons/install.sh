@@ -272,6 +272,7 @@ if new not in src:
 PYEOF
             fi
         else
+            [ -z "${MEDIA_GEN_BOOT:-}" ] || CORE_FAILED=1       # the entrypoint tries again at the next start
             say "  $1 setup failed (the rest is installed); create_3d_assembly cuts parts by their place until it works."
             say "  Run it again later with: cd $NODES/$1 && $PY -m pip install -r requirements.txt && $PY install.py"
         fi

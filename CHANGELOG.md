@@ -4,7 +4,14 @@
 A new install in one step, on Linux and on Windows with Docker Desktop: `install.sh`, `install.bat`, `compose.yaml` and the guide
 `docs/INSTALL.md`. **A server that already runs Media_Gen does not need this version**: no tool changes.
 
-**What has run.** Being tested; see the pull request.
+**What has run.** `install.sh` from nothing to a finished start, on a test machine with Docker and **no graphics card**: the console
+came up, ComfyUI 0.49.0 with PyTorch 2.14.1 came up with all 14 node packs loaded, and of the 61 built-in graphs 58 fit it, most
+still lacking their model files. The other three: two VoxCPM2 graphs ask for a graphics card, and one needs LATO.2, which is off by
+default. An install that failed halfway through PyTorch went on at the next start. `install.bat -Check` and the `.env` functions
+ran on Windows 11 with PowerShell 5.1 and Docker Desktop.
+**Not run:** a whole install on Windows, anything on a graphics card in the new setup, the separate environments of the two 3D
+part-splitting packs (the test machine could not download them), and the optional parts. On the test machine PyTorch came from
+PyPI and the browser that draws text graphics was left out, because their usual addresses were blocked there.
 
 **Why a new install did not work before**
 - ComfyUI's first start failed: Docker makes the folders for the models and inputs inside ComfyUI's folder, and `git clone` refuses a
@@ -20,7 +27,8 @@ A new install in one step, on Linux and on Windows with Docker Desktop: `install
 - `install.sh` and `install.bat` check the card, driver, memory and disk, write `.env`, build, start and wait. Again = update.
   Optional parts by name (`levo singer rig puppet`), `--lan` / `-Lan`, `--check` / `-Check`.
 - `compose.yaml`: everything on this computer only unless asked; models and ComfyUI in Docker volumes, results in `outputs`.
-- The ComfyUI container installs the node packs itself when `MEDIA_GEN_ADDONS=auto` (only in `compose.yaml`).
+- The ComfyUI container installs the node packs itself when `MEDIA_GEN_ADDONS=auto` (only in `compose.yaml`), and tries three times
+  when one fails.
 - `deploy.sh` uses `compose.yaml` when the TrueNAS app's file is not there and the folder has a `.env`.
 
 ## 5.67.2 (2026-12-27)

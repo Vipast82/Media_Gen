@@ -4,7 +4,7 @@
 #   .\install.bat                         the console, ComfyUI and the node packs
 #   .\install.bat rig singer              also these optional parts: levo singer rig puppet
 #   .\install.bat -Lan                    open it to the network, with a password and a token made for you
-#   .\install.bat -Check                  only look at this computer; change nothing
+#   .\install.bat -Check                  only look at this computer; install and start nothing
 #   .\install.bat -NoGpuCheck             go on although the graphics card check fails
 #
 # Safe to run again: it keeps .env, the models, the settings and the results, and rebuilds what an update changed.
@@ -123,7 +123,7 @@ if ($drive -and $drive.Free) {
         Warn 'Settings, Resources, Advanced, "Disk image location". Change it before you go on.'
     }
 }
-if ($Check) { Write-Host ''; Write-Host 'This was only a check. Nothing was changed.'; exit 0 }
+if ($Check) { Write-Host ''; Write-Host 'This was only a check. Nothing was installed (Docker keeps the small ubuntu:24.04 test image).'; exit 0 }
 
 # ---------------------------------------------------------------- 2. the settings file
 Step 'Settings (.env)'

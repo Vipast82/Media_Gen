@@ -123,15 +123,23 @@ fi
 [ -e "$APP/output" ] || ln -s "$OUT" "$APP/output"
 
 # 5. The node packs (5.68.0; only with MEDIA_GEN_ADDONS=auto, as in compose.yaml. Elsewhere "deploy.sh addons" does it).
-# Run again when an update changed them. A failure does not keep ComfyUI from starting; the next start tries again.
+# Run again when an update changed them. A failure does not keep ComfyUI from starting; the next
+# starts try again, three times in all, so a pack that can never be installed does not slow every start for ever.
 ADDONS=/opt/media-gen-addons
 if [ "${MEDIA_GEN_ADDONS:-off}" = "auto" ] && [ -f "$ADDONS/install.sh" ]; then
     ADD_HASH=$(cd "$ADDONS" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
-    if [ "$(cat "$DATA/.addons_hash" 2>/dev/null || true)" != "$ADD_HASH" ]; then
+    ADD_FAILS=$(grep -cx "$ADD_HASH" "$DATA/.addons_failed" 2>/dev/null || true)
+    if [ "$(cat "$DATA/.addons_hash" 2>/dev/null || true)" = "$ADD_HASH" ]; then
+        :
+    elif [ "${ADD_FAILS:-0}" -ge 3 ]; then
+        echo "[boot] some node packs could not be installed in three tries. To try again:"
+        echo "[boot]   docker compose exec comfyui bash /opt/media-gen-addons/install.sh   then restart comfyui"
+    else
         echo "[boot] installing the node packs (voices, 3D and more; 10 minutes or longer the first time)..."
-        if COMFY_APP="$APP" COMFY_PY="$VENV/bin/python" bash "$ADDONS/install.sh"; then
+        if MEDIA_GEN_BOOT=1 COMFY_APP="$APP" COMFY_PY="$VENV/bin/python" bash "$ADDONS/install.sh"; then
             echo "$ADD_HASH" > "$DATA/.addons_hash"
         else
+            echo "$ADD_HASH" >> "$DATA/.addons_failed"
             echo "[boot] not every node pack could be installed (see the lines above); the next start tries again"
         fi
     fi

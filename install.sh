@@ -5,7 +5,7 @@
 #   bash install.sh rig singer            also these optional parts: levo singer rig puppet
 #   bash install.sh --lan                 open it to the network, with a password and a token made for you
 #   bash install.sh --models /mnt/big/models      keep the model files in this folder (new installs only)
-#   bash install.sh --check               only look at this computer; change nothing
+#   bash install.sh --check               only look at this computer; install and start nothing
 #   bash install.sh --no-gpu-check        go on although the graphics card check fails
 #
 # Safe to run again: it keeps .env, the models, the settings and the results, and rebuilds what an update changed.
@@ -86,7 +86,7 @@ if [ -n "$free" ]; then
     say "  free disk space where Docker keeps its data: $free GB"
     [ "$free" -ge 100 ] || warn "the programs take about 40 GB and the models 20 to 300 GB: plan for more space (or --models FOLDER)"
 fi
-if [ "$check" = 1 ]; then say; say "This was only a check. Nothing was changed."; exit 0; fi
+if [ "$check" = 1 ]; then say; say "This was only a check. Nothing was installed (Docker keeps the small ubuntu:24.04 test image)."; exit 0; fi
 
 # ---------------------------------------------------------------- 2. the settings file
 step "Settings (.env)"
