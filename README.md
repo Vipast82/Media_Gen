@@ -4,18 +4,38 @@ A self-hosted, one-stop media generator: one MCP server and web console that mak
 
 Any MCP client can drive it (it was built for a local LLM router with AnythingLLM and Open WebUI in front), and everything can also be done by hand in the console.
 
+## In short
+
+- **One server, 78 tools**: ask in a chat client or fill in a form, and get a finished file back.
+- **Everything runs at home.** The models run on your own card; nothing is sent to a cloud service.
+- **Whole pieces, not only clips**: scripts, voices, pictures, music, captions and the edit come out as one video.
+- **Results are checked** before you see them: loudness, black or frozen picture, spelling in images, missing parts on 3D models.
+
+| | | |
+|---|---|---|
+| <img src="docs/demos/images/concert-poster.jpg" width="270" alt="Art deco concert poster titled Blue Note Night"> | <img src="docs/demos/images/potter-hands.jpg" width="270" alt="Hands shaping clay on a potter's wheel"> | <img src="docs/demos/images/bakery-sign.jpg" width="270" alt="Bakery at dusk with a readable painted sign"> |
+| **Pictures** with readable text | Photo-real pictures | Signs spelled as asked |
+| <img src="docs/demos/3d/fox-knight.webp" width="270" alt="Turning 3D model of a fox knight"> | <img src="docs/demos/3d/crow-detective.webp" width="270" alt="Turning 3D model of a crow detective"> | <img src="docs/demos/3d/bear-king-walk.webp" width="270" alt="Rigged 3D model of a bear king walking"> |
+| **3D models** from one picture | Textured, game-ready GLB | Rigged and animated |
+| <a href="docs/demos/video/pickup-truck.mp4"><img src="docs/demos/video/pickup-truck.webp" width="270" alt="A red pickup truck passing a cornfield at sunset"></a> | <a href="docs/demos/video/short-film-lost-robot.mp4"><img src="docs/demos/video/short-film-lost-robot.webp" width="270" alt="A lighthouse keeper finds a small robot"></a> | <a href="docs/demos/video/presenter-woodworker.mp4"><img src="docs/demos/video/presenter-woodworker.webp" width="270" alt="A woodworker speaking to the camera"></a> |
+| **Video** with sound (click for the clip) | A short film from two lines of story | A talking presenter from a script |
+
+Listen: [indie pop song](docs/demos/audio/indie-pop-song.mp4) · [folk instrumental](docs/demos/audio/folk-instrumental.mp4) · [designed voices](docs/demos/audio/designed-voices.mp4) · [sound effects](docs/demos/audio/sound-effects.mp4)
+
+**[See the full showcase](docs/SHOWCASE.md)**, with the prompt, the model and the time each one took on an RTX 4060 Ti 16 GB.
+
 ## What it makes
 
 | | Tools |
 |---|---|
-| Finished videos | `create_explainer_video`, `create_tutorial_video`, `create_presenter_video`, `create_short_film`, `create_music_video`, `create_parody_music_video`, `create_comic` |
-| Pictures and graphics | `generate_image`, `edit_image`, `make_graphic` (title cards, thumbnails, infographics, memes with exact text), `remove_background`, `upscale_image`, `paint_image` (inpaint / outpaint), `image_to_svg`, `check_text` |
-| Video clips and editing | `generate_video`, `edit_video` (timeline), `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video`, `upscale_video` (SeedVR2 or RelayVSR), `dub_video` (translate and re-voice) |
+| Finished videos | `create_explainer_video`, `create_tutorial_video`, `create_presenter_video`, `create_short_film`, `create_music_video`, `create_clone_music_video`, `create_parody_music_video`, `create_comic` |
+| Pictures and graphics | `generate_image`, `edit_image`, `make_graphic` (title cards, thumbnails, infographics, memes with exact text), `relight_image`, `remove_background`, `segment_image` (cut out an object), `split_image_layers`, `upscale_image`, `paint_image` (inpaint / outpaint), `image_to_svg`, `check_text` |
+| Video clips and editing | `generate_video`, `generate_dance_video`, `generate_singing_video`, `edit_video` (timeline), `retake_video` (redo part of a clip), `remove_object_from_video`, `remove_video_background`, `add_captions`, `reformat_video`, `stitch_videos`, `add_audio_to_video`, `interpolate_video`, `upscale_video` (SeedVR2 or RelayVSR), `dub_video` (translate and re-voice) |
 | Voice | `generate_speech`, `generate_dialogue`, `create_podcast` (two-host episodes from a topic or documents), `register_voice`, `convert_voice`, `list_voices` |
-| Music and sound | `generate_music`, `generate_bgm`, `generate_sfx`, `generate_song_personal` |
-| Songs and parody | `separate_stems`, `analyze_song`, `generate_parody_song` |
+| Music and sound | `generate_music`, `repaint_music` (redo part of a song), `generate_bgm`, `generate_sfx`, `generate_foley` (sound for a silent video), `generate_song_personal` |
+| Songs and parody | `separate_stems`, `isolate_voice`, `find_beats`, `analyze_song`, `generate_parody_song`, `make_duet_song` |
 | Game assets | `generate_texture` (seamless PBR material: colour, normal, roughness, metalness, height, AO), `generate_icon_set` (icon atlas + Luau module), `generate_sprite_sheet` (poses on one sheet, Roblox flipbooks), `create_character_sheet` (turnaround from one picture) |
-| 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out), `check_3d_model` (Roblox and 3D-print checks), `preview_3d_model` (turntable video), `convert_3d_model` (FBX, OBJ, STL), `rig_3d_model` (UniRig skeleton and skin weights, Roblox-ready FBX), `animate_3d_model` (Puppeteer: rig and animate from a motion prompt or video) |
+| 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out), `create_3d_assembly` (a model in moving parts), `build_vehicle`, `repaint_3d_model`, `check_3d_model` (Roblox and 3D-print checks), `preview_3d_model` (turntable video), `convert_3d_model` (FBX, OBJ, STL), `rig_3d_model` (UniRig skeleton and skin weights, Roblox-ready FBX), `animate_3d_model` (Puppeteer: rig and animate from a motion prompt or video) |
 | Read and find | `transcribe_media` (word-timed transcript of any audio or video), `review_playthrough` (a playthrough recording with spoken commentary -> bug report, frames, clips, tasks), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
 
@@ -54,7 +74,7 @@ MCP clients / console
 | `comfyui/` | A thin ComfyUI image: the code, venv, models and node packs live on a data volume |
 | `levo/`, `singer/`, `rig/`, `puppet/` | The helper services (songs, parody vocals, 3D rigging and FBX, 3D animation) |
 | `compose/media-gen.example.yaml` | An example compose file (written for a TrueNAS SCALE custom app) |
-| `docs/` | Tool reference, roadmap, and the prompt used to add chat-attachment support to a router |
+| `docs/` | Showcase and its demo files, tool reference, roadmap, and the prompt used to add chat-attachment support to a router |
 
 ## Models
 
@@ -154,6 +174,6 @@ Voice cloning, face-driven video, parody and the private tools are powerful. Onl
 
 ## Status
 
-Version 5.14. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
+Version 5.67.2. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
 
 No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`); the bundled 3D viewer, model-viewer 4.0.0 (`mcp/build/vendor/`), is Apache-2.0.
