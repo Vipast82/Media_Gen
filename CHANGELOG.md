@@ -1,5 +1,28 @@
 # Changelog
 
+## 5.68.0 (2026-12-28)
+A new install in one step, on Linux and on Windows with Docker Desktop: `install.sh`, `install.bat`, `compose.yaml` and the guide
+`docs/INSTALL.md`. **A server that already runs Media_Gen does not need this version**: no tool changes.
+
+**What has run.** Being tested; see the pull request.
+
+**Why a new install did not work before**
+- ComfyUI's first start failed: Docker makes the folders for the models and inputs inside ComfyUI's folder, and `git clone` refuses a
+  folder that is not empty.
+- Four node packs had only ever been installed by hand: ComfyUI-VoxCPM2 (the default voice, so nearly every finished video),
+  ComfyUI-Breeze-TTS-2, ComfyUI_Fill-ChatterBox and ComfyUI-Hi3D (3D models). The add-on installer now puts them in, at the commits
+  the server runs. Copies that are already there are left alone.
+- A first start interrupted during the PyTorch download was taken for finished, and another PyTorch came in with the requirements.
+- A checkout on Windows gave `entrypoint.sh` Windows line endings, which stop the container.
+- The LeVo image was built for RTX 40 cards only.
+
+**Added**
+- `install.sh` and `install.bat` check the card, driver, memory and disk, write `.env`, build, start and wait. Again = update.
+  Optional parts by name (`levo singer rig puppet`), `--lan` / `-Lan`, `--check` / `-Check`.
+- `compose.yaml`: everything on this computer only unless asked; models and ComfyUI in Docker volumes, results in `outputs`.
+- The ComfyUI container installs the node packs itself when `MEDIA_GEN_ADDONS=auto` (only in `compose.yaml`).
+- `deploy.sh` uses `compose.yaml` when the TrueNAS app's file is not there and the folder has a `.env`.
+
 ## 5.67.2 (2026-12-27)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`: smeared eyes and the Baroness's rings. Contains 5.67.0 and 5.67.1, so
 those need not be deployed first.

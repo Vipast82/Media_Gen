@@ -1,0 +1,160 @@
+# Media_Gen for a new install, on Linux or on Windows with Docker Desktop. Nothing in here needs editing: your own
+# choices go in the file .env beside it (install.sh and install.ps1 write it from .env.example).
+#
+#   docker compose up -d --build      start, or rebuild after an update
+#   docker compose logs -f comfyui    watch the first start (it downloads ComfyUI and PyTorch)
+#   docker compose down               stop; models, settings and results stay
+#
+# Models, ComfyUI and the settings live in Docker volumes, not in Windows folders: a Python environment on a Windows
+# drive is very slow and has no symbolic links. Finished files go to ./outputs.
+# TrueNAS custom apps use compose/media-gen.example.yaml instead.
+name: media-gen
+
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: all
+          capabilities: [gpu]
+
+x-gpu-env: &gpu-env
+  CUDA_DEVICE_ORDER: PCI_BUS_ID
+  CUDA_VISIBLE_DEVICES: ${GPU_ID:-0}
+  NVIDIA_VISIBLE_DEVICES: all
+  NVIDIA_DRIVER_CAPABILITIES: compute,utility
+
+services:
+  comfyui:
+    image: foundry/comfyui:local
+    build: ./comfyui
+    restart: unless-stopped
+    deploy: *gpu
+    environment:
+      <<: *gpu-env
+      COMFYUI_REF: v0.49.0                # the tested version
+      # the add-on wheels are built for torch 2.14 / CUDA 13.0: a newer torch would leave the Direct3D-V3 nodes out
+      TORCH_INDEX: ${TORCH_INDEX:-https://download.pytorch.org/whl/cu130}
+      TORCH_PACKAGES: torch==2.14.1 torchvision==0.29.1 torchaudio
+      MEDIA_GEN_ADDONS: auto              # install the node packs at the first start and when an update changes them
+      COMFY_ARGS: ${COMFY_ARGS:---disable-dynamic-vram --disable-async-offload --disable-pinned-memory --bf16-text-enc --bf16-unet --fp32-vae --reserve-vram 2 --cache-ram 14}
+      HF_HOME: /data/hf-cache
+    # ComfyUI has no login, so its page opens on this computer only. media-mcp does not need this port.
+    ports:
+      - 127.0.0.1:${COMFYUI_PORT:-8188}:8188
+    volumes:
+      - ${COMFY_DATA:-comfyui-data}:/data
+      - ${MODELS_DIR:-models}:/data/ComfyUI/models
+      - comfyui-input:/data/ComfyUI/input
+      - ${OUTPUTS_DIR:-./outputs}/comfyui:/outputs
+
+  media-mcp:
+    image: foundry/media-mcp:local
+    build: ./mcp/build
+    restart: unless-stopped
+    depends_on:
+      - comfyui
+    shm_size: 1gb
+    extra_hosts:
+      - host.docker.internal:host-gateway   # a language model running on this same computer
+    environment:
+      PORT: '8190'
+      MCP_TRANSPORT: both
+      COMFY_URL: http://comfyui:8188
+      COMFY_UI_URL: http://localhost:${COMFYUI_PORT:-8188}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:${MEDIA_GEN_PORT:-8190}}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost:*,127.0.0.1:*,media-mcp:*,host.docker.internal:*}
+      GUI_PASSWORD: ${GUI_PASSWORD:-}
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      # starting values only: the console's Settings page changes these without a restart
+      PROMPT_LLM_URL: ${PROMPT_LLM_URL:-}
+      PROMPT_LLM_MODEL: ${PROMPT_LLM_MODEL:-}
+      PROMPT_LLM_KEY: ${PROMPT_LLM_KEY:-}
+      VOICE_FORCE_OFFLOAD: 'true'
+      LEVO_URL: ${LEVO_URL:-}
+      SINGER_URL: ${SINGER_URL:-}
+      SINGER_DIR: /singer
+      RIG_URL: ${RIG_URL:-}
+      RIG_DIR: /rig
+      PUPPET_URL: ${PUPPET_URL:-}
+      PUPPET_DIR: /puppet
+    ports:
+      - ${BIND_ADDRESS:-127.0.0.1}:${MEDIA_GEN_PORT:-8190}:8190
+    volumes:
+      - ./mcp/workflows:/workflows:ro
+      - state:/state
+      - ${OUTPUTS_DIR:-./outputs}:/outputs
+      - comfyui-input:/comfy-input
+      - ${MODELS_DIR:-models}:/comfy-models
+      - singer:/singer
+      - rig:/rig
+      - puppet:/puppet
+
+  # ---- optional parts: "install.sh levo singer rig puppet" switches them on (COMPOSE_PROFILES and the *_URL lines in .env)
+  levo:
+    profiles: [levo]
+    image: foundry/levo:local
+    build:
+      context: ./levo
+      args:
+        LEVO_CUDA_ARCH: ${LEVO_CUDA_ARCH:-89}
+    restart: unless-stopped
+    deploy: *gpu
+    environment:
+      <<: *gpu-env
+      LEVO_DIR: /levo
+      PORT: '8191'
+    volumes:
+      - levo:/levo
+
+  singer:
+    profiles: [singer]
+    image: foundry/singer:local
+    build: ./singer
+    restart: unless-stopped
+    deploy: *gpu
+    environment:
+      <<: *gpu-env
+      SINGER_DIR: /singer
+      PORT: '8197'
+    volumes:
+      - singer:/singer
+
+  rig:
+    profiles: [rig]
+    image: foundry/rig:local
+    build: ./rig
+    restart: unless-stopped
+    shm_size: 2gb
+    deploy: *gpu
+    environment:
+      <<: *gpu-env
+      RIG_DIR: /rig
+      PORT: '8198'
+    volumes:
+      - rig:/rig
+
+  puppet:
+    profiles: [puppet]
+    image: foundry/puppet:local
+    build: ./puppet
+    restart: unless-stopped
+    shm_size: 4gb
+    deploy: *gpu
+    environment:
+      <<: *gpu-env
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+      PUPPET_DIR: /puppet
+      PORT: '8199'
+    volumes:
+      - puppet:/puppet
+
+volumes:
+  comfyui-data:
+  comfyui-input:
+  models:
+  state:
+  levo:
+  singer:
+  rig:
+  puppet:

@@ -73,8 +73,9 @@ MCP clients / console
 | `mcp/workflows/` | ComfyUI graphs in API format, one per model |
 | `comfyui/` | A thin ComfyUI image: the code, venv, models and node packs live on a data volume |
 | `levo/`, `singer/`, `rig/`, `puppet/` | The helper services (songs, parody vocals, 3D rigging and FBX, 3D animation) |
-| `compose/media-gen.example.yaml` | An example compose file (written for a TrueNAS SCALE custom app) |
-| `docs/` | Showcase and its demo files, tool reference, roadmap, and the prompt used to add chat-attachment support to a router |
+| `install.sh`, `install.bat`, `compose.yaml`, `.env.example` | A new install on Linux or Windows ([docs/INSTALL.md](docs/INSTALL.md)) |
+| `compose/media-gen.example.yaml` | An example compose file for a TrueNAS SCALE custom app |
+| `docs/` | Install guide, showcase and its demo files, tool reference, roadmap, and the prompt used to add chat-attachment support to a router |
 
 ## Models
 
@@ -84,7 +85,18 @@ Each model has its own licence, and several are non-commercial (Breeze TTS 2, Le
 
 ## Setup
 
-Requirements: Docker with the NVIDIA runtime, one NVIDIA GPU with 16 GB of VRAM, about 64 GB of RAM (the largest video models keep roughly 16 GB in system RAM while they render), and a few hundred GB of disk for models.
+**New install, Linux or Windows: [docs/INSTALL.md](docs/INSTALL.md).** In short, with an NVIDIA card with 16 GB and Docker in place:
+
+| Windows (Docker Desktop) | Linux |
+|---|---|
+| Download the ZIP of this repository, unpack it, double-click `install.bat` | `git clone https://github.com/Vipast82/Media_Gen.git && cd Media_Gen && bash install.sh` |
+
+It checks the computer, builds and starts everything, and opens the console at `http://localhost:8190`. The first start downloads
+ComfyUI, PyTorch and the node packs (30 to 90 minutes); then you pick the models. Run the same command again to update.
+
+Requirements: Docker with NVIDIA support, one NVIDIA GPU with 16 GB of VRAM (RTX 20 or newer, driver 580 or newer), about 64 GB of RAM (the largest video models keep roughly 16 GB in system RAM while they render), and a few hundred GB of disk for models.
+
+### TrueNAS SCALE, or your own compose file
 
 1. Build the images:
 
@@ -98,8 +110,9 @@ Requirements: Docker with the NVIDIA runtime, one NVIDIA GPU with 16 GB of VRAM,
    ```
 
 2. Copy `compose/media-gen.example.yaml`, replace `SERVER_IP`, the `/mnt/POOL/...` paths and the LLM settings, and start it. The compose file mounts `mcp/workflows` read-only at `/workflows` and a state folder at `/state`.
-3. Open `http://SERVER_IP:8190/`. The Health page shows what is reachable; Models fetches model files; Connect has copy-ready setup for MCP clients and a live self-test.
-4. Point your MCP client at `http://SERVER_IP:8190/mcp` (streamable HTTP; `/sse` for older clients).
+3. Install the node packs (voices, 3D): `bash deploy.sh addons`, with `MG_COMPOSE` and `MG_PROJECT` set as below.
+4. Open `http://SERVER_IP:8190/`. The Health page shows what is reachable; Models fetches model files; Connect has copy-ready setup for MCP clients and a live self-test.
+5. Point your MCP client at `http://SERVER_IP:8190/mcp` (streamable HTTP; `/sse` for older clients).
 
 To update: unpack the release (or pull) and run `bash deploy.sh` from its folder. With no arguments it rebuilds and restarts `media-mcp` only, which is all most releases need. Name the other parts when the changelog says they changed: `bash deploy.sh mcp rig`, `bash deploy.sh mcp comfyui`, `bash deploy.sh addons` (installs the ComfyUI add-on node packs), or `bash deploy.sh all`. Set `MG_COMPOSE` and `MG_PROJECT` if your compose file or project name differ from the TrueNAS app's.
 
@@ -150,7 +163,7 @@ This is built for a trusted home or lab network.
 
 ### Ports the compose file publishes
 
-The example compose file publishes three ports on every address of the host:
+`compose.yaml` (install.sh, install.bat) opens the console and ComfyUI on this computer only, and the LeVo service not at all; `--lan` opens the console to the network with a password and a token. The rest of this section is about the example compose file for TrueNAS, which publishes three ports on every address of the host:
 
 | Port | Service | Who can use it |
 |---|---|---|
@@ -174,6 +187,6 @@ Voice cloning, face-driven video, parody and the private tools are powerful. Onl
 
 ## Status
 
-Version 5.67.2. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
+Version 5.68.0. Developed and run on TrueNAS SCALE with an RTX 4060 Ti 16 GB. See `CHANGELOG.md` for what each version added and `docs/roadmap.md` for what is still open.
 
 No licence has been chosen for this repository yet. The bundled fonts are under the SIL Open Font License (`mcp/build/fonts/OFL.txt`); the bundled 3D viewer, model-viewer 4.0.0 (`mcp/build/vendor/`), is Apache-2.0.

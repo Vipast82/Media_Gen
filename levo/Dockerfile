@@ -8,13 +8,14 @@ RUN git clone --recurse-submodules https://github.com/ckadirt/LeVo2.cpp.git /src
     && cd /src && git checkout "$LEVO_REF" && git submodule update --init --recursive \
     && git rev-parse HEAD > /src/LEVO_COMMIT
 WORKDIR /src
-# sm_89 = RTX 4060 Ti (Ada). Tests off: they need the real model files.
+# LEVO_CUDA_ARCH: 86 = RTX 30, 89 = RTX 40 (Ada, the default), 120 = RTX 50. Tests off: they need the real model files.
 # The build container has no GPU driver, so libcuda.so.1 is linked against the CUDA stub library
 # (the real driver library is injected by the NVIDIA runtime when the container runs).
+ARG LEVO_CUDA_ARCH=89
 RUN ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 \
     && export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH \
     && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF \
-        -DCMAKE_CUDA_ARCHITECTURES=89 -DLEVO_BUILD_TESTS=OFF \
+        -DCMAKE_CUDA_ARCHITECTURES="$LEVO_CUDA_ARCH" -DLEVO_BUILD_TESTS=OFF \
         -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
         -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
     && cmake --build build -j"$(nproc)"

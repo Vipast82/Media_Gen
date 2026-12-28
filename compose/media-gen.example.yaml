@@ -1,3 +1,4 @@
+# For a TrueNAS SCALE custom app. On any other computer use compose.yaml and install.sh / install.bat (docs/INSTALL.md).
 services:
   comfyui:
     container_name: media-comfyui
@@ -25,6 +26,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       NVIDIA_VISIBLE_DEVICES: all
       TORCH_INDEX: https://download.pytorch.org/whl/cu130
+      TORCH_PACKAGES: torch==2.14.1 torchvision==0.29.1 torchaudio   # new installs; the add-on wheels need torch 2.14
     image: foundry/comfyui:local
     # WARNING (5.63.0): this publishes ComfyUI on every address of the host. ComfyUI has no login, and GUI_PASSWORD,
     # MCP_TOKEN and the private PIN do not apply to it: any device on the LAN can queue its own workflows, call
