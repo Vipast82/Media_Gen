@@ -55,7 +55,7 @@ check(P.added_parts("a", "b", "back", says(["a white tail", "second tail"], True
 jobs, seen, ANSWER, FITS = {}, [], {}, {}
 KEYS = {"tail": "Can you see its tail", "count": "How many of these", "added": "what was ADDED", "new": "does NO drawing",
         "turned": "Is the head turned toward", "off_centre": "middle line of its head", "ahead": "held out in front of it",
-        "head": "Which way does", "arms": "no arms. Does", "same": "same character"}
+        "seen": "can be seen in this picture", "head": "Which way does", "arms": "no arms. Does", "same": "same character"}
 PIC = str(tmp / "p.png")
 _im = Image.new("RGB", (64, 64), "white")
 _im.paste((90, 80, 70), (14, 10, 50, 58))

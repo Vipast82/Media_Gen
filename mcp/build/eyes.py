@@ -36,7 +36,8 @@ EYE_HEAD = 0.55        # eyes are looked for in this top share of the figure's h
 EYE_WHITE_L = 160      # a sclera pixel is at least this light (luminance 0-255; the King's eye behind his monocle
 #                        glass is about 180) ...
 EYE_WHITE_SAT = 0.18   # ... and this grey ((max - min) / max of RGB): fur and skin highlights are tinted
-EYE_SIZE = (0.008, 0.05)   # a sclera's half-width, as a share of the figure's height (a catchlight is smaller)
+EYE_SIZE = (0.007, 0.05)   # a sclera's half-width, as a share of the figure's height (a catchlight is smaller; 5.68.1:
+                           # 0.008 missed one of BS-BISONCHIEF's eyes, 0.0075, and so left both smeared)
 EYE_FILL = 0.40        # a sclera fills at least this share of its convex hull (fur streaks are ragged)
 EYE_ENCLOSED = 0.5     # a sclera is ringed by darker paint (lids, outline, iris) on at least this share of its edge:
 #                        a pale fur patch shades into the fur round it

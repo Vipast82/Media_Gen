@@ -1,5 +1,39 @@
 # Changelog
 
+## 5.68.1 (2026-12-27)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from six test builds on 5.67.2 looked at from 16 views. The installer for
+new machines (5.68.0) is a separate change and is not needed for this one.
+
+**What 5.67.2 did on the server.** EN-MOLE is right (it still ends as "needs review" for its front outline). The others:
+- BS-KING: clean eyes, but still a stub for a tail, and rings painted on his cape, which 5.67.2 itself caused.
+- BS-BARONESS: one tail, one rolling pin, clean eyes; the tail has no rings.
+- BS-BISONCHIEF: two horns, straight head, four legs, one tail; smeared eyes.
+- EL-RHINO: straight head, one bow, no double eye; a second small tail under the real one.
+- BS-MATRIARCH: worse than on 5.66.3. A white ball on each hip, a white patch at the back, a third ear, half-shut eyes.
+
+**What has run.** The tail and eye steps on copies of those models: the King gets one long ringed tail, the Baroness her rings, the
+Bison Chief two clear eyes, and the others do not change.
+**Not run yet:** any whole build. The changes for the Rhino and the Matriarch only act on a new build, so they are tested with
+stand-ins only. The King also needs one, because his cape is already painted. Rebuild: BS-KING, BS-MATRIARCH, BS-BARONESS,
+BS-BISONCHIEF, EL-RHINO, and EN-MOLE to see that it stays right.
+
+**Changed**
+- **A tail finds room in a full colour map.** When the full strip does not fit, narrower ones are tried. When none fits, the notes
+  say so.
+- **Rings go only on a tail**: on a part that covers at least 40% of the drawn one from the side.
+- **A tail is no longer cut just past its tip.** The Baroness's was, at half its length, so its rings were never painted.
+- **Slightly smaller eyes count**: one of the Bison Chief's was just under the limit, and then neither is repainted.
+- **A four-legged animal's tail takes its shape from the side drawing alone**, as an upright character's has since 5.66.2. The back
+  drawing still paints and checks the model.
+- **A head correction that adds an eye, ear or horn is not used.** The Matriarch's side picture had one ear, and correcting it drew
+  the second one. The vision model counts them in both pictures; without an answer the correction is used, as before.
+- **A short tail is asked for behind the rump, off the hip.** It was drawn half on the near hip.
+- "Eyes behind dark lenses" is no longer said of a character whose description names no eyewear.
+
+**Open:** as under 5.67.2. Also dark marks on the King's shoulder trim, the Matriarch's eyes (white on pale cheeks, so they are not
+found in the drawing), the Bison Chief's bell to one side, the Rhino's missing collar front and pink bow ends, and a false "its
+tail must be visible" on the Bison Chief's back view.
+
 ## 5.67.2 (2026-12-27)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`: smeared eyes and the Baroness's rings. Contains 5.67.0 and 5.67.1, so
 those need not be deployed first.

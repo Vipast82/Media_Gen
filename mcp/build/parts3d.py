@@ -95,7 +95,10 @@ STRAIGHTEN = ("Show the head of this {animal} in exact side profile, in line wit
               "Keep everything else exactly the same: the body, the legs, everything it wears or carries, the size, the camera "
               "angle, the colours, the lighting and the white background.")
 # 5.66.3: "its whole tail can be seen" gave BS-MATRIARCH, a rabbit, a long pointed one
-SHORT_TAIL = ("Remove the tail of this {animal} completely, and draw one {tail} tail on the rump instead. It has no other tail. "
+# 5.68.1: "on the rump" put it half on the near hip, and the model had a white ball on each hip
+SHORT_TAIL = ("Remove the tail of this {animal} completely: its hip and thigh show plain fur. Draw one {tail} tail at the very back "
+              "end of the body instead, behind the rump, standing out to the right against the white background, so that no part "
+              "of it lies on the hip or the thigh. It has no other tail and no other patch like it. "
               "Keep everything else exactly the same: the body, the legs, everything it wears or carries, the size, the camera "
               "angle, the colours, the lighting and the white background.")
 _TAIL_LOOK = ("small", "short", "tiny", "little", "stubby", "stub", "bobbed", "bob", "round", "fluffy", "puffy", "fuzzy",
@@ -507,6 +510,19 @@ def head_turned(png: str, llm) -> Optional[bool]:
     return v if isinstance(v, bool) else None
 
 
+def head_count(png: str, pairs: list, llm) -> Optional[int]:
+    """How many eyes, ears and horns a side view's head shows, all together. None without a full answer (5.68.1)."""
+    names = ["eyes"] + [f"{w}s" for w in pairs]
+    total = 0
+    for w in names:
+        v = _ask(llm, [png], f"Look only at the head of this animal. How many {w} can be seen in this picture? Count one that is "
+                 f"partly hidden behind the other as one more. Answer: {{\"seen\": 0}}", "seen", 1024)
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return None
+        total += int(v)
+    return total
+
+
 def off_centre(png: str, what: str, llm) -> Optional[bool]:
     v = _ask(llm, [png], f"The {what} of this character should stand on the middle line of its head. Does the picture show it "
              f"clearly to one side instead, with much more of it to the left of the head than to the right or the other way "
@@ -828,7 +844,8 @@ def run_parts(client, jid: str) -> None:
     if body == "quadruped":
         vtext += "." + PROFILE.format(far=far)
         if tail:                                 # the rabbit's side picture had none, and its tail came out as a slab
-            vtext += (f"Its tail can be seen at the rump: {short_tail(description, animal)}. "
+            vtext += (f"Its tail stands out behind the rump, at the very back end of the body, not on the hip: "
+                      f"{short_tail(description, animal)}. "
                       if short_tail(description, animal) else
                       "Its whole tail can be seen at the rump, with the size and shape the sheet gives it. ")
     elif top:
@@ -909,7 +926,20 @@ def run_parts(client, jid: str) -> None:
             continue
         cj2, png2 = edit(f"ref_a_{key}", f"correcting the reference picture: the {key} (FLUX Klein)", ask, [a_cj],
                          seed + 3 * SEED_STEP)
-        if judged(f"{key}_kept", lambda: bool(png2) and still_the_same(a_png, png2)):
+        # 5.68.1: a head that was right already can come back worse: BS-MATRIARCH's side picture had one ear and an open
+        # eye, and its correction had two ears. More on the head than before: the picture stays as it was
+        def more_than_before() -> bool:
+            if key != "head":
+                return False
+            named = _pairs(description, p.get("expected_parts"))
+            was = head_count(a_png, named, llm)
+            now_ = head_count(png2, named, llm) if was is not None else None
+            return now_ is not None and now_ > was
+        kept = judged(f"{key}_kept", lambda: bool(png2) and still_the_same(a_png, png2) and not more_than_before())
+        if key == "head" and png2 and not kept:
+            notes.append("the correction of the head in the reference picture was not used: it changed more than the head, or "
+                         "showed more eyes, ears or horns than before")
+        if kept:
             a_cj, a_png = cj2, png2
             done.append({"head": "the head in line with the body", "tail": f"the tail {short_tail(description, animal)}",
                          "crest": f"the {top} on the middle line of the head"}[key])

@@ -72,7 +72,7 @@ STUB_SHORT = 0.08       # ... and reaches this much further back than the model 
 RING_TONE = 18.0        # a ring is this much lighter or darker (0-255) than its neighbour
 RING_DRAWN = 2          # the side drawing changes tone at least this often along a ringed tail ...
 RING_MODEL = 1          # ... and a model's tail that does so at most this often has lost its rings
-RING_ON_TAIL = 0.4      # rings go only on a part that covers the drawn tail this well in the side view (5.67.3: the middle of
+RING_ON_TAIL = 0.4      # rings go only on a part that covers the drawn tail this well in the side view (5.68.1: the middle of
 #                         the King's cape was taken for his tail, 0.21, and got the rings; the Baroness's tail has 0.55)
 RING_FAINT = 0.75        # ... or bands this much weaker than the drawn ones
 NOTCH_SPAN = 0.025      # the drawing's outline turns inward by NOTCH_TURN degrees within this (share of the picture)
@@ -162,7 +162,8 @@ def _tail_end(rs: np.ndarray) -> tuple:
     n = len(rs)
     run = np.maximum.accumulate(rs)
     start = next((k for k in range(3, n) if rs[k] < 1.2 * max(rs[k - 2], 1e-12)), n)
-    plain = next((k for k in range(max(start, 4), n) if rs[k] >= END_GROW * max(run[k - 3], 1e-12)), None)
+    # 5.68.1: never measured against the tip itself: the Baroness's tail was cut at half its length, just past its point
+    plain = next((k for k in range(max(start, 4), n) if rs[k] >= END_GROW * max(run[max(k - 3, start)], 1e-12)), None)
     # a drumstick: a band much thinner than the club beyond it, and the body (thicker than the club) further on
     best, k2 = None, None
     for k in range(max(start, 4), (plain if plain is not None else n) - 1):
