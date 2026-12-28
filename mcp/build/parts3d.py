@@ -576,15 +576,25 @@ def added_parts(sheet_png: str, png: str, view: str, llm, known: str = "") -> li
 
 def lost_parts(before: str, after: str, llm) -> list:
     """What the head wore before its correction and does not wear after it (5.68.2: BS-MATRIARCH's hair curlers went with the
-    far ear, and the outlines still matched at 0.93). The far eye, ear and horn are meant to go. [] without an answer."""
+    far ear, and the outlines still matched at 0.93). The far eye, ear and horn are meant to go. The question gives no examples,
+    and each answer is asked about again on each picture alone (5.68.3: "hair curlers", the example it gave, came back for
+    BS-BISONCHIEF, who has none, and his good profile was refused). [] without an answer."""
     v = _ask(llm, [before, after], "Picture 2 is picture 1 with the head of the animal put in exact side profile. Look only at the "
-             "heads. List what the head wears or has on it in picture 1 that is gone in picture 2, or much less of it: hair "
-             "curlers, a tuft of hair, a hat, a bow, glasses. Do not list a far eye, a far ear or a far horn, nor a thing that is "
-             "still there and only looks a little different. Usually nothing is gone. Answer: {\"gone\": [\"what\"]}", "gone", 1024)
+             "heads. List the things worn or fixed on the head in picture 1 that are gone in picture 2, or of which much less is "
+             "left. Name only what you really see in picture 1. Do not list a far eye, a far ear or a far horn, nor a thing that is "
+             "still there and only looks a little different. Usually nothing is gone, and the list is empty. Answer: "
+             "{\"gone\": []}", "gone", 1024)
+
+    def there(png: str, what: str) -> Optional[bool]:
+        got = _ask(llm, [png], f"Look only at the head of this animal. Can you clearly see this on it: {what}? Answer: "
+                   "{\"there\": true or false}", "there", 1024)
+        return got if isinstance(got, bool) else None
     out = []
     for x in v if isinstance(v, list) else []:
         x = re.sub(r"^(?:an?|the|some|its|her|his)\s+", "", str(x).strip(), flags=re.I)[:80]
-        if x and not re.search(r"\b(?:far|second|other)\b.*\b(?:eye|ear|horn)s?\b|^(?:eye|ear|horn)s?$", x, re.I):
+        if not x or re.search(r"\b(?:far|second|other)\b.*\b(?:eye|ear|horn)s?\b|^(?:eye|ear|horn)s?$", x, re.I):
+            continue
+        if there(before, x) is True and there(after, x) is False:
             out.append(x)
     return out[:3]
 
@@ -943,22 +953,28 @@ def run_parts(client, jid: str) -> None:
                          seed + 3 * SEED_STEP)
         # 5.68.1: a head that was right already can come back worse: BS-MATRIARCH's side picture had one ear and an open
         # eye, and its correction had two ears. More on the head than before: the picture stays as it was
-        def more_than_before(png: str) -> bool:
-            named = _pairs(description, p.get("expected_parts"))
+        named = _pairs(description, p.get("expected_parts"))
+
+        def change(png: str) -> int:             # eyes, ears and horns to be seen, against the picture before
             was = head_count(a_png, named, llm)
             now_ = head_count(png, named, llm) if was is not None else None
-            return now_ is not None and now_ > was
+            return now_ - was if now_ is not None else 0
 
         def usable(png: Optional[str]) -> bool:
-            return bool(png) and still_the_same(a_png, png) and not (key == "head" and more_than_before(png))
+            return bool(png) and still_the_same(a_png, png) and not (key == "head" and change(png) > 0)
         kept = judged(f"{key}_kept", lambda: usable(png2))
         if key == "head" and kept:               # 5.68.2: once more with what it lost named, then not at all
             gone = judged("head_gone", lambda: lost_parts(a_png, png2, llm))
             if gone:
+                first = (cj2, png2)
                 cj2, png2 = edit("ref_a_head_2", "correcting the head in the reference picture again (FLUX Klein)",
                                  ask + f" The head keeps everything it has on it, all of it, where it is now: {_join(gone)}.",
                                  [a_cj], seed + 4 * SEED_STEP)
                 kept = judged("head_kept_2", lambda: usable(png2) and not lost_parts(a_png, png2, llm))
+                # 5.68.3: a head turned to the viewer is built turned, which is worse than something small gone from it
+                if not kept and judged("head_was_turned", lambda: change(first[1]) < 0):
+                    kept, (cj2, png2) = True, first
+                    notes.append(f"the head was put in line with the body in the reference picture, and lost this: {_join(gone)}")
         if key == "head" and png2 and not kept:
             notes.append("the correction of the head in the reference picture was not used: it changed or took away more than it "
                          "should, or showed more eyes, ears or horns than before")

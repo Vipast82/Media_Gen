@@ -34,12 +34,29 @@ def tail_from(j, c):
 
 j, c = C2.build("lost0", body, {"turned": [False]}, **RABBIT)
 check("ref_a_head_2" not in c and tail_from(j, c) == "ref_a_head", "nothing lost: one correction")
-j, c = C2.build("lost1", body, {"turned": [False], "gone": [["the hair curlers"], []]}, **RABBIT)
+j, c = C2.build("lost1", body, {"turned": [False], "gone": [["the hair curlers"], []], "there": [True, False]}, **RABBIT)
 check("hair curlers" in c["ref_a_head_2"]["prompt"] and c["ref_a_head_2"]["images"] == [j["prod"]["ref_a"]], list(c))
 check(tail_from(j, c) == "ref_a_head_2" and c["ref_a_head_2"]["seed"] != c["ref_a_head"]["seed"], "the second one kept them")
-j, c = C2.build("lost2", body, {"turned": [False], "gone": [["hair curlers"], ["hair curlers"]]}, **RABBIT)
+j, c = C2.build("lost2", body, {"turned": [False], "gone": [["hair curlers"], ["hair curlers"]],
+                                "there": [True, False, True, False]}, **RABBIT)
 check(tail_from(j, c) == "ref_a" and any("was not used" in x for x in j["notes"]), "lost twice: the first picture stays")
-ask = lambda x: P.lost_parts("a", "b", lambda *a, **k: {"gone": x})  # noqa: E731
+# 5.68.3: the example in the question came back for BS-BISONCHIEF, who has no curlers
+j, c = C2.build("lost3", body, {"turned": [False], "gone": [["hair curlers"]], "there": [False]}, **RABBIT)
+check("ref_a_head_2" not in c and tail_from(j, c) == "ref_a_head", "something that was never there is not lost")
+j, c = C2.build("lost4", body, {"turned": [False], "gone": [["hat"], ["hat"]], "there": [True, False, True, False],
+                                "seen": [2, 2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1]}, **RABBIT)
+check(tail_from(j, c) == "ref_a_head" and any("lost this: the hat" in x for x in j["notes"]), "a turned head is worse than a lost hat")
+
+
+def ask(x):
+    left = [True, False] * 3
+
+    def llm(_s, content, *a, **k):
+        assert "curler" not in content[-1]["text"].split("Can you clearly")[0], "no examples to repeat"
+        return {"gone": x} if "is picture 1 with" in content[-1]["text"] else {"there": left.pop(0)}
+    return P.lost_parts(C2.PIC, C2.PIC, llm)
+
+
 check(ask(["the far ear", "second eye", "ears"]) == [] and ask(["Her curlers"]) == ["curlers"], "what is meant to go is not lost")
 check(P.lost_parts("a", "b", None) == [], "no vision model")
 

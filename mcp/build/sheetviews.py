@@ -685,6 +685,9 @@ def _plate(a: np.ndarray, ln: dict, text_mask: np.ndarray) -> None:
     text_mask[ry0:ry1, rx0:rx1] |= plate
 
 
+ALIKE = 0.1             # one side of a label row holds the turnaround when its drawings' heights are this much more alike
+
+
 def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
     a = np.asarray(Image.open(path).convert("RGB"))
     h, w = a.shape[:2]
@@ -735,16 +738,24 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
     # (round 18 sheets: turnaround labels sit under the drawings, prop-panel labels over them)
     for row in rows:
         votes = {"above": 0, "below": 0}
+        near = {"above": [], "below": []}
         for lb in row["items"]:             # each label votes for the side whose drawing is closer
             gaps = {}
             for sd in ("above", "below"):
                 got = _drawing_at(a, text_mask, lb, lb.get("reach", w * 0.16), [], (sd,))
                 if got and got[2] <= lb["h"] * 3:
                     gaps[sd] = got[2]
+                    near[sd].append(got[1])
             if gaps:
                 votes[min(gaps, key=gaps.get)] += 1
         row["vote"] = votes
         row["pref"] = "below" if votes["below"] > votes["above"] else "above"
+        # 5.68.3: the labels disagree and both sides have a drawing for each: a turnaround is one figure drawn equally tall.
+        # BS-BARONESS's attack poses start right under her FRONT / SIDE / BACK labels, and she was built from those
+        if min(votes.values()) and len(row["items"]) >= 3 and all(len(b) == len(row["items"]) for b in near.values()):
+            alike = {sd: min(b[3] - b[1] for b in bs) / max(1, max(b[3] - b[1] for b in bs)) for sd, bs in near.items()}
+            if abs(alike["above"] - alike["below"]) >= ALIKE:
+                row["pref"] = max(alike, key=alike.get)
         _log.debug("row at y=%d: %s -> %s", row["cy"], votes, row["pref"])
     # one sheet captions its rows the same way: a row that disagrees with all the others (2 or more) is read like them
     # (round 19: the walls sheet's third tier, whose labels sit just above the modular-parts row, took those drawings)
@@ -796,6 +807,13 @@ def _read_sheet(path: str, ocr: Optional[Callable] = None) -> dict:
                      and ln["x"] < x1 and ln["x"] + ln["w"] > x0 and len(re.findall(r"[A-Za-z]", ln["text"])) >= 3
                      and not ln["text"].strip().startswith(("(", "（"))
                      and sum(ch.isupper() for ch in ln["text"]) >= sum(ch.islower() for ch in ln["text"])]
+            if not heads:                         # 5.68.3: over its own drawing, beside a taller one (the Matriarch's ears)
+                for ln in lines:
+                    under = [v["box"][1] for vs in views.values() for v in vs
+                             if ln["x"] < v["box"][2] and ln["x"] + ln["w"] > v["box"][0]]
+                    if under and ln["y"] + ln["h"] <= min(under) + max(4, 0.5 * ln["h"]) and not _label_of(ln["text"]) \
+                            and len(re.findall(r"[A-Za-z]", ln["text"])) >= 3 and ln["text"].isupper():
+                        heads.append(ln)
             if heads:
                 title = max(heads, key=lambda ln: ln["y"])["text"]
         area = sum(int(v["mask"].sum()) for vs in views.values() for v in vs)
@@ -1072,7 +1090,11 @@ def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = Non
                 pick = objects[scored[0][1]]
             else:                                # a single labelled drawing: a module, an accessory
                 cands = sorted(((_match(ln["text"], q), k) for k, ln in enumerate(sh["singles"])), reverse=True)
-                if cands and cands[0][0] >= 0.6:
+                # 5.68.3: "DIGBY" is the one object titled with that word, not the drawing labelled DIG
+                named = [o for o in objects if _words(q) and _words(q) <= _words(o["title"])]
+                if len(named) == 1 and (not cands or cands[0][0] < 0.9):
+                    pick = named[0]
+                elif cands and cands[0][0] >= 0.6:
                     ln = sh["singles"][cands[0][1]]
                     lb = dict(ln, reach=max(ln["w"] * 0.9, a_w(sh) * 0.08))
                     # the drawing nearest the label: a caption sits just under its drawing, a section title just
@@ -1082,13 +1104,18 @@ def find_views(path: str, side_view: str = "auto", ocr: Optional[Callable] = Non
                     got = min(found, key=lambda g: g[2]) if found else None
                     if len(found) == 2 and abs(found[0][2] - found[1][2]) <= ln["h"]:
                         got = max(found, key=lambda g: int(g[0].sum()))
-                    if got:
+                    # 5.68.3: a heading over an object's own drawing names that object: BS-MATRIARCH, asked for by the name
+                    # printed on her sheet, was built from her front alone, and the side of her head was made up
+                    pick = next((o for o in objects if got for vs in o["views"].values() for v in vs
+                                 if _overlap(got[1], v["box"]) > 0.6 and _overlap(v["box"], got[1]) > 0.6), None)
+                    if got and pick is None:
                         notes.append(f"one drawing used: the one labelled {ln['text'].strip()!r} (no views, so the "
                                      "model is built from this one picture)")
                         return {"front": {"mask": got[0], "box": got[1], "keep": got[4], "bg": got[5],
                                           "level": got[6]}}, notes, listing
-                raise ValueError(f"nothing on the sheet is labelled {q!r}. "
-                                 + ("Objects with views: " + "; ".join(listing) if listing else "No views were found."))
+                if pick is None:
+                    raise ValueError(f"nothing on the sheet is labelled {q!r}. "
+                                     + ("Objects with views: " + "; ".join(listing) if listing else "No views were found."))
     elif not objects:
         raise ValueError("no views found on the sheet: label the drawings FRONT, SIDE and BACK, give the views "
                          "separately (views={\"front\": ..., \"left\": ..., \"back\": ...}), or name one labelled "
