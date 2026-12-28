@@ -1134,6 +1134,35 @@ def _paint_rings(glb: Path, out: Optional[Path], m: dict, c: dict, cols: np.ndar
     return res
 
 
+def _band_colours(img: np.ndarray, mask: np.ndarray, P: np.ndarray) -> np.ndarray:
+    """The drawing's colour at each centreline point, read across the whole tail square to its length (5.68.2: small discs
+    along the middle missed the King's ring at the root). A cape's colours over the root are left out; where nothing else
+    shows, the first ring in view goes on under the cape."""
+    import cv2
+    inner = cv2.erode(mask.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+    y, x = np.nonzero(inner)
+    if len(x) < 50:
+        return _sample_colours(img, mask, P, np.full(len(P), 20.0))
+    q, c = np.stack([x, y], axis=1).astype(float), img[y, x].astype(np.float64)
+    far = np.linalg.norm(q - P[0], axis=1)
+    ax = np.median(q[far >= np.percentile(far, 97)], axis=0) - P[0]
+    ax /= max(float(np.linalg.norm(ax)), 1e-9)
+    at = (q - P[0]) @ ax
+    at /= max(float(np.percentile(at, 99.5)), 1e-9)
+    ab = T._lab(c.astype(np.float32))[:, 1:]
+    own = np.linalg.norm(ab - np.median(ab[at > 0.5], axis=0), axis=1) <= STUB_HUE
+    seg = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+    out = []
+    for s_ in seg / max(float(seg[-1]), 1e-9):
+        near = np.abs(at - min(float(s_), 0.98)) <= 0.02
+        w = near & own
+        out.append(np.median(c[w], axis=0) if w.sum() >= max(8, 0.35 * near.sum()) else None)
+    seen = [i for i, v in enumerate(out) if v is not None]
+    if not seen:
+        return _sample_colours(img, mask, P, np.full(len(P), 20.0))
+    return np.array([out[min(seen, key=lambda j: (abs(j - i), j))] for i in range(len(out))], np.float64)
+
+
 def _cover_stub(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, back_drawing, want: Optional[bool],
                 res: dict, no_tail: str) -> dict:
     """The model has no tail that comes off on its own, and the side drawing shows a long one: put the drawn tail over
@@ -1187,15 +1216,27 @@ def _cover_stub(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, back_
     C = xy[:, :1] * right + xy[:, 1:] * down + (mid + seg / max(seg[-1], 1e-12) * off)[:, None] * toward
     r0 = float(rad[0])
     # the root: on the rump, a little above where the tail comes into view
-    root = None
+    root = behind = None
     for up in np.arange(0.5, 3.0, 0.25):
         y = float(C[0, 1] + up * r0)
         if y > y0 + 0.6 * h:
             break
         z = _rump(m, mid * float(toward[0]), y)
+        # 5.68.2: a cape's hem is not the rump. The King's tail started on it, behind where it is drawn, and folded back on
+        # itself: a ball on a square stump. The body is looked for beside the midline, or lower
+        if z is not None and z < C[0, 2]:
+            behind = behind if behind is not None else (y, z)
+            z = None
+        if z is None:
+            zs = [_rump(m, mid * float(toward[0]) + dx * size, y - dy * r0)
+                  for dy in (0.0, 0.1, 0.2) for dx in (0.0, 0.01, -0.01, 0.02, -0.02)]
+            zs = [v for v in zs if v is not None and v >= C[0, 2]]
+            z = float(np.median(zs)) if zs else None
         if z is not None:
             root = np.array([0.0, y, z]) + mid * np.array([toward[0], 0.0, 0.0])
             break
+    if root is None and behind is not None:       # nothing nearer anywhere: it is the rump after all
+        root = np.array([0.0, *behind]) + mid * np.array([toward[0], 0.0, 0.0])
     if root is None:
         return _skip(res, "the drawn tail's root could not be placed on the model's rump")
     a = root + np.array([0.0, 0.0, 0.9 * STUB_ROOT * r0])          # inside the body
@@ -1215,14 +1256,7 @@ def _cover_stub(glb: Path, out: Optional[Path], m: dict, side: np.ndarray, back_
               for p_, q_, r_, s_ in zip(Cfull[:-1], Cfull[1:], rfull[:-1], rfull[1:])]
         if min(dd) > 0:
             return _skip(res, "the model's own tail stub would stay beside the drawn tail")
-    # a cape's hem drawn over the tail's root gives the root the cape's colour: it takes the tail's own light fur
-    cols = _sample_colours(side, tail, P2, Rpx)
-    ab = T._lab(cols.astype(np.float32))[:, 1:]
-    odd = np.linalg.norm(ab - np.median(ab[len(ab) // 2:], axis=0), axis=1) > STUB_HUE
-    if odd[: len(odd) // 2].any():
-        k = int(np.nonzero(odd[: len(odd) // 2])[0].max()) + 2          # one more: the hem's shadow
-        lum = cols[k:].mean(1)
-        cols[:k] = np.median(cols[k:][lum >= np.median(lum)], axis=0)
+    cols = _band_colours(side, tail, P2)
     res.update(drawn_tail={"length": round(float(seg[-1] + np.linalg.norm(way)) / size, 3),
                            "radius": round(float(rad.max()) / size, 3)}, short_by=round(float(past), 3), fit=reg["iou"])
     return _write_tail(glb, out, m, side, {"mask": tail, "body": body}, P2, Rpx, Cfull, rfull, len(start),

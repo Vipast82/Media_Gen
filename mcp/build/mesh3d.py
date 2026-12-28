@@ -1394,6 +1394,15 @@ def _ultratex_paint(jid: str, p: dict, files: dict, sizes: dict, dest_dir: Path,
                 f"(seen from the {', '.join(st_['views'])}) painted over")
     except Exception as exc:  # noqa: BLE001
         log.warning("job %s: stray-colour check failed: %s", jid, exc)
+    try:                                         # 5.68.2: two surfaces on the same piece of the colour map
+        import texproject
+        sh = texproject.mend_shared_texels(glb_path, {k: v for k, v in drawn_.items() if v})
+        if sh.get("share"):
+            hy_note = ((hy_note + "; ") if hy_note else "") + (
+                f"{sh['share']:.1%} of the surface shares its place in the colour map with another part: repainted from the "
+                f"{', '.join(sh['views'])} drawing{'s' if len(sh['views']) != 1 else ''}, look there for a patch of the wrong colour")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("job %s: shared-texel repair failed: %s", jid, exc)
     S._update(jid, progress="UltraTex: mending the texture seams")
     try:                                         # pale or dark one-texel rims the bake leaves along the UV seams
         import texproject

@@ -2635,6 +2635,105 @@ def _quiet_unseen_marks(hi_s, ut_s, w, p3, ys, xs, ta, size, extent):
     return hi_s, out
 
 
+SHARED_MIN = 0.003      # a patch of shared texels smaller than this (share of the painted texels) is left alone
+
+
+def _texel_faces(uv: np.ndarray, faces: np.ndarray, size: int) -> tuple:
+    """Every (texel, face) pair of the colour map, not just the last face drawn: face, row, column, weights."""
+    tuv = uv[faces] * size
+
+    def cross(a, b):
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+    out = []
+    for k, t in enumerate(tuv):
+        d = float(cross(t[1] - t[0], t[2] - t[0]))
+        if abs(d) < 1e-9:
+            continue
+        lo = np.maximum(np.floor(t.min(0)).astype(int), 0)
+        hi = np.minimum(np.ceil(t.max(0)).astype(int) + 1, size)
+        if (hi <= lo).any():
+            continue
+        yy, xx = np.mgrid[lo[1]:hi[1], lo[0]:hi[0]]
+        q = np.stack([xx + 0.5, yy + 0.5], axis=-1) - t[0]
+        b1, b2 = cross(q, t[2] - t[0]) / d, cross(t[1] - t[0], q) / d
+        ins = (b1 > 1e-3) & (b2 > 1e-3) & (b1 + b2 < 1 - 1e-3)
+        if ins.any():
+            out.append((np.full(int(ins.sum()), k), yy[ins], xx[ins],
+                        np.stack([1 - b1[ins] - b2[ins], b1[ins], b2[ins]], axis=1)))
+    if not out:
+        return np.zeros(0, int), np.zeros(0, int), np.zeros(0, int), np.zeros((0, 3))
+    return tuple(np.concatenate(v) for v in zip(*out))
+
+
+def mend_shared_texels(glb: Path, drawings: dict, out: Optional[Path] = None, min_iou: float = 0.6) -> dict:
+    """Repaint texels that two surfaces share from the drawing that sees one of them. An island that the unwrap folds over
+    itself gives a seen surface the paint of a hidden one (5.68.2: BS-BISONCHIEF's blanket had a dark patch, the colour of the
+    fur under it, and no paint step can be right for both). -> {"share": share of the surface repainted, "views": [...]}."""
+    import cv2
+    glb = Path(glb)
+    res = {"share": 0.0, "views": []}
+    gltf, binary, pos, faces, uv, _nrm, img_i = _load(glb)
+    base = _image_array(gltf, binary, img_i)
+    rgb = np.asarray(base.convert("RGB")).astype(np.float32)
+    if rgb.shape[0] != rgb.shape[1]:
+        return res
+    size = rgb.shape[0]
+    f, y, x, b = _texel_faces(uv, faces, size)
+    cnt = np.zeros((size, size), np.int32)
+    np.add.at(cnt, (y, x), 1)
+    two = cv2.morphologyEx((cnt > 1).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, st, _cen = cv2.connectedComponentsWithStats(two, connectivity=8)
+    big = [i for i in range(1, n) if st[i, 4] >= SHARED_MIN * (cnt > 0).sum()]
+    if not big:
+        return res
+    fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
+    a3 = 0.5 * np.linalg.norm(fn, axis=1)
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    per_texel = a3 / np.maximum(np.bincount(f, minlength=len(faces)), 1)
+    two = cv2.dilate(np.isin(lab, big).astype(np.uint8), np.ones((7, 7), np.uint8))
+    s = two[y, x] > 0
+    f, y, x, b = f[s], y[s], x[s], b[s]
+    p3 = (pos[faces[f]] * b[:, :, None]).sum(1)
+    extent = float(np.ptp(pos, axis=0).max()) or 1.0
+    best, new = np.zeros((size, size), np.float32), rgb.copy()       # how squarely the best drawing sees each texel
+    for view, path in (drawings or {}).items():
+        key = _view_key(view)
+        if key not in AZIMUTH or not path or not Path(path).is_file():
+            continue
+        img = np.asarray(Image.open(path).convert("RGB").resize((RES, RES), Image.LANCZOS))
+        target = _drawing_mask(img)
+        right, down, toward = _basis(key)
+        xy0, depth = np.stack([pos @ right, pos @ down], axis=1), -(pos @ toward)
+        fit = _fit_view(xy0, depth, faces, target)
+        if not fit or fit[2] < min_iou:
+            continue
+        sc, t, _iou = fit
+        _ids, zb = _render(xy0 * sc + t, depth, faces, RES)
+        pq = np.stack([p3 @ right, p3 @ down], axis=1) * sc + t
+        px, py = (np.clip(np.round(pq[:, j]).astype(int), 0, RES - 1) for j in (0, 1))
+        cos = fn[f] @ toward
+        ok = (cos > 0.5) & (-(p3 @ toward) <= zb[py, px] + 0.008 * extent) & target[py, px] & (cos > best[y, x] + 0.05)
+        if not ok.any():
+            continue
+        new[y[ok], x[ok]] = _bilinear(img.astype(np.float32), pq[ok])
+        best[y[ok], x[ok]] = cos[ok]
+        res["views"].append(key)
+    if not res["views"]:
+        return res
+    near = cv2.morphologyEx((best > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)) > 0
+    hole = (two > 0) & (best <= 0) & near                            # specks between
+    new = cv2.inpaint(np.clip(new, 0, 255).astype(np.uint8), hole.astype(np.uint8), 3, cv2.INPAINT_TELEA).astype(np.float32)
+    best = np.where(hole, 0.5, best)
+    w = cv2.GaussianBlur((best > 0).astype(np.float32), (0, 0), 1.0)[..., None]
+    w = np.where(best[..., None] > 0, np.maximum(w, 0.7), 0.0)
+    img_out = Image.fromarray(np.clip(rgb * (1 - w) + new * w + 0.5, 0, 255).astype(np.uint8))
+    if base.mode in ("RGBA", "LA"):
+        img_out.putalpha(base.getchannel("A"))
+    _write_glb(Path(out) if out else glb, gltf, binary, {img_i: (_png_bytes(img_out), "image/png")})
+    res["share"] = round(float((per_texel[f] * (best[y, x] > 0)).sum() / max(float(a3.sum()), 1e-12)), 4)
+    return res
+
+
 def hybrid_paint(ut_glb: Path, hi3d_glb: Path, out: Optional[Path] = None, views: Optional[dict] = None,
                  cos_lo: float = HYB_COS_LO, cos_hi: float = HYB_COS_HI, feather: float = HYB_FEATHER,
                  smooth: float = HYB_SMOOTH, tone_match: bool = True, seen_from: Optional[list] = None) -> dict:

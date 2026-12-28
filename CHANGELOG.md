@@ -1,5 +1,31 @@
 # Changelog
 
+## 5.68.2 (2026-12-28)
+Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from the six test builds on 5.68.1 looked at from 16 views. Contains 5.68.1.
+
+**What 5.68.1 did on the server.** BS-BARONESS (one ringed tail, one rolling pin, clear eyes) and EN-MOLE have what they should.
+EL-RHINO has one tail, one bow and two ears, but the ears are bent and a small knob is left above the tail. The others:
+- BS-KING: clean cape and eyes; the tail is a fat ball on a square stump with one broad ring.
+- BS-MATRIARCH: body, tail, ears and eyes right; most of her hair curlers are gone.
+- BS-BISONCHIEF: horns, head, legs and tail right; one eye still unclear, a dark patch on the blanket.
+
+**What has run.** The tail and blanket repairs on copies of those models: the King gets a sloping tail with two broad dark rings, the
+Bison Chief's patch is gone, the other models do not change.
+**Not run yet:** any whole build. The change for the Matriarch acts only on a new build and is tested with stand-ins.
+
+**Changed**
+- **A drawn tail starts on the body, not on a cape's hem.** The King's started on the hem and folded back on itself, which lost a
+  quarter of it.
+- **Its rings are read across the whole drawn tail**, not from small spots along its middle.
+- **A head correction that takes away what the head wears is not used.** It is tried once more with those things named; when they go
+  again, the first picture stays.
+- **Two surfaces on the same piece of the colour map.** The unwrap can fold a surface over another, and then both show one paint. The
+  one a drawing sees is repainted from that drawing, and the notes say where to look.
+
+**Open:** as under 5.68.1. Also the King's tail pokes through the cape at the hem and lacks the thin dark tip, a crown piece low on
+the back of his head (the side drawing tilts the lid), the Rhino's ears and knob, and the Bison Chief's right eye. The unwrap itself
+still folds: the repair comes after it.
+
 ## 5.68.1 (2026-12-27)
 Deploy: `bash deploy.sh mcp`. Fixes `generate_3d_model`, from six test builds on 5.67.2 looked at from 16 views. The installer for
 new machines (5.68.0) is a separate change and is not needed for this one.
