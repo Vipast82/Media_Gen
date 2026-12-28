@@ -45,7 +45,7 @@ TF._free_strip = lambda *a, **k: None
 r = TF.rebuild_tail(plain, side, out=tmp / "none.glb", description=C3.RINGED)
 check(not r["rebuilt"] and "no free room" in r["skipped"] and not (tmp / "none.glb").exists(), r)
 stub = tmp / "stub.glb"
-C3.fat_tail(stub, 0.45)
+C3.fat_tail(stub, 0.2)
 cover, TF.RING_ON_TAIL = TF.RING_ON_TAIL, 2.0
 r = TF.rebuild_tail(stub, side, out=tmp / "none.glb", description=C3.RINGED, expected_legs=2)
 check(not r["rebuilt"] and "no free room" in r["skipped"] and r["fault"], f"the notes give the reason: {r}")
