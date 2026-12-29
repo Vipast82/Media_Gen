@@ -80,48 +80,105 @@ def kept(im: np.ndarray, info: dict) -> float:
     return float((on & want).sum() / max((on | want).sum(), 1))
 
 
-def flat(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
-    """5.71.1: the painted sheet as numbers into hues. The editor paints one part orange from the side and red from above, a white tail tip cream; only what
-    was asked for is taken over: each pixel is the asked colour next to it, hue before brightness, and specks take the colour round them."""
+def aligned(im: np.ndarray, info: dict) -> tuple:
+    """(the painted sheet with every view back in its place, where it shows paint). 5.71.1: the editor had moved the fox by up to 5 pixels (1 mm), and the pale
+    ground beside it was read as white. Pixels of the ground inside the outline take the paint beside them."""
     from scipy import ndimage as nd
-
-    import printshape as P
-    pal = P._lab(np.array([[P._rgb(h) for h in hues]], np.uint8))[0].astype(np.float32)
-    lab = P._lab(im).astype(np.float32)
-    has = np.linalg.norm(pal[:, 1:], axis=1)
-    d = np.zeros((*im.shape[:2], len(hues)), np.float32)
-    for i, p in enumerate(pal):
-        c = np.linalg.norm(lab[..., 1:], axis=-1)
-        w = np.where(np.minimum(c, has[i]) > 14, 0.45, 0.8)           # two coloured things: the hue says which; else light and dark do
-        turn = 0.0
-        if has[i] > 14:                                                 # cream is white, not a pale olive
-            turn = np.where(c > 6, np.degrees(np.abs((np.arctan2(lab[..., 2], lab[..., 1]) - np.arctan2(p[2], p[1]) + np.pi) % (2 * np.pi) - np.pi)), 30) * 0.35
-        d[..., i] = np.sqrt((w * (lab[..., 0] - p[0])) ** 2 + (0.6 * np.linalg.norm(lab[..., 1:] - p[1:], axis=-1)) ** 2) + turn
-    out = np.zeros(im.shape[:2], int)
-    for i, m in enumerate(info["masks"]):                               # smoothed inside each view: the ground has no say
+    out = im.copy()
+    for i, m in enumerate(info["masks"]):
         y, x = (i // GRID[0]) * CELL, (i % GRID[0]) * CELL
-        cell = d[y:y + CELL, x:x + CELL]
-        inside = np.maximum(nd.gaussian_filter(m.astype(np.float32), 1.6), 1e-4)
-        out[y:y + CELL, x:x + CELL] = np.stack([nd.gaussian_filter(np.minimum(cell[..., k], 60) * m, 1.6) / inside for k in range(len(hues))], -1).argmin(-1)
+        cell = im[y:y + CELL, x:x + CELL]
+        on = np.abs(cell.astype(int) - np.array(GROUND)).max(-1) > 26
+        best, by = -1.0, (0, 0)
+        for dy in range(-9, 10):
+            for dx in range(-9, 10):
+                hit = (np.roll(on, (dy, dx), (0, 1))[::2, ::2] == m[::2, ::2]).mean() - 1e-5 * (abs(dy) + abs(dx))
+                if hit > best:
+                    best, by = hit, (dy, dx)
+        cell, on = np.roll(cell, by, (0, 1)), nd.binary_erosion(np.roll(on, by, (0, 1)), iterations=2)
+        if on.any():
+            j = nd.distance_transform_edt(~on, return_distances=False, return_indices=True)
+            cell = cell[j[0], j[1]]
+        out[y:y + CELL, x:x + CELL] = cell
     return out
 
 
-def lay(v: np.ndarray, n: np.ndarray, num: np.ndarray, info: dict, count: int) -> tuple:
-    """(share of every colour for each point v with normal n, which points some side saw): every side votes, the one that looks straight at it most. What
+def costs(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
+    """How badly each asked colour fits each pixel of the painted sheet. 5.71.1: the editor paints one part orange from the side and red from above, a white tail
+    tip cream; only what was asked for is taken over: hue before brightness, and a colour's own shadow is still that colour."""
+    from scipy import ndimage as nd
+
+    import printshape as P
+    lab = P._lab(im).astype(np.float32)
+    c = np.linalg.norm(lab[..., 1:], axis=-1)
+    d = np.full((*im.shape[:2], len(hues)), 60.0, np.float32)
+    for i, h in enumerate(hues):
+        for k in (1.0, 0.8, 0.65, 0.5):
+            p = P._lab(np.array([[np.array(P._rgb(h), float) * k]]).round().astype(np.uint8))[0, 0].astype(np.float32)
+            has = float(np.linalg.norm(p[1:]))
+            w = np.where(np.minimum(c, has) > 14, 0.45, 0.8)              # two coloured things: the hue says which; else light and dark do
+            turn = 0.0
+            if has > 14:                                                    # cream is white, not a pale olive
+                turn = np.where(c > 6, np.degrees(np.abs((np.arctan2(lab[..., 2], lab[..., 1]) - np.arctan2(p[2], p[1]) + np.pi) % (2 * np.pi) - np.pi)), 30) * 0.35
+            d[..., i] = np.minimum(d[..., i], np.sqrt((w * (lab[..., 0] - p[0])) ** 2 + (0.6 * np.linalg.norm(lab[..., 1:] - p[1:], axis=-1)) ** 2) + turn + 24 * (1 - k))
+    for i, m in enumerate(info["masks"]):                                   # smoothed inside each view: the ground has no say
+        y, x = (i // GRID[0]) * CELL, (i % GRID[0]) * CELL
+        cell = d[y:y + CELL, x:x + CELL]
+        inside = np.maximum(nd.gaussian_filter(m.astype(np.float32), 1.6), 1e-4)
+        for k in range(len(hues)):
+            cell[..., k] = nd.gaussian_filter(cell[..., k] * m, 1.6) / inside
+    return d
+
+
+def flat(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
+    """The painted sheet as numbers into hues."""
+    return costs(im, info, hues).argmin(-1)
+
+
+def lay(v: np.ndarray, n: np.ndarray, cost: np.ndarray, info: dict) -> tuple:
+    """(cost of every colour for each point v with normal n, how well it was seen): every side has its say, the one that looks straight at it most. What
     the four sides see well is theirs: from above and below the editor guesses more."""
     from scipy import ndimage as nd
     p = v - info["mid"]
-    votes = np.zeros((len(v), count))
+    total, weight = np.zeros((len(v), cost.shape[-1]), np.float32), np.zeros(len(v), np.float32)
     tol = max(0.012 * info["size"], 3 / info["k"])
-    rows = np.arange(len(v))
     for i, (_, d, r, u) in enumerate(VIEWS):
         x = np.clip((p @ np.array(r) * info["k"] + CELL / 2).astype(int), 0, CELL - 1)
         y = np.clip((CELL / 2 - p @ np.array(u) * info["k"]).astype(int), 0, CELL - 1)
-        cell = num[(i // GRID[0]) * CELL:(i // GRID[0] + 1) * CELL, (i % GRID[0]) * CELL:(i % GRID[0] + 1) * CELL]
+        cell = cost[(i // GRID[0]) * CELL:(i // GRID[0] + 1) * CELL, (i % GRID[0]) * CELL:(i % GRID[0] + 1) * CELL]
         inside = nd.distance_transform_edt(info["masks"][i])
-        w = np.clip(-(n @ np.array(d)), 0, 1) ** 3 * np.clip(inside[y, x] / 5, 0, 1) * (p @ np.array(d) <= info["depth"][i][y, x] + tol)
-        np.add.at(votes, (rows, cell[y, x]), w * (1.0 if i < 4 else 0.35))
-    return votes, votes.sum(1) > 0.01
+        w = np.clip(-(n @ np.array(d)), 0, 1) ** 3 * np.clip(inside[y, x] / 5, 0, 1) * (p @ np.array(d) <= info["depth"][i][y, x] + tol) * (1.0 if i < 4 else 0.35)
+        total += cell[y, x] * w[:, None]
+        weight += w
+    return total / np.maximum(weight, 1e-6)[:, None], weight
+
+
+def settled(v: np.ndarray, f: np.ndarray, cost: np.ndarray, sure: np.ndarray, lab: np.ndarray, pull: float = 22.0) -> np.ndarray:
+    """Labels that agree with their neighbours: a faint shadow gives way to what is round it, a pupil in a white eye does not; places no side sees grow
+    together from their borders."""
+    from scipy import sparse
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), 1)
+    own = np.tile(np.arange(len(f)), 3)
+    o = np.lexsort((e[:, 1], e[:, 0]))
+    e, own = e[o], own[o]
+    k = np.flatnonzero((e[1:] == e[:-1]).all(1))
+    a, b, ln = own[k], own[k + 1], np.linalg.norm(v[e[k, 0]] - v[e[k, 1]], axis=1)
+    W = sparse.coo_matrix((np.r_[ln, ln], (np.r_[a, b], np.r_[b, a])), shape=(len(f),) * 2).tocsr()
+    W = (sparse.diags(1 / np.maximum(np.asarray(W.sum(1)).ravel(), 1e-9)) @ W).astype(np.float32)
+    trust = np.clip(sure / 0.1, 0, 1)[:, None]
+    c = cost * trust
+    for _ in range(4):                                  # a point's evidence is that of its surroundings
+        c = 0.5 * c + 0.5 * (W @ c)
+    n, rows, rng = cost.shape[1], np.arange(len(f)), np.random.default_rng(0)
+    soft = np.zeros((len(f), n), np.float32)
+    soft[rows, lab] = 1
+    for _ in range(40):                                 # mean field, then a choice
+        q = W @ soft
+        q = 0.5 * q + 0.5 * (W @ q)
+        g = -(c + pull * (1 - q)) / 3.0
+        g = np.exp(g - g.max(1, keepdims=True))
+        soft = 0.4 * soft + 0.6 * g / g.sum(1, keepdims=True)
+    return soft.argmax(1)
 
 
 def planes(v: np.ndarray, f: np.ndarray) -> tuple:
@@ -149,7 +206,7 @@ def planes(v: np.ndarray, f: np.ndarray) -> tuple:
     return new[comp], size[good], n[good], mid[good], (a, b)
 
 
-def by_shape(v: np.ndarray, f: np.ndarray, lab: np.ndarray, count: int) -> tuple:
+def by_shape(v: np.ndarray, f: np.ndarray, lab: np.ndarray, count: int, seen: np.ndarray) -> tuple:
     """(labels, letters): flat tops get one colour when most of them has it already, flat sides lose their specks, and raised letters one that stands out from what they are on.
     5.71.1: the editor wrote COKNE over the raised RUSTY; where the letters are is known from the shape."""
     face, size, nrm, mid, (a, b) = planes(v, f)
@@ -219,7 +276,11 @@ def by_shape(v: np.ndarray, f: np.ndarray, lab: np.ndarray, count: int) -> tuple
         np.add.at(edges, q[rim & (q >= 0)], 1)
         np.add.at(hard, q[rim & sharp & (q >= 0)], 1)
     plate = ~done & (size > 12) & (hard > 0.7 * np.maximum(edges, 1))
-    for g in np.flatnonzero(plate & (nrm[:, 2] > 0.99)):      # a top: one filament shows there, and the editor splashes on it
+    sees = np.zeros((len(size), count))
+    np.add.at(sees, (face[on & seen], lab[on & seen]), area[on & seen])
+    pic = sees / np.maximum(sees.sum(1), 1e-9)[:, None]             # what no side sees copied its neighbour, the feet on it
+    # a large level top is one, whatever stands on it: the feet of the fox melt into its base without a sharp edge
+    for g in np.flatnonzero((plate | ~done & (size > 100)) & (nrm[:, 2] > 0.99)):      # a top: one filament shows there, and the editor splashes on it
         k = int(pic[g].argmax())
         if pic[g, k] > 0.6:
             lab[face == g] = k
@@ -244,12 +305,12 @@ def painted(solid, im: np.ndarray, info: dict, dest, hues: list) -> dict:
     cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     area = np.linalg.norm(cr, axis=1)
     n, c = cr / np.maximum(area, 1e-12)[:, None], tri.mean(1)
-    votes, seen = lay(c, n, flat(im, info, hues), info, len(hues))
-    lab = votes.argmax(1)
+    cost, sure = lay(c, n, costs(aligned(im, info), info, hues), info)
+    lab, seen = cost.argmin(1), sure > 0.01
     if seen.any() and not seen.all():                  # an armpit: the colour of the nearest place that looks the same way
         k = 0.15 * info["size"]
         lab[~seen] = lab[seen][cKDTree(np.c_[c[seen], n[seen] * k]).query(np.c_[c[~seen], n[~seen] * k], workers=-1)[1]]
-    lab, letters = by_shape(v, f, lab, len(hues))
+    lab, letters = by_shape(v, f, settled(v, f, cost, sure, lab), len(hues), seen)
     pal = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] + [255] for h in hues], np.uint8)
     pts = tri.reshape(-1, 3)                           # a colour a triangle: borders stay sharp
     out = trimesh.Trimesh(np.c_[pts[:, 0], pts[:, 2], -pts[:, 1]] / 1000.0, np.arange(len(pts)).reshape(-1, 3), process=False, vertex_colors=np.repeat(pal[lab], 3, 0))

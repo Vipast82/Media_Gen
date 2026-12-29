@@ -8,6 +8,8 @@ olive, the thighs red beside orange, and the top of the base had splashes.
 
 - The colours are fixed before anything is painted: the prompt LLM looks at the plain model and lists them with a plan by part; without it the colour names in the user's words are used. What
   comes back is sorted into those colours, hue before brightness: cream is the white that was asked for, a redder orange is still the orange.
+- Each painted view is moved back into its place first (the editor had shifted them by up to 5 pixels, 1 mm), and neighbours on the surface have to agree: a shadow under
+  the chin gives way to the white round it, a pupil does not.
 - Every side votes on a place; the views from above and below count a third, because the editor guesses more there.
 - Raised letters are coloured by their shape, not by the picture; a flat top gets one colour when most of it has it, and a flat side loses its specks (stripes and signs stay).
 - The last look no longer asks for another spelling of lettering that is part of the user's own model (it had proposed COKE).
