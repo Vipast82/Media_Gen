@@ -241,7 +241,7 @@ moved = np.asarray(g).copy()
 moved[:Q.CELL, :Q.CELL] = np.roll(moved[:Q.CELL, :Q.CELL], (-5, 4), (0, 1))
 back_ = Q.aligned(moved, info)[:Q.CELL, :Q.CELL][info["masks"][0]]
 check(np.abs(back_.astype(int) - np.array(Q.GROUND)).max(-1).min() > 26, "a view the editor moved is put back, with no ground left inside its outline")
-num = Q.flat(np.full_like(im, (150, 140, 116)), info, hues)
+num = Q.flat(np.full_like(im, (160, 154, 140)), info, hues)
 check((num[on] == 1).all(), "white in shadow is white, not olive")
 num = Q.flat(np.full_like(im, (240, 226, 190)), info, hues)
 check((num[on] == 1).all(), "cream is white, not olive")

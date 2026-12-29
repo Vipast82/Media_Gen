@@ -6,6 +6,10 @@ Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first blank mode
 **What it showed:** colouring and mixing work from start to end (three mixes, sliced at 0.12 mm: 15 h 9 min), but the editor had written COKNE over the raised RUSTY, the white tail tip came out
 olive, the thighs red beside orange, and the top of the base had splashes.
 
+**What ran for this version:** the saved painted sheet of that job was laid on the same fox again on a PC with the new code, up to the finished print colours. RUSTY is whole and white, the tail
+tip white, the fur one orange without white in it, 1.5 mm2 of the base top off colour (708 before the last fix), 12 patches under 3 mm2. Left: the top of the nose is white, the ear backs are
+two-tone, a 20 mm2 brown patch in the hair; the editor had painted those so. Not run: the colour plan with the real prompt LLM, a new sheet from the editor, slicing this version's file, a real print.
+
 - The colours are fixed before anything is painted: the prompt LLM looks at the plain model and lists them with a plan by part; without it the colour names in the user's words are used. What
   comes back is sorted into those colours, hue before brightness: cream is the white that was asked for, a redder orange is still the orange.
 - Each painted view is moved back into its place first (the editor had shifted them by up to 5 pixels, 1 mm), and neighbours on the surface have to agree: a shadow under
