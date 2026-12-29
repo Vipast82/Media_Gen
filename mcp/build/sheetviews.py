@@ -501,7 +501,42 @@ def _search(a: np.ndarray, text_mask: np.ndarray, lab: dict, reach: float, side:
                     "score": c["area"] / (1.0 + max(0, gap) / max(8.0, lab["h"] * 3)),
                     "win": (x0, y0, x1, y1), "seed": seed, "foreign": foreign, "floor": floor, "bg": bg,
                     "level": None if rows is None else (y0, rows - bg.astype(np.float32))})
-    return out
+    return [_over_label(c, a, text_mask) for c in out]
+
+
+BESIDE = 0.25           # a drawing beside its label may reach this share of its height above the label's lower edge
+
+
+def _over_label(c: dict, a: np.ndarray, text_mask: np.ndarray) -> dict:
+    """A drawing found under a label begins at the label's lower edge. Where the label stands beside it (BS-BISONCHIEF: FRONT in
+    the corner, the lawn chair as high as the word) its top was cut off flat: what goes on upwards from it is added (5.68.4).
+    Left as it is when that is wider than the drawing or does not end within BESIDE: a header or another panel."""
+    import cv2
+    x0, y0, x1, y1 = c["win"]
+    seed = c["seed"]
+    if c["side"] != "below" or not seed[:2].any():
+        return c
+    b = c["box"]
+    up = min(y0, int(BESIDE * (b[3] - b[1])))
+    if up < 3:
+        return c
+    more = _mask(a[y0 - up:y0, x0:x1], c["bg"]) & ~text_mask[y0 - up:y0, x0:x1]
+    more = cv2.morphologyEx(more.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+    _n, lab = cv2.connectedComponents(np.vstack([more, seed]).astype(np.uint8), connectivity=8)
+    grown = np.isin(lab, np.setdiff1d(np.unique(lab[up:][seed]), [0]))
+    ys, xs = np.nonzero(grown[:up])
+    side = 0.06 * (b[2] - b[0])
+    if not len(ys) or ys.min() <= 1 or x0 + xs.min() < b[0] - side or x0 + xs.max() + 1 > b[2] + side:
+        return c
+    grown = _fill(grown)
+    ys, xs = np.nonzero(grown)
+    pad = ((up, 0), (0, 0))
+    level = c["level"]
+    if level is not None:
+        level = (y0 - up, np.pad(level[1], pad, mode="edge"))
+    return dict(c, seed=grown, win=(x0, y0 - up, x1, y1), level=level,
+                box=(x0 + int(xs.min()), y0 - up + int(ys.min()), x0 + int(xs.max()) + 1, y0 - up + int(ys.max()) + 1),
+                foreign=np.pad(c["foreign"], pad) & ~grown, floor=np.pad(c["floor"], pad) & ~grown)
 
 
 def _cut(cand: dict, a: np.ndarray, text_mask: np.ndarray, others: Optional[np.ndarray] = None) -> tuple:

@@ -80,5 +80,10 @@ check(len(got) == 3 and all(b[1] < 400 for b in got.values()), f"the turnaround,
 path, ocr = sheet("over.png", [((60, 530, 380, 900), FUR), ((520, 530, 900, 900), FUR), ((1050, 530, 1360, 900), FUR)], labels)
 got, _notes, _l = boxes(path, ocr)
 check(len(got) == 3 and all(b[1] > 500 for b in got.values()), got)
+# 5.68.4: a label in the corner beside its drawing, whose top is higher than the label's lower edge (BS-BISONCHIEF's chair)
+corner = [("FRONT", 60, 100, 60, 18), ("SIDE", 560, 100, 45, 18), ("BACK", 1060, 100, 50, 18)]
+path, ocr = sheet("corner.png", [((130, 90, 450, 480), FUR), ((630, 85, 950, 480), FUR), ((1130, 90, 1450, 480), FUR)], corner)
+got, _notes, _l = boxes(path, ocr)
+check(len(got) == 3 and max(b[1] for b in got.values()) <= 94, f"their tops are whole: {got}")
 shutil.rmtree(tmp)
 print(f"check_5683_sheet: {n} checks passed")
