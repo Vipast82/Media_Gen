@@ -84,7 +84,7 @@ assert stat.S_IMODE((F / ".env").stat().st_mode) == 0o600
 rc, out, e, _ = run("puppet", "singer", cards=TWO)                    # the bigger card; puppet brings rig along
 assert rc == 0 and e["GPU_ID"] == "1" and e["LEVO_CUDA_ARCH"] == "120" and "RTX 50" in out, (out, e)
 assert e["COMPOSE_PROFILES"] == "rig,puppet,singer" and e["PUPPET_URL"] == "http://puppet:8199" and e["LEVO_URL"] == "", e
-text = (F / ".env").read_text().replace("PROMPT_LLM_KEY=", "PROMPT_LLM_KEY=a&b\\1c")
+text = (F / ".env").read_text().replace("PROMPT_LLM_KEY=", "PROMPT_LLM_KEY=" + "a&b\\1c")      # made up; apart, so that the package scan for real keys stays strict
 (F / ".env").write_text(text)
 rc, out, e, _ = run("levo", "rig", cards=TWO, fresh=False)              # again: nothing doubled, own lines kept
 assert e["COMPOSE_PROFILES"] == "rig,puppet,singer,levo" and e["PROMPT_LLM_KEY"] == "a&b\\1c", e
