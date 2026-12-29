@@ -13,6 +13,7 @@ import numpy as np
 
 import printmodel as M
 import printparts
+import printreview
 import printshape as P
 
 log = logging.getLogger("media-mcp.printsplit")
@@ -101,27 +102,13 @@ def thicken(m, want: float) -> tuple:
     Found on a grid: what a ball of that size cannot reach is thin, sharp edges of thick parts aside."""
     import manifold3d as mf
     from scipy import ndimage as nd
-    from skimage import measure
     lo, hi = P._bounds(m)
     h = max(want / 4.0, float((hi - lo).max()) / 330.0)
     r = want / 2
     if h > want / 2.2:                                # too coarse to tell thin from thick
         return m, 0.0
     pad = 5
-    n = np.ceil((hi - lo) / h).astype(int) + 2 * pad
-    grid = np.zeros(n, bool)
-    from PIL import Image, ImageDraw
-    k = 3                                             # each layer is drawn three times finer, so that a thin sheet is not lost
-    for i in range(pad, n[2] - pad):
-        cs = m.slice(lo[2] + (i - pad + 0.5) * h)
-        if cs.is_empty():
-            continue
-        im = Image.new("1", (int(n[0]) * k, int(n[1]) * k))
-        d = ImageDraw.Draw(im)
-        for q in sorted((np.asarray(x) for x in cs.to_polygons()), key=lambda x: -abs(_area(x))):
-            d.polygon([tuple(p) for p in ((q - lo[:2]) / h + pad) * k], fill=1 if _area(q) > 0 else 0)
-        a = np.asarray(im).T.reshape(n[0], k, n[1], k).mean((1, 3))
-        grid[:, :, i] = a > 0.3
+    grid, lo = printreview.grid_of(m, h, pad)
     deep = nd.distance_transform_edt(grid) * h
     core = deep >= r - 0.35 * h
     thick = nd.distance_transform_edt(~core) * h < r + 0.5 * h if core.any() else np.zeros_like(grid)
@@ -139,23 +126,15 @@ def thicken(m, want: float) -> tuple:
     lack = np.clip(r - half, 0, r)
     near = nd.distance_transform_edt(~keep, return_indices=True)
     grow = near[0] * h <= lack[tuple(near[1])] + 0.25 * h
-    sd = nd.gaussian_filter(np.where(grow | keep, 1.0, 0.0).astype(np.float32), 0.8) - 0.5
-    v, f, _, _ = measure.marching_cubes(np.pad(sd, 1, constant_values=-0.5), 0.0)
-    extra = M._manifold((v - 1 - pad + 0.5) * h + lo, f) or M._manifold((v - 1 - pad + 0.5) * h + lo, f[:, ::-1])
+    extra = printreview.skin_of(grow | keep, h, lo, pad)
     if extra is None:
         return m, 0.0
-    if extra.volume() < 0:
-        extra = M._manifold((v - 1 - pad + 0.5) * h + lo, f[:, ::-1]) or extra
     out = m + extra.simplify(0.03)
     # nothing may grow through the plate it stands on
     out = out.trim_by_plane((0, 0, 1), float(lo[2]))
     bits = [b for b in out.decompose() if b.volume() > 0.05]
     out = mf.Manifold.batch_boolean(bits, mf.OpType.Add) if len(bits) > 1 else out
     return out, max(0.0, (out.volume() - m.volume()) / 1000)
-
-
-def _area(q: np.ndarray) -> float:
-    return 0.5 * float((q[:, 0] * np.roll(q[:, 1], -1) - np.roll(q[:, 0], -1) * q[:, 1]).sum())
 
 
 # ================================================================== larger than the printer
@@ -173,8 +152,8 @@ def _places(section, d: float) -> list:
     from shapely.geometry import MultiPoint, Point, Polygon
     from shapely.ops import unary_union
     rings = [np.asarray(x) for x in section.to_polygons()]
-    solid = unary_union([Polygon(x) for x in rings if _area(x) > 0 and len(x) > 2])
-    holes = [Polygon(x) for x in rings if _area(x) < 0 and len(x) > 2]
+    solid = unary_union([Polygon(x) for x in rings if printreview.area(x) > 0 and len(x) > 2])
+    holes = [Polygon(x) for x in rings if printreview.area(x) < 0 and len(x) > 2]
     g = solid.difference(unary_union(holes)) if holes else solid
     g = g.buffer(-(d / 2 + printparts.PRINT_GAP + SKIN))
     if g.is_empty:
@@ -219,7 +198,7 @@ def _cut_at(whole, axis: int, lo: float, hi: float, limit: float, keep_off: list
 
 
 def split(solids: list, limit: tuple) -> dict:
-    """{"pieces": [{"name", "solids", "shift"}], "pins": [{"d", "h"}...], "glue": how many cut faces took no pin}. The solids of every piece
+    """{"pieces": [{"name", "solids", "plain" (without the pins' holes), "cell"}], "pins": [{"d", "h"}...], "glue": how many cut faces took no pin}. The solids of every piece
     stay in the place they have in the whole."""
     import manifold3d as mf
     whole = mf.Manifold.batch_boolean([s["solid"] for s in solids], mf.OpType.Add) if len(solids) > 1 else solids[0]["solid"]
@@ -240,7 +219,14 @@ def split(solids: list, limit: tuple) -> dict:
             if nx not in cell:
                 continue
             z = float(b[ax])
-            near = _to(whole ^ (cell[ix] + cell[nx]), ax)
+            # away from the other cuts, or pins of two joints would meet inside a corner
+            lo2 = [a[i] + (14.0 if i != ax and ix[i] > 0 else 0) for i in range(3)]
+            hi2 = [b[i] + (-14.0 if i != ax and ix[i] < count[i] - 1 else 0) for i in range(3)]
+            lo2[ax], hi2[ax] = a[ax], edge[ax][nx[ax] + 1]
+            if any(q - p < 6 for p, q in zip(lo2, hi2)):
+                glue += 1
+                continue
+            near = _to(whole ^ mf.Manifold.cube(tuple(np.subtract(hi2, lo2))).translate(tuple(lo2)), ax)
             face = near.slice(z - 0.05) ^ near.slice(z + 0.05)
             if face.is_empty() or face.area() < 1:
                 continue
@@ -266,16 +252,18 @@ def split(solids: list, limit: tuple) -> dict:
     words = (("left", "middle", "right"), ("front", "middle", "back"), ("bottom", "middle", "top"))
     pieces = []
     for ix, a, b in boxes:
-        own = []
+        own, plain = [], []
         for s in solids:
             q = s["solid"] ^ cell[ix]
+            if not q.is_empty():
+                plain.append({**s, "solid": q})
             if cut is not None and not q.is_empty():
                 q = q - cut
             if not q.is_empty() and q.volume() > 0.05:
                 own.append({**s, "solid": q})
         if own:
             where = [w[0] if ix[i] == 0 else w[2] if ix[i] == count[i] - 1 else (w[1] if count[i] == 3 else f"{w[1]} {ix[i]}") for i, w in enumerate(words) if count[i] > 1]
-            pieces.append({"name": " ".join(where), "solids": own, "cell": ix})
+            pieces.append({"name": " ".join(where), "solids": own, "plain": plain, "cell": ix})
     return {"pieces": pieces, "pins": pins, "glue": glue, "cuts": [[round(float(x), 1) for x in c] for c in cuts]}
 
 

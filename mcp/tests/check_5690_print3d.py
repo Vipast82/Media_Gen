@@ -1,6 +1,6 @@
 """5.69.0: things to print in four colours (print3d.py, printshape.py, printmodel.py, print3mf.py, printcheck.py). The solids,
 the files and the pictures are made for real; the language model, the picture and model steps and the slicer are stand-ins."""
-import io, json, os, sys, tempfile, threading, zipfile
+import io, json, os, re, sys, tempfile, threading, zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build"))
 d = tempfile.mkdtemp()
@@ -244,7 +244,38 @@ D.PRINT_FILAMENTS = ""
 asked, answers, finals, looked = [], [], [], []
 
 
+# the inspection: sixteen sides and four close-ups; the pictures are stand-ins here (one real round is drawn in check_5700_print3d.py)
+import printreview as R  # noqa: E402
+inspections, doubts, real_pictures = [], [], R.pictures
+
+
+def fake_pictures(glb, work):
+    import mesh_tools as T
+    one = {v[0]: Path(d) / "blank.png" for v in T.REVIEW_VIEWS} | {f"{s}-{h}": Path(d) / "blank.png" for s in ("front", "back") for h in ("upper", "lower")}
+    Image.new("RGB", (32, 32)).save(d + "/blank.png")
+    names = list(one)
+    return {"groups": [(names[i:i + 4], Path(d) / "blank.png") for i in range(0, len(names), 4)], "one": one, "sheet": Path(d) / "blank.png"}
+
+
+R.pictures = fake_pictures
+
+
+def inspector(system, content):
+    """Nothing wrong anywhere, unless a test put a round of faults ({view: [faults]}) into `inspections`."""
+    text = content[-1]["text"]
+    if system == R.SURE_SYSTEM:
+        return {"real": not any(x in text for x in doubts)}
+    names = [x.strip() for x in re.search(r"The pictures: ([^.]*)\.", text)[1].split(",")]
+    now = inspections[0] if inspections else {}
+    out = {"views": [{"view": x, "seen": "a print", "problems": now.get(x, [])} for x in names]}
+    if "back upper" in names and inspections:
+        inspections.pop(0)
+    return out
+
+
 def llm(system, content, *a, **kw):
+    if system in (R.REVIEW_SYSTEM, R.SURE_SYSTEM):
+        return inspector(system, content)
     if system == D.FINAL_SYSTEM:
         looked.append(content)
         return finals.pop(0) if finals else {"ok": True, "summary": "it looks as asked"}

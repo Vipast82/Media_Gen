@@ -33,6 +33,7 @@ import print3mf
 import printcheck
 import printmodel
 import printparts
+import printreview as R
 import printsetup as U
 import printshape as P
 import printsize
@@ -288,7 +289,18 @@ class Figure:
             self.thicken(thick)
 
     def thicken(self, want: float, scale: float = 1.0) -> None:
-        """Ears, tails and straps under `want` mm grown to it, measured at the size it is printed at."""
+        """Narrow holes that go right through are closed; ears, tails and straps under `want` mm are grown to it, both measured at the size it is
+        printed at."""
+        try:
+            holes, plug = R.find_holes(self.solid, R.SMALL_HOLE / scale)
+            if plug is not None:
+                self.solid = self.solid + plug
+                wide = [q["width"] * scale for q in holes if q["width"] * scale >= 1.0]
+                if wide:
+                    self.notes.append(f"{len(wide)} hole{'s' if len(wide) != 1 else ''} that went right through the sculpture {'were' if len(wide) != 1 else 'was'} closed "
+                                      f"(up to {max(wide):.1f} mm wide)")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("holes not looked for: %s", exc)
         try:
             self.solid, more = printsplit.thicken(self.solid, want / scale)
         except Exception as exc:  # noqa: BLE001          the sculpture is there without it
@@ -366,7 +378,7 @@ def write_glb(parts: list, colours: list, dest: Path, supports: Optional[list] =
     from trimesh.visual.texture import TextureVisuals
     sc = trimesh.Scene()
     lin = lambda h: [((x / 255) / 12.92 if x / 255 <= 0.04045 else ((x / 255 + 0.055) / 1.055) ** 2.4) for x in P._rgb(h)]     # noqa: E731
-    for q in parts:
+    for n, q in enumerate(parts):                      # numbered: the pieces of a large print carry the same names, and a scene keeps one of each
         lab = q["labels"] if q["labels"] is not None else np.full(len(q["faces"]), q["color"])
         for i in sorted(set(lab.tolist())):
             v = np.c_[q["vertices"][:, 0], q["vertices"][:, 2], -q["vertices"][:, 1]] / 1000.0
@@ -376,7 +388,7 @@ def write_glb(parts: list, colours: list, dest: Path, supports: Optional[list] =
             c = [int(round(255 * x)) for x in lin(colours[i - 1]["hex"])] + [255]
             m.visual = TextureVisuals(material=PBRMaterial(name=f"filament {i} {colours[i - 1]['name']}", baseColorFactor=c, metallicFactor=0.0,
                                                            roughnessFactor=0.75))
-            sc.add_geometry(m, node_name=f"{q['name']}_{i}", geom_name=f"{q['name']}_{i}")
+            sc.add_geometry(m, node_name=f"{q['name']}_{i}_{n + 1}", geom_name=f"{q['name']}_{i}_{n + 1}")
     for v, f, skin in supports or []:
         m = trimesh.Trimesh(np.c_[v[:, 0], v[:, 2], -v[:, 1]] / 1000.0, f, process=False)
         m.visual = TextureVisuals(material=PBRMaterial(name="support skin" if skin else "support", baseColorFactor=[235, 120, 20, 255] if skin else [60, 170, 90, 255],
@@ -518,6 +530,75 @@ def last_look(jid: str, sheet: Path, sheet2: Optional[Path], shown: list, wish: 
             "supports": str(ans.get("supports") or ""), "change": str(ans.get("change") or "")[:300], "by": seen_by()}
 
 
+def inspect(jid: str, design: dict, built: dict, fig, work: Path, wish: str, shown: Optional[list], nozzle: float, own_colours: bool = False) -> Optional[dict]:
+    """The print from 16 sides and close up before anything is written (printreview.closely), or None when nobody could look."""
+    import mesh3d
+    if not can_look():
+        return None
+    try:
+        S._update(jid, progress="drawing the print from 16 sides for the inspection")
+        glb = work / "inspect.glb"
+        write_glb(coloured(design, built, fig, nozzle, own_colours), design["colors"], glb)
+        pics = R.pictures(glb, work)
+        out = R.closely(lambda system, content, tokens: S.with_llm(jid, lambda: S._llm_json(system, content, tokens, 0.1, timeout=420)), mesh3d._img_part, pics, wish,
+                        R.belongs(design), lambda t: S._update(jid, progress=t), [x for x in shown or [] if x])
+        if out:
+            out["sheet"] = str(pics["sheet"])
+        return out
+    except Exception as exc:  # noqa: BLE001              the notes then say that nobody looked
+        log.warning("job %s: inspection failed: %s", jid, exc)
+        return None
+
+
+def inspected(jid: str, p: dict, design: dict, built: dict, fig, picture, work: Path, wish: str, shown: Optional[list], colours: list, notes: list,
+              own_colours: bool = False) -> tuple:
+    """(design, built): inspected, and what is built from parts repaired and inspected again, twice at most. The result is in built["inspection"]."""
+    if not p.get("review", True):
+        return design, built
+    nozzle, layer = float(p["nozzle"]), float(p["layer"])
+    seen = inspect(jid, design, built, fig, work, wish, shown, nozzle, own_colours)
+    for n in range(LOOKS):
+        if not seen or not seen["problems"] or not S._llm_ready() or all(q["shape"] == "model" for q in design["parts"]):
+            break
+        why = R.in_words(seen["problems"])
+        S._update(jid, progress="repairing what the inspection found")
+        try:
+            text = f"The present design:\n{json.dumps(design)}\nIt was asked for: {wish}\nThe change the user wants: repair these faults and nothing else: " + "; ".join(why)
+            if fig:
+                text += "\nThe part with shape \"model\" is a given 3D model: keep it as it is."
+            raw = _ask(jid, EDIT_SYSTEM, text)
+            d2 = P.normalise({**raw, **({"turn": design["turn"]} if design.get("turn") else {})}, colours or design["colors"], fig is not None, picture is not None)
+            b2 = build_all(d2, fig, picture, nozzle, layer, p.get("dims_used") or [])
+        except (P.DesignError, RuntimeError, ValueError) as exc:
+            log.info("job %s: repair not possible: %s", jid, exc)
+            break
+        if _bad(b2) > _bad(built):
+            break
+        s2 = inspect(jid, d2, b2, fig, work, wish, shown, nozzle, own_colours)
+        if not s2 or len(s2["problems"]) >= len(seen["problems"]):
+            break
+        notes.append("repaired after the inspection: " + "; ".join(why)[:400])
+        design, built, seen = d2, b2, s2
+    built["inspection"] = seen
+    return design, built
+
+
+def verdict(built: dict, seen: Optional[dict], fails: list, sliced: Optional[bool], review: bool) -> tuple:
+    """(True | False | None, sentence): ready to print, not ready with the reasons, or not fully checked."""
+    ins = built.get("inspection")
+    bad = [str(x) for x in fails] + (R.in_words(ins["problems"]) if ins else [])
+    if seen and not seen["ok"]:
+        bad += [x for x in seen["problems"] if x not in bad]
+    if bad:
+        return False, f"NOT READY TO PRINT, {len(bad)} thing{'s' if len(bad) != 1 else ''} to look at first: " + "; ".join(bad[:5])
+    left = ([] if sliced else ["it was not sliced"]) + ([] if (ins and ins["views"] == ins["of"]) else
+                                                       [f"the vision model judged only {ins['views']} of {ins['of']} pictures"] if ins else
+                                                       ["the vision model did not look at it" if review else "the inspection was switched off"])
+    if left:
+        return None, "NOT FULLY CHECKED: " + " and ".join(left) + ". What was measured is fine"
+    return True, f"READY TO PRINT: measured, sliced as a test, and inspected by {seen_by()} from 16 sides and close up; nothing wrong was found"
+
+
 def _gaps(cov: dict) -> str:
     """What the sliced file leaves without support, or ""."""
     miss, air = cov.get("missing") or [], cov.get("air_missing") or []
@@ -608,13 +689,18 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
                 sliced, plan, cov, sup_sheet, sup_glb = before
                 shutil.copyfile(work / f"sliced{plan['step']}.3mf", proj)
     # what a person needs to know, the most important first
-    head = [f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm. Load: " + "; ".join(
+    gaps = _gaps(cov)
+    fails = [f["what"] for f in finds if f["level"] == "fail"] + ([gaps] if gaps else []) + ([f"the slicer refused it: {sliced.get('error')}"] if sliced and not sliced.get("ok") and not
+                                                                                          sliced.get("service") else []) \
+        + (["it does not fit on the plate beside the prime tower"] if sliced and sliced.get("outside") else []) + built["warnings"]
+    ready, says = verdict(built, seen, fails, bool(sliced and sliced.get("ok")), p.get("review", True))
+    ins = built.get("inspection")
+    head = [says, f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm. Load: " + "; ".join(
         f"filament {q['slot']} {q['name']} {q['material']}" + (f" {q['hex']}" if q["name"] != q["hex"] and q["use"] == "color" else "")
         + (f" (nearest from Snapmaker: {near})" if p.get("auto_colors") and q["use"] == "color" and (near := nearest_filament(q["hex"], q["material"])) else "")
         for q in spools)]
     warn = [f["what"] for f in finds if f["level"] == "fail"]
     info = [f["what"] for f in finds if f["level"] != "fail" and f["check"] not in ("overhang", "starts_in_air")]
-    gaps = _gaps(cov)
     if sliced and sliced.get("ok"):
         head.append(f"sliced for the {sliced['printer']} at {sliced['profile']}: about {_time(sliced['seconds'])}, {sliced['grams']:g} g of filament "
                     f"({sliced['tower_grams']:g} g of it the prime tower, {sliced['support_grams']:g} g supports), {sliced['changes']} filament changes"
@@ -656,6 +742,8 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
         head.append("sizes measured: " + ", ".join(f"{r['name']} {r['measured']:g} mm" for r in good[:12]))
     if any(r["kind"] == "angle" for r in rows):
         info.append("angles are not measured: compare them with the dimension drawing")
+    if ins and ins["problems"]:
+        warn.append("the inspection found: " + "; ".join(R.in_words(ins["problems"])))
     if seen:
         head.append(f"looked at by {seen['by']}: {seen['summary'] or ('nothing wrong found' if seen['ok'] else 'see the warning')}")
         if not seen["ok"] and seen["problems"]:
@@ -668,12 +756,13 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
             info.append(f"the model has colours far from the filaments given (up to {off:.0f} on a scale where 10 is easily seen); it was printed in the nearest")
     head.append("open the .3mf in Snapmaker Orca, look at the preview, then print; the .glb shows the colours, the .stl is the bare shape")
     drawing = printsize.sheet(built, rows, cols, design["title"], folder / f"{stem}_sizes.png")
+    sixteen = _keep_sheet(ins, folder / f"{stem}_inspection.png")
     rep = folder / f"{stem}_report.json"
     cov.pop("spots", None)
     rep.write_text(json.dumps({"design": design, "filaments": spools, "check": {**c, "findings": finds}, "dimensions": rows, "supports": {"plan": plan, "found": cov},
-                               "slice": sliced, "look": seen, "paint": built.get("paint"), "warnings": built["warnings"]}, indent=1))
+                               "slice": sliced, "look": seen, "inspection": ins, "ready": ready, "paint": built.get("paint"), "warnings": built["warnings"]}, indent=1))
     files = {"print_3mf": S._url(proj), "glb": S._url(glb), "stl": S._url(stl)}
-    for key, f in (("preview_png", png), ("angles_png", sheet), ("supports_png", sup_sheet), ("sizes_png", drawing), ("supports_glb", sup_glb)):
+    for key, f in (("preview_png", png), ("angles_png", sheet), ("supports_png", sup_sheet), ("inspection_png", sixteen), ("sizes_png", drawing), ("supports_glb", sup_glb)):
         if f:
             files[key] = S._url(f)
             if key.endswith("_png") and key != "preview_png":
@@ -681,9 +770,18 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
     files.update(extra_files or {})
     files["report_json"] = S._url(rep)
     warn += built["warnings"]
-    keep = {"design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": rows, **({"figure": fig.args} if fig else {}),
+    keep = {"ready": ready, "design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": rows, **({"figure": fig.args} if fig else {}),
             **({"slice": sliced} if sliced else {}), **({"look": seen} if seen else {})}
     studio._done(jid, job, files, proj, notes=head + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
+
+
+def _keep_sheet(ins: Optional[dict], dest: Path) -> Optional[Path]:
+    """The inspected pictures on one sheet, kept with the print."""
+    src = (ins or {}).pop("sheet", None)
+    if not src or not Path(src).is_file():
+        return None
+    shutil.copyfile(src, dest)
+    return dest
 
 
 def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Path, notes: list, sup: Optional[dict], own_colours: bool, extra_files: Optional[dict],
@@ -704,13 +802,13 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     files, rows, warn, info = {}, [], [], []
     whole, moved, main = [], [], None
     away = printsplit.apart(pieces, max(14.0, 0.06 * max(c["size_mm"])))
-    jobs = [(f"piece {i + 1} of {len(pieces)}, {q['name']}", f"piece{i + 1}", q["solids"], off) for i, (q, off) in enumerate(zip(pieces, away))]
+    jobs = [(f"piece {i + 1} of {len(pieces)}, {q['name']}", f"piece{i + 1}", q["solids"], q["plain"], off) for i, (q, off) in enumerate(zip(pieces, away))]
     pins = printsplit.pin_solids(cut["pins"])
     if pins:
-        jobs.append((f"{len(cut['pins'])} pins", "pins", pins, None))
+        jobs.append((f"{len(cut['pins'])} pins", "pins", pins, pins, None))
     totals = {"seconds": 0.0, "grams": 0.0, "support_grams": 0.0, "tower_grams": 0.0, "changes": 0}
     unsliced = []
-    for n, (label, key, solids, off) in enumerate(jobs):
+    for n, (label, key, solids, plain, off) in enumerate(jobs):
         S._update(jid, progress=f"{label}: writing and slicing it ({n + 1} of {len(jobs)})")
         parts = coloured(design, {**built, "solids": solids}, fig, nozzle, own_colours)
         if off is not None:
@@ -719,6 +817,9 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
         own = [{**s} for s in solids]
         by = np.array(P.ground(own))
         chk = printcheck.check(own, PRINTER, nozzle, layer)
+        plain = [{**s, "solid": s["solid"].translate(tuple(by))} for s in plain]
+        if plain and chk["supports"]:                 # a pin's hole lying down prints without: only the piece itself counts
+            chk.update({k: v for k, v in printcheck.check(plain, PRINTER, nozzle, layer).items() if k in ("supports", "air", "overhang_mm2")})
         proj = folder / f"{stem}_{key}.3mf"
         used = {i for q in parts for i in ([q["color"]] if q["labels"] is None else np.unique(q["labels"]).tolist())}
         at = spots_for(1, chk["size_mm"], len(used) > 1 or bool(sup and chk["supports"]))
@@ -731,7 +832,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
         rows.append(row)
         if SLICER_URL and p.get("slice", True):
             try:
-                res, plan, cov = slice_checked(jid, proj, p, {"solids": own, "check": chk}, cols, sup, work, at[0])
+                res, plan, cov = slice_checked(jid, proj, p, {"solids": plain, "check": chk}, cols, sup, work, at[0])
             except Exception as exc:  # noqa: BLE001
                 log.warning("job %s: %s not sliced: %s", jid, label, exc)
                 res, cov = {"ok": False, "error": str(exc)[:200]}, {}
@@ -757,7 +858,11 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     if sheet and p.get("review", True) and can_look():
         seen = last_look(jid, sheet, None, [x for x in shown or [] if x], wish or title, _said(built) + f"; it is printed in {len(pieces)} pieces and joined with pins")
     drawing = printsize.sheet(built, built.get("dims") or [], cols, title, folder / f"{stem}_sizes.png")
-    head = [f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm, more than fits on the plate at once, so it is cut into {len(pieces)} pieces: "
+    ins = built.get("inspection")
+    # its size is why it is in pieces, no fault
+    fails = warn + [f"the slicer refused {x}" for x in unsliced] + [f["what"] for f in c["findings"] if f["level"] == "fail" and f["check"] != "size"] + built["warnings"]
+    ready, says = verdict(built, seen, fails, bool(SLICER_URL and p.get("slice", True) and not unsliced), p.get("review", True))
+    head = [says, f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm, more than fits on the plate at once, so it is cut into {len(pieces)} pieces: "
             + "; ".join(f"{i + 1} {q['name']}" for i, q in enumerate(pieces)),
             "Load: " + "; ".join(f"filament {q['slot']} {q['name']} {q['material']}" for q in spools)]
     if cut["pins"]:
@@ -774,6 +879,8 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     good = [r for r in built.get("dims") or [] if r["ok"]]
     if good:
         head.append("sizes measured: " + ", ".join(f"{r['name']} {r['measured']:g} mm" for r in good[:12]))
+    if ins and ins["problems"]:
+        warn.append("the inspection found: " + "; ".join(R.in_words(ins["problems"])))
     if seen:
         head.append(f"looked at by {seen['by']}: {seen['summary'] or 'see the warning'}")
         if not seen["ok"] and seen["problems"]:
@@ -783,11 +890,12 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     if int(p.get("copies") or 1) > 1:
         info.append("copies is not used for something in pieces: print its files again")
     head.append("open each .3mf in Snapmaker Orca, look at the preview, then print")
+    sixteen = _keep_sheet(ins, folder / f"{stem}_inspection.png")
     rep = folder / f"{stem}_report.json"
-    rep.write_text(json.dumps({"design": design, "filaments": spools, "check": c, "dimensions": built.get("dims") or [], "pieces": rows, "cuts": cut["cuts"], "pins": cut["pins"],
+    rep.write_text(json.dumps({"ready": ready, "inspection": ins, "design": design, "filaments": spools, "check": c, "dimensions": built.get("dims") or [], "pieces": rows, "cuts": cut["cuts"], "pins": cut["pins"],
                                "look": seen, "warnings": built["warnings"]}, indent=1))
     files.update({"glb": S._url(glb), "stl": S._url(stl), "pieces_glb": S._url(apart_)})
-    for key, f in (("preview_png", png), ("pieces_png", how), ("angles_png", sheet), ("sizes_png", drawing)):
+    for key, f in (("preview_png", png), ("pieces_png", how), ("angles_png", sheet), ("inspection_png", sixteen), ("sizes_png", drawing)):
         if f:
             files[key] = S._url(f)
             if key != "preview_png":
@@ -795,7 +903,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     files.update(extra_files or {})
     files["report_json"] = S._url(rep)
     warn += built["warnings"]
-    keep = {"design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": built.get("dims") or [], "pieces": rows,
+    keep = {"ready": ready, "design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": built.get("dims") or [], "pieces": rows,
             **({"figure": fig.args} if fig else {}), **({"look": seen} if seen else {})}
     studio._done(jid, job, files, main, notes=head + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
 
@@ -821,13 +929,14 @@ def _only(cols: list) -> str:
     return "" if not names else f": only {', '.join(names)}" if len(names) > 1 else f": only {names[0]}"
 
 
-def sculpt(client, jid: str, job: dict, what: str, picture: Optional[str], cols: list, change: Optional[str] = None) -> tuple:
+def sculpt(client, jid: str, job: dict, what: str, picture: Optional[str], cols: list, change: Optional[str] = None, again: int = 0) -> tuple:
     """(path of the .glb, path of the picture it was built from): a plain-coloured picture, then generate_3d_model."""
     import assembly3d
     import reuse
     p, prod = job["params"], dict(job.get("prod") or {})
-    lib, name, seed = job["library"], job["name"], int(p.get("seed") or 0)
-    kid = lambda *a, **k: assembly3d._child(client, jid, prod, *a, library=lib, seed=seed, **k)          # noqa: E731
+    lib, name, seed = job["library"], job["name"], int(p.get("seed") or 0) + 1000 * again
+    # another try is a step of its own: a finished step is remembered by its key
+    kid = lambda key, *a, **k: assembly3d._child(client, jid, prod, key + (f"_{again + 1}" if again else ""), *a, library=lib, seed=seed, **k)          # noqa: E731
     if picture:
         pic = Path(picture)
         if change or p.get("simplify", True):
@@ -1000,11 +1109,23 @@ def run_create(client, jid: str) -> None:
             text = _asked(p, wish or design["title"], words, dims)
         elif b["way"] == "figure":
             text = _asked(p, wish, words, [d for d in dims if d["of"] in printsize.OVERALL])
-            glb, plain = sculpt(client, jid, job, b["subject"], pic or draw, cols)
-            S._update(jid, progress="making the model solid")
-            fig = Figure(glb, size or FIGURE_MM, p.get("size_of") or "auto")
-            fig.thicken(max(1.2, 3 * nozzle), (printsize.fit(fig.size, dims) if overall else None) or 1.0)
-            notes += fig.notes
+            fig = None
+            for again in range(2 if p.get("review", True) and can_look() else 1):
+                g2, pic2 = sculpt(client, jid, job, b["subject"], pic or draw, cols, again=again)
+                S._update(jid, progress="making the model solid")
+                f2 = Figure(g2, size or FIGURE_MM, p.get("size_of") or "auto")
+                f2.thicken(max(1.2, 3 * nozzle), (printsize.fit(f2.size, dims) if overall else None) or 1.0)
+                pal = cols or [{"name": h, "hex": h} for h in printmodel.choose_palette(f2.surface, _most(p))]
+                bare = P.normalise({"title": "figure", "colors": pal, "parts": [{"id": "figure", "shape": "model"}]}, None, True, False)
+                ins = inspect(jid, bare, build_all(bare, f2, None, nozzle, layer), f2, work, f"{b['subject']} (the figure alone; a base and words come later)", shown, nozzle)
+                bad = [q for q in (ins or {}).get("problems", []) if q["kind"] in R.SERIOUS]
+                if fig is None or len(bad) < worst:
+                    glb, plain, fig, worst = g2, pic2, f2, len(bad)
+                if not bad:
+                    break
+                notes.append(("the first sculpture had faults (" if not again else "the second one had some too (") + "; ".join(R.in_words(bad))[:300] + ")"
+                             + (", so it was sculpted once more" if not again else ", and the better one was taken"))
+            notes += [x for x in fig.notes if x not in notes]
             if not cols:
                 cols = [{"name": h, "hex": h} for h in printmodel.choose_palette(fig.surface, _most(p))]
             base = b["base"]
@@ -1030,11 +1151,15 @@ def run_create(client, jid: str) -> None:
             if p.get("review", True):
                 design, built, more = look(jid, design, built, brief, None, picp, nozzle, layer, cols, work, dims, shown, _most(p))
                 notes += more
+        if p.get("infill") is None and any(q["shape"] == "relief" and q["mode"] == "lithophane" for q in design["parts"]):
+            p["infill"] = 100                          # a hollow inside would show against the light
+            notes.append("printed solid (100% infill), because light has to shine through evenly")
         if p["kind"] == "fit_test":
             notes.append("try the pin in each hole and enter the number of the first one it slides through freely in Settings, 3D printing, Room between fitting parts")
         design, built = _to_size(design, built, p, dims, fig, picp, notes)
         p["dims_used"] = dims if not fig else [d for d in dims if d["of"] in printsize.OVERALL]
         design, built = _lay(design, built, p, fig, picp, notes, hint=fig is None)
+        design, built = inspected(jid, p, design, built, fig, picp if not fig else None, work, text, shown, cols, notes)
         _words_there(design, words, built)
         finish(jid, job, design, built, fig, work, notes, extra_files=files, wish=text, shown=shown)
     finally:
@@ -1179,6 +1304,7 @@ def run_edit(client, jid: str) -> None:
         design, built = _to_size(design, built, p, dims, fig, pic, notes)
         p["dims_used"] = sizes
         design, built = _lay(design, built, p, fig, pic, notes, hint=False)
+        design, built = inspected(jid, p, design, built, fig, pic, work, asked if wish else design["title"], shown, cols and design["colors"], notes, own)
         _words_there(design, words, built)
         if fig and not files and p["inputs"].get("source_url"):
             files = {"sculpt_glb": p["inputs"]["source_url"]}
@@ -1207,6 +1333,12 @@ def run_check(client, jid: str) -> None:
         notes = list(fig.notes)
         design, built = _to_size(design, build_all(design, fig, None, float(p["nozzle"]), float(p["layer"])), p, p.get("dims") or [], fig, None, notes)
         design, built = _lay(design, built, p, fig, None, notes)
+        holes = R.find_holes(fig.solid)[0]
+        wide = [q for q in holes if q["width"] >= 1.0]
+        if wide:
+            built["warnings"].append(f"{len(wide)} narrow hole{'s go' if len(wide) != 1 else ' goes'} right through it, the first at x {wide[0]['at'][0]:g}, y {wide[0]['at'][1]:g}, "
+                                     f"z {wide[0]['at'][2]:g} mm ({wide[0]['width']:g} mm wide)")
+        design, built = inspected(jid, p, design, built, fig, None, work, f"{job['name']}: the file as it is", None, cols, notes, bool(pal) and not p["colors"])
         if any(f["level"] == "fail" for f in built["check"]["findings"]):
             notes.append("nothing was changed; edit_3d_print with this job's id repairs what is listed")
         finish(jid, job, design, built, fig, work, notes, own_colours=bool(pal) and not p["colors"], wish=f"a check of {job['name']}: will it print well?")
@@ -1231,7 +1363,9 @@ strength: "light", "normal", "strong" or "solid"; infill (percent), walls (lines
 ironing: smooth top faces. fuzzy_skin: a rough, matte outside that hides layers. copies: how many on one plate (they share the prime tower).
 split: "auto" (default): what is larger than 270 mm is cut into pieces with pin holes, a file for each and one for the pins, up to 800 mm; "off": refused.
 orient: "keep" (default) or "best": lay it on the side that needs the fewest supports (for files that come lying wrongly; a figure's face prints best upright).
-review: the vision model looks at the design and at the finished print and has mistakes corrected (default true).
+review: the complete check before the print is handed over (default true): the vision model inspects it from 16 sides and close up for holes, broken, missing or
+    floating parts, wrong colours and words; faults are repaired and looked at again. The first note then says READY TO PRINT, NOT READY TO PRINT with
+    the reasons, or NOT FULLY CHECKED (no slicer or no vision model).
 """
 RESULT = """The job returns: print_3mf (open it in Snapmaker Orca: every part, colour and support is on its filament), glb (the colours to look at), stl, pictures
 of all its sides, supports_png (where the supports are), sizes_png (a drawing with the measured sizes), and notes with size, print time, filament used, the vision
@@ -1292,7 +1426,8 @@ SETTINGS BY PURPOSE
 - to look at: quality="fine", PLA Matte. To use: strength="strong", PETG. Outdoors or in a hot car: ASA or PETG, never PLA. Bends: TPU.
 - a quick try: quality="draft". Tiny lettering: nozzle=0.2. Several: copies=n shares the prime tower.
 
-AFTER THE JOB: tell the user the size, time, filaments to load by number and any warning, show the picture from ten sides, and offer edit_3d_print for changes. They open
+AFTER THE JOB: the first note is the verdict. Pass it on word for word; with NOT READY TO PRINT name the reasons and offer to repair them before anything is printed.
+Tell the user the size, time, filaments to load by number and any warning, show the picture from ten sides, and offer edit_3d_print for changes. They open
 the .3mf in Snapmaker Orca, look at the preview and start the print themselves. Never promise that a print will succeed: say what was checked."""
 
 

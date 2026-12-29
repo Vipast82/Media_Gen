@@ -241,7 +241,7 @@ def fit_test() -> dict:
         x = (i - 2) * 17
         parts.append({"id": f"hole{i + 1}", "shape": "cylinder", "op": "cut", "d": 10 + 2 * g, "h": 12, "at": [x, 4, -2], "from": ["plate"]})
     for i in range(5):
-        parts.append({"id": f"label{i + 1}", "shape": "text", "text": f"{0.1 * (i + 1):.1f}", "on": "plate", "face": "top", "height": 5, "style": "engraved", "depth": 0.6,
+        parts.append({"id": f"label{i + 1}", "shape": "text", "text": f"{0.1 * (i + 1):.1f}", "on": "plate", "face": "top", "height": 5, "style": "raised", "depth": 0.8,
                       "offset": [(i - 2) * 17, -8]})
     parts += [{"id": "pin", "shape": "cylinder", "d": 10, "h": 20, "chamfer": 0.6, "at": [0, 28, 0]},
               {"id": "grip", "shape": "cylinder", "d": 15, "h": 5, "chamfer": 0.6, "at": [0, 28, 0]}]

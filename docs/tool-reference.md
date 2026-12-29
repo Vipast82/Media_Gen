@@ -1410,10 +1410,11 @@ Nothing is ever sent to the printer: the job returns a project to open in Snapma
 
 **create_3d_print**(library, prompt, words, image, drawing, filaments, width, depth, height, dimensions, units, size_mm, size_of="auto", kind="auto",
 base="auto", supports="auto", support_style="auto", support_use="auto", support_angle, material, nozzle=0.4, quality="standard", layer_mm,
-strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, simplify=true, review=true, design, seed, name).
+strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, split="auto", orient="keep", simplify=true, review=true, design, seed, name).
 - `prompt` what to make; `words` the text that must be on it, spelled exactly; `image` a reference picture or a logo.
 - `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 2-10 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
-  built with generate_3d_model, made solid; 20-60 minutes) or `"auto"` (the LLM decides).
+  built with generate_3d_model, made solid; 20-60 minutes), `"auto"` (the LLM decides) or `"fit_test"` (five holes and a pin: how much
+  room parts need on this printer).
 - `filaments`: up to 4 spools in the order they are loaded, by colour and kind: `["red", "white PETG", "#1A1A1A", "dissolvable support"]`. One of
   them can be the support: "dissolvable support" or "PVA", "BVOH", "support for PLA", "white PETG for supports". Left out: what the prompt says ("3
   colours and dissolvable support"), else Settings, 3D printing, else colours that suit.
@@ -1423,9 +1424,16 @@ strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fu
 - `supports`: `"auto"`, `"none"`, `"everywhere"`, `"plate_only"`. `support_use`: `"all"` (everything from the support filament; what auto does with one that
   dissolves) or `"interface"` (only where it touches the print). The sliced file is read back: a place that hangs without a support under it has
   the print sliced again with other supports, and is a warning if it stays.
-- `review`: the vision model (Settings, Language model; the local one or whatever Foundry-Router serves) looks at the design before it is written and at
-  the finished print with its supports. The notes name the model and what it saw.
+- `review`: the complete check before the print is handed over. The vision model (Settings, Language model; the local one or whatever Foundry-Router serves)
+  inspects the print from 16 sides and four close-ups, four large pictures at a time, for holes, broken, missing or floating parts, colours and words. Each fault is
+  asked again on its own picture before it counts. A design is repaired and inspected again (twice at most); a sculpture with a serious fault is made once
+  more. Then it looks at the sliced print with its supports. The first note and `print3d.ready` are the verdict: ready, not ready (with the reasons), or not
+  fully checked.
 - `quality` sets the layer height (0.7, 0.5 or 0.3 of the nozzle), `strength` infill and walls; `layer_mm`, `infill`, `walls` win over them.
+- Ready-made parts, asked for in the prompt or written in a design: `qr`, `relief` (also a lithophane; takes `image`), `thread`, `gear`, `gridfinity`,
+  `hole` (screws, inserts, nuts). A QR code is read back before it is used.
+- `split`: what is larger than the plate is cut into at most 12 pieces with pin holes, up to 800 mm (`"off"`: refused). `orient="best"` lays the print on
+  the side that needs the fewest supports.
 - `design`: a design as an earlier job returned it (`print3d.design`); built as given, without the LLM.
 
 **edit_3d_print**(model, library, change, words, filaments, the same sizes and print settings, image, drawing, review, seed, name). `model` is the job_id of an
@@ -1439,7 +1447,8 @@ nothing.
 
 Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`, `supports_png`
 and `supports_glb` (the supports as sliced), `sizes_png` (three views with the measured sizes), `report_json` (design, measurements, supports, slice result, the
-vision model's verdict); a figure also has `sculpt_glb` and `picture_png`, which a later change starts from.
+vision model's verdict); a print in pieces has `piece2_3mf`, `piece3_3mf` ..., `pins_3mf`, `pieces_glb` and `pieces_png` (moved apart);
+a figure also has `sculpt_glb` and `picture_png`, which a later change starts from.
 
 Setup: `bash deploy.sh mcp slicer`, then set Settings, Addresses of the other services, Slicer to `http://slicer:8196`. Without it prints are made, but
 without the printer's settings and a test slice, and the notes say so. Licences: Snapmaker Orca AGPL-3.0, used unchanged as a separate program;

@@ -1,4 +1,4 @@
-# 3D printing with up to four filaments (5.69.0)
+# 3D printing with up to four filaments (5.70.0)
 
 `create_3d_print`, `edit_3d_print` and `check_3d_print` make projects for a Snapmaker U1: four filaments, 270 x 270 x 270 mm. This page says how
 they work, where the limits come from, and what is not known yet.
@@ -21,7 +21,11 @@ they work, where the limits come from, and what is not known yet.
    the finished print with its supports beside the user's own picture. It is the model under Settings, Language model: the local one, or what
    Foundry-Router serves. The notes name it. When it sees something without a support the print is sliced again; anything else is a warning with the words
    for `edit_3d_print`. Without a model that sees pictures the notes say that nobody looked.
-9. **A person starts the print.** Nothing is sent to the printer.
+9. **Inspected before it is handed over** (`printreview.py`, 5.70.0). Holes that go right through a sculpture and are narrower than 2.5 mm are found on the solid
+   and closed. Then the vision model goes through 20 large pictures (16 sides, upper and lower half of front and back). It is told which openings belong there. What it
+   reports is asked again with that one picture. Faults in a design are repaired and inspected again; a sculpture with a hole, a broken, missing, floating or deformed part
+   is made once more and the better one is taken. The first note says **READY TO PRINT**, **NOT READY TO PRINT** with the reasons, or **NOT FULLY CHECKED**.
+10. **A person starts the print.** Nothing is sent to the printer.
 
 ## Filaments
 
@@ -52,6 +56,26 @@ Sizes come from the fields, the words, or a drawing. A drawing is read twice, wh
 A number that is not in the user's words is dropped. The design says for each size which part it is, and it is measured on the solids (0.2 mm). A wrong
 one goes back to the language model, three tries in all; what stays wrong is a warning. `sizes_png` shows the result in three views.
 
+## Ready-made parts (5.70.0)
+
+`printparts.py` makes what a language model cannot draw from boxes:
+
+| Part | How | Numbers from |
+|---|---|---|
+| QR code | modules let into a light part, 15% may wear off; read back with OpenCV before it is used; refused when a square is under two lines or there is no free border | 4 free modules around: Keyence's QR guide |
+| Relief, lithophane | a photo as thickness, 0.8 to 3 mm; a lithophane stands upright and is printed solid | Tom's Hardware (2.5 to 4 mm, upright, white) |
+| Screw thread | "print": 45 degree flanks, no supports; "metric": ISO depth, for bought screws. The nut is wider by the room between parts | Snapmaker's blog (coarse, trapezoidal rather than 60 degrees) |
+| Gear | involute, 20 degrees | textbook |
+| Gridfinity bin and plate | 42 mm, 7 mm, feet, stacking rim, magnets 6 x 2 mm, compartments | gridfinity-rebuilt-openscad (MIT) |
+
+## Larger than the plate, and how it lies (5.70.0)
+
+- What does not fit is cut into even pieces (262 x 262 x 262 mm, 198 deep with several filaments, because the prime tower needs its corner). Cuts move a little to
+  miss lettering. Each joint gets 2 to 4 holes for pins of 4 to 8 mm; the pins lie flat in a file of their own. Every piece is sliced.
+- `orient="best"` tries the six sides and the largest flat places and takes the one with the least room under overhangs, only when it saves a fifth or more.
+- On a new figure, ears, tails and straps under 1.2 mm (three lines) are made thicker. The rest of the surface stays as it was.
+- **Room between fitting parts** is a setting (0.3 mm on each side). `kind="fit_test"` prints five holes with 0.1 to 0.5 mm and a pin.
+
 ## Limits it works with (0.4 mm nozzle)
 
 | What | Limit | From |
@@ -79,7 +103,7 @@ painted figure 110 mm high had 986, and 84 of its 216 g went into the tower. Col
 - Dark plastic can show through a thin light layer; the limits above are from guides, not from test prints.
 - How well the local vision model reads drawings and spots faults: not tried with the real one yet.
 - Screw holes use the usual sizes for metric and inch screws, not measured on a U1.
-- Clearances for screws, magnets and snap fits: no numbers for the U1 were found. Print a small test piece first.
+- Clearances for the U1: no measured numbers were found. That is what the fit test is for.
 - Snapmaker Orca's time estimate: users report real prints taking 15 to 40% longer.
 - Two filaments of nearly the same colour give patches on a figure: choose colours that differ clearly.
 
@@ -89,3 +113,12 @@ painted figure 110 mm high had 986, and 84 of its 216 g went into the tower. Col
 - The painted triangles in a .3mf are `paint_color` codes: filament 1 = `4`, 2 = `8`, 3 = `0C`, 4 = `1C`.
 - The spots of the supports come from the service as `supports.bin`; `printcheck.supported` compares them with the model.
 - DitherForge (MIT) mixes more shades out of four filaments by dithering; not used, a possible next step.
+
+## Looked at and left out (2026-12-29)
+
+- **Reading the loaded filaments from the printer and sending files to it.** The U1 answers on the local network (Moonraker, port 7125, says Printago's
+  documentation), but the names of its filament objects were in no page we found: it needs the real printer. Starting a print stays with a person.
+- **STEP files** (build123d or CadQuery, Apache-2.0): useful for editing in CAD programs; brings a CAD kernel of hundreds of MB.
+- **Shades by stacking thin layers** (HueForge, Kromacut, Lumina Studio): the last two are AGPL and run locally. Best used beside Media_Gen.
+- **Print-in-place hinges and snap fits**: no clearances for the U1 were found; the fit test comes first.
+- **Tweaker-3** (GPL-3.0) turns models too; ours is a few lines on the solids we already have.

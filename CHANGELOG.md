@@ -1,5 +1,39 @@
 # Changelog
 
+## 5.70.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of the other services: Slicer = `http://slicer:8196`. Contains all of 5.69.0, which
+was never deployed (two packages had that number: use neither), and the pending fixes of `generate_3d_model`.
+
+**What has run (not on the server).** Sliced with the real Snapmaker Orca 2.4.1: a menu stand with a QR code (35 min), the fit test (26 min), a jar with a
+screw lid (1 h 29 min, no supports), a Gridfinity bin with three compartments (1 h 3 min), a photo as a lithophane (no supports), and a 500 x 330 mm sign in four
+pieces with 16 pins (14 h 24 min together). Their pictures were looked at.
+**Not run yet:** as under 5.69.0: the real language model, both containers' builds, a figure from a new picture, a print on a real U1. The two fixes of
+`generate_3d_model` have not run in a whole build.
+
+**Added to 3D printing** (docs/3d-printing.md)
+- **A complete inspection before a print is handed over.** The vision model goes through 16 sides and four close-ups for holes that should not be there, broken,
+  missing or floating parts, wrong colours and words; each fault is confirmed on its own picture. Designs are repaired and inspected again, a sculpture with
+  a serious fault is made once more (another 20-60 minutes). The first note is the verdict: READY TO PRINT, NOT READY TO PRINT with the reasons, or NOT FULLY CHECKED.
+- **Narrow holes right through a sculpture** are measured on the solid and closed (the crow detective of the showcase had 33 fine ones).
+- **Larger than the printer**: cut into pieces with pin holes, a file for each piece and one for the pins, up to 800 mm.
+- **QR codes** (read back as a check), **photos as reliefs or lithophanes**, **screw threads** for jars and caps, **gears**, **Gridfinity** bins and plates.
+- `orient="best"`: laid on the side that needs the fewest supports. Without it the notes say when that would save a lot.
+- **Thin ears, tails and straps** of a new figure are made 1.2 mm thick or more, so that they do not snap off.
+- `kind="fit_test"` and the setting **Room between fitting parts**: finds out how much room parts need on this printer; every nut, thread and pin uses it.
+
+**Fixed in 3D printing**
+- A wide print in several colours (over 160 x 134 mm) could touch the prime tower, and the slicer refused it. It stands clear of it now, or is cut.
+- Raised details of a photo and pin holes no longer switch supports on.
+
+**Fixed in `generate_3d_model`**
+- A drawing that stands beside its label keeps its top. On BS-BISONCHIEF's sheet the lawn chair was cut off flat; also BS-ALPHA and BS-CAPO. Compared on
+  31 real sheets with a different text reader than the server's. A retry keeps the old cut-outs, so these need a new job from the sheet.
+- A ringed tail that runs into a skirt gets its rings, and rings on one side only are painted all round. Compared on 25 real models: only the newest
+  BS-BARONESS changes, and her shape stays.
+
+**What 5.68.3 did on the server** (16 views each): BS-BARONESS is her best so far, with tail rings on one side; BS-MATRIARCH has the right curlers and tail and no
+white balls, but both ear tips are split (open); BS-BISONCHIEF has four legs, a straight head and clear eyes, a smeared chair seat and a bell to one side.
+
 ## 5.69.0 (2026-12-29)
 Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of the other services: Slicer = `http://slicer:8196`. New: things to
 3D print in up to four filament colours, made for the Snapmaker U1. How it works and its limits: docs/3d-printing.md. Contains 5.68.3.
