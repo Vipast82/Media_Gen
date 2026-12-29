@@ -509,7 +509,7 @@ BESIDE = 0.25           # a drawing beside its label may reach this share of its
 
 def _over_label(c: dict, a: np.ndarray, text_mask: np.ndarray) -> dict:
     """A drawing found under a label begins at the label's lower edge. Where the label stands beside it (BS-BISONCHIEF: FRONT in
-    the corner, the lawn chair as high as the word) its top was cut off flat: what goes on upwards from it is added (5.68.4).
+    the corner, the lawn chair as high as the word) its top was cut off flat: what goes on upwards from it is added (5.70.0).
     Left as it is when that is wider than the drawing or does not end within BESIDE: a header or another panel."""
     import cv2
     x0, y0, x1, y1 = c["win"]

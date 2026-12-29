@@ -48,6 +48,7 @@ TAIL_MIN_LEN = 0.12     # a tail shorter than this (share of the size) is a stub
 TAIL_MAX_SHARE = 0.25   # a "tail" holding more of the surface than this is not a tail
 NECK_RATIO = 0.55       # a band this much thinner than the thickest band beyond it makes a neck (drumstick stalk)
 NECK_GROW = 1.5         # the tail ends where the bands have grown this much past the neck (the rump)
+WAIST = 0.8             # a fat tail that thins to this share of its thickest before the body widens again ends there
 END_GROW = 1.5          # no neck: the tail ends where a band is this much thicker than the tail a little before it
 # --- reading the drawn tail
 FIT_MIN = 0.6           # side drawing to tail-less body outline match (IoU) needed to read the tail from it
@@ -177,10 +178,26 @@ def _tail_end(rs: np.ndarray) -> tuple:
     return plain, None, None
 
 
-def find_tail(glb: Path, m: Optional[dict] = None) -> list:
+def _tail_waist(rs: np.ndarray) -> Optional[int]:
+    """Where a fat tail ends that thins only a little to its root and then widens slowly into a skirt: its thinnest band
+    before the body (5.70.0: BS-BARONESS has no jump anywhere for _tail_end, so her tail was no candidate and her leg was)."""
+    n = len(rs)
+    top = next((k for k in range(3, n) if rs[k] < 1.2 * max(rs[k - 2], 1e-12)), n)
+    if top >= n:
+        return None
+    for k in range(top, n):
+        if rs[k] > rs[top]:
+            if rs[top:k + 1].min() <= WAIST * rs[top]:
+                return top + int(np.argmin(rs[top:k + 1]))
+            top = k
+    return None
+
+
+def find_tail(glb: Path, m: Optional[dict] = None, waist: bool = False) -> list:
     """Tail candidates on the model (see TAIL_*): surface extremities low and behind the torso, each followed back
     along the surface to where it meets the body. -> [{"tip", "faces" (bool per face), "length", "neck", "end",
-    "lowest", "centre", "share"}], the furthest tip first; one per tail-like region."""
+    "lowest", "centre", "share"}], the furthest tip first; one per tail-like region. waist: a tail without
+    a clear end counts too, up to its thinnest place (_tail_waist)."""
     from scipy.sparse.csgraph import dijkstra
     m = m or _mesh(Path(glb))
     wpos, size, h, y0, torso = m["wpos"], m["size"], m["h"], m["y0"], m["torso"]
@@ -203,6 +220,8 @@ def find_tail(glb: Path, m: Optional[dict] = None) -> list:
             continue                                     # on a tail already found
         fd, rs = _profile(m, v)
         end, neck, k2 = _tail_end(rs)
+        if end is None and waist:
+            end = _tail_waist(rs)
         if end is None:
             continue
         length = end * TAIL_BAND * size
@@ -1292,7 +1311,9 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
                            "no tail-like part found low behind the body")
     R = T.RES
     pick, legs_met = None, 0
-    for c in cands:
+    ringed = bool(_RINGED.search(description or ""))
+    # 5.70.0: a ringed tail not found that way is looked for by its waist, to paint its rings only (never to replace it)
+    for c, by_waist in [(c, False) for c in cands] + ([(c, True) for c in find_tail(glb, m, waist=True)] if ringed else []):
         dt = _drawn_tail(m, ~c["faces"], side)
         if dt is None:
             continue
@@ -1307,6 +1328,11 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
             continue
         pick = (c, dt, tsil, overlap)
         break
+    by_waist = bool(pick and by_waist)
+    if by_waist:                                       # a short stub is still covered first, as before
+        r = _cover_stub(glb, out, m, side, back_drawing, want and (expected_legs or 2) == 2, dict(res), "")
+        if r["rebuilt"]:
+            return r
     if pick is None and legs_met:
         return _skip(res, "the only tail-like part where the drawing has its tail is a leg")
     if pick is None:
@@ -1370,6 +1396,8 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     if off is not None and abs(side_off - off) > SIDEWAYS * size:
         why.append(f"{abs(side_off) / size:.0%} of its size to one side, where the back drawing has it "
                    f"{'centred' if abs(off) < 0.02 * size else 'nearer the middle'}")
+    if by_waist and why:
+        return _skip(res, "the tail runs into the body without a clear end: it is left as it is")
     side_iou = T._iou(tsil, dt["mask"])
     # --- the old tail must come off cleanly: what is taken out lies beyond the drawn body (not a sack or the hips
     # fused to it: Capo), and what stays has no tail-like piece left at the cut (a tail cut short: Capo in 5.38.x
@@ -1403,7 +1431,7 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
     # with rounded coordinates had none, so 5.66.3 looked right and did nothing on the server). It is not taken out, because
     # part of it is the cape: the drawn tail goes over it
     uncovered = None
-    if not why:
+    if not why and not by_waist:
         r = _cover_stub(glb, out, m, side, back_drawing, want and (expected_legs or 2) == 2, dict(res), "")
         if r["rebuilt"]:
             return r
@@ -1419,7 +1447,11 @@ def rebuild_tail(glb: Path, side_drawing: Path, front_drawing: Optional[Path] = 
         res["rings"] = {"drawn": _ring_swings(cols.mean(1)), "model": _ring_swings(_band_tones(m, c))}
         # 5.67.2: or bands much fainter than the drawn ones (BS-BARONESS: one dark band and a dark tip on a brown tail
         # counted as three changes of tone)
-        res["rings"]["strength"] = round(_ring_strength(_band_tones(m, c)) / max(_ring_strength(cols.mean(1)), 1e-6), 2)
+        # 5.70.0: or on one half only (BS-BARONESS: rings on the side her side drawing shows, plain brown on the other)
+        x = m["pos"][m["faces"]].mean(1) @ toward - float(c["centre"] @ toward)
+        halves = [_band_tones(m, dict(c, faces=c["faces"] & (s_ * x > 0))) for s_ in (1, -1)]
+        res["rings"]["strength"] = round(min(_ring_strength(t_) for t_ in [_band_tones(m, c), *(h_ for h_ in halves if len(h_) >= 4)])
+                                         / max(_ring_strength(cols.mean(1)), 1e-6), 2)
         if res["rings"]["drawn"] >= RING_DRAWN and (res["rings"]["model"] <= RING_MODEL or
                                                     res["rings"]["strength"] < RING_FAINT):
             wide = _whole_rings(cols, side[dt["mask"]])
