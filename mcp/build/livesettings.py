@@ -196,9 +196,9 @@ for _n, _l, _d, _h in (("COMFY_URL", "ComfyUI", "http://comfyui:8188", ""),
     _s(_n, "services", _l, "url", _d, _h, idle=True, private=True, required=_n == "COMFY_URL")
 
 # ------------------------------------------------------------------ 3D printing
-_s("PRINT_COLORS", "print", "Filaments loaded in the printer", "list", "", "Up to four, in order, as names or hex values: black, white, #D02020. "
-   "Used when a print names no colours; blank picks colours that suit the object.")
-_s("PRINT_MATERIAL", "print", "Usual filament", "choice", "PLA", "",
+_s("PRINT_FILAMENTS", "print", "Filaments loaded in the printer", "list", "", "Up to four, in order, by colour and kind: white, black, red PETG, #1F4FC4. "
+   "One can be the support: dissolvable support (PVA), BVOH, support for PLA. Used when a print names none; blank picks colours that suit the object.")
+_s("PRINT_MATERIAL", "print", "Usual plastic", "choice", "PLA", "For filaments that name none.",
    choices={m: m for m in ("PLA", "PLA Matte", "PLA Silk", "PETG", "PETG HF", "TPU", "ABS", "ASA")})
 
 # ------------------------------------------------------------------ access

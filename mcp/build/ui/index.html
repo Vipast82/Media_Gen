@@ -780,7 +780,7 @@ const projInfo = n => (state.projects || []).find(p => p.name === n);
 const projTag = n => n ? `<a class="ptag" href="#/project/${esc(n)}" title="project">${esc((projInfo(n) || {}).title || n)}</a>` : "";
 const checkPill = c => !c || c === "ok" ? "" : `<span class="qc ${c}" title="quality checks">${c === "fail" ? "check failed" : c === "warn" ? "check warning" : c}</span>`;
 const KEY_LABEL = {loras: "LoRAs", cfg: "CFG", vae: "VAE", fps: "FPS", bpm: "BPM", qa_votes: "QA votes", d3d_guidance: "Direct3D guidance",
-  vocal_volume_db: "Vocal volume (dB)", print_size_mm: "Print size (mm)", ultratex_pass2: "UltraTex second pass", ultratex_variant: "UltraTex variant",
+  vocal_volume_db: "Vocal volume (dB)", print_size_mm: "Print size (mm)", size_mm: "Scale to (mm)", size_of: "Scale by", layer_mm: "Layer height (mm)", infill: "Infill (%)", ultratex_pass2: "UltraTex second pass", ultratex_variant: "UltraTex variant",
   job_id: "Job ID", reuse_job: "Reuse an earlier review (job ID)", reuse_from: "Reuse an earlier run (job ID)", parody_job: "Parody song (job ID)", analysis: "Song analysis (job ID)"};
 const prettyKey = k => KEY_LABEL[k] || k.replace(/_seconds$/, " (seconds)").replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 const smooth = () => matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
@@ -1003,6 +1003,7 @@ const NO_FORM = new Set([
   "media_check_job",     // the job page
   "media_list_jobs",     // the Jobs page
   "media_cancel_job",    // the Cancel job button
+  "get_3d_print_guide",  // for chat programs; the form's own texts say the same
   "list_voices",         // the Voices and Characters pages
 ]);
 // the private tools are only offered once a private library exists and is open; a tool the server has that no group
@@ -1826,7 +1827,7 @@ async function pgCreate(main, [toolArg]) {
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
     "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","likeness_consent","voice_consent","voice_b","dance_video","music","song","audio","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k)
-      || (["image","prompt","words","colors","size_mm","kind","change"].includes(k) && /_3d_print$/.test(name))
+      || (["image","drawing","prompt","words","filaments","width","depth","height","dimensions","supports","kind","change","quality","strength"].includes(k) && /_3d_print$/.test(name))
       || (k === "image" && name === "create_3d_assembly"));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
@@ -5119,7 +5120,7 @@ const CLIENTS = [
 ];
 function connectGuide(id, d) {
   const u = d.mcp_url;
-  const ro = ["media_check_job", "media_list_jobs", "list_voices", "search_library", "list_assets", "media_status"];
+  const ro = ["media_check_job", "media_list_jobs", "list_voices", "search_library", "list_assets", "media_status", "get_3d_print_guide"];
   const g = {
     router: {
       steps: [
@@ -5178,7 +5179,7 @@ How they work:
 - Reuse: dub_video (translate and re-voice a video; the speaker's own voice only with their consent), create_podcast (two hosts discussing a topic or documents), image_to_svg (vector logos and icons), paint_image (repaint a masked area or extend the picture).
 - Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video (SeedVR2, or RelayVSR when installed).
 - 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it). build_vehicle turns a car model into separate wheels plus a Roblox driving script. animate_3d_model rigs a model and animates it from a motion prompt or a guide video (personal libraries only; slow).
-- Things to 3D print in up to 4 filament colours: create_3d_print (from words, a picture or both; text that must be on it goes in words; colors are the filaments), edit_3d_print (change an earlier print or any 3D file) and check_3d_print. They return a .3mf for Snapmaker Orca and never start the printer: the user opens it, checks the preview and prints.
+- Things to 3D print with up to 4 filaments: create_3d_print (from words, a picture, a drawing with sizes, or all of them), edit_3d_print (change an earlier print or any 3D file) and check_3d_print. Call get_3d_print_guide once before the first print. Pass on what the user said: text that must be on it in words; the spools in filaments, with their kind ("red", "white PETG", "dissolvable support"); sizes in width, depth, height and dimensions. They return a .3mf for Snapmaker Orca and never start the printer: the user opens it, checks the preview and prints.
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
 - Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}

@@ -5,8 +5,11 @@ GET  /health    -> {"ok", "version", "printers"}
 GET  /presets   -> what can be asked for: per nozzle the layer profiles and filament profiles, Snapmaker's own filament
                    colours, and which materials stick to each other
 POST /slice     body: a .3mf as print3mf.py writes it; header X-Spec: JSON {"nozzle", "layer", "filaments": [{"material",
-                "hex"}], "supports", "brim", "infill", "walls"} -> a zip: project.3mf (the same model with the printer's whole
-                set-up in it) and result.json ({"ok", "error", "seconds", "grams", "filaments", "changes", "layers", ...})
+                "hex"}], "supports": false | {"type", "angle", "plate_only", "small", "slot", "whole"}, "brim", "infill",
+                "pattern", "walls", "ironing", "fuzzy"} -> a zip: project.3mf (the same model with the printer's whole set-up
+                in it), result.json ({"ok", "error", "seconds", "grams", "filaments", "changes", "layers", ...}) and
+                supports.bin: where the slicer put supports, 4 int16 per spot (x and y in 0.1 mm, top of the layer in 0.01
+                mm, 1 = the skin that touches the print)
 
 Snapmaker Orca's traps (all met on 2026-12-28): profiles must be flattened by hand, "wipe_tower_filament" crashes the
 loader, one profile folder file starts with a byte-order mark, a project must hold a plate, a model that pokes out of
@@ -21,10 +24,12 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import zipfile
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -180,6 +185,32 @@ def template(nozzle: float, proc: str, fils: list) -> dict:
     return dict(s)
 
 
+TYPES = ("tree(auto)", "normal(auto)")
+
+
+def supports(put, q: dict, n: int) -> None:
+    """The support settings. With a filament of its own the support touches the print without a gap: the slicer's own
+    advice for support material is no gap, a closed interlaced skin and support layers as high as the print's."""
+    kind = q.get("type") or TYPES[0]
+    if kind not in TYPES:
+        raise ValueError(f"supports: type must be one of {', '.join(TYPES)}")
+    put("support_type", kind)
+    put("support_threshold_angle", str(max(1, min(89, int(q.get("angle") or 40)))))
+    put("support_on_build_plate_only", "1" if q.get("plate_only") else "0")
+    if q.get("small"):
+        put("support_remove_small_overhang", "0")
+    slot = int(q.get("slot") or 0)
+    if slot:
+        if not 1 <= slot <= n:
+            raise ValueError(f"supports: there is no filament {slot}")
+        put("support_interface_filament", str(slot))
+        put("support_filament", str(slot) if q.get("whole") else "0")
+        for key, v in (("support_top_z_distance", "0"), ("support_bottom_z_distance", "0"), ("support_interface_spacing", "0"),
+                       ("support_interface_pattern", "rectilinear_interlaced"), ("support_interface_top_layers", "3"),
+                       ("independent_support_layer_height", "0")):
+            put(key, v)
+
+
 CODES = {None: "it took too long", 139: "the slicer crashed", 134: "the slicer crashed"}
 
 
@@ -201,14 +232,23 @@ def slice_it(body: bytes, spec: dict) -> bytes:
         s[key] = value
     s["filament_colour"] = [str(f.get("hex") or "#FFFFFF") for f in fil]
     s["curr_bed_type"] = PLATE
-    if spec.get("supports") is not None:
-        put("enable_support", "1" if spec["supports"] else "0")
-    if spec.get("brim"):
-        put("brim_type", "outer_only")
+    sup = spec.get("supports")
+    if sup is not None:
+        put("enable_support", "1" if sup else "0")
+    if isinstance(sup, dict):
+        supports(put, sup, len(fil))
+    if spec.get("brim") is not None:
+        put("brim_type", "outer_only" if spec["brim"] else "no_brim")
     if spec.get("infill") is not None:
         put("sparse_infill_density", f"{int(spec['infill'])}%")
     if spec.get("walls") is not None:
         put("wall_loops", str(int(spec["walls"])))
+    if spec.get("pattern"):
+        put("sparse_infill_pattern", str(spec["pattern"]))
+    if spec.get("ironing"):
+        put("ironing_type", "top")
+    if spec.get("fuzzy"):
+        put("fuzzy_skin", "external")
     if isinstance(s.get("different_settings_to_system"), list) and s["different_settings_to_system"]:
         s["different_settings_to_system"] = [";".join(changed)] + list(s["different_settings_to_system"][1:])
     with tempfile.TemporaryDirectory() as t:
@@ -236,7 +276,8 @@ def slice_it(body: bytes, spec: dict) -> bytes:
             log("slice failed:", code, why, out[-600:])
         else:
             try:
-                res.update(report(d / "out"))
+                spots = array("h")
+                res.update(report(d / "out", spots))
             except Exception as exc:  # noqa: BLE001
                 res.update(ok=False, error=f"the sliced file could not be read: {exc}")
         types = [flat("filament", n).get("filament_type", ["PLA"])[0] for n in names]
@@ -249,12 +290,21 @@ def slice_it(body: bytes, spec: dict) -> bytes:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
             z.write(d / "project.3mf", "project.3mf")
             z.writestr("result.json", json.dumps(res))
+            if code == 0 and spots:
+                if sys.byteorder == "big":
+                    spots.byteswap()
+                z.writestr("supports.bin", spots.tobytes(), zipfile.ZIP_DEFLATED)
         return buf.getvalue()
 
 
-def report(out: Path) -> dict:
+SUPPORT = ("Support", "Support interface", "Support transition")
+MAX_SPOTS = 3_000_000
+
+
+def report(out: Path, spots: array) -> dict:
     """Time, grams per filament, tool changes, layers, and how much of the plastic goes into the prime tower and the
-    supports (summed from the G-code: the slicer's own totals do not tell them apart)."""
+    supports (summed from the G-code: the slicer's own totals do not tell them apart). spots is filled with the places
+    where support is laid, one for every square millimetre and layer."""
     with zipfile.ZipFile(out / "sliced.3mf") as z:
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
     meta = {m.get("key"): m.get("value") for m in plate.findall("metadata")}
@@ -264,8 +314,33 @@ def report(out: Path) -> dict:
     warn = [w.get("msg") for w in plate.findall("warning") if w.get("msg") != "bed_temperature_too_high_than_filament"]
     g = next(out.glob("*.gcode"))
     by, kind, absolute, last, changes, layers, tool = {}, "", False, 0.0, 0, 0, None
+    x = y = z = 0.0
+    seen: set = set()
+    by_tool: dict = {}
     with g.open(errors="replace") as fh:
         for ln in fh:
+            if ln.startswith("G0 ") or ln.startswith("G1 ") or ln.startswith("G2 ") or ln.startswith("G3 "):
+                x0, y0 = x, y
+                for w in ln.split(";", 1)[0].split()[1:]:
+                    if w[0] in "XYZ":
+                        try:
+                            v = float(w[1:])
+                        except ValueError:
+                            continue
+                        if w[0] == "X":
+                            x = v
+                        elif w[0] == "Y":
+                            y = v
+                        else:
+                            z = v
+                if kind in SUPPORT and " E" in ln and " E-" not in ln and (x != x0 or y != y0):
+                    top = kind == "Support interface"
+                    n = max(1, int(max(abs(x - x0), abs(y - y0))))
+                    for i in range(n + 1):
+                        c = (int(x0 + (x - x0) * i / n), int(y0 + (y - y0) * i / n), int(round(z * 100)), top)
+                        if c not in seen and len(seen) < MAX_SPOTS:
+                            seen.add(c)
+                            spots.extend((c[0] * 10 + 5, c[1] * 10 + 5, c[2], int(top)))
             if ln.startswith("G1 ") or ln.startswith("G2 ") or ln.startswith("G3 "):
                 i = ln.find(" E")
                 if i > 0:
@@ -274,6 +349,8 @@ def report(out: Path) -> dict:
                     except (ValueError, IndexError):
                         continue
                     by[kind] = by.get(kind, 0.0) + (e - last if absolute else e)
+                    if kind in SUPPORT:
+                        by_tool[tool] = by_tool.get(tool, 0.0) + (e - last if absolute else e)
                     last = e
             elif ln.startswith(";TYPE:"):
                 kind = ln[6:].strip()
@@ -290,7 +367,8 @@ def report(out: Path) -> dict:
     grams = sum(f["grams"] for f in fil)
     share = lambda *k: round(grams * sum(max(by.get(x, 0), 0) for x in k) / total, 2)           # noqa: E731
     return {"seconds": int(float(meta.get("prediction") or 0)), "grams": round(grams, 2), "filaments": fil, "changes": changes, "layers": layers,
-            "tower_grams": share("Prime tower"), "support_grams": share("Support", "Support interface", "Support transition"),
+            "tower_grams": share("Prime tower"), "support_grams": share(*SUPPORT),
+            "support_filaments": sorted(int(t[1]) + 1 for t, v in by_tool.items() if t and v > 1),
             "outside": meta.get("outside") == "true", "warnings": warn}
 
 

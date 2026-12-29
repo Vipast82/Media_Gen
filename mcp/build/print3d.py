@@ -8,9 +8,11 @@ create_3d_print: from words and/or a picture. Two ways to the shape, chosen by t
 edit_3d_print: a change to an earlier print (its design is changed and built again) or to any 3D file.
 check_3d_print: whether a file will print, measured and sliced.
 
-The language model never writes code: it writes a design, which is checked, built, looked at once from ten sides and
-corrected. The slicer service (Snapmaker Orca, slicer/) puts the printer's settings into the project file and slices it as
-a test; without it the files still come, and the notes say they were not sliced. Nothing is ever sent to the printer.
+The language model never writes code: it writes a design, which is checked, built, measured against the sizes asked for (printsize.py), and
+looked at from ten sides by the vision model and corrected. The slicer service (Snapmaker Orca, slicer/) puts the printer's settings, the filaments
+and the supports into the project file and slices it as a test; where supports are missing in the sliced file it is sliced again with others, and the vision
+model looks at the result with its supports. Without the service the files still come, and the notes say they were not sliced. Nothing is ever sent
+to the printer. What the filaments are (colours, a support that dissolves) is printsetup.py's.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import re
 import shutil
 import zipfile
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 import httpx
 import numpy as np
@@ -30,70 +32,20 @@ import numpy as np
 import print3mf
 import printcheck
 import printmodel
+import printsetup as U
 import printshape as P
+import printsize
 
 log = logging.getLogger("media-mcp.print3d")
 S = None                                   # the server module, set by register()
 
 SLICER_URL = os.environ.get("SLICER_URL", "").rstrip("/")                 # e.g. http://slicer:8196 (Snapmaker Orca)
-PRINT_COLORS = os.environ.get("PRINT_COLORS", "").strip()                 # the filaments that are loaded, when a job names none
+PRINT_FILAMENTS = os.environ.get("PRINT_FILAMENTS", "").strip()           # what is loaded, when a job names none: "white, black, red PETG, PVA"
 PRINT_MATERIAL = os.environ.get("PRINT_MATERIAL", "PLA").strip() or "PLA"
 PRINTER = "snapmaker_u1"
 FIGURE_MM = 100.0                          # the longest side of a figure when no size is given
 FIGURE_FACES = 100_000                     # the figure's mesh: print layers show what a game mesh hides
 LOOKS = 2                                  # how often a design is looked at and corrected
-MATERIALS = ("PLA", "PLA Matte", "PLA Silk", "PETG", "PETG HF", "TPU", "ABS", "ASA")
-NAMED = {                                  # filament colours as people say them; anything else goes by the CSS names
-    "black": "#1A1A1A", "white": "#F4F4F0", "red": "#D02020", "blue": "#1F4FC4", "green": "#2E8B3A", "yellow": "#F6CF1C",
-    "orange": "#F47A1A", "purple": "#6E3FA3", "pink": "#F08CB0", "grey": "#8C8F92", "gray": "#8C8F92", "brown": "#6B4226",
-    "beige": "#E6D3B3", "tan": "#C9A878", "gold": "#C9A227", "silver": "#B8BCC0", "light blue": "#6CB8E6", "dark blue": "#16305E",
-    "navy": "#16305E", "light green": "#8CCB6E", "dark green": "#1D4F2B", "cream": "#F3E9D2", "skin": "#E8B998", "bronze": "#8C5A2B",
-    "copper": "#B4683A", "light grey": "#C8CACC", "light gray": "#C8CACC", "dark grey": "#4A4D50", "dark gray": "#4A4D50"}
-
-
-# ================================================================== arguments
-def colour(v) -> dict:
-    """{"name", "hex", "material"?} from "#D02020", "red", "matte black", "Snow White #F4F4F0" or an object."""
-    if isinstance(v, dict):
-        got = colour(v.get("hex") or v.get("color") or v.get("name") or "")
-        return {**got, "name": str(v.get("name") or got["name"])[:40], **({"material": material(v["material"])} if v.get("material") else {})}
-    t = " ".join(str(v or "").split())
-    m = re.search(r"#?\b([0-9a-fA-F]{6})\b", t)
-    if m:
-        name = (t[:m.start()] + t[m.end():]).strip(" ()-,:#")
-        return {"name": name[:40] or "#" + m[1].upper(), "hex": "#" + m[1].upper()}
-    words = t.lower().split()
-    for i in range(len(words)):                       # "matte dark blue" -> "dark blue"
-        k = " ".join(words[i:])
-        if k in NAMED:
-            return {"name": t[:40], "hex": NAMED[k]}
-    try:
-        from PIL import ImageColor
-        return {"name": t[:40], "hex": "#%02X%02X%02X" % ImageColor.getrgb("".join(words))[:3]}
-    except ValueError:
-        raise ValueError(f"colors: {t!r} is not a colour I know; give its hex value, e.g. \"#D02020\"") from None
-
-
-def colours_of(v) -> list:
-    if isinstance(v, str):
-        v = [x for x in re.split(r"[,;\n]", v) if x.strip()]
-    got = [colour(x) for x in v or []]
-    if len(got) > 4:
-        raise ValueError(f"colors: {len(got)} given; the printer holds 4 filaments")
-    return got
-
-
-def material(v: Optional[str]) -> str:
-    t = " ".join(str(v or PRINT_MATERIAL).split())
-    m = next((x for x in MATERIALS if x.lower() == t.lower()), None)
-    if not m:
-        raise ValueError(f"material must be one of {', '.join(MATERIALS)}")
-    return m
-
-
-def _contrast(a: str, b: str) -> float:
-    la, lb = (P._lab(np.array([[P._rgb(x)]], np.uint8))[0, 0] for x in (a, b))
-    return float(np.linalg.norm((la - lb) * np.array([1.4, 1, 1])))
 
 
 # ================================================================== the slicer service
@@ -143,8 +95,8 @@ def nearest_filament(hex_: str, mat: str) -> Optional[str]:
             and not any(o.lower() in kind(c).lower() and o.lower() not in mat.lower() for o in odd)]
     if not rows:
         return None
-    best = min(rows, key=lambda c: _contrast(c["hex"], hex_))
-    return f"{best['filament']} {best['name']}" + ("" if _contrast(best["hex"], hex_) < 12 else " (not a close match)")
+    best = min(rows, key=lambda c: U.contrast(c["hex"], hex_))
+    return f"{best['filament']} {best['name']}" + ("" if U.contrast(best["hex"], hex_) < 12 else " (not a close match)")
 
 
 def slice_project(path: Path, spec: dict, dest: Path) -> dict:
@@ -156,12 +108,15 @@ def slice_project(path: Path, spec: dict, dest: Path) -> dict:
     with zipfile.ZipFile(io.BytesIO(r.content)) as z:
         res = json.loads(z.read("result.json"))
         dest.write_bytes(z.read("project.3mf"))
+        raw = z.read("supports.bin") if "supports.bin" in z.namelist() else b""
+    res["spots"] = np.frombuffer(raw, "<i2").reshape(-1, 4) / [10.0, 10.0, 100.0, 1.0] - [*print3mf.CENTRE, 0, 0]
     return res
 
 
 # ================================================================== the design (language model)
 SCHEMA = """The design is one JSON object:
-{"title": "...", "colors": [{"name": "white", "hex": "#F4F4F0"}, ...1 to 4], "parts": [...], "notes": "one sentence"}
+{"title": "...", "colors": [{"name": "white", "hex": "#F4F4F0"}, ...1 to 4], "parts": [...], "measures": [...only when sizes are given],
+"notes": "one sentence"}
 Units are millimetres. X goes right, Y goes away from the viewer, Z goes up. The front of the object looks towards -Y.
 Every shape is centred on X and Y and STANDS ON z=0 of its own; "rotate" [x,y,z] (degrees) turns it, then "at" [x,y,z] moves it.
 Parts are worked off in order. Every part has "id", "shape", "op" ("add" or "cut"), "color" (1 = the first color), "at".
@@ -172,12 +127,17 @@ Shapes:
   wedge     "size":[w,d,h]: a ramp, full height at the back, nothing at the front
   outline   a flat shape seen from above: "outline": rect|oval|heart|star|hexagon|octagon|shield|triangle|tag, "size":[w,h_in_y], "h": thickness, "round"
   polygon   "points":[[x,y],...], "h": your own flat shape
+  revolve   "points":[[radius,z],...]: a closed outline turned round the Z axis (vases, knobs, feet, rings)
+  path      "points":[[x,y,z],...], "d": a round bar along those places (handles, hooks, wire shapes)
+  hole      a screw hole, always a cut: "screw": M2|M2.5|M3|M4|M5|M6|M8|#4|#6|#8|#10|1/4, "h": depth, "fit": free|countersunk|cylinder_head|insert|nut.
+            It runs from z=0 up to z=h with the head, insert or nut at the TOP: put it at z = surface - h; rotate [180,0,0] for one from below
   text      real letters ON an earlier part: "text", "on": part id, "face": top|front|back|left|right|bottom, "height": capital letter
             height, "font": bold|sans|heavy|narrow|poster|comic|rounded|serif|mono|tech, "style": raised|inlay|engraved, "depth",
             "offset":[right, up] from the middle of that face, "turn": degrees, "arc": radius to bend along (0 = straight)
   picture   the user's picture traced in the filament colors, like text: "on","face","size":[w,h],"style","depth","offset"
   model     the given 3D model, used once: "at","rotate","scale". Its own colors are kept.
 "op":"cut" removes the shape; "from":["id",...] limits it to some parts.
+"repeat" on any shape but text, picture and model: {"count":[nx,ny],"step":[dx,dy]} a grid round its place, or {"count":n,"ring":diameter} a ring.
 """
 RULES = """Rules for a print that works:
 - It must stand on the plate with a flat, wide foot. Nothing may float: every added part touches or overlaps another.
@@ -188,7 +148,10 @@ RULES = """Rules for a print that works:
 - Letters need a color that stands out from the part they are on. Engraved letters have no color of their own.
 - A key ring hole is 5 mm wide with 3.5 mm of material around it. A tag is 3.2 thick or more.
 - Avoid overhangs steeper than 45 degrees: use wedges, chamfers, or turn the part.
-- Parts that slide into each other need 0.3 mm of room on each side.
+- Parts that slide into each other need 0.3 mm of room on each side; a press fit 0.1. A magnet's pocket is 0.2 mm wider and deeper than it.
+- Think of how it lies on the plate: layers are weakest when pulled apart, so hooks, clips and brackets lie on their side.
+- Round holes up to 8 mm print fine standing or lying; larger ones in an upright wall need a pointed (teardrop) top or supports.
+- Never draw supports, a brim, a raft or a prime tower: the slicer makes them, in the support filament when one is loaded.
 - Use only as many colors as the design needs, and keep each color to few heights: every height with several colors costs time.
 - Spell the user's words exactly as given, in the same capital letters.
 Never a real person's or a public figure's likeness. No weapons or weapon parts."""
@@ -200,48 +163,86 @@ EXAMPLE = """Example, a name tag "MILO" in blue with white letters:
 {"id":"name","shape":"text","op":"add","color":2,"text":"MILO","on":"plate","face":"top","height":12,"font":"bold","style":"raised","depth":0.8,"offset":[5,0]}],
 "notes":"Letters face up; prints flat without supports."}"""
 
-ROUTE_SYSTEM = """You decide how an object for a 3D printer is made. Two ways:
+BRIEF_SYSTEM = """You read what a user wants from a 3D printer and sort it. Two ways to make it:
 "shape": exact geometry built from boxes, cylinders, outlines, letters and traced logos. Right for signs, name plates, tags,
-  badges, coasters, stands, holders, boxes, trophies with simple forms, logos, anything technical or flat.
+  badges, coasters, stands, holders, brackets, boxes, trophies with simple forms, logos, anything technical, flat or with exact sizes.
 "figure": a sculpture made from a picture. Right for characters, animals, people, vehicles, food, plants, props, anything organic.
 Answer with JSON only: {"way":"shape"|"figure","subject":"for a figure: the object alone in one or two plain sentences, how it looks
 and stands, without any words written on it","words":"text the user wants on it, exactly as given, or empty",
-"size_mm": number the user asked for or null,"base": true when the user asks for a base, stand or plinth}"""
+"base": true when the user asks for a base, stand or plinth,
+"filaments": [ONLY what the user says is loaded or must be used, in their order: {"color":"red" or a hex value,"material":"PLA"|"PETG"|... or null,
+  "support":false}; a spool for supports is {"color":null,"material":"PVA" when it dissolves in water, "BVOH", "Support for PLA" or the plastic named,
+  "support":true}. The color of the object alone ("a red fox") is not a filament list: leave it empty],
+"max_colors": the number of colors the user allows, or null,
+"dimensions": [EVERY size the user gives: {"name":"what it measures","value":number as written (fractions as text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,
+  "of":"width"|"depth"|"height" ONLY for the overall size of the whole object, "longest" for a size without a direction, else "other",
+  "kind":"length"|"diameter"|"radius"|"angle"}]}"""
 
-DESIGN_SYSTEM = "You design objects for a 4-colour 3D printer (Snapmaker U1, 270 x 270 x 270 mm).\n" + SCHEMA + RULES + "\n" + EXAMPLE \
+DESIGN_SYSTEM = "You design objects for a 3D printer with four filaments (Snapmaker U1, 270 x 270 x 270 mm).\n" + SCHEMA + RULES + "\n" + printsize.MEASURES + "\n" + EXAMPLE \
     + "\nAnswer with the design as JSON only."
-EDIT_SYSTEM = "You change the design of an object for a 4-colour 3D printer (Snapmaker U1, 270 x 270 x 270 mm).\n" + SCHEMA + RULES + """
+EDIT_SYSTEM = "You change the design of an object for a 3D printer with four filaments (Snapmaker U1, 270 x 270 x 270 mm).\n" + SCHEMA + RULES + "\n" \
+    + printsize.MEASURES + """
 You get the present design and the change the user wants. Answer with the WHOLE new design as JSON only: keep every part,
 size and color the user did not ask to change.
 If the user wants the form of the given 3D model itself changed (another pose, a hat on its head, thicker arms), which these parts
 cannot do well, add "reshape": "the change as an instruction for a picture editor" beside the design."""
-LOOK_SYSTEM = """You check the design of a 3D print. You see it from ten sides (front, back, sides, top, bottom), its design and
-what was measured. Say what is really wrong for the user: something asked for that is missing or misspelt, a part in the wrong
+LOOK_SYSTEM = """You check the design of a 3D print. You see it from ten sides (front, back, sides, top, bottom), then the user's own picture or drawing
+if there is one, its design and what was measured. Say what is really wrong for the user: something asked for that is missing or misspelt, a part in the wrong
 place, letters running over an edge or hidden, parts that float, letters that cannot be told from their ground.
 Do not ask for more decoration. The pictures have no layer lines and no supports; that is normal.
 Answer with JSON only: {"ok": true} when it does what was asked, else {"ok": false, "problems": ["..."], "design": {the WHOLE
-corrected design}}.\n""" + SCHEMA + RULES
+corrected design}}.\n""" + SCHEMA + RULES + "\n" + printsize.MEASURES
+FINAL_SYSTEM = """You are the last look at a 3D print before a person starts it. You see:
+1. the finished print from ten sides in its filament colors;
+2. when there are supports: the same with the supports as the slicer placed them (green, orange where they touch the print);
+3. the user's own picture or drawing, if there is one.
+You also get what was asked for and what was measured. Look for what is really wrong: something asked for that is missing, a wrong or misspelt
+word, parts broken off, holes, a face or limb that is deformed, colors in the wrong place, something that hangs in the air with no
+support under it, supports that would be locked inside, a foot too small to stand on. Measured numbers are right: do not doubt them.
+Layer lines, plain surfaces and the plain look of a print are normal. Answer with JSON only:
+{"ok": true|false, "summary": "one plain sentence on what you see", "problems": ["each in one plain sentence, with where it is"],
+"supports": "fine"|"more"|"none needed", "change": "one instruction that would repair the print, or empty"}"""
+
+
+def seen_by() -> str:
+    """The model that looked last, as the server names it (behind Foundry-Router: the one that really answered)."""
+    q = S.LLM_LAST.get("pictures") or {}
+    return q.get("served_by") or q.get("model") or "the vision model"
+
+
+def can_look() -> bool:
+    return bool(S._llm_ready() and S.PROMPT_LLM_VISION)
 
 
 def _ask(jid: str, system: str, content, tokens: int = 6000, temp: float = 0.3) -> dict:
     return S.with_llm(jid, lambda: S._llm_json(system, content, tokens, temp, timeout=420))
 
 
-def make_design(jid: str, system: str, content, colours: list, has_model: bool, has_picture: bool, trial) -> tuple:
+def make_design(jid: str, system: str, content, colours: list, has_model: bool, has_picture: bool, trial, most: int = 4) -> tuple:
     """(design, what trial() returned, the raw answer). trial builds it: a DesignError goes back to the model with the
-    reason, twice."""
-    said, text = "", content
+    reason, twice. So does one whose sizes are off; after the third try it is taken and the notes say what is off."""
+    said, text, best = "", content, None
     for n in range(3):
         raw = _ask(jid, system, text)
         try:
             d = P.normalise(raw, colours or None, has_model, has_picture)
-            return d, trial(d), raw
+            if len(d["colors"]) > most:
+                raise P.DesignError(f"it uses {len(d['colors'])} colors and only {most} are to be had")
+            b = trial(d)
+            off = [f["what"] for f in b["check"]["findings"] if f["check"] == "dimension"]
+            if best is None or len(off) < best[0]:
+                best = (len(off), d, b, raw)
+            if not off:
+                return d, b, raw
+            raise P.DesignError("; ".join(off[:8]))
         except P.DesignError as exc:
             said = str(exc)
             log.info("job %s: design %d not buildable: %s", jid, n + 1, said)
-            more = (f"\n\nYour design could not be built: {said}. Your design was:\n{json.dumps(raw)[:9000]}\nAnswer with the whole corrected "
+            more = (f"\n\nYour design is not right yet: {said}. Your design was:\n{json.dumps(raw)[:9000]}\nAnswer with the whole corrected "
                     "design as JSON only.")
             text = (content + more) if isinstance(content, str) else [*content, {"type": "text", "text": more}]
+    if best:
+        return best[1], best[2], best[3]
     raise RuntimeError(f"the design could not be built after three tries: {said}")
 
 
@@ -289,11 +290,16 @@ class Figure:
 
 
 # ================================================================== building, looking, writing
-def build_all(design: dict, fig: Optional[Figure], picture: Optional[Path], nozzle: float, layer: float) -> dict:
-    """The solids of a normalised design with their measurements; the colours of a model are worked out in finish()."""
+def build_all(design: dict, fig: Optional[Figure], picture: Optional[Path], nozzle: float, layer: float, dims: Optional[list] = None) -> dict:
+    """The solids of a normalised design with their measurements, the sizes asked for among them; the colours of a model are
+    worked out in finish()."""
     got = P.build(design, fig.solid if fig else None, picture, nozzle)
     got["moved"] = P.ground(got["solids"])
     got["check"] = printcheck.check(got["solids"], PRINTER, nozzle, layer)
+    finds, got["dims"] = printsize.check(dims or [], design, got, fig.solid if fig else None)
+    if fig:                                            # a model keeps its proportions: only the size that sets its scale can be exact
+        finds = []
+    got["check"]["findings"] += finds
     return got
 
 
@@ -317,8 +323,8 @@ def coloured(design: dict, built: dict, fig: Optional[Figure], nozzle: float, ow
     return parts
 
 
-def write_glb(parts: list, colours: list, dest: Path) -> None:
-    """The print as it will look: one plain material per filament (metres, Y up)."""
+def write_glb(parts: list, colours: list, dest: Path, supports: Optional[list] = None) -> None:
+    """The print as it will look: one plain material per filament (metres, Y up); supports: printcheck.support_mesh."""
     import trimesh
     from trimesh.visual.material import PBRMaterial
     from trimesh.visual.texture import TextureVisuals
@@ -335,6 +341,11 @@ def write_glb(parts: list, colours: list, dest: Path) -> None:
             m.visual = TextureVisuals(material=PBRMaterial(name=f"filament {i} {colours[i - 1]['name']}", baseColorFactor=c, metallicFactor=0.0,
                                                            roughnessFactor=0.75))
             sc.add_geometry(m, node_name=f"{q['name']}_{i}", geom_name=f"{q['name']}_{i}")
+    for v, f, skin in supports or []:
+        m = trimesh.Trimesh(np.c_[v[:, 0], v[:, 2], -v[:, 1]] / 1000.0, f, process=False)
+        m.visual = TextureVisuals(material=PBRMaterial(name="support skin" if skin else "support", baseColorFactor=[235, 120, 20, 255] if skin else [60, 170, 90, 255],
+                                                       metallicFactor=0.0, roughnessFactor=0.9))
+        sc.add_geometry(m, node_name=f"support_{int(skin)}", geom_name=f"support_{int(skin)}")
     sc.export(str(dest))
 
 
@@ -353,12 +364,15 @@ def _bad(built: dict) -> int:
     return sum({"fail": 10, "warn": 2}.get(f["level"], 0) for f in built["check"]["findings"]) + 2 * len(built["warnings"])
 
 
-def look(jid: str, design: dict, built: dict, wish: str, fig, picture, nozzle: float, layer: float, colours: list, work: Path) -> tuple:
+def look(jid: str, design: dict, built: dict, wish: str, fig, picture, nozzle: float, layer: float, colours: list, work: Path,
+         dims: Optional[list] = None, shown: Optional[list] = None, most: int = 4) -> tuple:
     """(design, built, notes): the design looked at from ten sides by the vision model and corrected, at most LOOKS times.
-    A correction is taken only when it builds and measures no worse."""
+    A correction is taken only when it builds and measures no worse. shown: the user's own pictures, to compare with."""
     import mesh3d
     import mesh_tools
     notes = []
+    if not can_look():
+        return design, built, notes
     for n in range(LOOKS):
         S._update(jid, progress=f"looking at the design from ten sides (round {n + 1})")
         glb, sheet = work / f"look{n}.glb", work / f"look{n}.png"
@@ -366,7 +380,7 @@ def look(jid: str, design: dict, built: dict, wish: str, fig, picture, nozzle: f
         if not mesh_tools.angles_sheet(glb, work / f"look{n}", sheet, cell=384, bg="#9aa0a6"):
             return design, built, notes + ["the design could not be drawn, so nobody looked at it before it was written"]
         try:
-            ans = S._llm_json(LOOK_SYSTEM, [mesh3d._img_part(sheet, 1920), {"type": "text", "text":
+            ans = S._llm_json(LOOK_SYSTEM, [mesh3d._img_part(sheet, 1920), *(mesh3d._img_part(Path(x)) for x in shown or []), {"type": "text", "text":
                               f"The user asked for: {wish}\nMeasured: {_said(built)}\nThe design:\n{json.dumps(design)}"}], 6000, 0.2, timeout=420)
         except Exception as exc:  # noqa: BLE001          a look that fails never costs the print
             log.info("job %s: look %d failed: %s", jid, n + 1, exc)
@@ -378,14 +392,16 @@ def look(jid: str, design: dict, built: dict, wish: str, fig, picture, nozzle: f
         why = "; ".join(str(x) for x in (ans.get("problems") or [])[:4])[:400]
         try:
             d2 = P.normalise(ans["design"], colours or None, fig is not None, picture is not None)
-            b2 = build_all(d2, fig, picture, nozzle, layer)
+            if len(d2["colors"]) > most:
+                raise P.DesignError("it uses more colours than there are")
+            b2 = build_all(d2, fig, picture, nozzle, layer, dims)
         except P.DesignError as exc:
             log.info("job %s: the correction could not be built: %s", jid, exc)
             return design, built, notes + [f"the check of the pictures says: {why}; its correction could not be built"]
         if _bad(b2) > _bad(built):
             return design, built, notes + [f"the check of the pictures says: {why}; its correction measured worse and was not used"]
         design, built = d2, b2
-        notes.append(f"corrected after a look: {why}" if why else "corrected after a look")
+        notes.append(f"corrected after {seen_by()} looked at it: {why}" if why else "corrected after a look")
     return design, built, notes
 
 
@@ -394,14 +410,87 @@ def _time(sec: float) -> str:
     return f"{h} h {m} min" if h else f"{m} min"
 
 
-def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, notes: list, picture: Optional[Path] = None,
-           own_colours: bool = False, extra_files: Optional[dict] = None) -> None:
-    """Colours, files, test slice, notes: the end of all three tools."""
+def spots_for(n: int, size: list, tower: bool) -> list:
+    """Where n copies stand, from the plate's middle; as many as fit. With several filaments a strip at the back stays free
+    for the prime tower."""
+    gap, room = 8.0, (262.0, 200.0 if tower else 262.0)
+    w, d = size[0] + gap, size[1] + gap
+    nx, ny = max(1, int((room[0] + gap) // w)), max(1, int((room[1] + gap) // d))
+    n = min(n, nx * ny)
+    if n <= 1:
+        return [(0.0, 0.0)]
+    cols = min(nx, max(1, int(np.ceil(np.sqrt(n * d / w)))))
+    while int(np.ceil(n / cols)) > ny:
+        cols += 1
+    rows = int(np.ceil(n / cols))
+    return [(round((i % cols - (cols - 1) / 2) * w, 2), round((i // cols - (rows - 1) / 2) * d - (31 if tower else 0), 2)) for i in range(n)]
+
+
+def slice_checked(jid: str, proj: Path, p: dict, built: dict, cols: list, sup: Optional[dict], work: Path, at: tuple, first: int = 0) -> tuple:
+    """(slice result, support plan, what printcheck.supported found): sliced, and once more with other supports when
+    something still hangs in the air in the sliced file. first=1 starts with the second kind."""
+    c, best = built["check"], None
+    brim = p.get("brim") or "auto"
+    base = {"nozzle": float(p["nozzle"]), "layer": float(p["layer"]), "infill": p.get("infill"), "walls": p.get("walls"), "pattern": p.get("pattern"),
+            "ironing": bool(p.get("ironing")), "fuzzy": bool(p.get("fuzzy_skin")),
+            "brim": True if brim == "on" else False if brim == "off" else (True if any(f["check"] in ("contact", "slender") for f in c["findings"]) else None),
+            "filaments": [{"material": q["material"], "hex": q["hex"]} for q in U.loaded(cols, sup, p["material"])]}
+    for step in (0, 1):
+        if step < first:
+            continue
+        plan = U.support_plan(p, sup, c["supports"], step)
+        S._update(jid, progress="slicing it as a test (Snapmaker Orca)" if step == first else "slicing it again with other supports")
+        res = slice_project(proj, {**base, "supports": plan if plan["on"] else False}, work / f"sliced{step}.3mf")
+        spots = res.pop("spots") - [at[0], at[1], 0, 0]
+        cov = printcheck.supported(built["solids"], c.get("air") or [], spots, float(p["layer"])) if res.get("ok") else {}
+        bad = sum(q[3] for q in cov.get("missing", [])) + 10 * len(cov.get("air_missing", []))
+        if best is None or (res.get("ok") and (bad < best[0] or not best[1].get("ok"))):
+            best = (bad, res, plan, cov, spots, step)
+        if not res.get("ok") or not plan["on"] or bad <= 0 or plan["plate_only"]:
+            break
+    _, res, plan, cov, spots, step = best
+    shutil.copyfile(work / f"sliced{step}.3mf", proj)
+    return res, {**plan, "step": step}, {**cov, "spots": spots}
+
+
+def last_look(jid: str, sheet: Path, sheet2: Optional[Path], shown: list, wish: str, facts: str) -> Optional[dict]:
+    """The vision model's verdict on the finished print, or None when it gave none."""
+    import mesh3d
+    S._update(jid, progress="the vision model looks at the finished print")
+    try:
+        ans = S._llm_json(FINAL_SYSTEM, [mesh3d._img_part(sheet, 1920), *([mesh3d._img_part(sheet2, 1920)] if sheet2 else []),
+                                         *(mesh3d._img_part(Path(x)) for x in shown), {"type": "text", "text": f"Asked for: {wish}\nMeasured: {facts}\n"
+                                           + ("Picture 2 shows the supports." if sheet2 else "There are no supports.")
+                                           + (" The last picture is the user's own." if shown else "")}], 1500, 0.1, timeout=420)
+    except Exception as exc:  # noqa: BLE001              a look that fails never costs the print
+        log.info("job %s: last look failed: %s", jid, exc)
+        return None
+    return {"ok": ans.get("ok") is True, "summary": str(ans.get("summary") or "")[:300], "problems": [str(x)[:200] for x in ans.get("problems") or []][:5],
+            "supports": str(ans.get("supports") or ""), "change": str(ans.get("change") or "")[:300], "by": seen_by()}
+
+
+def _gaps(cov: dict) -> str:
+    """What the sliced file leaves without support, or ""."""
+    miss, air = cov.get("missing") or [], cov.get("air_missing") or []
+    out = []
+    if miss:
+        x = miss[0]
+        out.append(f"{sum(q[3] for q in miss):.0f} mm2 hang without a support under them, the most near x {x[0]:.0f}, y {x[1]:.0f}, z {x[2]:.0f} mm")
+    if air:
+        out.append(f"{len(air)} small spot{'s' if len(air) != 1 else ''} begin{'' if len(air) != 1 else 's'} in the air without a support, the first at x {air[0][0]:.0f}, "
+                   f"y {air[0][1]:.0f}, z {air[0][2]:.0f} mm")
+    return "; ".join(out)
+
+
+def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, notes: list, own_colours: bool = False, extra_files: Optional[dict] = None,
+           wish: str = "", shown: Optional[list] = None) -> None:
+    """Colours, files, test slice, the last look, notes: the end of all three tools."""
     import mesh_tools
     import studio
     p = job["params"]
     nozzle, layer, mat = float(p["nozzle"]), float(p["layer"]), p["material"]
-    cols = design["colors"]
+    cols, sup = U.place(design["colors"], p.get("support"))
+    design = {**design, "colors": cols}
     S._update(jid, progress="sorting the surface into the filaments" if fig else "writing the files")
     parts = coloured(design, built, fig, nozzle, own_colours)
     folder, stem = S._dest(job["library"], "3d"), f"{job['name']}_{jid[:8]}"
@@ -415,68 +504,131 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
         buf = io.BytesIO()
         Image.open(png).convert("RGB").resize((512, 512)).save(buf, "PNG")
         thumb = buf.getvalue()
+    c = built["check"]
     proj = folder / f"{stem}.3mf"
-    print3mf.write(proj, design["title"], parts, cols, thumbnail=thumb)
+    slot = np.array([0] + [q["slot"] for q in cols])            # the design counts its colours, the printer its spools
+    spools = U.loaded(cols, sup, mat)
+    want = int(p.get("copies") or 1)
+    at = spots_for(want, c["size_mm"], len(spools) > 1)
+    print3mf.write(proj, design["title"], [{**q, "color": int(slot[q["color"]]), "labels": None if q["labels"] is None else slot[q["labels"]]} for q in parts],
+                   spools, spots=at, thumbnail=thumb)
     stl = folder / f"{stem}.stl"
     write_stl(parts, stl)
-    c = built["check"]
-    finds = list(c["findings"]) + printcheck.small_colours(parts, cols, nozzle)
-    sliced = None
-    if SLICER_URL and p.get("slice", True) and not any(f["check"] == "size" for f in finds):
-        S._update(jid, progress="slicing it as a test (Snapmaker Orca)")
-        contact = next((f for f in finds if f["check"] in ("contact", "slender")), None)
-        spec = {"nozzle": nozzle, "layer": layer, "supports": c["supports"], "brim": bool(contact), "infill": p.get("infill"), "walls": p.get("walls"),
-                "filaments": [{"material": q.get("material") or mat, "hex": q["hex"]} for q in cols]}
+    finds = list(c["findings"]) + [f for f in printcheck.small_colours(parts, cols, nozzle) if p.get("filaments_from") != "settings" or f["level"] != "info"]
+    used = {i for q in parts for i in ([q["color"]] if q["labels"] is None else np.unique(q["labels"]).tolist())}
+    finds += [{"check": "filament", "level": lvl, "what": t} for lvl, t in U.problems([q for i, q in enumerate(cols) if i + 1 in used], sup, mat, nozzle)]
+    sliced, plan, cov, sup_sheet, sup_glb, seen = None, {}, {}, None, None, None
+
+    def cut_and_draw(first: int = 0) -> None:
+        nonlocal sliced, plan, cov, sup_sheet, sup_glb
+        sliced, plan, cov = slice_checked(jid, proj, p, built, cols, sup, work, at[0], first)
+        half = np.array(c["size_mm"][:2]) / 2 + 12               # the first copy's supports only
+        near = cov["spots"][(np.abs(cov["spots"][:, :2]) <= half).all(1)] if len(cov["spots"]) else cov["spots"]
+        if len(near):
+            sup_glb = folder / f"{stem}_supports.glb"
+            write_glb(parts, cols, sup_glb, printcheck.support_mesh(near, 1.0 if len(near) < 400_000 else 1.5))
+            sup_sheet = mesh_tools.angles_sheet(sup_glb, work, folder / f"{stem}_supports.png", bg="#9aa0a6")
+        else:
+            sup_glb = sup_sheet = None
+    if SLICER_URL and p.get("slice", True) and not any(f["check"] in ("size", "filament") and f["level"] == "fail" for f in finds):
         try:
-            sliced = slice_project(proj, spec, work / "project.3mf")
-            shutil.copyfile(work / "project.3mf", proj)
+            cut_and_draw()
         except Exception as exc:  # noqa: BLE001           the print is there without it
             log.warning("job %s: not sliced: %s", jid, exc)
             sliced = {"ok": False, "error": str(exc)[:300], "service": True}
+    if sheet and p.get("review", True) and can_look():
+        facts = _said(built) + (f"; {U.support_words(plan, sup)}; " + (_gaps(cov) or "every hanging place has a support under it") if sliced and sliced.get("ok")
+                                and c["supports"] else "")
+        seen = last_look(jid, sheet, sup_sheet, [x for x in shown or [] if x], wish or design["title"], facts)
+        if seen and seen["supports"] == "more" and sliced and sliced.get("ok") and plan.get("step") == 0 and (p.get("supports") or "auto") in ("auto", "everywhere"):
+            before = (sliced, plan, cov, sup_sheet, sup_glb)
+            try:
+                c["supports"] = True
+                cut_and_draw(1)
+                notes.append("sliced again with more supports because the vision model saw something without one")
+                if not sliced.get("ok"):
+                    raise RuntimeError(sliced.get("error"))
+            except Exception as exc:  # noqa: BLE001
+                log.info("job %s: second slice failed: %s", jid, exc)
+                sliced, plan, cov, sup_sheet, sup_glb = before
+                shutil.copyfile(work / f"sliced{plan['step']}.3mf", proj)
     # what a person needs to know, the most important first
     head = [f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm. Load: " + "; ".join(
-        f"filament {i + 1} {q['name']}" + (f" {q['hex']}" if q["name"] != q["hex"] else "")
-        + (f" (nearest from Snapmaker: {near})" if p.get("auto_colors") and (near := nearest_filament(q["hex"], q.get("material") or mat)) else "")
-        for i, q in enumerate(cols))]
+        f"filament {q['slot']} {q['name']} {q['material']}" + (f" {q['hex']}" if q["name"] != q["hex"] and q["use"] == "color" else "")
+        + (f" (nearest from Snapmaker: {near})" if p.get("auto_colors") and q["use"] == "color" and (near := nearest_filament(q["hex"], q["material"])) else "")
+        for q in spools)]
     warn = [f["what"] for f in finds if f["level"] == "fail"]
-    info = [f["what"] for f in finds if f["level"] != "fail"]
+    info = [f["what"] for f in finds if f["level"] != "fail" and f["check"] not in ("overhang", "starts_in_air")]
+    gaps = _gaps(cov)
     if sliced and sliced.get("ok"):
         head.append(f"sliced for the {sliced['printer']} at {sliced['profile']}: about {_time(sliced['seconds'])}, {sliced['grams']:g} g of filament "
-                    f"({sliced['tower_grams']:g} g of it the prime tower, {sliced['support_grams']:g} g supports), {sliced['changes']} filament changes")
+                    f"({sliced['tower_grams']:g} g of it the prime tower, {sliced['support_grams']:g} g supports), {sliced['changes']} filament changes"
+                    + (f", for {len(at)} copies" if len(at) > 1 else ""))
+        if plan.get("on"):
+            made = sliced.get("support_filaments") or []
+            head.append(f"supports: {U.support_words(plan, sup)}. " + (f"Checked in the sliced file: {gaps}" if gaps else
+                        "Checked in the sliced file: every hanging place has a support under it" if made else "The slicer found no place that needs one"))
+            if sup and made and sup["slot"] not in made:
+                warn.append(f"the slicer did not use filament {sup['slot']} ({sup['material']}) for the supports")
+            if sup and plan.get("whole") and sliced["changes"] > 150:
+                info.append("supports made wholly of the support filament change spools on every layer; support_use=\"interface\" uses it only where they touch "
+                            "the print, which is quicker and saves filament, but then the rest has to be broken off")
+            if gaps:
+                warn.append(gaps)
+        elif c["supports"]:
+            (warn if gaps else info).append(f"supports are switched off, and {gaps or 'it has overhangs'}")
+        elif sup:
+            head.append(f"supports: none needed, so filament {sup['slot']} ({sup['material']}) is not used")
         if sliced["grams"] and sliced["tower_grams"] > 0.35 * sliced["grams"]:
-            info.append("much of the filament goes into the prime tower because the colours change on many layers; printing several copies at once "
+            info.append("much of the filament goes into the prime tower because the filaments change on many layers; printing several copies at once "
                         "shares it, and fewer colours or a flat layout avoid it")
         if sliced.get("outside"):
             warn.append("the slicer says it does not fit on the plate beside the prime tower")
         for w in [x for x in [sliced.get("warning"), *(sliced.get("warnings") or [])] if x][:3]:
             info.append(f"the slicer says: {str(w).replace('_', ' ')}")
-        if sliced.get("do_not_stick"):
+        if sliced.get("do_not_stick") and not any("do not stick" in x for x in info):
             info.append(f"{'; '.join(sliced['do_not_stick'])} do not stick to each other well: use one kind of plastic")
     elif sliced:
         warn.append(f"it was NOT sliced: {sliced.get('error')}")
     elif not SLICER_URL:
-        head.append("not sliced: the slicer service is not installed, so the .3mf holds the parts and their colours but not the printer's settings")
+        head.append("not sliced: the slicer service is not installed, so the .3mf holds the parts and their colours but not the printer's settings"
+                    + (" or the supports it needs" if c["supports"] else ""))
+    if len(at) < want:
+        warn.append(f"only {len(at)} of {want} copies fit on the plate")
+    rows = built.get("dims") or []
+    good = [r for r in rows if r["ok"]]
+    if good:
+        head.append("sizes measured: " + ", ".join(f"{r['name']} {r['measured']:g} mm" for r in good[:12]))
+    if any(r["kind"] == "angle" for r in rows):
+        info.append("angles are not measured: compare them with the dimension drawing")
+    if seen:
+        head.append(f"looked at by {seen['by']}: {seen['summary'] or ('nothing wrong found' if seen['ok'] else 'see the warning')}")
+        if not seen["ok"] and seen["problems"]:
+            warn.append("the vision model saw: " + "; ".join(seen["problems"]) + (f". To repair it: edit_3d_print with change=\"{seen['change']}\"" if seen["change"] else ""))
+    elif p.get("review", True):
+        head.append("NOT looked at by the vision model: " + ("it gave no answer" if can_look() else "no model that sees pictures is set (Settings, Language model)"))
     if built.get("paint"):
         off = max(built["paint"]["match"])
         if off > 25:
             info.append(f"the model has colours far from the filaments given (up to {off:.0f} on a scale where 10 is easily seen); it was printed in the nearest")
     head.append("open the .3mf in Snapmaker Orca, look at the preview, then print; the .glb shows the colours, the .stl is the bare shape")
+    drawing = printsize.sheet(built, rows, cols, design["title"], folder / f"{stem}_sizes.png")
     rep = folder / f"{stem}_report.json"
-    rep.write_text(json.dumps({"design": design, "check": {**c, "findings": finds}, "slice": sliced, "paint": built.get("paint"),
-                               "warnings": built["warnings"]}, indent=1))
+    cov.pop("spots", None)
+    rep.write_text(json.dumps({"design": design, "filaments": spools, "check": {**c, "findings": finds}, "dimensions": rows, "supports": {"plan": plan, "found": cov},
+                               "slice": sliced, "look": seen, "paint": built.get("paint"), "warnings": built["warnings"]}, indent=1))
     files = {"print_3mf": S._url(proj), "glb": S._url(glb), "stl": S._url(stl)}
-    if png:
-        files["preview_png"] = S._url(png)
-    if sheet:
-        files["angles_png"] = S._url(sheet)
+    for key, f in (("preview_png", png), ("angles_png", sheet), ("supports_png", sup_sheet), ("sizes_png", drawing), ("supports_glb", sup_glb)):
+        if f:
+            files[key] = S._url(f)
+            if key.endswith("_png") and key != "preview_png":
+                S._sidecar(f, job, part=key)
     files.update(extra_files or {})
     files["report_json"] = S._url(rep)
     warn += built["warnings"]
-    if sheet:
-        S._sidecar(sheet, job, part="angles_png")
-    keep = {"design": design, "size_mm": c["size_mm"], "colors": cols, **({"figure": fig.args} if fig else {}),
-            **({"slice": sliced} if sliced else {})}
-    studio._done(jid, job, files, proj, notes=head + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:900]} if warn else {}))
+    keep = {"design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": rows, **({"figure": fig.args} if fig else {}),
+            **({"slice": sliced} if sliced else {}), **({"look": seen} if seen else {})}
+    studio._done(jid, job, files, proj, notes=head + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
 
 
 # ================================================================== runners
@@ -539,7 +691,7 @@ def base_design(fig: Figure, cols: list, words: str, base: str, title: str) -> d
         round_ = base == "round" and not words
         lum = [P._lab(np.array([[P._rgb(c["hex"])]], np.uint8))[0, 0][0] for c in cols]
         bc = int(np.argmin(lum))                       # dark letters bleed less into a light base than the other way round, but
-        tc = int(np.argmax([_contrast(c["hex"], cols[bc]["hex"]) for c in cols]))       # a dark base looks like a base
+        tc = int(np.argmax([U.contrast(c["hex"], cols[bc]["hex"]) for c in cols]))       # a dark base looks like a base
         if round_:
             parts.append({"id": "base", "shape": "cylinder", "color": bc + 1, "d": float(np.hypot(w, d)) * 0.8 + 6, "h": high, "chamfer": 0.8})
         else:
@@ -553,69 +705,162 @@ def base_design(fig: Figure, cols: list, words: str, base: str, title: str) -> d
     return {"title": title, "colors": cols, "parts": parts}
 
 
+def _brief(jid: str, p: dict, pic: Optional[str], notes: list) -> dict:
+    """What the user's words say about the way, the filaments and the sizes, checked against those words."""
+    import mesh3d
+    wish, words, extra = p.get("prompt") or "", p.get("words") or "", p.get("dimensions") or ""
+    said = f"{wish}\n{extra}"
+    out = {"way": p["kind"], "subject": wish, "words": words, "base": p["base"], "dims": [], "longest": None}
+    if S._llm_ready():
+        text = f"The user asks for: {wish or '(only the picture)'}" + (f"\nSizes: {extra}" if extra else "") + (f"\nWords to put on it: {words}" if words else "")
+        ans = _ask(jid, BRIEF_SYSTEM, [mesh3d._img_part(Path(pic)), {"type": "text", "text": text}] if pic else text, 1500, 0.1)
+        if out["way"] == "auto":
+            out["way"] = "figure" if ans.get("way") == "figure" else "shape"
+        out["subject"] = str(ans.get("subject") or wish)[:1500]
+        if not words and ans.get("words") and str(ans["words"]).strip().lower() in wish.lower():       # only what the user wrote
+            out["words"] = str(ans["words"]).strip()[:120]
+        if out["base"] == "auto" and ans.get("base") is True:
+            out["base"] = "rect"
+        rows = [q for q in ans.get("dimensions") or [] if isinstance(q, dict)]
+        out["dims"] = printsize.from_answer([q for q in rows if q.get("of") != "longest"], said, p.get("units") or "mm")
+        long_ = printsize.from_answer([q for q in rows if q.get("of") == "longest"], said, p.get("units") or "mm")
+        out["longest"] = long_[0]["mm"] if long_ and 5 <= long_[0]["mm"] <= 270 else None
+        if p.get("filaments_from") != "given":
+            got = []
+            for q in ans.get("filaments") or []:
+                try:
+                    f = U.filament({"color": q.get("color"), "material": q.get("material"), "use": "support" if q.get("support") else None})
+                    if f["use"] == "support" or str(q.get("color") or "").lower().split()[-1] in said.lower():
+                        got.append(f)
+                except (ValueError, IndexError, AttributeError) as exc:
+                    log.info("job %s: filament %s not understood: %s", jid, q, exc)
+            try:
+                cols, sup = U.filaments(got)
+            except ValueError as exc:
+                cols, sup = [], None
+                notes.append(f"the filaments named in the request were not used: {exc}")
+            if cols:
+                p.update(colors=cols, support=sup, auto_colors=False)
+            elif sup:
+                p["support"] = {k: v for k, v in sup.items() if k != "slot"}
+        n = ans.get("max_colors")
+        if isinstance(n, int) and 1 <= n <= 4 and re.search(rf"\b(?:{n}|{['one', 'two', 'three', 'four'][n - 1]})\b", said, re.I):
+            p["max_colors"] = n
+    if out["way"] == "auto":
+        out["way"] = "shape"
+    if p.get("filaments_from") != "given" and not p.get("support") and U.SOLUBLE.search(said):       # said plainly, whatever the model made of it
+        p["support"] = {k: v for k, v in U.filament("BVOH" if re.search(r"(?i)\bbvoh\b", said) else "PVA").items()}
+    sup = p.get("support")
+    if sup and len(p["colors"]) > 3:
+        gone = p["colors"][3:]
+        p["colors"] = p["colors"][:3]
+        sup["slot"] = gone[0].get("slot") or 4
+        notes.append(f"filament {sup['slot']} is the support, so {gone[0]['name']} is not used")
+    return out
+
+
+def _dims(jid: str, p: dict, notes: list, work: Path, *more) -> tuple:
+    """(dimensions, what the drawing says besides): the size fields first, then the words, then the drawing."""
+    import mesh3d
+    read = {"dims": [], "shape": "", "words": ""}
+    if p["inputs"].get("drawing"):
+        S._update(jid, progress="reading the drawing")
+        read = printsize.read_drawing(Path(p["inputs"]["drawing"]), lambda s, c, t: S.with_llm(jid, lambda: S._llm_json(s, c, 4000, t, timeout=420)),
+                                      mesh3d._img_part, p.get("units"), work)
+        notes.append(f"read from the drawing ({read['unit']}): " + (", ".join(f"{d['name']} {d['mm']:g} mm" for d in read["dims"][:20]) or "no sizes")
+                     + (". Please check: " + "; ".join(read["unclear"]) if read["unclear"] else ""))
+        if not read["dims"]:
+            raise RuntimeError("no size could be read from the drawing; give a sharper picture, or the sizes in words (dimensions)")
+    dims = printsize.merge(p.get("dims") or [], *more, read["dims"])
+    if p.get("dimensions") and not any(more):
+        notes.append(f"no size was understood in {p['dimensions'][:120]!r}" + ("" if S._llm_ready() else ": that needs the prompt LLM") + "; the sizes in it were not checked")
+    big = [d for d in dims if d["of"] in printsize.OVERALL and d["mm"] > 270]
+    if big:
+        raise RuntimeError(f"{big[0]['name']} is {big[0]['mm']:g} mm and the printer makes 270 x 270 x 270 mm; give a smaller size or have it made in parts")
+    return dims, read
+
+
+def _most(p: dict) -> int:
+    return min(4 - (1 if p.get("support") else 0), int(p.get("max_colors") or 4))
+
+
+def _asked(p: dict, wish: str, words: str, dims: list, read: Optional[dict] = None) -> str:
+    """The whole order in words: for the design, and for every look at it."""
+    t = f"The user asks for: {wish or 'a print of the picture'}"
+    if words:
+        t += f"\nThese words must be on it, spelled exactly so: {words}"
+    if read and read.get("shape"):
+        t += f"\nWhat the user's drawing shows: {read['shape']}"
+    if dims:
+        t += "\n" + printsize.text(dims)
+    elif p.get("size_mm"):
+        t += f"\nSize: {p['size_mm']:g} mm ({'longest side' if (p.get('size_of') or 'auto') == 'auto' else p['size_of']})."
+    return t
+
+
 def run_create(client, jid: str) -> None:
     import mesh3d
     import studio
     job = _start(jid, "planning the print")
-    p = job["params"]
-    pic = p["inputs"].get("image")
-    cols, words, wish = p["colors"], p.get("words") or "", p.get("prompt") or ""
+    p = job["params"] = json.loads(json.dumps(job["params"]))          # what the words add is kept for this run only
+    pic, draw = p["inputs"].get("image"), p["inputs"].get("drawing")
+    wish = p.get("prompt") or ""
     nozzle, layer = float(p["nozzle"]), float(p["layer"])
     work = studio._work(jid)
     notes, files = [], {}
+    shown = [x for x in (pic, draw) if x]
     try:
-        way, subject, base = p["kind"], wish, p["base"]
-        size = p.get("size_mm")
-        if way == "auto" and not p.get("design"):
-            text = f"The user asks for: {wish or '(only the picture)'}" + (f"\nWords to put on it: {words}" if words else "")
-            ans = _ask(jid, ROUTE_SYSTEM, [mesh3d._img_part(Path(pic)), {"type": "text", "text": text}] if pic else text, 700, 0.1)
-            way = "figure" if ans.get("way") == "figure" else "shape"
-            subject = str(ans.get("subject") or wish)[:1500]
-            if not words and ans.get("words") and str(ans["words"]).strip().lower() in wish.lower():       # only what the user wrote
-                words = str(ans["words"]).strip()[:120]
-            if not size and isinstance(ans.get("size_mm"), (int, float)) and 10 <= ans["size_mm"] <= 270:
-                size = float(ans["size_mm"])
-            if base == "auto" and ans.get("base") is True:
-                base = "rect"
         if p.get("design"):
+            b = {"way": "design", "words": p.get("words") or "", "dims": [], "base": "none", "subject": "", "longest": None}
+        else:
+            b = _brief(jid, p, pic, notes)
+        dims, read = _dims(jid, p, notes, work, printsize.from_text(p.get("dimensions") or "", p.get("units") or "mm"), b["dims"])
+        words = b["words"] or read["words"]
+        size = p.get("size_mm") or b["longest"]
+        overall = any(d["of"] in printsize.OVERALL for d in dims)
+        p["size_mm"] = None if overall else size
+        cols = p["colors"]
+        picp = Path(pic) if pic else None
+        if draw and p["kind"] == "auto" and any(d["of"] == "other" for d in dims):
+            b["way"] = "shape"                          # a drawing with inner sizes is a thing to build, not to sculpt
+        if b["way"] == "design":
             design = P.normalise(p["design"], cols or None, False, bool(pic))
-            built = build_all(design, None, Path(pic) if pic else None, nozzle, layer)
-            fig = None
-        elif way == "figure":
-            glb, plain = sculpt(client, jid, job, subject, pic, cols)
-            job = S._get(jid)
+            built, fig = build_all(design, None, picp, nozzle, layer, dims), None
+            text = _asked(p, wish or design["title"], words, dims)
+        elif b["way"] == "figure":
+            text = _asked(p, wish, words, [d for d in dims if d["of"] in printsize.OVERALL])
+            glb, plain = sculpt(client, jid, job, b["subject"], pic or draw, cols)
             S._update(jid, progress="making the model solid")
             fig = Figure(glb, size or FIGURE_MM, p.get("size_of") or "auto")
             notes += fig.notes
             if not cols:
-                cols = [{"name": h, "hex": h} for h in printmodel.choose_palette(fig.surface, 4)]
+                cols = [{"name": h, "hex": h} for h in printmodel.choose_palette(fig.surface, _most(p))]
+            base = b["base"]
             design = P.normalise(base_design(fig, cols, words, base if base != "auto" or not words else "rect", (wish or words or job["name"])[:60]),
                                  None, True, False)
             built = build_all(design, fig, None, nozzle, layer)
             files = {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
+            if len(design["parts"]) > 1 and p.get("review", True):         # its base and lettering can still be put right
+                design, built, more = look(jid, design, built, text, fig, None, nozzle, layer, design["colors"], work, shown=shown)
+                notes += more
         else:
-            text = f"The user asks for: {wish or 'a print of the picture'}"
-            if words:
-                text += f"\nThese words must be on it, spelled exactly so: {words}"
-            text += ("\nThe filaments that are loaded, in this order: " + ", ".join(f"{c['name']} {c['hex']}" for c in cols) if cols
-                     else "\nChoose 1 to 4 colors that suit it.")
-            if size:
-                text += f"\nSize: {size:g} mm ({p.get('size_of') or 'longest side'})."
+            fig = None
+            text = _asked(p, wish, words, dims, read)
+            brief = text + "\n" + U.setup_text(p, cols, p.get("support"))
             if pic:
-                text += "\nThe picture is attached. You can use it as the shape \"picture\" (traced in the filament colors) or only as a guide."
-            content = [mesh3d._img_part(Path(pic)), {"type": "text", "text": text}] if pic else text
-            picp = Path(pic) if pic else None
+                brief += "\nThe picture is attached. You can use it as the shape \"picture\" (traced in the filament colors) or only as a guide."
+            if draw:
+                brief += "\nThe drawing with its sizes is attached: build what it shows, to its sizes."
+            content = [*(mesh3d._img_part(Path(x), 1600) for x in shown), {"type": "text", "text": brief}] if shown else brief
             S._update(jid, progress="designing the parts")
             design, built, _ = make_design(jid, DESIGN_SYSTEM, content, cols, False, pic is not None,
-                                           lambda d: build_all(d, None, picp, nozzle, layer))
-            fig = None
+                                           lambda d: build_all(d, None, picp, nozzle, layer, dims), _most(p))
             if p.get("review", True):
-                design, built, more = look(jid, design, built, text, None, picp, nozzle, layer, cols, work)
+                design, built, more = look(jid, design, built, brief, None, picp, nozzle, layer, cols, work, dims, shown, _most(p))
                 notes += more
-        if size:
-            design, built = _resize(design, built, size, p.get("size_of") or "auto", fig, Path(pic) if pic else None, nozzle, layer)
+        design, built = _to_size(design, built, p, dims, fig, picp, notes)
         _words_there(design, words, built)
-        finish(jid, job, design, built, fig, work, notes, Path(pic) if pic else None, extra_files=files)
+        finish(jid, job, design, built, fig, work, notes, extra_files=files, wish=text, shown=shown)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -629,26 +874,49 @@ def _words_there(design: dict, words: str, built: dict) -> None:
                                  f"the words asked for ({words!r}) are not on it")
 
 
-def _resize(design, built, size, axis, fig, picture, nozzle, layer) -> tuple:
+def _to_size(design: dict, built: dict, p: dict, dims: list, fig, picture, notes: list) -> tuple:
+    """The print at its size: size_mm scales it as a whole; a sculpture is scaled to fit the sizes given and keeps its
+    proportions. A design with sizes of its own is already right."""
     now = built["check"]["size_mm"]
-    k = size / max({"width": now[0], "depth": now[1], "height": now[2]}.get(axis, max(now)), 0.1)
-    if abs(k - 1) < 0.02:
+    k = None
+    if fig and any(d["of"] in printsize.OVERALL for d in dims):
+        k = printsize.fit(now, dims)
+        if sum(d["of"] in printsize.OVERALL for d in dims) > 1:
+            notes.append("a sculpture keeps its proportions, so it was scaled to fit inside the sizes given")
+        if any(d["of"] == "other" for d in dims):
+            notes.append("sizes of single features cannot be set on a sculpture; only its overall size was used")
+    elif p.get("size_mm"):
+        k = p["size_mm"] / max({"width": now[0], "depth": now[1], "height": now[2]}.get(p.get("size_of") or "auto", max(now)), 0.1)
+    if k is None or abs(k - 1) < 0.004:
         return design, built
     design = P.scaled(design, k)
-    return design, build_all(design, fig, picture, nozzle, layer)
+    if fig:
+        dims = [d for d in dims if d["of"] in printsize.OVERALL]
+    return design, build_all(design, fig, picture, float(p["nozzle"]), float(p["layer"]), dims)
+
+
+DIMS_SYSTEM = """List every size in the user's text. Answer with JSON only: {"dimensions": [{"name":"what it measures","value":number as written (fractions as
+text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,"of":"width"|"depth"|"height" ONLY for the overall size of the whole object, else "other",
+"kind":"length"|"diameter"|"radius"|"angle"}]}"""
 
 
 def run_edit(client, jid: str) -> None:
+    import mesh3d
     import studio
     job = _start(jid, "reading the print")
-    p = job["params"]
+    p = job["params"] = json.loads(json.dumps(job["params"]))
     work = studio._work(jid)
     nozzle, layer = float(p["nozzle"]), float(p["layer"])
     pic = Path(p["inputs"]["image"]) if p["inputs"].get("image") else None
+    draw = p["inputs"].get("drawing")
+    shown = [str(x) for x in (pic, draw) if x]
     notes, files = [], {}
     try:
         old, model = p.get("old_design"), p["inputs"].get("model")
         cols, change, words = p["colors"], p.get("change") or "", p.get("words") or ""
+        t = p.get("dimensions") or ""
+        found = printsize.from_answer(_ask(jid, DIMS_SYSTEM, t, 1500, 0.0).get("dimensions"), t, p.get("units") or "mm") if t and S._llm_ready() else []
+        dims, read = _dims(jid, p, notes, work, printsize.from_text(t, p.get("units") or "mm"), found)
         fig, own = None, False
         if model:
             S._update(jid, progress="making the model solid")
@@ -658,21 +926,35 @@ def run_edit(client, jid: str) -> None:
         if not old:
             pal = fig.info.get("palette")
             own = bool(pal) and not cols
-            found = [{"name": h, "hex": h} for h in (pal or (printmodel.choose_palette(fig.surface, 4) if fig.info["coloured"] else ["#C8CACC"]))]
-            old = P.normalise({"title": job["name"], "colors": cols or found, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
+            have = [{"name": h, "hex": h} for h in (pal or (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"]))]
+            old = P.normalise({"title": job["name"], "colors": cols or have, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
         elif cols:                                      # new filaments: number for number, a colour that is left out keeps its place
-            old = {**old, "colors": [*cols, *old["colors"][len(cols):]][:4]}
+            rest = [{k: v for k, v in c.items() if k != "slot"} for c in old["colors"][len(cols):]]
+            old = {**old, "colors": [*cols, *rest][:4]}
+        sup = p.get("support")
+        if sup and any(c.get("slot") == sup.get("slot") for c in old["colors"]):
+            old = {**old, "colors": [{k: v for k, v in c.items() if k != "slot"} for c in old["colors"]]}      # everything is given a slot afresh
+        if len(old["colors"]) > 4 - bool(sup):
+            raise RuntimeError(f"the print has {len(old['colors'])} colours and one of the 4 filaments is the support: name the {4 - bool(sup)} colours to use (filaments)")
+        old = {**old, "measures": []}
         design = json.loads(json.dumps(old))
+        only_fig = all(q["shape"] == "model" for q in old["parts"])
+        sizes = [] if only_fig else dims
         wish = "; ".join(x for x in (change, f"put these words on it, spelled exactly so: {words}" if words else "") if x)
-        trial = lambda d: build_all(d, fig, pic, nozzle, layer)                                    # noqa: E731
-        raw = {}
+        if not wish and sizes and S._llm_ready():
+            wish = "make it match the sizes given" + (" and the drawing" if draw else "")
+        trial = lambda d: build_all(d, fig, pic, nozzle, layer, sizes)                             # noqa: E731
+        raw, asked = {}, _asked(p, wish, "", sizes, read)
         if wish:
             S._update(jid, progress="working out the change")
             text = f"The present design:\n{json.dumps(old)}\n"
             if fig:
                 text += f"The given 3D model at scale 1 is {fig.size[0]:g} x {fig.size[1]:g} x {fig.size[2]:g} mm (width, depth, height) and stands on z=0.\n"
-            text += f"The change the user wants: {wish}"
-            design, built, raw = make_design(jid, EDIT_SYSTEM, text, cols and design["colors"], fig is not None, pic is not None, trial)
+            text += f"The change the user wants: {asked}\n{U.setup_text(p, old['colors'], sup)}"
+            if draw:
+                text += "\nThe user's drawing with its sizes is attached."
+            content = [*(mesh3d._img_part(Path(x), 1600) for x in shown), {"type": "text", "text": text}] if draw else text
+            design, built, raw = make_design(jid, EDIT_SYSTEM, content, cols and design["colors"], fig is not None, pic is not None, trial, 4 - bool(sup))
             own = own and [c["hex"] for c in design["colors"]] == [c["hex"] for c in old["colors"]]
         else:
             design = P.normalise(design, None, fig is not None, pic is not None)
@@ -687,22 +969,20 @@ def run_edit(client, jid: str) -> None:
                 shutil.copyfile(shot, pic2)
             before = fig.size
             glb, plain = sculpt(client, jid, job, "", pic2, design["colors"], change=again)
-            job = S._get(jid)
             fig, own = Figure(glb, before[2], "height"), False
             files = {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
-            built = build_all(design, fig, pic, nozzle, layer)
+            built = trial(design)
             notes.append(f"the figure itself was sculpted again after a changed picture ({again[:160]}); parts you did not mention can differ a little")
         elif wish and p.get("review", True):
-            design, built, more = look(jid, design, built, wish, fig, pic, nozzle, layer, cols and design["colors"], work)
+            design, built, more = look(jid, design, built, asked, fig, pic, nozzle, layer, cols and design["colors"], work, sizes, shown, 4 - bool(sup))
             notes += more
-        if p.get("size_mm"):
-            design, built = _resize(design, built, p["size_mm"], p.get("size_of") or "auto", fig, pic, nozzle, layer)
+        design, built = _to_size(design, built, p, dims, fig, pic, notes)
         _words_there(design, words, built)
         if fig and not files and p["inputs"].get("source_url"):
             files = {"sculpt_glb": p["inputs"]["source_url"]}
             if p["inputs"].get("source_picture"):
                 files["picture_png"] = S._url(Path(p["inputs"]["source_picture"]))
-        finish(jid, job, design, built, fig, work, notes, pic, own_colours=own, extra_files=files)
+        finish(jid, job, design, built, fig, work, notes, own_colours=own, extra_files=files, wish=asked if wish else design["title"], shown=shown)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -710,7 +990,7 @@ def run_edit(client, jid: str) -> None:
 def run_check(client, jid: str) -> None:
     import studio
     job = _start(jid, "making the model solid")
-    p = job["params"]
+    p = job["params"] = json.loads(json.dumps(job["params"]))
     work = studio._work(jid)
     try:
         fig = Figure(Path(p["inputs"]["model"]), p.get("size_mm"), p.get("size_of") or "auto", foot=False)
@@ -718,45 +998,118 @@ def run_check(client, jid: str) -> None:
         fig.surface.points = fig.surface.points - np.array([0, 0, z0])
         fig.solid = fig.solid.translate((0, 0, -z0))
         pal = fig.info.get("palette")
-        cols = p["colors"] or [{"name": h, "hex": h} for h in (pal or (printmodel.choose_palette(fig.surface, 4) if fig.info["coloured"] else ["#C8CACC"]))]
+        cols = p["colors"] or [{"name": h, "hex": h} for h in (pal or (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"]))]
+        if len(cols) > 4 - bool(p.get("support")):
+            raise RuntimeError("the file uses 4 filaments, so there is none left for the support; name the colours to use (filaments)")
         design = P.normalise({"title": job["name"], "colors": cols, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
-        built = build_all(design, fig, None, float(p["nozzle"]), float(p["layer"]))
-        notes = fig.notes + (["nothing was changed; edit_3d_print with this job's id repairs what is listed"] if any(
-            f["level"] == "fail" for f in built["check"]["findings"]) else [])
-        finish(jid, job, design, built, fig, work, notes, own_colours=bool(pal) and not p["colors"])
+        notes = list(fig.notes)
+        design, built = _to_size(design, build_all(design, fig, None, float(p["nozzle"]), float(p["layer"])), p, p.get("dims") or [], fig, None, notes)
+        if any(f["level"] == "fail" for f in built["check"]["findings"]):
+            notes.append("nothing was changed; edit_3d_print with this job's id repairs what is listed")
+        finish(jid, job, design, built, fig, work, notes, own_colours=bool(pal) and not p["colors"], wish=f"a check of {job['name']}: will it print well?")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
 # ================================================================== tools
-COMMON = """colors: up to 4 filaments in the order they are loaded, as names or hex values (["white", "matte black", "#D02020"]). Left out:
-    the filaments set in the console's Settings, else colours that suit the object (the notes name them).
-size_mm: the size in millimetres; size_of: "height", "width", "depth" or "auto" (the longest side).
-material: PLA (default), PLA Matte, PLA Silk, PETG, PETG HF, TPU, ABS or ASA. nozzle: 0.4 (default), 0.2 (finer lettering, slower), 0.6 or
-    0.8. layer_mm: layer height (default half the nozzle). infill (percent), walls: optional, the printer's profile decides otherwise.
+COMMON = """filaments: the spools in the printer, in the order they are loaded, up to 4. Colours as names or hex values, with the plastic when it is not PLA:
+    ["white", "matte black", "red PETG", "#1F4FC4"]. One of them can be the support: "dissolvable support" (PVA), "BVOH", "support for PLA" (snaps off)
+    or "white PETG for supports" (under PLA). "3 colours and dissolvable support" is ["red", "white", "black", "dissolvable support"]. Left out: what the
+    request says, else the filaments set in the console's Settings, else colours that suit the object.
+width, depth, height: the overall size, as 90, "90 mm", "9 cm" or "3 1/2 in". dimensions: any other sizes in words ("hole 5 mm, 12 mm from the left edge,
+    wall 3 mm"). drawing: a picture of a technical drawing or a sketch with sizes written on it; every size is read twice and measured on the result.
+units: what a bare number means: "mm" (default), "cm" or "in". size_mm with size_of ("height", "width", "depth", "auto" = longest side) scales the whole thing.
+supports: "auto" (default: where it hangs over, checked in the sliced file and made again when something is left without), "none", "everywhere" or
+    "plate_only". support_style: "auto", "tree" (little to remove) or "normal" (steadier). support_use, with a support filament: "auto", "all" (the whole
+    support, so all of it dissolves) or "interface" (only where it touches: quicker, less of it). support_angle: overhangs flatter than this get one (40).
+material: the plastic when a filament names none: PLA (default), PLA Matte, PLA Silk, PETG, PETG HF, TPU, ABS or ASA.
+nozzle: 0.4 (default), 0.2 (finer lettering, slower), 0.6 or 0.8. quality: "draft", "standard" or "fine" (layer height); layer_mm sets it exactly.
+strength: "light", "normal", "strong" or "solid"; infill (percent), walls (lines) and infill_pattern set it exactly. brim: "auto", "on" or "off".
+ironing: smooth top faces. fuzzy_skin: a rough, matte outside that hides layers. copies: how many on one plate (they share the prime tower).
+review: the vision model looks at the design and at the finished print and has mistakes corrected (default true).
 """
-RESULT = """The job returns: print_3mf (open it in Snapmaker Orca: every part and colour is on its filament), glb (the colours to look at), stl, pictures from
-ten sides, and notes with the measured size, print time, filament used and anything that may go wrong. Nothing is sent to the printer."""
-DOC_CREATE = """Make something to print on a 3D printer in up to 4 colours (made for the Snapmaker U1), from words, a reference picture or both.
-prompt: what to make, in the user's own words. words: text that must be on it, spelled exactly (put it here, not only in prompt).
+RESULT = """The job returns: print_3mf (open it in Snapmaker Orca: every part, colour and support is on its filament), glb (the colours to look at), stl, pictures
+of all its sides, supports_png (where the supports are), sizes_png (a drawing with the measured sizes), and notes with size, print time, filament used, the vision
+model's verdict and anything that may go wrong. Nothing is sent to the printer."""
+DOC_CREATE = """Make something to print on a 3D printer in up to 4 colours (made for the Snapmaker U1), from words, a reference picture, a drawing with sizes or all of them.
+prompt: what to make, in the user's own words, with everything they said about sizes, filaments and use. words: text that must be on it, spelled exactly.
 image: a reference picture, a logo or a photo of an object.
-kind: "auto" (default), "shape" (exact parts and lettering: signs, tags, stands, holders, boxes, logos; under a few minutes) or "figure" (a
+kind: "auto" (default), "shape" (exact parts and lettering: signs, tags, stands, holders, brackets, boxes, logos; under a few minutes) or "figure" (a
     sculpted character, animal or object; drawn, then built like generate_3d_model: about 20-60 minutes).
 base: for a figure: "auto", "none", "round" or "rect" (words always get a rect base with the letters on its front).
 simplify: redraw a reference picture as a plain-coloured toy first (default true; false uses the picture as it is).
 design: optional, a design as an earlier job returned it (print3d.design), built as given without the language model.
 """ + COMMON + RESULT + """
-To change it afterwards use edit_3d_print with the job_id. For a game model use generate_3d_model instead."""
+Before the first print call get_3d_print_guide: what to ask the user and what makes a print work. To change it afterwards use edit_3d_print with the job_id.
+For a game model use generate_3d_model instead."""
 DOC_EDIT = """Change something printable: an earlier create_3d_print job (pass its job_id as model) or any 3D file (.3mf, .stl, .glb, .obj).
 model: the job_id or file. change: what to change, in plain words ("add a key ring hole", "cut it flat at the back", "make the base round", "write
     MILO on the front", "give the fox a hat"). words: text to add, spelled exactly.
-colors alone recolours it; size_mm alone resizes it. image: optional, a logo or picture to put on it.
+filaments alone recolours it; a size alone resizes it; supports, quality, strength or copies alone set it up afresh. What you leave out ("keep") stays
+    as the earlier job had it. image: optional, a logo or picture to put on it.
 Exact things (holes, bases, lettering, cuts, size, colours) are done on the solid model. A change to a figure's own form (pose, clothes, face) is
     drawn and sculpted again, which takes 20-60 minutes and can alter other details a little.
 """ + COMMON + RESULT
-DOC_CHECK = """Whether a 3D file will print on the Snapmaker U1: size, a closed surface, pieces that hang in the air, thin walls, overhangs, how it stands,
-and a test slice with print time and filament. Nothing is changed. model: a job_id or a .3mf, .stl, .glb or .obj file.
+DOC_CHECK = """Whether a 3D file will print on the Snapmaker U1: size, a closed surface, pieces that hang in the air, thin walls, overhangs, how it stands, a test
+slice with print time, filament and supports, and a look at it by the vision model. The shape is not changed. model: a job_id or a .3mf, .stl, .glb or .obj file.
 """ + COMMON + RESULT
+GUIDE = """How to get a good 3D print out of create_3d_print, edit_3d_print and check_3d_print (Snapmaker U1, 270 x 270 x 270 mm, 4 filaments).
+
+ASK THE USER, when they have not said (one short question, not a list; else go on with the defaults):
+- which filaments are loaded, colours AND kinds. One can be a support: dissolvable (PVA or BVOH) or snap-off.
+- how large it should be, and which sizes have to be exact (it must fit something, hold something, take a screw).
+- what it is for: something to look at, or something that carries weight.
+PASS ON everything they said: the prompt in their own words, words for lettering, filaments as a list, width / depth / height, dimensions for the other
+sizes, drawing for a picture with sizes on it, image for a picture of how it should look.
+
+WHAT WORKS
+- Exact things (signs, tags, holders, boxes, brackets) are built from parts: sizes come out within 0.2 mm in the file. A real print adds about 0.1-0.2 mm.
+- Characters and organic things are sculpted from a picture. They keep their proportions: give ONE size (usually height).
+- Words: real font letters. Capitals 6 mm or higher with a 0.4 mm nozzle, in a colour that stands out. Short words. On a figure they go on its base.
+- Walls 1.6 mm or more, 3 mm where it carries weight. Parts that fit into each other: 0.3 mm of room on each side.
+- A flat, wide foot. Lay flat things flat.
+- Few colours at few heights: each layer with several colours costs changes and prime tower.
+
+SUPPORTS
+- They are placed by themselves and checked in the sliced file. Overhangs up to 45 degrees need none.
+- Dissolvable support (PVA with PLA, PETG or TPU; BVOH with PLA or PETG): leaves clean undersides and can be used inside hollows; soak in water. It must be dry.
+  It takes one of the 4 places, so 3 colours are left. Not for ABS or ASA.
+- Without one: PETG under PLA (or PLA under PETG) comes off cleanly; the model's own plastic leaves marks.
+
+SETTINGS BY PURPOSE
+- to look at: quality="fine", PLA Matte. To use: strength="strong", PETG. Outdoors or in a hot car: ASA or PETG, never PLA. Bends: TPU.
+- a quick try: quality="draft". Tiny lettering: nozzle=0.2. Several: copies=n shares the prime tower.
+
+AFTER THE JOB: tell the user the size, time, filaments to load by number and any warning, show the picture from ten sides, and offer edit_3d_print for changes. They open
+the .3mf in Snapmaker Orca, look at the preview and start the print themselves. Never promise that a print will succeed: say what was checked."""
+
+
+def guide_text() -> str:
+    rows = [GUIDE, "", "RIGHT NOW"]
+    try:
+        cols, sup = U.filaments(PRINT_FILAMENTS)
+        rows.append("- filaments set in the console: " + ", ".join(f"{q['slot']} {q['name']} {q.get('material') or PRINT_MATERIAL}" + (" (support)" if q["use"] == "support" else "")
+                                                                 for q in U.loaded(cols, sup, PRINT_MATERIAL)) if cols or sup else
+                    "- no filaments are set in the console (Settings, 3D printing): ask which are loaded")
+    except ValueError as exc:
+        rows.append(f"- the filaments in the console's Settings cannot be read: {exc}")
+    rows.append("- " + status_line())
+    rows.append("- the vision model " + ("looks at every print" if can_look() else "is not set, so nobody looks at the prints before they are handed over"))
+    return "\n".join(rows)
+
+
+# the arguments' types: at module level, because the tool server looks them up there
+Size = Union[float, str, None]
+Of = Literal["auto", "height", "width", "depth"]
+Unit, Fill = Optional[Literal["mm", "cm", "in"]], Optional[Literal["grid", "gyroid", "cubic", "honeycomb", "lightning"]]
+Sup, Style, Use = Literal["auto", "none", "everywhere", "plate_only"], Literal["auto", "tree", "normal"], Literal["auto", "all", "interface"]
+Noz, Qual = Literal[0.2, 0.4, 0.6, 0.8], Literal["draft", "standard", "fine"]
+Strong, Brim = Literal["light", "normal", "strong", "solid"], Literal["auto", "on", "off"]
+# a change says "keep" for what stays as the earlier job had it
+KSup, KStyle, KUse = Literal["keep", "auto", "none", "everywhere", "plate_only"], Literal["keep", "auto", "tree", "normal"], Literal["keep", "auto", "all", "interface"]
+KQual, KStrong, KBrim = Literal["keep", "draft", "standard", "fine"], Literal["keep", "light", "normal", "strong", "solid"], Literal["keep", "auto", "on", "off"]
+DEFAULTS = {"supports": "auto", "support_style": "auto", "support_use": "auto", "support_angle": None, "brim": "auto", "ironing": False, "fuzzy_skin": False,
+            "copies": 1, "infill": None, "walls": None, "pattern": None, "nozzle": 0.4, "layer": None}
 
 
 def register(server) -> None:
@@ -770,16 +1123,60 @@ def register(server) -> None:
     S.MODEL_LICENSES.update({"Snapmaker Orca": "AGPL-3.0 (used as a tool; outputs are yours)", "manifold3d": "Apache-2.0"})
     S.HEALTH_EXTRA.append(health)
 
-    def common(colors, material_, nozzle, layer_mm, size_mm, size_of, infill, walls) -> dict:
-        noz = float(nozzle)
+    def common(a: dict, before: Optional[dict] = None, loaded: bool = True) -> dict:
+        """The set-up all three tools share, checked. before: the earlier job's, for what is left out."""
+        old = before or {}
+        q = {k: a[k] if a.get(k) is not None else old.get(k, v) for k, v in DEFAULTS.items() if k not in ("layer", "pattern", "infill", "walls")}
+        noz = q["nozzle"] = float(q["nozzle"])
         if noz not in printcheck.PRINTERS[PRINTER]["nozzles"]:
             raise ValueError("nozzle must be 0.2, 0.4, 0.6 or 0.8")
-        cols = colours_of(colors) or colours_of(PRINT_COLORS)
-        return {"colors": cols, "auto_colors": not cols, "material": material(material_), "nozzle": noz,
-                "layer": round(S._check_range("layer_mm", layer_mm, 0.2 * noz, 0.7 * noz), 2) if layer_mm else round(noz / 2, 2),
-                "size_mm": S._check_range("size_mm", size_mm, 5, 270) if size_mm else None, "size_of": size_of,
-                "infill": int(S._check_range("infill", infill, 0, 100)) if infill is not None else None,
-                "walls": int(S._check_range("walls", walls, 1, 10)) if walls is not None else None}
+        if a.get("layer_mm"):
+            q["layer"] = round(S._check_range("layer_mm", a["layer_mm"], 0.2 * noz, 0.7 * noz), 2)
+        elif a.get("quality") or not old.get("layer") or old.get("nozzle") != noz:
+            q["layer"] = round(noz * U.QUALITY[a.get("quality") or "standard"], 2)
+        else:
+            q["layer"] = old["layer"]
+        st = U.STRENGTH[a["strength"]] if a.get("strength") else {k: old.get(k) for k in ("infill", "walls", "pattern")}
+        q["infill"] = int(S._check_range("infill", a["infill"], 0, 100)) if a.get("infill") is not None else st.get("infill")
+        q["walls"] = int(S._check_range("walls", a["walls"], 1, 10)) if a.get("walls") is not None else st.get("walls")
+        q["pattern"] = a.get("infill_pattern") or st.get("pattern")
+        q["strength"] = a.get("strength") or old.get("strength")
+        if q["support_angle"] is not None:
+            q["support_angle"] = int(S._check_range("support_angle", q["support_angle"], 5, 80))
+        q["copies"] = int(S._check_range("copies", q["copies"], 1, 50))
+        q["material"] = U.material(a.get("material") or old.get("material"), PRINT_MATERIAL)
+        cols, sup = U.filaments(a.get("filaments"))
+        if sup and not cols:                             # "dissolvable support" alone: it goes behind the colours
+            sup.pop("slot", None)
+        q["filaments_from"] = "given" if cols else None
+        if not cols and loaded:
+            c2, s2 = U.filaments(PRINT_FILAMENTS)
+            if sup and len(c2) > 3:
+                sup["slot"], c2 = 4, c2[:3]
+            cols, sup = c2, sup or s2
+            q["filaments_from"] = "settings" if cols else None
+        elif not (cols or sup):
+            sup = old.get("support")
+        elif not sup and before:                         # new colours keep the earlier support filament when there is room
+            sup = old.get("support") if len(cols) < 4 else None
+            if sup and any(c["slot"] == sup.get("slot") for c in cols):
+                sup = {k: v for k, v in sup.items() if k != "slot"}
+        q.update(colors=cols, support=sup, auto_colors=not cols)
+        for lvl, t in U.problems(cols, sup, q["material"], noz):
+            if lvl == "fail":
+                raise ValueError(f"filaments: {t}")
+        units = a.get("units") or "mm"
+        q["units"] = a.get("units")
+        dims = [printsize.dim(f"overall {of}", mm, of) for of in printsize.OVERALL if (mm := printsize.length(a.get(of), of, units))]
+        for d in dims:
+            if not 2 <= d["mm"] <= 270:
+                raise ValueError(f"{d['of']}: {d['mm']:g} mm; the printer makes 2 to 270 mm")
+        q["dims"] = printsize.merge(dims)
+        q["dimensions"] = S._check_text("dimensions", a.get("dimensions") or "", 1500, required=False) or ""
+        q["size_mm"] = S._check_range("size_mm", a["size_mm"], 5, 270) if a.get("size_mm") else None
+        q["size_of"] = a.get("size_of") or "auto"
+        q["review"] = bool(a.get("review", True))
+        return q
 
     def _words(w) -> str:
         t = S._check_text("words", (w or "").replace("\\n", "\n"), 120, required=False) or ""
@@ -788,64 +1185,78 @@ def register(server) -> None:
             raise ValueError(f"words: the lettering fonts have no {' '.join(bad)}; leave it out or use letters")
         return t.strip()
 
-    def _picture(image) -> str:
-        path = S._media(image, "image", "image")
+    def _picture(image, what: str = "image") -> str:
+        path = S._media(image, "image", what)
         import bodymotion
         why = bodymotion.likeness_check(path)              # blocks when it cannot look, like every tool that takes a picture of someone
         if why:
             raise ValueError(f"Not made: {why}. Nothing was queued.")
         return path
 
+    def _pictures(image, drawing) -> dict:
+        if drawing and not can_look():
+            raise ValueError("reading a drawing needs a model that sees pictures (Settings, Language model); or give the sizes in words: width, depth, height, dimensions")
+        return {**({"image": _picture(image)} if image else {}), **({"drawing": _picture(drawing, "drawing")} if drawing else {})}
+
     @S.mcp.tool(description=DOC_CREATE + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE + "\n\n" + S.REMOTE_NOTE)
-    def create_3d_print(library: str, prompt: Optional[str] = None, words: Optional[str] = None, image: Optional[str] = None,
-                        colors: Optional[list[str]] = None, size_mm: Optional[float] = None,
-                        size_of: Literal["auto", "height", "width", "depth"] = "auto", kind: Literal["auto", "shape", "figure"] = "auto",
-                        base: Literal["auto", "none", "round", "rect"] = "auto", material: Optional[str] = None,
-                        nozzle: Literal[0.2, 0.4, 0.6, 0.8] = 0.4, layer_mm: Optional[float] = None, infill: Optional[int] = None,
-                        walls: Optional[int] = None, simplify: bool = True, review: bool = True, design: Optional[dict] = None,
-                        seed: Optional[int] = None, name: Optional[str] = None) -> str:
+    def create_3d_print(library: str, prompt: Optional[str] = None, words: Optional[str] = None, image: Optional[str] = None, drawing: Optional[str] = None,
+                        filaments: Optional[list[str]] = None, width: Size = None, depth: Size = None, height: Size = None,
+                        dimensions: Optional[str] = None, units: Unit = None, size_mm: Optional[float] = None, size_of: Of = "auto",
+                        kind: Literal["auto", "shape", "figure"] = "auto", base: Literal["auto", "none", "round", "rect"] = "auto",
+                        supports: Sup = "auto", support_style: Style = "auto", support_use: Use = "auto", support_angle: Optional[int] = None,
+                        material: Optional[str] = None, nozzle: Noz = 0.4, quality: Qual = "standard", layer_mm: Optional[float] = None,
+                        strength: Strong = "normal", infill: Optional[int] = None, walls: Optional[int] = None, infill_pattern: Fill = None,
+                        brim: Brim = "auto", ironing: bool = False, fuzzy_skin: bool = False, copies: int = 1, simplify: bool = True,
+                        review: bool = True, design: Optional[dict] = None, seed: Optional[int] = None, name: Optional[str] = None) -> str:
+        a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         lib = S._check_library(library)
         prompt = S._check_text("prompt", prompt or "", 3000, required=False) or ""
-        q = common(colors, material, nozzle, layer_mm, size_mm, size_of, infill, walls)
+        q = common(a)
         text = _words(words)
-        if not (prompt or image or design or text):
-            raise ValueError("say what to print (prompt), or give a picture (image)")
-        inputs = {"image": _picture(image)} if image else {}
+        if not (prompt or image or design or text or drawing):
+            raise ValueError("say what to print (prompt), or give a picture (image) or a drawing with sizes (drawing)")
+        inputs = _pictures(image, drawing)
         if design is not None:
             design = P.normalise(design, q["colors"] or None, False, bool(image))
         elif not S._llm_ready() and kind != "figure":
             raise ValueError("designing a print needs the prompt LLM (Settings, Language model). A figure works without it: kind=\"figure\".")
-        elif kind == "figure" and not (prompt or image):
+        elif kind == "figure" and not (prompt or image or drawing):
             raise ValueError("a figure needs a prompt or a picture")
         light = design is not None or kind == "shape"
         return S.submit(tool="create_3d_print", workflow="print3d_light" if light else "print3d", kind="print3d", library=lib,
                         name=S.slug(name or text or prompt or "print", "print")[:48],
                         params={"prompt": prompt, "words": text, "inputs": inputs, "kind": kind, "base": base, "simplify": bool(simplify),
-                                "review": bool(review), "design": design, "seed": S._seed(seed), **q},
+                                "design": design, "seed": S._seed(seed), **q},
                         model_label="manifold3d + Snapmaker Orca" if light else "FLUX 3 Klein + generate_3d_model + manifold3d + Snapmaker Orca",
-                        eta="1-6 minutes" if light else "1-6 minutes for exact shapes, 20-60 minutes for a figure")
+                        eta="2-10 minutes" if light else "2-10 minutes for exact shapes, 20-60 minutes for a figure")
 
     @S.mcp.tool(description=DOC_EDIT + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE + "\n\n" + S.REMOTE_NOTE)
-    def edit_3d_print(model: str, library: str, change: Optional[str] = None, words: Optional[str] = None, colors: Optional[list[str]] = None,
-                      size_mm: Optional[float] = None, size_of: Literal["auto", "height", "width", "depth"] = "auto", image: Optional[str] = None,
-                      material: Optional[str] = None, nozzle: Literal[0.2, 0.4, 0.6, 0.8] = 0.4, layer_mm: Optional[float] = None,
-                      infill: Optional[int] = None, walls: Optional[int] = None, review: bool = True, seed: Optional[int] = None,
+    def edit_3d_print(model: str, library: str, change: Optional[str] = None, words: Optional[str] = None, filaments: Optional[list[str]] = None,
+                      width: Size = None, depth: Size = None, height: Size = None, dimensions: Optional[str] = None, drawing: Optional[str] = None,
+                      units: Unit = None, size_mm: Optional[float] = None, size_of: Of = "auto", image: Optional[str] = None, supports: KSup = "keep",
+                      support_style: KStyle = "keep", support_use: KUse = "keep", support_angle: Optional[int] = None, material: Optional[str] = None,
+                      nozzle: Optional[Noz] = None, quality: KQual = "keep", layer_mm: Optional[float] = None, strength: KStrong = "keep", infill: Optional[int] = None,
+                      walls: Optional[int] = None, infill_pattern: Fill = None, brim: KBrim = "keep", ironing: Optional[bool] = None,
+                      fuzzy_skin: Optional[bool] = None, copies: Optional[int] = None, review: bool = True, seed: Optional[int] = None,
                       name: Optional[str] = None) -> str:
+        a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         lib = S._check_library(library)
         change = S._check_text("change", change or "", 2000, required=False) or ""
         text = _words(words)
-        q = common(colors, material, nozzle, layer_mm, size_mm, size_of, infill, walls)
-        q["colors"] = colours_of(colors)                   # the console's filaments must not recolour a print that has its own
         path = S._media(model, "print", "model")
-        if not (change or text or q["colors"] or size_mm):
-            raise ValueError("say what to change: change, words, colors or size_mm")
-        if (change or text) and not S._llm_ready():
-            raise ValueError("working out a change needs the prompt LLM (Settings, Language model); colors and size_mm work without it")
-        inputs = {"image": _picture(image)} if image else {}
-        old, mm = None, None
         m = re.fullmatch(r"([0-9a-f]{12})", model.strip())
         src = S._get(m[1]) if m else None
         keep = (src or {}).get("print3d") or {}
+        was = {**((src or {}).get("params") or {}), "support": keep.get("support")} if keep else None
+        # the console's filaments must not recolour a print that has its own
+        q = common(a, was, loaded=False)
+        given = [k for k, v in a.items() if v is not None and k not in ("model", "library", "change", "words", "name", "seed", "review", "units", "size_of")]
+        if not (change or text or given):
+            raise ValueError("say what to change: change, words, filaments, a size, or a print setting such as supports or strength")
+        if (change or text or drawing) and not S._llm_ready():
+            raise ValueError("working out a change needs the prompt LLM (Settings, Language model); filaments, one size and print settings work without it")
+        inputs = _pictures(image, drawing)
+        old, mm = None, None
         if keep.get("design"):
             old = keep["design"]
             before = (src.get("params") or {}).get("inputs") or {}
@@ -860,9 +1271,9 @@ def register(server) -> None:
                     inputs["model"], mm = str(raw), keep.get("figure")
                     if url:
                         inputs["source_url"] = url
-                    was = S._url_to_path((src.get("files") or {}).get("picture_png") or "")
-                    if was and was.is_file():
-                        inputs["source_picture"] = str(was)
+                    shot = S._url_to_path((src.get("files") or {}).get("picture_png") or "")
+                    if shot and shot.is_file():
+                        inputs["source_picture"] = str(shot)
                 else:                                      # the sculpture is gone: the finished print is taken as a model
                     old = None
         if old is None:
@@ -870,19 +1281,26 @@ def register(server) -> None:
         q["auto_colors"] = False
         return S.submit(tool="edit_3d_print", workflow="print3d_edit" if change and "model" in inputs else "print3d_edit_light", kind="print3d",
                         library=lib, name=S.slug(name or (src or {}).get("name") or Path(path).stem, "print")[:48],
-                        params={"change": change, "words": text, "inputs": inputs, "old_design": old, "figure": mm, "review": bool(review),
-                                "seed": S._seed(seed), **q},
-                        model_label="manifold3d + Snapmaker Orca", eta="1-6 minutes, 20-60 minutes when a figure is sculpted again")
+                        params={"change": change, "words": text, "inputs": inputs, "old_design": old, "figure": mm, "seed": S._seed(seed), **q},
+                        model_label="manifold3d + Snapmaker Orca", eta="2-10 minutes, 20-60 minutes when a figure is sculpted again")
 
     @S.mcp.tool(description=DOC_CHECK + "\n" + S.LIBRARY_NOTE + "\nname: optional.\n\n" + S.MEDIA_NOTE)
-    def check_3d_print(model: str, library: str, size_mm: Optional[float] = None, size_of: Literal["auto", "height", "width", "depth"] = "auto",
-                       colors: Optional[list[str]] = None, material: Optional[str] = None, nozzle: Literal[0.2, 0.4, 0.6, 0.8] = 0.4,
-                       layer_mm: Optional[float] = None, infill: Optional[int] = None, walls: Optional[int] = None, name: Optional[str] = None) -> str:
+    def check_3d_print(model: str, library: str, filaments: Optional[list[str]] = None, width: Size = None, depth: Size = None, height: Size = None,
+                       units: Unit = None, size_mm: Optional[float] = None, size_of: Of = "auto", supports: Sup = "auto", support_style: Style = "auto",
+                       support_use: Use = "auto", support_angle: Optional[int] = None, material: Optional[str] = None, nozzle: Noz = 0.4,
+                       quality: Qual = "standard", layer_mm: Optional[float] = None, strength: Strong = "normal", infill: Optional[int] = None,
+                       walls: Optional[int] = None, infill_pattern: Fill = None, brim: Brim = "auto", ironing: bool = False, fuzzy_skin: bool = False,
+                       copies: int = 1, review: bool = True, name: Optional[str] = None) -> str:
+        a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         path = S._media(model, "print", "model")
-        q = common(colors, material, nozzle, layer_mm, size_mm, size_of, infill, walls)
-        q["colors"] = colours_of(colors)
+        q = common(a, loaded=False)
         return S.submit(tool="check_3d_print", workflow="print3d_check", kind="print3d", library=S._check_library(library),
                         name=S.slug(name or Path(path).stem, "print")[:48], params={"inputs": {"model": path}, "seed": 0, **q},
-                        model_label="manifold3d + Snapmaker Orca", eta="under 2 minutes")
+                        model_label="manifold3d + Snapmaker Orca", eta="2-5 minutes")
+
+    @S.mcp.tool(description="What makes a good 3D print and what to ask the user before create_3d_print: filaments and dissolvable supports, sizes and drawings, "
+                            "lettering, strength, and what is loaded in the printer right now. Read only, answers at once.")
+    def get_3d_print_guide() -> str:
+        return guide_text()
 
     S.create_3d_print, S.edit_3d_print, S.check_3d_print = create_3d_print, edit_3d_print, check_3d_print

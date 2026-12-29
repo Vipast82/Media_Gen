@@ -27,7 +27,14 @@ FONTS = {                                  # name -> (file, weight for a variabl
     "narrow": ("Oswald[wght].ttf", 600), "poster": ("BebasNeue-Regular.ttf", None), "comic": ("Bangers-Regular.ttf", None),
     "rounded": ("ComicNeue-Bold.ttf", None), "serif": ("DMSerifDisplay-Regular.ttf", None),
     "mono": ("JetBrainsMono[wght].ttf", 800), "tech": ("SpaceGrotesk[wght].ttf", 700)}
-SHAPES = ("box", "cylinder", "cone", "tube", "sphere", "outline", "polygon", "wedge", "text", "picture", "model")
+SHAPES = ("box", "cylinder", "cone", "tube", "sphere", "outline", "polygon", "wedge", "revolve", "path", "hole", "text", "picture", "model")
+SCREWS = {                                 # free hole, countersunk head, cylinder head and its height, heat-set insert, nut across flats (mm)
+    "M2": (2.4, 4.4, 4.4, 2.0, 3.2, 4.0), "M2.5": (2.9, 5.5, 5.0, 2.5, 3.8, 5.0), "M3": (3.4, 6.5, 6.0, 3.0, 4.2, 5.5), "M4": (4.5, 8.6, 7.6, 4.0, 5.6, 7.0),
+    "M5": (5.5, 10.6, 9.0, 5.0, 6.4, 8.0), "M6": (6.6, 12.8, 10.6, 6.0, 8.0, 10.0), "M8": (9.0, 17.0, 13.6, 8.0, 10.2, 13.0),
+    "#4": (3.2, 6.0, 5.2, 2.9, 4.4, 6.4), "#6": (3.9, 7.4, 6.3, 3.6, 5.2, 7.9), "#8": (4.6, 8.8, 7.4, 4.2, 5.8, 8.7), "#10": (5.2, 10.2, 8.4, 4.9, 6.6, 9.5),
+    "1/4": (6.9, 13.4, 10.2, 6.4, 8.4, 11.1)}
+FITS = ("free", "countersunk", "cylinder_head", "insert", "nut")
+FIT_GAP = 0.3                              # added round nuts so that they slide in
 OUTLINES = ("rect", "oval", "heart", "star", "hexagon", "octagon", "shield", "triangle", "tag")
 OPS = ("add", "cut")
 FACES = {"top": ((0, 0, 1), (0, 1, 0)), "bottom": ((0, 0, -1), (0, 1, 0)), "front": ((0, -1, 0), (0, 0, 1)),
@@ -77,7 +84,8 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
         h = hex_colour(c.get("hex"))
         if not h:
             raise DesignError(f"color {i + 1} needs a hex value like #D02020")
-        cols.append({"name": str(c.get("name") or h)[:40], "hex": h, **({"material": str(c["material"])[:20]} if c.get("material") else {})})
+        cols.append({"name": str(c.get("name") or h)[:40], "hex": h, **({"material": str(c["material"])[:20]} if c.get("material") else {}),
+                     **({"slot": c["slot"]} if c.get("slot") in (1, 2, 3, 4) else {})})
     if not 1 <= len(cols) <= 4:
         raise DesignError("a design needs 1 to 4 colors, one per filament")
     parts, ids = [], set()
@@ -134,6 +142,26 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
                 raise DesignError(f"{w}: points needs 3 to 400 [x, y] pairs")
             o["points"] = [_vec(p, f"{w}: points", 2, -MAX_MM, MAX_MM) for p in pts]
             o["h"] = _num(q.get("h"), f"{w}: h", 0.1, MAX_MM)
+        elif shape == "revolve":
+            pts = q.get("points")
+            if not isinstance(pts, list) or not 3 <= len(pts) <= 200:
+                raise DesignError(f"{w}: points needs 3 to 200 [radius, height] pairs")
+            o["points"] = [[_num(_vec(p, f"{w}: points", 2, -MAX_MM, MAX_MM)[0], f"{w}: radius", 0, MAX_MM), float(p[1])] for p in pts]
+        elif shape == "path":
+            pts = q.get("points")
+            if not isinstance(pts, list) or not 2 <= len(pts) <= 60:
+                raise DesignError(f"{w}: points needs 2 to 60 [x, y, z] places")
+            o["points"] = [_vec(p, f"{w}: points", 3, -MAX_MM, MAX_MM) for p in pts]
+            o["d"] = _num(q.get("d"), f"{w}: d", 0.4, MAX_MM)
+        elif shape == "hole":
+            op = o["op"] = "cut"
+            o["screw"] = str(q.get("screw") or "").upper().replace('"', "").strip()
+            if o["screw"] not in SCREWS:
+                raise DesignError(f"{w}: screw must be one of {', '.join(SCREWS)}; for any other hole cut a cylinder")
+            o["fit"] = str(q.get("fit") or "free").lower()
+            if o["fit"] not in FITS:
+                raise DesignError(f"{w}: fit must be one of {', '.join(FITS)}")
+            o["h"] = _num(q.get("h"), f"{w}: h", 0.5, MAX_MM)
         elif shape in ("text", "picture"):
             if shape == "text":
                 o["text"] = str(q.get("text") or "").replace("\\n", "\n").strip()
@@ -167,6 +195,17 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
             if any(x["shape"] == "model" for x in parts):
                 raise DesignError(f"{w}: the model can be used once")
             o["scale"] = _num(q.get("scale"), f"{w}: scale", 0.01, 100, 1)
+        if q.get("repeat") and shape not in ("text", "picture", "model"):
+            r = q["repeat"]
+            if not isinstance(r, dict):
+                raise DesignError(f"{w}: repeat must be an object")
+            if r.get("ring"):
+                o["repeat"] = {"ring": _num(r.get("ring"), f"{w}: repeat ring", 0.1, MAX_MM), "count": int(_num(r.get("count"), f"{w}: repeat count", 1, 72))}
+            else:
+                c = _vec(r.get("count"), f"{w}: repeat count", 2, 1, 40)
+                if c[0] * c[1] > 200:
+                    raise DesignError(f"{w}: repeat makes more than 200 pieces")
+                o["repeat"] = {"count": [int(x) for x in c], "step": _vec(r.get("step"), f"{w}: repeat step", 2, -MAX_MM, MAX_MM)}
         if op == "cut":
             f = q.get("from")
             o["from"] = [re.sub(r"[^a-z0-9_]+", "_", str(x).lower()).strip("_") for x in (f if isinstance(f, list) else [f] if f else [])]
@@ -177,7 +216,8 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
     if parts[0]["op"] == "cut":
         raise DesignError("the first part is a cut: there is nothing to cut from yet")
     return {"title": str(design.get("title") or "print")[:80], "colors": cols, "parts": parts,
-            "notes": str(design.get("notes") or "")[:600]}
+            "notes": str(design.get("notes") or "")[:600],
+            "measures": [{"dim": str(m.get("dim") or "")[:8], "is": str(m.get("is") or "")[:80]} for m in design.get("measures") or [] if isinstance(m, dict)][:60]}
 
 
 # ================================================================== flat outlines (shapely)
@@ -211,6 +251,7 @@ def outline(kind: str, w: float, h: float, r: float = 0):
     x0, y0, x1, y1 = p.bounds
     p = affinity.translate(p, -(x0 + x1) / 2, -(y0 + y1) / 2)
     p = affinity.scale(p, w / (x1 - x0), h / (y1 - y0), origin=(0, 0))
+    r = min(r, 0.495 * min(w, h))                    # exactly half the side would leave a line, not an outline
     return p.buffer(-r).buffer(r, quad_segs=16) if r > 0 else p
 
 
@@ -480,12 +521,63 @@ def _basic(q: dict):
         return _extrude(Polygon(_circle(q["d"]), [_circle(q["hole"])]), q["h"])
     if s == "sphere":
         return mf.Manifold.sphere(q["d"] / 2, SEG).translate((0, 0, q["d"] / 2))
+    if s == "revolve":
+        g = Polygon(q["points"])
+        if not g.is_valid or g.area < 0.01:
+            raise DesignError(f"part {q['id']}: its points cross each other or enclose nothing")
+        ring = np.array(q["points"]) if g.exterior.is_ccw else np.array(q["points"])[::-1]
+        return mf.CrossSection([ring]).revolve(SEG)
+    if s == "path":
+        ball = mf.Manifold.sphere(q["d"] / 2, 32)
+        at = [ball.translate(tuple(p)) for p in q["points"]]
+        return mf.Manifold.batch_boolean([mf.Manifold.batch_hull([a, b]) for a, b in zip(at, at[1:])], mf.OpType.Add)
+    if s == "hole":
+        free, sunk, head, head_h, insert, nut = SCREWS[q["screw"]]
+        h, fit = q["h"], q["fit"]
+        # the head's end is the top; 0.01 more, so that the cut leaves no skin on the surface
+        m = mf.Manifold.cylinder(h + 0.01, (insert if fit == "insert" else free) / 2, -1, 48)
+        if fit == "countersunk":
+            c = (sunk - free) / 2
+            if c >= h:
+                raise DesignError(f"part {q['id']}: the plate is too thin for a countersunk {q['screw']}: {c + 1:.1f} mm or more")
+            m += mf.Manifold.cylinder(c + 0.01, free / 2, sunk / 2, 48).translate((0, 0, h - c))
+        elif fit == "cylinder_head":
+            if head_h + 1 > h:
+                raise DesignError(f"part {q['id']}: the plate is too thin for a sunk {q['screw']} head: {head_h + 1.5:.1f} mm or more")
+            m += mf.Manifold.cylinder(head_h + 0.31, head / 2 + 0.2, -1, 48).translate((0, 0, h - head_h - 0.3))
+        elif fit == "nut":
+            deep = min(0.8 * nut * 0.6 + 0.3, h - 0.8)
+            if deep <= 0.5:
+                raise DesignError(f"part {q['id']}: the plate is too thin for a {q['screw']} nut")
+            m += mf.Manifold.cylinder(deep + 0.01, (nut + FIT_GAP) / math.sqrt(3), -1, 6).translate((0, 0, h - deep))
+        return m
     if s == "outline":
         return _extrude(outline(q["outline"], *q["size"], q["round"]), q["h"])
     p = Polygon(q["points"])
     if not p.is_valid:
         raise DesignError(f"part {q['id']}: its points cross each other")
     return _extrude(p, q["h"])
+
+
+def _repeat(m, q: dict):
+    """The copies of a part: a grid round its place, or a ring round the middle of the design's origin at its height."""
+    import manifold3d as mf
+    r = q.get("repeat")
+    if not r:
+        return m
+    if "ring" in r:
+        x = m.translate((r["ring"] / 2, 0, 0))
+        out = [x.rotate((0, 0, 360 * i / r["count"])) for i in range(r["count"])]
+    else:
+        (nx, ny), (sx, sy) = r["count"], r["step"]
+        out = [m.translate(((i - (nx - 1) / 2) * sx, (j - (ny - 1) / 2) * sy, 0)) for i in range(nx) for j in range(ny)]
+    return mf.Manifold.batch_boolean(out, mf.OpType.Add)
+
+
+def part_solid(q: dict, model=None):
+    """One part of a design (not lettering) as it stands before other parts change it."""
+    m = ((model.scale((q["scale"],) * 3) if q["scale"] != 1 else model) if q["shape"] == "model" else _basic(q))
+    return _place(_repeat(m, q), q)
 
 
 def _on_face(m, face: str, shape, offset: list, turn: float, depth: float, style: str):
@@ -573,7 +665,7 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
                         solids.append({"id": q["id"] + (f"_{n + 1}" if len(pieces) > 1 else ""), "of": q["id"], "color": c,
                                        "solid": piece, "model": False, "lettering": q["depth"] if q["style"] == "raised" else 0.0})
                 continue
-            m = _place((model.scale((q["scale"],) * 3) if q["scale"] != 1 else model) if q["shape"] == "model" else _basic(q), q)
+            m = part_solid(q, model)
             if m.is_empty():
                 raise DesignError(f"{w} came out empty")
             if q["op"] == "cut":
@@ -596,7 +688,7 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
 
 
 def scaled(design: dict, k: float) -> dict:
-    """A normalised design at k times its size. The depth of lettering stays: it is set by the layers, not by the size."""
+    """A normalised design at k times its size. The depth of lettering stays (it is set by the layers), and so do screw holes."""
     import copy
     d = copy.deepcopy(design)
     for q in d["parts"]:
@@ -607,7 +699,12 @@ def scaled(design: dict, k: float) -> dict:
             if q.get(key):
                 q[key] *= k
         if "points" in q:
-            q["points"] = [[x * k, y * k] for x, y in q["points"]]
+            q["points"] = [[x * k for x in p] for p in q["points"]]
+        r = q.get("repeat")
+        if r and "ring" in r:
+            r["ring"] *= k
+        elif r:
+            r["step"] = [x * k for x in r["step"]]
     return d
 
 

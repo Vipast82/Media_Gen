@@ -129,9 +129,14 @@ def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, laye
     nz = cr[:, 2] / np.maximum(2 * ar, 1e-12)
     steep = (nz < -math.sin(math.radians(OVERHANG + 3))) & ((a[:, 2] + b[:, 2] + c[:, 2]) / 3 > layer + 0.1)
     over = float((ar * -nz)[steep].sum())
-    supports = over > 25.0
-    if supports:
-        out.append(_f("overhang", "info", f"{over:.0f} mm2 hang over by more than {OVERHANG:.0f} degrees: supports are switched on in the project"))
+    air = starts_in_air(whole if len(flat) in (0, len(solids)) else mf.Manifold.batch_boolean(flat, mf.OpType.Add) if len(flat) > 1 else flat[0], layer) \
+        if size[2] < 400 else []
+    supports = over > 25.0 or bool(air)
+    if over > 25.0:
+        out.append(_f("overhang", "info", f"{over:.0f} mm2 hang over by more than {OVERHANG:.0f} degrees"))
+    if air:
+        out.append(_f("starts_in_air", "info", f"{len(air)} spot{'s' if len(air) != 1 else ''} (chins, fingertips, hanging edges) start in the air, the lowest at "
+                      f"z {air[0][2]:.0f} mm", spots=air[:40]))
     # thin walls
     t = thickness(whole, nozzle)
     if t["thin_share"] > 0.004:
@@ -141,7 +146,109 @@ def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, laye
                           f"{t['thinnest']:.2f} mm), around x {t['at'][0]:g}, y {t['at'][1]:g}, z {t['at'][2]:g}: that breaks easily or is left out"))
     vol = float(whole.volume())
     return {"findings": out, "size_mm": [round(float(x), 1) for x in size], "volume_cm3": round(vol / 1000, 2),
-            "contact_mm2": round(contact, 1), "overhang_mm2": round(over, 1), "supports": bool(supports), "pieces": pieces}
+            "contact_mm2": round(contact, 1), "overhang_mm2": round(over, 1), "supports": bool(supports), "pieces": pieces, "air": air}
+
+
+def starts_in_air(m, layer: float) -> list:
+    """[[x, y, z, mm2]] of every place where a new outline begins with nothing under it, from the plate up. A piece can
+    begin so with hardly any area, which the overhang sum alone does not see."""
+    top = m.bounding_box()[5]
+    step = max(layer, 0.2) if top < 80 else max(layer, top / 400)
+    out, below = [], m.slice(min(0.1, layer / 2))
+    z = min(0.1, layer / 2) + step
+    while z < top:
+        now = m.slice(z)
+        if not now.is_empty():
+            bits = now.decompose()
+            if len(bits) > 1 or below.is_empty():
+                grown = below.offset(0.3) if not below.is_empty() else below
+                for b in bits:
+                    if b.area() > 0.02 and (grown.is_empty() or (b ^ grown).is_empty()):
+                        x0, y0, x1, y1 = b.bounds()
+                        out.append([round((x0 + x1) / 2, 1), round((y0 + y1) / 2, 1), round(z, 2), round(b.area(), 2)])
+                        if len(out) >= 200:
+                            return out
+        below, z = now, z + step
+    return out
+
+
+NEEDS = 35.0                               # degrees from level: flatter than this, a face needs something under it
+
+
+def supported(solids: list, air: list, spots: np.ndarray, layer: float, seed: int = 5) -> dict:
+    """Did the slicer put supports where they are needed? spots: n x 4 (x, y, z in mm round the plate's middle, 1 = skin)
+    from the sliced file. {"share": 0-1 of the hanging area with support right under it, "missing": [[x, y, z, mm2]],
+    "air_missing": [...]}. Raised letters are left out: they print without."""
+    import manifold3d as mf
+    import printmodel as M
+    from scipy.spatial import cKDTree
+    keep = [s["solid"] for s in solids if not (s.get("lettering") is not None and s["lettering"] <= 1.2)] or [s["solid"] for s in solids]
+    v, f = M.mesh_of(mf.Manifold.batch_boolean(keep, mf.OpType.Add) if len(keep) > 1 else keep[0])
+    t = v[f]
+    cr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    ar = np.linalg.norm(cr, axis=1) / 2
+    nz = cr[:, 2] / np.maximum(2 * ar, 1e-12)
+    hang = (nz < -math.cos(math.radians(NEEDS))) & (t[:, :, 2].mean(1) > layer + 0.3)
+    area = float(ar[hang].sum())
+    scale = np.array([2.5, 2.5, 1.7])                      # a support this near counts: it ends short of walls and edges
+    tree = cKDTree(spots[:, :3] / scale) if len(spots) else None
+    near = lambda p: tree.query((p - [0, 0, 0.9]) / scale)[0] <= 1.0 if tree is not None else np.zeros(len(p), bool)      # noqa: E731
+    out = {"hanging_mm2": round(area, 1), "share": 1.0, "missing": [], "air_missing": []}
+    if area > 5:
+        t, w = t[hang], ar[hang]
+        n = int(min(20000, max(500, area * 4)))
+        rng = np.random.default_rng(seed)
+        pick = np.searchsorted(np.cumsum(w) / w.sum(), rng.random(n)).clip(0, len(w) - 1)
+        r, s = np.sqrt(rng.random(n)), rng.random(n)
+        p = (t[pick] * np.c_[1 - r, r * (1 - s), r * s][:, :, None]).sum(1)
+        ok = near(p)
+        out["share"] = round(float(ok.mean()), 3)
+        bad = p[~ok]
+        if len(bad):
+            cell = np.floor(bad / [8, 8, 6]).astype(int)
+            _, inv = np.unique(cell, axis=0, return_inverse=True)
+            for i in range(inv.max() + 1):
+                q = bad[inv.ravel() == i]
+                a = len(q) * area / n
+                if a > 12:
+                    out["missing"].append([round(float(x), 1) for x in q.mean(0)] + [round(a, 1)])
+            out["missing"].sort(key=lambda q: -q[3])
+    # a spot that starts in the air may stand on the support's skin a little lower
+    if air:
+        a = np.array(air, float)
+        out["air_missing"] = [list(q) for q, ok in zip(air, near(a[:, :3])) if not ok and q[3] > 0.3]
+    return out
+
+
+def support_mesh(spots: np.ndarray, cell: float = 1.0) -> list:
+    """[(vertices, faces, skin?)]: the supports as blocks, to draw them with the print."""
+    out = []
+    for skin in (False, True):
+        q = spots[spots[:, 3].astype(bool) == skin][:, :3]
+        if not len(q):
+            continue
+        c = np.unique(np.floor(q / [cell, cell, cell]).astype(int), axis=0)
+        lo = c.min(0) - 1
+        c = c - lo
+        g = np.zeros(c.max(0) + 2, bool)
+        g[tuple(c.T)] = True
+        V, F, n = [], [], 0
+        for ax in range(3):
+            for d in (1, -1):
+                open_ = c[~g[tuple((c + np.eye(3, dtype=int)[ax] * d).T)]]
+                if not len(open_):
+                    continue
+                b, e = [(1, 2), (2, 0), (0, 1)][ax]
+                quad = np.zeros((4, 3))
+                quad[:, ax] = 1 if d > 0 else 0
+                quad[:, b], quad[:, e] = ([0, 1, 1, 0], [0, 0, 1, 1]) if d > 0 else ([0, 0, 1, 1], [0, 1, 1, 0])
+                vs = (open_[:, None] + quad[None]).reshape(-1, 3)
+                k = np.arange(len(open_))[:, None] * 4 + n
+                F.append(np.concatenate([k + [0, 1, 2], k + [0, 2, 3]]))
+                V.append(vs)
+                n += len(vs)
+        out.append(((np.concatenate(V) + lo) * cell, np.concatenate(F), skin))
+    return out
 
 
 def small_colours(parts: list, colours: list, nozzle: float) -> list:

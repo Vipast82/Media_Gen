@@ -1,4 +1,4 @@
-# 3D printing in up to four colours (5.69.0)
+# 3D printing with up to four filaments (5.69.0)
 
 `create_3d_print`, `edit_3d_print` and `check_3d_print` make projects for a Snapmaker U1: four filaments, 270 x 270 x 270 mm. This page says how
 they work, where the limits come from, and what is not known yet.
@@ -16,7 +16,41 @@ they work, where the limits come from, and what is not known yet.
 5. **Measured before slicing** (`printcheck.py`): size, loose pieces, contact with the plate, balance, overhangs, thin walls, colours that barely show.
 6. **Sliced as a test** by Snapmaker Orca in the `slicer` container: print time, filament per colour, prime tower, supports, filament changes. The
    same step puts the printer's own settings into the .3mf.
-7. **A person starts the print.** Nothing is sent to the printer.
+7. **Supports are checked in the sliced file.** See below.
+8. **The vision model looks twice**: at the design from ten sides (it can correct it, twice at most, and only when the correction measures no worse), and at
+   the finished print with its supports beside the user's own picture. It is the model under Settings, Language model: the local one, or what
+   Foundry-Router serves. The notes name it. When it sees something without a support the print is sliced again; anything else is a warning with the words
+   for `edit_3d_print`. Without a model that sees pictures the notes say that nobody looked.
+9. **A person starts the print.** Nothing is sent to the printer.
+
+## Filaments
+
+A spool is a colour with its plastic ("red", "white PETG") or the support ("dissolvable support", "BVOH", "support for PLA", "white PETG for supports"). Designs only
+see the colours; the .3mf puts each on its own slot. What does not go together is said:
+
+| Support | For | Removed by |
+|---|---|---|
+| PVA | PLA, PETG, TPU (Snapmaker's product page) | water |
+| BVOH | PLA, PETG | water |
+| Support for PLA | PLA | snapping it off |
+| PETG under PLA, PLA under PETG | each other | snapping it off |
+
+The U1's profiles have no PVA for a 0.2 mm nozzle, and BVOH only for 0.4.
+
+## Supports
+
+- Switched on when more than 25 mm2 hang over by over 45 degrees, or when any outline starts in the air (chins, fingertips).
+- With a support filament the settings are the slicer's own advice for support material: no gap, a closed interlaced skin, support layers as high as the
+  print's. A filament that dissolves makes the whole support, because users report that a PVA skin on a PLA support comes loose. `support_use="interface"`
+  uses it only where it touches: the crow took 11 h 25 min instead of 13 h, and 190 g instead of 229 g.
+- The slicer's G-code is read back and compared with every face flatter than 35 degrees and every spot that starts in the air. If one has nothing under
+  it, the print is sliced again with ordinary supports, a lower threshold and small spots included; the better of the two is kept.
+
+## Sizes
+
+Sizes come from the fields, the words, or a drawing. A drawing is read twice, whole and in enlarged quarters; a number only one reading found is named.
+A number that is not in the user's words is dropped. The design says for each size which part it is, and it is measured on the solids (0.2 mm). A wrong
+one goes back to the language model, three tries in all; what stays wrong is a warning. `sizes_png` shows the result in three views.
 
 ## Limits it works with (0.4 mm nozzle)
 
@@ -43,6 +77,8 @@ painted figure 110 mm high had 986, and 84 of its 216 g went into the tower. Col
 
 - No file has been printed on a real U1. The files are sliced without errors by Snapmaker Orca 2.4.1, which is not the same thing.
 - Dark plastic can show through a thin light layer; the limits above are from guides, not from test prints.
+- How well the local vision model reads drawings and spots faults: not tried with the real one yet.
+- Screw holes use the usual sizes for metric and inch screws, not measured on a U1.
 - Clearances for screws, magnets and snap fits: no numbers for the U1 were found. Print a small test piece first.
 - Snapmaker Orca's time estimate: users report real prints taking 15 to 40% longer.
 - Two filaments of nearly the same colour give patches on a figure: choose colours that differ clearly.
@@ -51,4 +87,5 @@ painted figure 110 mm high had 986, and 84 of its 216 g went into the tower. Col
 
 - `slicer/slicer_api.py` lists the traps of Snapmaker Orca's command line. Versions before 2.4.1 crash on a project with several colours.
 - The painted triangles in a .3mf are `paint_color` codes: filament 1 = `4`, 2 = `8`, 3 = `0C`, 4 = `1C`.
+- The spots of the supports come from the service as `supports.bin`; `printcheck.supported` compares them with the model.
 - DitherForge (MIT) mixes more shades out of four filaments by dithering; not used, a possible next step.

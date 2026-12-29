@@ -10,16 +10,27 @@ Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of 
 - the crow detective from the showcase, 110 mm high in four colours on a base that says CASE CLOSED: 12 h 51 min, 216 g (84 g of it the prime
   tower), 986 changes. Its pictures from ten sides were looked at: right colours, readable words; two similar browns leave a patch on the cap.
 
-**Not run yet:** the design step with the real language model, a figure made from a new picture, the containers' builds, and a print on a real U1.
+- a wall hook and the crow again with a dissolvable support in slot 4: PVA only in the supports, every hanging place with a support under it (read back
+  from the G-code). The crow 13 h with supports wholly of PVA, 11 h 25 min with only the skin of PVA.
+
+**Not run yet:** the design step, the reading of drawings and the look at the print with the real language model, a figure made from a new picture, the
+containers' builds, and a print on a real U1.
 
 **Added**
 - `create_3d_print`: from words, a picture or both. Signs, tags, stands and logos are built from exact parts; characters and objects are drawn in
   plain colours, built with generate_3d_model and made solid. Words are always the font's own letters.
 - `edit_3d_print`: changes an earlier print (its design is kept) or any .3mf, .stl, .glb or .obj: holes, bases, words, colours, size.
 - `check_3d_print`: size, loose pieces, thin walls, overhangs, how it stands, and a test slice with time and filament.
+- **Four filaments, not four colours.** One can be a support that dissolves (PVA, BVOH) or snaps off; each can be another plastic. "3 colours and
+  dissolvable support" in the request is enough.
+- **Supports are chosen, then checked in the sliced file**, and made again when something is left hanging. A picture shows them.
+- **Sizes**: overall sizes, sizes in words, inches and fractions, and drawings with sizes on them. Each one is measured on the result.
+- **The vision model looks** at the design and at the finished print; the notes say which model and what it saw.
+- Print settings: quality, strength, infill, walls, pattern, brim, ironing, fuzzy skin, copies on one plate. New shapes: screw holes, turned forms, bent bars, repeats.
+- `get_3d_print_guide`: tells a chat program what to ask and what makes a print work.
 - `slicer`: a new, optional container without a graphics card or an open port. `deploy.sh slicer` starts it beside the app when the app's YAML
   does not list it.
-- Settings, 3D printing: the filaments that are loaded, and the usual material.
+- Settings, 3D printing: the filaments that are loaded, by colour and kind, and the usual plastic.
 - Never sent to the printer: the job returns a project to open, look at and start by hand.
 
 ## 5.68.3 (2026-12-28)

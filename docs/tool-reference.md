@@ -1408,21 +1408,38 @@ Licences: UniRig code and weights MIT; Blender (bpy) GPL, used as a separate pro
 Made for the Snapmaker U1 (four filaments, 270 mm cube). How it works, the limits and where the numbers come from: [3d-printing.md](3d-printing.md).
 Nothing is ever sent to the printer: the job returns a project to open in Snapmaker Orca.
 
-**create_3d_print**(library, prompt, words, image, colors, size_mm, size_of="auto", kind="auto", base="auto", material, nozzle=0.4, layer_mm, infill,
-walls, simplify=true, review=true, design, seed, name).
+**create_3d_print**(library, prompt, words, image, drawing, filaments, width, depth, height, dimensions, units, size_mm, size_of="auto", kind="auto",
+base="auto", supports="auto", support_style="auto", support_use="auto", support_angle, material, nozzle=0.4, quality="standard", layer_mm,
+strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, simplify=true, review=true, design, seed, name).
 - `prompt` what to make; `words` the text that must be on it, spelled exactly; `image` a reference picture or a logo.
-- `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 1-6 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
+- `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 2-10 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
   built with generate_3d_model, made solid; 20-60 minutes) or `"auto"` (the LLM decides).
-- `colors`: up to 4 names or hex values, in the order they are loaded. Left out: the filaments under Settings, 3D printing, else colours that suit.
+- `filaments`: up to 4 spools in the order they are loaded, by colour and kind: `["red", "white PETG", "#1A1A1A", "dissolvable support"]`. One of
+  them can be the support: "dissolvable support" or "PVA", "BVOH", "support for PLA", "white PETG for supports". Left out: what the prompt says ("3
+  colours and dissolvable support"), else Settings, 3D printing, else colours that suit.
+- Sizes: `width`, `depth`, `height` as `90`, `"90 mm"` or `"3 1/2 in"`; `dimensions` for the others in words ("hole 5 mm, 12 mm from the left edge");
+  `drawing` for a picture of a drawing or sketch with sizes on it (read twice; what only one reading found is named). Each size is measured on the
+  finished design; one that is off goes back to the LLM. A sculpted figure keeps its proportions and is scaled to fit.
+- `supports`: `"auto"`, `"none"`, `"everywhere"`, `"plate_only"`. `support_use`: `"all"` (everything from the support filament; what auto does with one that
+  dissolves) or `"interface"` (only where it touches the print). The sliced file is read back: a place that hangs without a support under it has
+  the print sliced again with other supports, and is a warning if it stays.
+- `review`: the vision model (Settings, Language model; the local one or whatever Foundry-Router serves) looks at the design before it is written and at
+  the finished print with its supports. The notes name the model and what it saw.
+- `quality` sets the layer height (0.7, 0.5 or 0.3 of the nozzle), `strength` infill and walls; `layer_mm`, `infill`, `walls` win over them.
 - `design`: a design as an earlier job returned it (`print3d.design`); built as given, without the LLM.
 
-**edit_3d_print**(model, library, change, words, colors, size_mm, size_of, image, material, nozzle, layer_mm, infill, walls, review, seed, name). `model` is
-the job_id of an earlier print (its design is changed and built again) or any .3mf, .stl, .glb or .obj. `colors` or `size_mm` alone need no LLM.
+**edit_3d_print**(model, library, change, words, filaments, the same sizes and print settings, image, drawing, review, seed, name). `model` is the job_id of an
+earlier print (its design is changed and built again) or any .3mf, .stl, .glb or .obj. What is left out (`"keep"`) stays as the earlier job had it.
+Filaments, one size or print settings alone need no LLM.
 
-**check_3d_print**(model, library, size_mm, size_of, colors, material, nozzle, layer_mm, infill, walls, name). Measures and test-slices; changes nothing.
+**check_3d_print**(model, library, filaments, width, depth, height, size_mm, size_of, the same print settings, review, name). Measures, test-slices and looks; changes
+nothing.
 
-Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`,
-`report_json` (design, measurements, slice result); a figure also has `sculpt_glb` and `picture_png`, which a later change starts from.
+**get_3d_print_guide**(). Read only: what to ask the user, what makes a print work, and which filaments, slicer and vision model are set right now.
+
+Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`, `supports_png`
+and `supports_glb` (the supports as sliced), `sizes_png` (three views with the measured sizes), `report_json` (design, measurements, supports, slice result, the
+vision model's verdict); a figure also has `sculpt_glb` and `picture_png`, which a later change starts from.
 
 Setup: `bash deploy.sh mcp slicer`, then set Settings, Addresses of the other services, Slicer to `http://slicer:8196`. Without it prints are made, but
 without the printer's settings and a test slice, and the notes say so. Licences: Snapmaker Orca AGPL-3.0, used unchanged as a separate program;

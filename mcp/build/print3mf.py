@@ -21,6 +21,7 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
+CENTRE = (135.5, 136.0)                    # the middle of the U1's plate
 APP = "Snapmaker_Orca-2.4.1"
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -47,11 +48,11 @@ def _mesh_xml(oid: int, v: np.ndarray, f: np.ndarray, labels: Optional[np.ndarra
     return "".join(out)
 
 
-def write(path: Path, title: str, parts: list, colours: list, centre: tuple = (135.5, 136.0), settings: Optional[dict] = None,
+def write(path: Path, title: str, parts: list, colours: list, spots: Optional[list] = None, settings: Optional[dict] = None,
           thumbnail: Optional[bytes] = None) -> None:
-    """parts: [{"name", "color" 1-4, "vertices", "faces", "labels" (a filament per triangle) or None}], standing on
+    """parts: [{"name", "color" (the filament's slot, 1-4), "vertices", "faces", "labels" (a filament per triangle) or None}], standing on
     z = 0 round the origin. settings: a slicer's whole project (the slicer service adds it); without it the file still
-    carries the parts, their filaments and the filaments' colours."""
+    carries the parts, their filaments and the filaments' colours. spots: where each copy stands, from the plate's middle."""
     n = len(parts)
     t = escape(title or "print", {'"': "&quot;"})
     x = ['<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="%s" '
@@ -62,7 +63,9 @@ def write(path: Path, title: str, parts: list, colours: list, centre: tuple = (1
     x.append(f'<object id="{n + 1}" type="model"><components>'
              + "".join(f'<component objectid="{i + 1}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>' for i in range(n))
              + "</components></object>\n</resources>\n")
-    x.append(f'<build><item objectid="{n + 1}" transform="1 0 0 0 1 0 0 0 1 {centre[0]:g} {centre[1]:g} 0" printable="1"/></build>\n</model>\n')
+    spots = spots or [(0, 0)]
+    x.append("<build>" + "".join(f'<item objectid="{n + 1}" transform="1 0 0 0 1 0 0 0 1 {CENTRE[0] + a:g} {CENTRE[1] + b:g} 0" printable="1"/>'
+                                 for a, b in spots) + "</build>\n</model>\n")
     c = [f'<?xml version="1.0" encoding="UTF-8"?>\n<config>\n<object id="{n + 1}">\n<metadata key="name" value="{t}"/>\n'
          f'<metadata key="extruder" value="{parts[0]["color"]}"/>\n']
     for i, q in enumerate(parts):
@@ -70,11 +73,12 @@ def write(path: Path, title: str, parts: list, colours: list, centre: tuple = (1
                  '<metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>'
                  f'<metadata key="extruder" value="{q["color"]}"/></part>\n')
     c.append(f'</object>\n<plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value=""/>'
-             '<metadata key="locked" value="false"/><model_instance><metadata key="object_id" value="%d"/>'
-             '<metadata key="instance_id" value="0"/><metadata key="identify_id" value="1"/></model_instance></plate>\n</config>\n' % (n + 1))
+             '<metadata key="locked" value="false"/>' + "".join(
+                 f'<model_instance><metadata key="object_id" value="{n + 1}"/><metadata key="instance_id" value="{i}"/>'
+                 f'<metadata key="identify_id" value="{i + 1}"/></model_instance>' for i in range(len(spots))) + "</plate>\n</config>\n")
     if settings is None:
         settings = {"name": "project_settings", "from": "project", "version": APP.split("-")[1],
-                    "filament_colour": [q["hex"] for q in colours]}
+                    "filament_colour": [q["hex"] for q in colours], "filament_type": [str(q.get("material") or "PLA").replace("Support For ", "").split()[0] for q in colours]}
     tmp = Path(str(path) + ".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
         z.writestr("[Content_Types].xml", TYPES)

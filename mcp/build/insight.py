@@ -422,7 +422,7 @@ VARIANTS = [  # (tool, args, what the option is called in chat)
 ]
 # answer at once or only read: never listed as "ready"
 NO_STATUS = {"media_check_job", "media_list_jobs", "media_cancel_job", "media_status", "list_voices", "search_library",
-             "list_assets"}
+             "list_assets", "get_3d_print_guide"}
 SERVICE_TOOLS = {"check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle",
                  "animate_3d_model", "edit_3d_print", "check_3d_print"}
 
