@@ -29,6 +29,17 @@ they work, where the limits come from, and what is not known yet.
 
 ## Filaments
 
+### Mixed colours (5.71.0)
+
+Snapmaker calls it Full Spectrum: whole layers of two or three filaments take turns, and the eye blends them. Nothing is melted together, so it shows on upright sides; a flat top shows the
+last layer's filament. Snapmaker advises layers of about 0.1 mm, a nozzle of 0.4 mm or less, one kind of plastic and shares between 33% and 67%; translucent filament hides the stripes better
+than ordinary PLA. The turns used here are 2 to 4 layers long. Every mix is a filament of its own behind the four real ones; the row format is in `mcp/build/printmix.py`.
+
+What a mix looks like is a forecast, fitted to photos of Snapmaker's swatches (cyan, magenta, yellow, white, grey) and Orca's preview for yellow, black and red. Your spools can differ: print
+the chart (`kind="color_chart"`) before a long print. Sources: [Full Spectrum](https://wiki.snapmaker.com/en/snapmaker_orca/snapmaker_orca_full_spectrum),
+[colour reference](https://wiki.snapmaker.com/en/snapmaker_orca/full_spectrum_color_reference),
+[getting started](https://www.snapmaker.com/blog/getting-started-with-full-spectrum-slicing/).
+
 A print uses the spools that are loaded, each in its own slot, and its .3mf lists them all (5.70.2). A colour that is not loaded is named in the notes with the slot to put
 it in. On a job's page the print can be turned in 3D in these colours, with its supports or in pieces.
 

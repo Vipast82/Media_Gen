@@ -6,7 +6,7 @@ GET  /presets   -> what can be asked for: per nozzle the layer profiles and fila
                    colours, and which materials stick to each other
 POST /slice     body: a .3mf as print3mf.py writes it; header X-Spec: JSON {"nozzle", "layer", "filaments": [{"material",
                 "hex"}], "supports": false | {"type", "angle", "plate_only", "small", "slot", "whole"}, "brim", "infill",
-                "pattern", "walls", "ironing", "fuzzy"} -> a zip: project.3mf (the same model with the printer's whole set-up
+                "pattern", "walls", "ironing", "fuzzy", "mixes": Orca's rows for colours mixed from the filaments (printmix.py)} -> a zip: project.3mf (the same model with the printer's whole set-up
                 in it), result.json ({"ok", "error", "seconds", "grams", "filaments", "changes", "layers", ...}) and
                 supports.bin: where the slicer put supports, 4 int16 per spot (x and y in 0.1 mm, top of the layer in 0.01
                 mm, 1 = the skin that touches the print)
@@ -99,14 +99,16 @@ def filament(material: str, nozzle: float) -> str:
     raise ValueError(f"no {material} profile for a {nozzle:g} mm nozzle on the {PRINTER}")
 
 
-def process(nozzle: float, layer) -> str:
-    """The Standard profile with this layer height (or the nearest there is)."""
+def process(nozzle: float, layer, mixes: bool = False) -> str:
+    """The Standard profile with this layer height (or the nearest there is); Snapmaker's "Color Mixing" one is for mixed colours only."""
     best = None
     for short, full in fits("process", nozzle).items():
         h = re.match(r"([\d.]+)\s*mm\s+(.*)", short)
         if not h:
             continue
-        rank = (abs(float(h[1]) - float(layer or 0.5 * nozzle)), 0 if h[2] == "Standard" else 1, h[2])
+        if ("Mixing" in h[2]) != mixes and "Mixing" in h[2]:
+            continue
+        rank = (round(abs(float(h[1]) - float(layer or 0.5 * nozzle)), 3), 0 if "Mixing" in h[2] else 1 if h[2] == "Standard" else 2, h[2])
         if best is None or rank < best[0]:
             best = (rank, full)
     if best is None:
@@ -222,7 +224,10 @@ def slice_it(body: bytes, spec: dict) -> bytes:
     if not fil:
         raise ValueError("filaments: name at least one")
     names = [filament(f.get("material"), nozzle) for f in fil]
-    proc = process(nozzle, spec.get("layer"))
+    mixes = str(spec.get("mixes") or "")
+    if mixes and not re.fullmatch(r"[0-9a-z,;]+", mixes):
+        raise ValueError("mixes: not a setting of Snapmaker Orca")
+    proc = process(nozzle, spec.get("layer"), bool(mixes))
     s = template(nozzle, proc, names)
     changed = []
 
@@ -232,6 +237,8 @@ def slice_it(body: bytes, spec: dict) -> bytes:
         s[key] = value
     s["filament_colour"] = [str(f.get("hex") or "#FFFFFF") for f in fil]
     s["curr_bed_type"] = PLATE
+    if mixes:
+        put("mixed_filament_definitions", mixes)
     sup = spec.get("supports")
     if sup is not None:
         put("enable_support", "1" if sup else "0")
@@ -384,7 +391,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         if self.path == "/health":
-            return self._send(200, {"ok": (ORCA / "AppRun").is_file(), "version": VERSION, "printers": [PRINTER], "busy": _lock.locked()})
+            return self._send(200, {"ok": (ORCA / "AppRun").is_file(), "version": VERSION, "printers": [PRINTER], "mixes": True, "busy": _lock.locked()})
         if self.path == "/presets":
             return self._send(200, presets())
         self._send(404, {"error": "not found"})

@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.71.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp slicer`. The slicer service has to be rebuilt too; until it is, colours are not mixed and the notes say so.
+
+**What has run (not on the server):** cubes and a painted figure with mixed colours sliced with the real Snapmaker Orca 2.4.1, the filament changes read back from the G-code of
+the cubes; the colour chart (12 mixes, 2 h 3 min, 21 g); a crow in a coat with three mixes, looked at from ten sides and in the console (axe-core: nothing found).
+**Not run yet:** any print of a mixed colour, colouring a model with the real picture editor (a stand-in was used), a design by the prompt LLM that uses mixes.
+
+- **Mixed colours** (Snapmaker calls it Full Spectrum): thin layers of two or three filaments take turns and the eye blends them on upright sides. White, black, yellow and red
+  also give orange, olive green, browns, greys and pinks. `mix` is `"auto"`, `"on"` or `"off"`. A mix is filament 5 and up in the .3mf. How one will look is worked out from the photos
+  of Snapmaker's 68 swatches (off by 9 on average on a scale where 10 is easily seen; a plain average of the colours is off by 33) and stays a forecast.
+- **It costs time:** layers are 0.12 mm instead of 0.2. The crow at 80 mm takes 15 h 11 min with mixes and 6 h 41 min without.
+- **`kind="color_chart"`** prints a small numbered plate with every filament and every mix, to see them with one's own spools.
+- **All filaments one owns** can be remembered (`set_3d_print_filaments` with `owned=true`, or Settings, 3D printing). Each print then picks the best four, keeps what is loaded when that is
+  about as good, and says what to put in which slot. **suggest_3d_print_colors** (new) says what a set can make and which four suit an object or a model.
+- **`edit_3d_print` with `paint`** colours a model that has no colours: drawn from six sides on one sheet, coloured by the picture editor, laid back onto the model. A sheet that lost
+  the model's outline is made again, three times at most.
+- A model with colours that is opened with edit_3d_print is now printed in the loaded filaments (and mixes), not in four colours taken from the model.
+
 ## 5.70.2 (2026-12-29)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first three test prints made on the server with 5.70.1; all three finished and were looked at.
 

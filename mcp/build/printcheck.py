@@ -283,6 +283,10 @@ def support_mesh(spots: np.ndarray, cell: float = 1.0) -> list:
 def small_colours(parts: list, colours: list, nozzle: float) -> list:
     """A colour that is on the model only in specks: it costs tool changes on every layer it is on and barely shows."""
     out = []
+    inside = set()                                     # filaments that are in a mix that is used
+    for i, c in enumerate(colours):
+        if c.get("mix") and any((q["color"] == i + 1) if q.get("labels") is None else (q["labels"] == i + 1).any() for q in parts):
+            inside |= set(c["mix"])
     for i, c in enumerate(colours):
         area = 0.0
         for q in parts:
@@ -293,7 +297,8 @@ def small_colours(parts: list, colours: list, nozzle: float) -> list:
                 t = q["vertices"][f]
                 area += float(np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1).sum() / 2)
         if area <= 0:
-            out.append(_f("colour", "info", f"filament {i + 1} ({c['name']}) is not used"))
-        elif area < (8 * nozzle) ** 2:
+            if not c.get("mix") and i + 1 not in inside:
+                out.append(_f("colour", "info", f"filament {i + 1} ({c['name']}) is not used"))
+        elif area < (8 * nozzle) ** 2 and i + 1 not in inside:
             out.append(_f("colour", "warn", f"filament {i + 1} ({c['name']}) covers only {area:.0f} mm2; it adds tool changes for very little"))
     return out

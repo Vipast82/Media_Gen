@@ -133,6 +133,21 @@ def filaments(v) -> tuple:
     return [q for q in got if q["use"] == "color"], (sup[0] if sup else None)
 
 
+def many(v, most: int = 40) -> list:
+    """The colour spools of a collection, as many as there are; supports are left out."""
+    if isinstance(v, str):
+        v = [x for x in re.split(r"[,;\n&]|\band\b", v, flags=re.I) if x.strip()]
+    out: list = []
+    for x in v or []:
+        q = filament(x)
+        q.pop("slot", None)
+        if q["use"] == "color" and not any(q["hex"] == o["hex"] and q.get("material") == o.get("material") for o in out):
+            out.append(q)
+    if len(out) > most:
+        raise ValueError(f"filaments: {len(out)} given; at most {most} are kept")
+    return out
+
+
 def spool_text(q: dict) -> str:
     """A spool as the setting keeps it: filament() reads the same spool back from it."""
     if q["use"] == "support":
@@ -169,8 +184,10 @@ def swap(now: str, slot: int, new) -> list:
 
 
 def place(cols: list, sup: Optional[dict]) -> tuple:
-    """Colours and support with a slot each: what has one keeps it, the others take the lowest free one."""
-    cols, sup = [dict(c) for c in cols], dict(sup) if sup else None
+    """Colours and support with a slot each: what has one keeps it, the others take the lowest free one. Mixed colours come behind the printer's
+    four places, where the slicer numbers them."""
+    mixes = [dict(c) for c in cols if c.get("mix")]
+    cols, sup = [dict(c) for c in cols if not c.get("mix")], dict(sup) if sup else None
     taken = {sup["slot"]} if sup and sup.get("slot") else set()
     for c in cols:
         if c.get("slot") in taken:
@@ -181,7 +198,12 @@ def place(cols: list, sup: Optional[dict]) -> tuple:
         if not q.get("slot"):
             q["slot"] = min({1, 2, 3, 4} - taken)
             taken.add(q["slot"])
-    return cols, sup
+    return cols + [{**c, "slot": 5 + i} for i, c in enumerate(mixes)], sup
+
+
+def turns(cols: list) -> list:
+    """The mixes of placed colours as the slicer wants them: the printer's place of every layer in turn."""
+    return [[cols[i - 1]["slot"] for i in c["mix"]] for c in cols if c.get("mix")]
 
 
 def onto(rack: list, cols: list, sup: Optional[dict] = None) -> tuple:
@@ -224,15 +246,16 @@ def onto(rack: list, cols: list, sup: Optional[dict] = None) -> tuple:
 
 def loaded(cols: list, sup: Optional[dict], mat: str, rack: Optional[list] = None) -> list:
     """Every slot up to the last one in use, for the slicer: one this print does not use is written as what is loaded there (rack), else as white."""
-    by = {**{q["slot"]: q for q in rack or []}, **{q["slot"]: q for q in [*cols, *([sup] if sup else [])]}}
+    real = [q for q in [*cols, *([sup] if sup else [])] if not q.get("mix")]
+    by = {**{q["slot"]: q for q in rack or []}, **{q["slot"]: q for q in real}}
     return [{"slot": i, "material": by.get(i, {}).get("material") or mat, "hex": by.get(i, {}).get("hex", "#FFFFFF"), "name": by.get(i, {}).get("name", "empty"),
-             "use": by.get(i, {}).get("use") or "color"} for i in range(1, max(by) + 1)]
+             "use": by.get(i, {}).get("use") or "color"} for i in range(1, (4 if len(real) < len(cols) + bool(sup) else max(by)) + 1)]
 
 
 def problems(cols: list, sup: Optional[dict], mat: str, nozzle: float) -> list:
     """What does not go together, in plain sentences: [(level, text)]."""
     out = []
-    fams = list(dict.fromkeys(family(c.get("material") or mat) for c in cols))
+    fams = list(dict.fromkeys(family(c.get("material") or mat) for c in cols if not c.get("mix")))
     if len(fams) > 1:
         soft = {tuple(sorted(p)) for p in PAIRS}
         bad = [p for i, a in enumerate(fams) for b in fams[i + 1:] if (p := tuple(sorted((a, b)))) in soft]
@@ -308,7 +331,13 @@ def setup_text(p: dict, cols: list, sup: Optional[dict]) -> str:
             f"smallest bold capitals about {15 * noz:.0f} mm."]
     if cols:
         rows.append("Color filaments, to be used in this order as color 1, 2...: " + ", ".join(
-            f"{i + 1} = {c['name']} {c['hex']} ({c.get('material') or mat})" for i, c in enumerate(cols)) + ". Not every one has to be used.")
+            f"{i + 1} = {c['name']} {c['hex']} ({c.get('material') or mat})" for i, c in enumerate(cols) if not c.get("mix")) + ". Not every one has to be used.")
+        mixes = [(i + 1, c) for i, c in enumerate(cols) if c.get("mix")]
+        if mixes:                                    # 5.71.0
+            rows.append("Mixed colors, made by the printer from thin layers of those filaments in turns; use them as further color numbers: " + ", ".join(
+                f"{i} = {c['name']} {c['hex']}" for i, c in mixes) + ". They look right only on upright sides at least 3 mm high; a flat top, thin lettering lying flat and "
+                "anything lower than 2 mm shows a single filament. Every mix costs time, so use one where the object needs that color (olive, orange, brown, grey, pink ...) "
+                "and a real filament where that is near enough. Copy the whole color list into your answer unchanged.")
     else:
         n = min(4 - (1 if sup else 0), int(p.get("max_colors") or 4))
         rows.append(f"Choose 1 to {n} colors that suit it." if n > 1 else "Use one color.")

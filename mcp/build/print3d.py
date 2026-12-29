@@ -34,6 +34,7 @@ import printcheck
 import printmodel
 import printparts
 import printreview as R
+import printmix as X
 import printsetup as U
 import printshape as P
 import printsize
@@ -43,6 +44,7 @@ log = logging.getLogger("media-mcp.print3d")
 S = None                                   # the server module, set by register()
 
 SLICER_URL = os.environ.get("SLICER_URL", "").rstrip("/")                 # e.g. http://slicer:8196 (Snapmaker Orca)
+PRINT_OWNED = os.environ.get("PRINT_OWNED", "").strip()                   # 5.71.0: every spool the user has, loaded or not
 PRINT_FILAMENTS = os.environ.get("PRINT_FILAMENTS", "").strip()           # what is loaded, when a job names none: "white, black, red PETG, PVA"
 PRINT_MATERIAL = os.environ.get("PRINT_MATERIAL", "PLA").strip() or "PLA"
 PRINTER = "snapmaker_u1"
@@ -193,6 +195,8 @@ and stands, without any words written on it","words":"text the user wants on it,
   "support":false}; a spool for supports is {"color":null,"material":"PVA" when it dissolves in water, "BVOH", "Support for PLA" or the plastic named,
   "support":true}. The color of the object alone ("a red fox") is not a filament list: leave it empty],
 "max_colors": the number of colors the user allows, or null,
+"wanted": [the 2 to 8 colors the finished object should have, most important first, named or implied (a camouflage soldier: olive green, tan, dark brown, black, skin,
+  gun metal), whatever filaments there are: {"color":"olive green","hex":"#5C5A2A"}],
 "dimensions": [EVERY size the user gives: {"name":"what it measures","value":number as written (fractions as text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,
   "of":"width"|"depth"|"height" ONLY for the overall size of the whole object, "longest" for a size without a direction, else "other",
   "kind":"length"|"diameter"|"radius"|"angle"}]}"""
@@ -203,6 +207,8 @@ EDIT_SYSTEM = "You change the design of an object for a 3D printer with four fil
     + printsize.MEASURES + """
 You get the present design and the change the user wants. Answer with the WHOLE new design as JSON only: keep every part,
 size and color the user did not ask to change.
+If the user wants the given 3D model itself COLORED or repainted (camouflage, a red coat, natural colors), add "paint": "which part has which
+color" beside the design and leave its parts as they are.
 If the user wants the form of the given 3D model itself changed (another pose, a hat on its head, thicker arms), which these parts
 cannot do well, add "reshape": "the change as an instruction for a picture editor" beside the design."""
 LOOK_SYSTEM = """You check the design of a 3D print. You see it from ten sides (front, back, sides, top, bottom), then the user's own picture or drawing
@@ -245,13 +251,19 @@ def _sys(text: str) -> str:
 def needs(design: dict, cols: list, sup: Optional[dict]) -> set:
     """The slots this print takes filament from; a sculpture is painted with all its colours."""
     if any(q["shape"] == "model" for q in design["parts"]):
-        return {q["slot"] for q in [*cols, *([sup] if sup else [])]}
-    return {cols[q["color"] - 1]["slot"] for q in design["parts"] if q["op"] == "add" and q.get("style") != "engraved"} | ({sup["slot"]} if sup else set())
+        return {q["slot"] for q in [*X.real(cols), *([sup] if sup else [])]}
+    return {cols[i - 1]["slot"] for i in _spools(design, cols)} | ({sup["slot"]} if sup else set())
+
+
+def _spools(design: dict, cols: list) -> set:
+    """The real filaments its parts take, those inside a mixed colour included."""
+    have = [cols[q["color"] - 1] if q["color"] <= len(cols) else {} for q in design["parts"] if q["op"] == "add" and q.get("style") != "engraved"]
+    return {i for c in have for i in (c.get("mix") or [cols.index(c) + 1 if c else 0])}
 
 
 def used(design: dict) -> int:
     """How many colours its parts have; the list holds all that are loaded."""
-    return len({q["color"] for q in design["parts"] if q["op"] == "add" and q.get("style") != "engraved"})
+    return len(_spools(design, design["colors"]))
 
 
 def make_design(jid: str, system: str, content, colours: list, has_model: bool, has_picture: bool, trial, most: int = 4) -> tuple:
@@ -398,7 +410,8 @@ def coloured(design: dict, built: dict, fig: Optional[Figure], nozzle: float, ow
             if not own_colours:
                 surf.label = None
             v, f = printmodel.mesh_of(printmodel.fine(s["solid"]))
-            labels, rep = printmodel.paint(v, f, surf, [c["hex"] for c in design["colors"]], nozzle)
+            labels, rep = printmodel.paint(v, f, surf, [c["hex"] for c in design["colors"]], nozzle,
+                                           [X.price(c) for c in design["colors"]])
             labels, rep["covered"] = printmodel.cover(v, f, labels, fig.stains)
             built["paint"] = rep
             parts.append({"name": s["id"], "color": int(np.bincount(labels).argmax()), "vertices": v, "faces": f, "labels": labels})
@@ -440,6 +453,95 @@ def view_glb(src: Path, dest: Path) -> None:
     pal = info.get("palette") or ["#C9CDD2"]
     write_glb([{"name": "print", "color": 1, "vertices": s.vertices, "faces": s.faces, "labels": None if s.face_label is None else np.asarray(s.face_label)}],
               [{"name": h, "hex": h} for h in pal], dest)
+
+
+# ================================================================== which colours (5.71.0)
+def mixing(p: dict, cols: list) -> bool:
+    """Whether this print may have colours mixed from its filaments."""
+    if p.get("mix") == "off" or not X.fits(X.real(cols), p["material"]) or float(p["nozzle"]) > 0.4:
+        return False
+    h = slicer_health()
+    if h is not None and h.get("ok") and not h.get("mixes"):                    # an older slicer service would print them in filament 1
+        p["mix_note"] = "colours were not mixed: the slicer service is older than this version (bash deploy.sh slicer)"
+        return False
+    return True
+
+
+def wanted_of(surface, most: int = 9) -> list:
+    """The colours a model has, [(hex, weight)]: a small one counts more than its share, or the white of an eye is lost."""
+    return [(h, w ** 0.5) for h, w in printmodel.choose_palette(surface, most, True)]
+
+
+def pick(p: dict, cols: list, wanted: list, notes: list) -> list:
+    """The real filaments for the colours wanted: those the user named, else the best of all they own, else what is loaded."""
+    pool = p.get("owned") or []
+    if p.get("filaments_from") == "given" or p.get("said_filaments") or not pool or not wanted:
+        return X.real(cols)
+    got = X.best(pool, wanted, _most(p), p.get("rack"), p["material"], mixing(p, pool))
+    new, sup, load = U.onto(p.get("rack") or [], [{k: v for k, v in q.items() if k != "slot"} for q in got["filaments"]], p.get("support"))
+    p.update(support=sup, to_load=load, colors=new, auto_colors=False, filaments_from="owned")
+    if load:
+        notes.append(f"of the {len(pool)} filaments you own, {', '.join(q['name'] for q in new)} come nearest to its colours" + (
+            f" (off by {got['off']:g} on average, {got['loaded_off']:g} with what is loaded; 10 is easily seen)" if got["loaded_off"] is not None else ""))
+    return new
+
+
+def with_mixes(p: dict, cols: list, wanted: Optional[list] = None) -> list:
+    """The filaments and the mixes of them: those the wanted colours need, or (None) every clearly different one, for a design to choose from."""
+    base = X.real(cols)
+    if not base or not mixing(p, base):
+        return base
+    return base + (X.offer(base) if wanted is None else X.choose(base, wanted))
+
+
+def settle(design: dict, p: dict) -> dict:
+    """The design without the mixes no part uses; when one is left the layers are made thin: the eye blends two layers of 0.1 mm, not two of 0.2."""
+    cols = design["colors"]
+    if not any(c.get("mix") for c in cols):
+        return design
+    if not any(q["shape"] == "model" for q in design["parts"]):
+        have = {q["color"] for q in design["parts"]}
+        stay = [i for i, c in enumerate(cols) if not c.get("mix") or i + 1 in have]
+        new = {i + 1: n + 1 for n, i in enumerate(stay)}
+        design = {**design, "colors": [cols[i] for i in stay], "parts": [{**q, "color": new[q["color"]]} for q in design["parts"]]}
+    if any(c.get("mix") for c in design["colors"]) and not p.get("layer_given"):
+        noz = float(p["nozzle"])
+        p["layer"] = round(min(float(p["layer"]), {"draft": 0.5, "fine": 0.2}.get(p.get("quality"), 0.3) * noz), 2)
+    return design
+
+
+def paint_it(client, jid: str, job: dict, fig: Figure, how: str, only: Optional[list], work: Path, notes: list) -> tuple:
+    """(the model in colours as a .glb, the painted sheet): for a file that has none, or to paint it anew (printpaint.py)."""
+    import assembly3d
+    import printpaint
+    import reuse
+    from PIL import Image
+    p, prod, best = job["params"], dict(job.get("prod") or {}), None
+    S._update(jid, progress="drawing the model from six sides to colour it")
+    v, f = printmodel.mesh_of(fig.solid)
+    im, info = printpaint.sheet(v, f)
+    plain = work / "sheet.png"
+    Image.fromarray(im).save(plain)
+    ref = reuse._as_upload(plain, f"{jid}_sheet.png")
+    for n in range(3):
+        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(how, only), images=[ref], library=job["library"],
+                               name=f"{job['name']}_colours", seed=int(p.get("seed") or 0) + n, enhance_prompt=False, quality_level="standard", aspect_ratio="3:2", megapixels=2.0)
+        got = assembly3d._file(cj, "png")
+        a = np.asarray(Image.open(got).convert("RGB").resize((im.shape[1], im.shape[0]), Image.LANCZOS))
+        same = printpaint.kept(a, info)
+        if best is None or same > best[0]:
+            best = (same, a, got)
+        if same > 0.95:
+            break
+    same, a, got = best
+    if same < 0.85:
+        raise RuntimeError(f"the picture editor changed the model's shape while colouring it (only {100 * same:.0f}% of the outline was kept, three tries); say more simply which part has which colour")
+    out = work / "painted.glb"
+    seen = printpaint.painted(fig.solid, a, info, out)
+    keep = S._dest(job["library"], "3d") / f"{job['name']}_{jid[:8]}_coloured.glb"
+    shutil.copyfile(out, keep)
+    notes.append(f"it was coloured on a sheet of six sides ({how[:200]}); {100 * (1 - seen):.0f}% of its surface is not seen from any of them and took the colour beside it")
+    return keep, got
 
 
 def write_stl(parts: list, dest: Path) -> None:
@@ -540,7 +642,8 @@ def slice_checked(jid: str, proj: Path, p: dict, built: dict, cols: list, sup: O
     base = {"nozzle": float(p["nozzle"]), "layer": float(p["layer"]), "infill": p.get("infill"), "walls": p.get("walls"), "pattern": p.get("pattern"),
             "ironing": bool(p.get("ironing")), "fuzzy": bool(p.get("fuzzy_skin")),
             "brim": True if brim == "on" else False if brim == "off" else (True if any(f["check"] in ("contact", "slender") for f in c["findings"]) else None),
-            "filaments": [{"material": q["material"], "hex": q["hex"]} for q in U.loaded(cols, sup, p["material"], p.get("rack"))]}
+            "filaments": [{"material": q["material"], "hex": q["hex"]} for q in U.loaded(cols, sup, p["material"], p.get("rack"))],
+            **({"mixes": X.rows(U.turns(cols))} if U.turns(cols) else {})}
     for step in (0, 1):
         if step < first:
             continue
@@ -600,7 +703,7 @@ def stains(problems: list, colours: list) -> list:
     import math
     import mesh_tools
     out: dict = {}
-    names = [str(c["name"]).lower().split()[-1] for c in colours]
+    names = [str(c["name"]).lower().split(" #")[0].split()[-1] for c in colours]
     where = {n: (math.sin(math.radians(az)) * math.sin(math.radians(pol)), -math.cos(math.radians(az)) * math.sin(math.radians(pol)), math.cos(math.radians(pol)))
              for n, az, pol, _ in mesh_tools.REVIEW_VIEWS}
     for q in problems:
@@ -687,6 +790,14 @@ def _gaps(cov: dict) -> str:
     return "; ".join(out)
 
 
+def mix_words(cols: list, p: dict, have: Optional[set] = None) -> list:
+    """What the notes say about mixed colours."""
+    rows = [f"filament {c['slot']} {c['name']} = {X.in_words(c, cols)}" for i, c in enumerate(cols) if c.get("mix") and (have is None or i + 1 in have)]
+    return ([f"mixed colours, made by the printer from thin layers in turns ({p['layer']:g} mm): " + "; ".join(rows) + ". The file holds them, nothing else has to be loaded",
+             "mixed colours show on upright sides; a flat top shows one filament, and how they really look depends on your spools: kind=\"color_chart\" prints a small chart of them. Thin layers take longer: mix=\"off\" goes without"]
+            if rows else []) + ([p["mix_note"]] if p.get("mix_note") else [])
+
+
 def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, notes: list, own_colours: bool = False, extra_files: Optional[dict] = None,
            wish: str = "", shown: Optional[list] = None) -> None:
     """Colours, files, test slice, the last look, notes: the end of all three tools."""
@@ -723,7 +834,7 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
     need = needs(design, cols, sup)
     at = spots_for(want, c["size_mm"], len(need) > 1)
     print3mf.write(proj, design["title"], [{**q, "color": int(slot[q["color"]]), "labels": None if q["labels"] is None else slot[q["labels"]]} for q in parts],
-                   spools, spots=at, thumbnail=thumb)
+                   spools, spots=at, thumbnail=thumb, mixes=U.turns(cols))
     stl = folder / f"{stem}.stl"
     write_stl(parts, stl)
     finds = list(c["findings"]) + [f for f in printcheck.small_colours(parts, cols, nozzle) if p.get("filaments_from") != "settings" or f["level"] != "info"]
@@ -774,7 +885,7 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
     head = [says, f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm. Load: " + "; ".join(
         f"filament {q['slot']} {q['name']} {q['material']}" + (f" {q['hex']}" if q["name"] != q["hex"] and q["use"] == "color" else "")
         + (f" (nearest from Snapmaker: {near})" if p.get("auto_colors") and q["use"] == "color" and (near := nearest_filament(q["hex"], q["material"])) else "")
-        for q in spools if q["slot"] in need), *(p.get("to_load") or [])]
+        for q in spools if q["slot"] in need), *(p.get("to_load") or []), *mix_words(cols, p, used)]
     warn = [f["what"] for f in finds if f["level"] == "fail"]
     info = [f["what"] for f in finds if f["level"] != "fail" and f["check"] not in ("overhang", "starts_in_air")]
     if sliced and sliced.get("ok"):
@@ -901,7 +1012,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
         used = {i for q in parts for i in ([q["color"]] if q["labels"] is None else np.unique(q["labels"]).tolist())}
         at = spots_for(1, chk["size_mm"], len(used) > 1 or bool(sup and chk["supports"]))
         print3mf.write(proj, f"{title}, {label}", [{**q, "vertices": q["vertices"] + by, "color": int(slot[q["color"]]), "labels": None if q["labels"] is None else slot[q["labels"]]}
-                                                   for q in parts], spools, spots=at)
+                                                   for q in parts], spools, spots=at, mixes=U.turns(cols))
         main = main or proj
         files["print_3mf" if n == 0 else f"{key}_3mf"] = S._url(proj)
         warn += [f"{label}: {f['what']}" for f in chk["findings"] if f["level"] == "fail"]
@@ -941,7 +1052,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     ready, says = verdict(built, seen, fails, bool(SLICER_URL and p.get("slice", True) and not unsliced), p.get("review", True))
     head = [says, f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm, more than fits on the plate at once, so it is cut into {len(pieces)} pieces: "
             + "; ".join(f"{i + 1} {q['name']}" for i, q in enumerate(pieces)),
-            "Load: " + "; ".join(f"filament {q['slot']} {q['name']} {q['material']}" for q in spools if q["slot"] in need), *(p.get("to_load") or [])]
+            "Load: " + "; ".join(f"filament {q['slot']} {q['name']} {q['material']}" for q in spools if q["slot"] in need), *(p.get("to_load") or []), *mix_words(cols, p)]
     if cut["pins"]:
         kinds = sorted({(q["d"], q["h"]) for q in cut["pins"]}, reverse=True)
         head.append(f"every joint has holes for pins; the {len(cut['pins'])} pins ({', '.join(f'{d:g} mm thick, {h:g} long' for d, h in kinds)}) have a file of their own. "
@@ -1002,7 +1113,7 @@ REDRAW = ("Redraw the main subject of the picture as a solid plastic toy with th
 
 
 def _only(cols: list) -> str:
-    names = [c["name"] if not c["name"].startswith("#") else c["hex"] for c in cols]
+    names = list(dict.fromkeys(c["name"].split(" #")[0] if not c["name"].startswith("#") else c["hex"] for c in cols))
     return "" if not names else f": only {', '.join(names)}" if len(names) > 1 else f": only {names[0]}"
 
 
@@ -1044,9 +1155,10 @@ def base_design(fig: Figure, cols: list, words: str, base: str, title: str) -> d
         high = max(6.0, 0.07 * h, lines * cap * 1.45 + 4)
         wide = max(w + 6, n * 0.82 * cap + 8)
         round_ = base == "round" and not words
-        lum = [P._lab(np.array([[P._rgb(c["hex"])]], np.uint8))[0, 0][0] for c in cols]
+        real = X.real(cols)
+        lum = [P._lab(np.array([[P._rgb(c["hex"])]], np.uint8))[0, 0][0] for c in real]
         bc = int(np.argmin(lum))                       # dark letters bleed less into a light base than the other way round, but
-        tc = int(np.argmax([U.contrast(c["hex"], cols[bc]["hex"]) for c in cols]))       # a dark base looks like a base
+        tc = int(np.argmax([U.contrast(c["hex"], cols[bc]["hex"]) for c in real]))       # a dark base looks like a base
         if round_:
             parts.append({"id": "base", "shape": "cylinder", "color": bc + 1, "d": float(np.hypot(w, d)) * 0.8 + 6, "h": high, "chamfer": 0.8})
         else:
@@ -1065,7 +1177,7 @@ def _brief(jid: str, p: dict, pic: Optional[str], notes: list) -> dict:
     import mesh3d
     wish, words, extra = p.get("prompt") or "", p.get("words") or "", p.get("dimensions") or ""
     said = f"{wish}\n{extra}"
-    out = {"way": p["kind"], "subject": wish, "words": words, "base": p["base"], "dims": [], "longest": None}
+    out = {"way": p["kind"], "subject": wish, "words": words, "base": p["base"], "dims": [], "longest": None, "wanted": []}
     if S._llm_ready():
         text = f"The user asks for: {wish or '(only the picture)'}" + (f"\nSizes: {extra}" if extra else "") + (f"\nWords to put on it: {words}" if words else "")
         ans = _ask(jid, BRIEF_SYSTEM, [mesh3d._img_part(Path(pic)), {"type": "text", "text": text}] if pic else text, 1500, 0.1)
@@ -1080,6 +1192,10 @@ def _brief(jid: str, p: dict, pic: Optional[str], notes: list) -> dict:
         out["dims"] = printsize.from_answer([q for q in rows if q.get("of") != "longest"], said, p.get("units") or "mm")
         long_ = printsize.from_answer([q for q in rows if q.get("of") == "longest"], said, p.get("units") or "mm")
         out["longest"] = long_[0]["mm"] if long_ and 5 <= long_[0]["mm"] <= MOST_MM else None
+        for i, q in enumerate(ans.get("wanted") or []):
+            h = P.hex_colour(q.get("hex")) if isinstance(q, dict) else None
+            if h and i < 8:
+                out["wanted"].append((h, 1 / (1 + 0.3 * i)))
         if p.get("filaments_from") != "given":
             got = []
             for q in ans.get("filaments") or []:
@@ -1097,7 +1213,7 @@ def _brief(jid: str, p: dict, pic: Optional[str], notes: list) -> dict:
             if cols:                                   # the support that is loaded stays; the colours keep the places they have in the printer
                 cols, sup, new = U.onto(p.get("rack") or [], [{k: v for k, v in c.items() if k != "slot"} for c in cols], sup or p.get("support"))
                 p["to_load"] = new
-                p.update(colors=cols, support=sup, auto_colors=False)
+                p.update(colors=cols, support=sup, auto_colors=False, said_filaments=True)
             elif sup:
                 p["support"] = {k: v for k, v in sup.items() if k != "slot"}
         n = ans.get("max_colors")
@@ -1170,7 +1286,7 @@ def run_create(client, jid: str) -> None:
     shown = [x for x in (pic, draw) if x]
     try:
         if p.get("design"):
-            b = {"way": "design", "words": p.get("words") or "", "dims": [], "base": "none", "subject": "", "longest": None}
+            b = {"way": "design", "words": p.get("words") or "", "dims": [], "base": "none", "subject": "", "longest": None, "wanted": []}
         else:
             b = _brief(jid, p, pic, notes)
         dims, read = _dims(jid, p, notes, work, printsize.from_text(p.get("dimensions") or "", p.get("units") or "mm"), b["dims"])
@@ -1183,33 +1299,42 @@ def run_create(client, jid: str) -> None:
         if draw and p["kind"] == "auto" and any(d["of"] == "other" for d in dims):
             b["way"] = "shape"                          # a drawing with inner sizes is a thing to build, not to sculpt
         if b["way"] == "design":
-            design = P.normalise(p["design"], cols or None, False, bool(pic))
+            design = P.normalise(p["design"], None if p["kind"] == "color_chart" or any(c.get("mix") for c in p["design"]["colors"]) else cols or None, False, bool(pic))
+            cols = design["colors"] if any(c.get("mix") for c in design["colors"]) else cols
             built, fig = build_all(design, None, picp, nozzle, layer, dims), None
             text = _asked(p, wish or design["title"], words, dims)
         elif b["way"] == "figure":
             text = _asked(p, wish, words, [d for d in dims if d["of"] in printsize.OVERALL])
             fig = None
+            # 5.71.0: drawn in every colour the filaments can make together; freely when the best of all owned ones are picked afterwards
+            free = bool(p.get("owned")) and p.get("filaments_from") != "given" and not p.get("said_filaments")
+            hues = [] if free else with_mixes(p, cols)
             for again in range(2 if p.get("review", True) and can_look() else 1):
-                g2, pic2 = sculpt(client, jid, job, b["subject"], pic or draw, cols, again=again)
+                g2, pic2 = sculpt(client, jid, job, b["subject"], pic or draw, hues, again=again)
                 S._update(jid, progress="making the model solid")
                 f2 = Figure(g2, size or FIGURE_MM, p.get("size_of") or "auto")
                 f2.thicken(max(1.2, 3 * nozzle), (printsize.fit(f2.size, dims) if overall else None) or 1.0)
-                pal = cols or [{"name": h, "hex": h} for h in printmodel.choose_palette(f2.surface, _most(p))]
+                want2 = wanted_of(f2.surface)
+                q2 = {**p}
+                more2: list = []
+                pal = pick(q2, cols, want2, more2) or [{"name": h, "hex": h} for h in printmodel.choose_palette(f2.surface, _most(p))]
+                pal = with_mixes(q2, pal, want2)
                 bare = P.normalise({"title": "figure", "colors": pal, "parts": [{"id": "figure", "shape": "model"}]}, None, True, False)
                 ins = inspect(jid, bare, build_all(bare, f2, None, nozzle, layer), f2, work, f"{b['subject']} (the figure alone; a base and words come later)", shown, nozzle)
                 bad = [q for q in (ins or {}).get("problems", []) if q["kind"] in R.SERIOUS]
                 if fig is None or len(bad) < worst:
-                    glb, plain, fig, worst = g2, pic2, f2, len(bad)
+                    glb, plain, fig, worst, chosen = g2, pic2, f2, len(bad), (pal, q2, more2)
                 if not bad:
                     break
                 notes.append(("the first sculpture had faults (" if not again else "the second one had some too (") + "; ".join(R.in_words(bad))[:300] + ")"
                              + (", so it was sculpted once more" if not again else ", and the better one was taken"))
             notes += [x for x in fig.notes if x not in notes]
-            if not cols:
-                cols = [{"name": h, "hex": h} for h in printmodel.choose_palette(fig.surface, _most(p))]
+            cols = chosen[0]
+            p.update(chosen[1])
+            notes += chosen[2]
             base = b["base"]
-            design = P.normalise(base_design(fig, cols, words, base if base != "auto" or not words else "rect", (wish or words or job["name"])[:60]),
-                                 None, True, False)
+            design = settle(P.normalise(base_design(fig, cols, words, base if base != "auto" or not words else "rect", (wish or words or job["name"])[:60]),
+                                        None, True, False), p)
             built = build_all(design, fig, None, nozzle, layer)
             files = {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
             if len(design["parts"]) > 1 and p.get("review", True):         # its base and lettering can still be put right
@@ -1218,6 +1343,8 @@ def run_create(client, jid: str) -> None:
         else:
             fig = None
             text = _asked(p, wish, words, dims, read)
+            if cols:
+                cols = with_mixes(p, pick(p, cols, b["wanted"], notes))
             brief = text + "\n" + U.setup_text(p, cols, p.get("support"))
             if pic:
                 brief += "\nThe picture is attached. You can use it as the shape \"picture\" (traced in the filament colors) or only as a guide."
@@ -1235,6 +1362,10 @@ def run_create(client, jid: str) -> None:
             notes.append("printed solid (100% infill), because light has to shine through evenly")
         if p["kind"] == "fit_test":
             notes.append("try the pin in each hole and enter the number of the first one it slides through freely in Settings, 3D printing, Room between fitting parts")
+        if any(c.get("mix") for c in design["colors"]):
+            design = settle(design, p)
+            cols = cols and design["colors"]
+            built = build_all(design, fig, picp, nozzle, float(p["layer"]), dims if not fig else None)
         design, built = _to_size(design, built, p, dims, fig, picp, notes)
         p["dims_used"] = dims if not fig else [d for d in dims if d["of"] in printsize.OVERALL]
         design, built = _lay(design, built, p, fig, picp, notes, hint=fig is None)
@@ -1304,6 +1435,24 @@ text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,"of":"width"|"depth"|"height" ONLY 
 "kind":"length"|"diameter"|"radius"|"angle"}]}"""
 
 
+def painted_fig(client, jid: str, job: dict, fig: Figure, how: str, cols: list, work: Path, notes: list) -> tuple:
+    """(the Figure in its new colours, the job's files for it)."""
+    p = job["params"]
+    base = X.real(cols) or ([] if p.get("owned") else p.get("rack_colors") or [])
+    only = list(dict.fromkeys(c["name"].split(" #")[0] for c in with_mixes(p, base) if not c["name"].startswith("#")))
+    glb, plain = paint_it(client, jid, job, fig, how, only, work, notes)
+    out = Figure(glb, foot=False)
+    p["figure"] = out.args
+    return out, {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
+
+
+def palette_of(fig: Figure) -> list:
+    """The colours of a .3mf, its mixed ones included."""
+    pal, mixes = fig.info["palette"], fig.info.get("mixes") or []
+    n = len(pal) - len(mixes)
+    return [{"name": h, "hex": h} for h in pal[:n]] + [{"name": f"{X.name_of(h)} {h}", "hex": h, "mix": t} for h, t in zip(pal[n:], mixes)]
+
+
 def run_edit(client, jid: str) -> None:
     import mesh3d
     import studio
@@ -1329,27 +1478,42 @@ def run_edit(client, jid: str) -> None:
             if fa.get("stains") and not cols:            # the same colours: what was covered stays covered
                 fig.stains = fig.args["stains"] = fa["stains"]
             notes += fig.notes if not old else []
+            if p.get("paint"):
+                fig, files = painted_fig(client, jid, job, fig, p["paint"], cols, work, notes)
         if not old:
             pal = fig.info.get("palette")
             own = bool(pal) and not cols
-            have = [{"name": h, "hex": h} for h in (pal or (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"]))]
+            have = palette_of(fig) if pal else [{"name": h, "hex": h} for h in (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"])]
+            if not pal and fig.info["coloured"]:         # 5.71.0: in the user's filaments and what they can be mixed to, not in four colours nobody owns
+                want = wanted_of(fig.surface)
+                cols = with_mixes(p, pick(p, cols or p.get("rack_colors") or [], want, notes), want)
             old = P.normalise({"title": job["name"], "colors": cols or have, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
         elif cols:                                      # new filaments: number for number, a colour that is left out keeps its place
-            rest = [{k: v for k, v in c.items() if k != "slot"} for c in old["colors"][len(cols):]]
-            old = {**old, "colors": [*cols, *rest][:4]}
+            rest = [{k: v for k, v in c.items() if k != "slot"} for c in X.real(old["colors"])[len(cols):]]
+            old = {**old, "colors": X.refresh([*[*cols, *rest][:4], *[c for c in old["colors"] if c.get("mix")]])}
+        if fig and (p.get("mix") == "on" or p.get("paint") or cols and p.get("mix") != "off") and p.get("old_design") and fig.info["coloured"] and not own \
+                and not any(old["colors"][q["color"] - 1].get("mix") for q in old["parts"]):
+            want = wanted_of(fig.surface)
+            old = {**old, "colors": with_mixes(p, pick(p, old["colors"], want, notes) if p.get("paint") else old["colors"], want)}
+        elif p.get("mix") == "off" and any(c.get("mix") for c in old["colors"]):
+            old = {**old, "colors": X.real(old["colors"]), "parts": [{**q, "color": q["color"] if not (m := old["colors"][q["color"] - 1].get("mix")) else m[0]} for q in old["parts"]]}
         sup = p.get("support")
         if sup and any(c.get("slot") == sup.get("slot") for c in old["colors"]):
             old = {**old, "colors": [{k: v for k, v in c.items() if k != "slot"} for c in old["colors"]]}      # everything is given a slot afresh
-        if len(old["colors"]) > 4 - bool(sup):
-            raise RuntimeError(f"the print has {len(old['colors'])} colours and one of the 4 filaments is the support: name the {4 - bool(sup)} colours to use (filaments)")
+        if len(X.real(old["colors"])) > 4 - bool(sup):
+            raise RuntimeError(f"the print has {len(X.real(old['colors']))} colours and one of the 4 filaments is the support: name the {4 - bool(sup)} colours to use (filaments)")
         old = {**old, "measures": []}
+        if (change or p.get("words")) and not fig and p["filaments_from"] is None and not any(c.get("mix") for c in old["colors"]):          # what a change may use besides
+            old["colors"] = with_mixes(p, old["colors"])
+        if any(c.get("mix") for c in old["colors"]):
+            cols = old["colors"]                         # the list is settled: the model copies numbers, not colours
         design = json.loads(json.dumps(old))
         only_fig = all(q["shape"] == "model" for q in old["parts"])
         sizes = [] if only_fig else dims
         wish = "; ".join(x for x in (change, f"put these words on it, spelled exactly so: {words}" if words else "") if x)
         if not wish and sizes and S._llm_ready():
             wish = "make it match the sizes given" + (" and the drawing" if draw else "")
-        trial = lambda d: build_all(d, fig, pic, nozzle, layer, sizes)                             # noqa: E731
+        trial = lambda d: build_all(d, fig, pic, nozzle, float(p["layer"]), sizes)                 # noqa: E731
         raw, asked = {}, _asked(p, wish, "", sizes, read)
         if wish:
             S._update(jid, progress="working out the change")
@@ -1362,8 +1526,19 @@ def run_edit(client, jid: str) -> None:
             content = [*(mesh3d._img_part(Path(x), 1600) for x in shown), {"type": "text", "text": text}] if draw else text
             design, built, raw = make_design(jid, EDIT_SYSTEM, content, cols and design["colors"], fig is not None, pic is not None, trial, 4 - bool(sup))
             own = own and [c["hex"] for c in design["colors"]] == [c["hex"] for c in old["colors"]]
+            how = str(raw.get("paint") or "").strip()[:600] if isinstance(raw, dict) else ""
+            if how and fig and not p.get("paint"):       # "colour it like a soldier": said as a change
+                fig, files = painted_fig(client, jid, job, fig, how, cols, work, notes)
+                want = wanted_of(fig.surface)
+                design = {**design, "colors": with_mixes(p, pick(p, X.real(cols) or p.get("rack_colors") or [], want, notes) or design["colors"], want)}
+                design["parts"] = [{**q, "color": min(q["color"], len(X.real(design["colors"])))} for q in design["parts"]]
+                design, own, cols = P.normalise(design, None, True, pic is not None), False, design["colors"]
+            design = settle(design, p)
+            layer = float(p["layer"])
+            built = trial(design)
         else:
-            design = P.normalise(design, None, fig is not None, pic is not None)
+            design = settle(P.normalise(design, None, fig is not None, pic is not None), p)
+            layer = float(p["layer"])
             built = trial(design)
         again = str(raw.get("reshape") or "").strip() if isinstance(raw, dict) else ""
         if again and fig:
@@ -1407,10 +1582,12 @@ def run_check(client, jid: str) -> None:
         fig.surface.points = fig.surface.points - np.array([0, 0, z0])
         fig.solid = fig.solid.translate((0, 0, -z0))
         pal = fig.info.get("palette")
-        cols = p["colors"] or [{"name": h, "hex": h} for h in (pal or (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"]))]
-        if len(cols) > 4 - bool(p.get("support")):
+        cols = p["colors"] or (palette_of(fig) if pal else [{"name": h, "hex": h} for h in (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"])])
+        if p["colors"] and fig.info["coloured"]:
+            cols = with_mixes(p, cols, wanted_of(fig.surface))
+        if len(X.real(cols)) > 4 - bool(p.get("support")):
             raise RuntimeError("the file uses 4 filaments, so there is none left for the support; name the colours to use (filaments)")
-        design = P.normalise({"title": job["name"], "colors": cols, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
+        design = settle(P.normalise({"title": job["name"], "colors": cols, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False), p)
         notes = list(fig.notes)
         design, built = _to_size(design, build_all(design, fig, None, float(p["nozzle"]), float(p["layer"])), p, p.get("dims") or [], fig, None, notes)
         design, built = _lay(design, built, p, fig, None, notes)
@@ -1433,6 +1610,9 @@ COMMON = """filaments: the spools in the printer, in the order they are loaded, 
     or "white PETG for supports" (under PLA). "3 colours and dissolvable support" is ["red", "white", "black", "dissolvable support"]. Left out: what the
     request says, else the remembered ones (set_3d_print_filaments), else colours that suit the object. For this print only: what the user says is LOADED in the
     printer goes to set_3d_print_filaments, once, and is left out here from then on.
+mix: colours made from the loaded filaments by thin layers in turns (yellow and black give olive green, red and yellow orange, black and white grey): "auto" (default: where the
+    object needs a colour no filament has), "on", or "off" (only plain filaments; quicker). They show on upright sides. When the user's whole collection is remembered
+    (set_3d_print_filaments with owned=true) and no filaments are named, the four that suit the object best are picked from it and the notes say what to load.
 width, depth, height: the overall size, as 90, "90 mm", "9 cm" or "3 1/2 in". dimensions: any other sizes in words ("hole 5 mm, 12 mm from the left edge,
     wall 3 mm"). drawing: a picture of a technical drawing or a sketch with sizes written on it; every size is read twice and measured on the result.
 units: what a bare number means: "mm" (default), "cm" or "in". size_mm with size_of ("height", "width", "depth", "auto" = longest side) scales the whole thing.
@@ -1457,7 +1637,8 @@ prompt: what to make, in the user's own words, with everything they said about s
 image: a reference picture, a logo or a photo of an object.
 kind: "auto" (default), "shape" (exact parts and lettering: signs, tags, stands, holders, brackets, boxes, logos; under a few minutes) or "figure" (a
     sculpted character, animal or object; drawn, then built like generate_3d_model: about 20-60 minutes) or "fit_test" (a small plate with five holes and a pin,
-    to find out how much room parts need on this printer; the answer goes into Settings, 3D printing).
+    to find out how much room parts need on this printer; the answer goes into Settings, 3D printing) or "color_chart" (a small numbered plate with a block for
+    each filament and each colour they can be mixed to: how they really look).
 Ready-made parts it can use by name: QR codes (a web address or Wi-Fi; read back as a check), a photo as a relief or a lithophane (image), screw threads for jars and
     caps, gears, Gridfinity bins and plates, screw holes, heat-set inserts and nuts.
 base: for a figure: "auto", "none", "round" or "rect" (words always get a rect base with the letters on its front).
@@ -1469,6 +1650,8 @@ For a game model use generate_3d_model instead."""
 DOC_EDIT = """Change something printable: an earlier create_3d_print job (pass its job_id as model) or any 3D file (.3mf, .stl, .glb, .obj).
 model: the job_id or file. change: what to change, in plain words ("add a key ring hole", "cut it flat at the back", "make the base round", "write
     MILO on the front", "give the fox a hat"). words: text to add, spelled exactly.
+paint: colours for a model that has none, or new ones, in words by part: "woodland camouflage uniform, gun metal rifle, tan boots, light skin". The model is coloured
+    on pictures of its six sides and its form stays as it is; then the best filaments and mixes are chosen. 5-10 minutes.
 filaments alone recolours it; a size alone resizes it; supports, quality, strength or copies alone set it up afresh. What you leave out ("keep") stays
     as the earlier job had it. image: optional, a logo or picture to put on it.
 Exact things (holes, bases, lettering, cuts, size, colours) are done on the solid model. A change to a figure's own form (pose, clothes, face) is
@@ -1483,6 +1666,8 @@ ASK THE USER, when they have not said (one short question, not a list; else go o
 - which filaments are loaded, colours AND kinds, but only when none are remembered (see RIGHT NOW). One can be a support: dissolvable (PVA or BVOH) or
   snap-off. As soon as they say what is loaded ("I have red, white, black and yellow"), call set_3d_print_filaments: it is remembered for every later
   print and chat. "I swapped the yellow for blue" is slot=4, filaments=["blue"]. Never ask for them again.
+- "These are all the filaments I have: ..." is their collection: set_3d_print_filaments with owned=true. Which colours four of them can make, and which four suit an
+  object: suggest_3d_print_colors.
 - how large it should be, and which sizes have to be exact (it must fit something, hold something, take a screw).
 - what it is for: something to look at, or something that carries weight.
 PASS ON everything they said: the prompt in their own words, words for lettering, filaments as a list, width / depth / height, dimensions for the other
@@ -1499,6 +1684,13 @@ WHAT WORKS
 - Larger than 270 mm: it is cut into pieces with pins, one file for each. Say how large it may be.
 - When parts have to fit each other for the first time: kind="fit_test" is a small piece (under an hour) that shows how much room this printer needs.
 - Few colours at few heights: each layer with several colours costs changes and prime tower.
+
+COLOURS
+- Four filaments make more than four colours: thin layers of two or three take turns and the eye blends them (Snapmaker calls it Full Spectrum). White, black, yellow and red
+  also give orange, olive green, browns, greys, pinks. Blue, purple and a bright green need a blue or cyan spool.
+- They show on upright sides 3 mm or higher, not on flat tops, and take 0.1 mm layers, so the print takes longer: mix="off" goes without.
+- The colours in the pictures are a forecast. kind="color_chart" prints them small with the user's own spools; do that before a long print.
+- A model without colours: edit_3d_print with paint="which part has which colour".
 
 SUPPORTS
 - They are placed by themselves and checked in the sliced file. Overhangs up to 45 degrees need none.
@@ -1519,6 +1711,76 @@ def loaded_text() -> str:
     cols, sup = U.filaments(PRINT_FILAMENTS)
     return ", ".join(f"{q['slot']} {q['name']} {q.get('material') or PRINT_MATERIAL}" + (" (support)" if q["use"] == "support" else "")
                      for q in sorted([*cols, *([sup] if sup else [])], key=lambda q: q["slot"]))
+
+
+def collection() -> list:
+    """Every colour spool the user has, those in the printer included; [] when only the loaded ones are known."""
+    if not PRINT_OWNED:
+        return []
+    got = U.many(PRINT_OWNED)
+    have = {(q["hex"], q.get("material") or PRINT_MATERIAL) for q in got}
+    return got + [q for q in U.filaments(PRINT_FILAMENTS)[0] if (q["hex"], q.get("material") or PRINT_MATERIAL) not in have]
+
+
+def remember_owned(filaments) -> str:
+    """5.71.0: the user's whole collection; the best four of it are picked for each print."""
+    import livesettings
+    got = U.many(filaments)
+    livesettings.change({"PRINT_OWNED": ", ".join(U.spool_text(q) for q in got)})
+    if not got:
+        return "The collection is forgotten. Prints use what is loaded."
+    return f"Remembered: {len(got)} filaments ({', '.join(q['name'] for q in got)}). From now on each print picks the four of them that suit it best and says what to load.\n\n" + suggest()
+
+
+def suggest(filaments=None, wanted: Optional[list] = None, model: Optional[str] = None) -> str:
+    """Which four to load and what they can make, in words."""
+    pool = U.many(filaments) if filaments else collection() or U.filaments(PRINT_FILAMENTS)[0]
+    if not pool:
+        raise ValueError("no filaments are known: name them (filaments), or remember them first with set_3d_print_filaments")
+    try:
+        rack = U.filaments(PRINT_FILAMENTS)[0]
+    except ValueError:
+        rack = []
+    want = []
+    for w in wanted or []:
+        c = U.colour("#" + X.NAMES[str(w).strip().lower()] if str(w).strip().lower() in X.NAMES else w)
+        want.append((c["hex"], 1.0, str(w)))
+    if model:
+        s, info = printmodel.load(Path(model))
+        if not info["coloured"]:
+            if not want:
+                raise ValueError("this model has no colours: say which it should have (wanted), or colour it with edit_3d_print and paint=\"which part has which colour\"")
+        else:
+            s.sample()
+            want += [(h, w, X.name_of(h)) for h, w in wanted_of(s)]
+    said = bool(want)
+    want = want or [("#" + X.NAMES[n], 1.0, n) for n in X.COMMON]
+    if len(pool) > 4:
+        got = X.best(pool, [(h, w) for h, w, _ in want], 4, rack, PRINT_MATERIAL)
+        four = got["filaments"]
+    else:
+        four = pool
+    names = ", ".join(q["name"] for q in four)
+    out = [f"{'Best four for these colours' if said else 'The four that make the most colours'} out of {len(pool)}: {names}." if len(pool) > 4 else f"With {names}:"]
+    if len(pool) > 4 and rack:
+        cols, _, load = U.onto(rack, [{k: v for k, v in q.items() if k != "slot"} for q in four])
+        out.append("Slots: " + ", ".join(f"{q['slot']} {q['name']}" for q in sorted(cols, key=lambda q: q["slot"])) + (". Swap: " + "; ".join(load) if load else ". That is what is loaded now."))
+        four = cols
+    if not X.fits(four, PRINT_MATERIAL):
+        return "\n".join(out + ["They are not of one kind of plastic, so they cannot be mixed."])
+    mixes = X.offer(four)
+    out.append("They can be mixed to: " + "; ".join(f"{e['name']} {e['hex'] if e['hex'] not in e['name'] else ''}".strip() + f" ({X.in_words(e, four)})" for e in mixes) + ".")
+    if said:
+        every = [(c["hex"], c["name"]) for c in four] + [(e["hex"], f"{e['name']} ({X.in_words(e, four)})") for e in [X.entry(four, [i + 1 for i in t]) for t, _ in X.recipes(len(four))]]
+        labs = X._labs([h for h, _ in every])
+        rows = []
+        for h, _, n in want:
+            d = np.linalg.norm(labs - X._labs([h])[0], axis=1)
+            i = int(d.argmin())
+            rows.append(f"{n} {h}: {every[i][1]} {every[i][0]}, " + ("close" if d[i] < 12 else "similar" if d[i] < 25 else "NOT close: no filament for it"))
+        out.append("For each colour the nearest: " + "; ".join(rows) + ".")
+    out.append("The colours are a forecast from Snapmaker's printed samples. create_3d_print with kind=\"color_chart\" prints a small chart of them with these spools.")
+    return "\n".join(out)
 
 
 def remember(filaments, slot: Optional[int] = None) -> str:
@@ -1549,6 +1811,8 @@ def guide_text() -> str:
         rows.append("- filaments loaded in the printer, remembered: " + ", ".join(f"{q['slot']} {q['name']} {q.get('material') or PRINT_MATERIAL}" + (" (support)" if q["use"] == "support" else "")
                                                                  for q in U.loaded(cols, sup, PRINT_MATERIAL)) if cols or sup else
                     "- no filaments are remembered: ask which are loaded and call set_3d_print_filaments")
+        if own := collection():
+            rows.append(f"- the user owns {len(own)} filaments: {', '.join(q['name'] for q in own)}. Each print picks the best four when none are named")
     except ValueError as exc:
         rows.append(f"- the remembered filaments cannot be read: {exc}")
     rows.append("- " + status_line())
@@ -1566,9 +1830,10 @@ Strong, Brim = Literal["light", "normal", "strong", "solid"], Literal["auto", "o
 # a change says "keep" for what stays as the earlier job had it
 KSup, KStyle, KUse = Literal["keep", "auto", "none", "everywhere", "plate_only"], Literal["keep", "auto", "tree", "normal"], Literal["keep", "auto", "all", "interface"]
 Split, KSplit, Lie = Literal["auto", "off"], Literal["keep", "auto", "off"], Literal["keep", "best"]
+Mix, KMix = Literal["auto", "on", "off"], Literal["keep", "auto", "on", "off"]
 KQual, KStrong, KBrim = Literal["keep", "draft", "standard", "fine"], Literal["keep", "light", "normal", "strong", "solid"], Literal["keep", "auto", "on", "off"]
 DEFAULTS = {"supports": "auto", "support_style": "auto", "support_use": "auto", "support_angle": None, "brim": "auto", "ironing": False, "fuzzy_skin": False,
-            "copies": 1, "split": "auto", "infill": None, "walls": None, "pattern": None, "nozzle": 0.4, "layer": None}
+            "copies": 1, "split": "auto", "mix": "auto", "infill": None, "walls": None, "pattern": None, "nozzle": 0.4, "layer": None}
 
 
 def register(server) -> None:
@@ -1595,6 +1860,10 @@ def register(server) -> None:
             q["layer"] = round(noz * U.QUALITY[a.get("quality") or "standard"], 2)
         else:
             q["layer"] = old["layer"]
+        q["layer_given"] = bool(a.get("layer_mm"))
+        q["quality"] = a.get("quality") or old.get("quality")
+        if old and not a.get("quality") and not a.get("layer_mm"):              # an earlier job's thin layers stay
+            q["layer_given"] = bool(old.get("layer_given"))
         st = U.STRENGTH[a["strength"]] if a.get("strength") else {k: old.get(k) for k in ("infill", "walls", "pattern")}
         q["infill"] = int(S._check_range("infill", a["infill"], 0, 100)) if a.get("infill") is not None else st.get("infill")
         q["walls"] = int(S._check_range("walls", a["walls"], 1, 10)) if a.get("walls") is not None else st.get("walls")
@@ -1613,6 +1882,11 @@ def register(server) -> None:
             c2, s2 = [], None
         q["rack"] = sorted([*c2, *([s2] if s2 else [])], key=lambda x: x["slot"])
         q["filaments_from"] = "given" if cols else None
+        q["rack_colors"] = [dict(x) for x in c2]
+        try:
+            q["owned"] = [] if cols else [x for x in collection() if U.family(x.get("material") or PRINT_MATERIAL) == U.family(q["material"])]
+        except ValueError:
+            q["owned"] = []
         if cols and not any(isinstance(x, dict) and x.get("slot") for x in a.get("filaments") or []):
             cols, sup, q["to_load"] = U.onto(q["rack"], [{k: v for k, v in c.items() if k != "slot"} for c in cols], sup)
         if not cols and loaded:
@@ -1671,7 +1945,7 @@ def register(server) -> None:
     def create_3d_print(library: str, prompt: Optional[str] = None, words: Optional[str] = None, image: Optional[str] = None, drawing: Optional[str] = None,
                         filaments: Optional[list[str]] = None, width: Size = None, depth: Size = None, height: Size = None,
                         dimensions: Optional[str] = None, units: Unit = None, size_mm: Optional[float] = None, size_of: Of = "auto",
-                        kind: Literal["auto", "shape", "figure", "fit_test"] = "auto", base: Literal["auto", "none", "round", "rect"] = "auto",
+                        kind: Literal["auto", "shape", "figure", "fit_test", "color_chart"] = "auto", mix: Mix = "auto", base: Literal["auto", "none", "round", "rect"] = "auto",
                         supports: Sup = "auto", support_style: Style = "auto", support_use: Use = "auto", support_angle: Optional[int] = None,
                         material: Optional[str] = None, nozzle: Noz = 0.4, quality: Qual = "standard", layer_mm: Optional[float] = None,
                         strength: Strong = "normal", infill: Optional[int] = None, walls: Optional[int] = None, infill_pattern: Fill = None,
@@ -1687,11 +1961,16 @@ def register(server) -> None:
             q.update(dims=[], dimensions="", size_mm=None, review=False)
             if q["colors"]:
                 q["colors"] = q["colors"][:1]
+        if kind == "color_chart":
+            if not X.fits(q["colors"], q["material"]):
+                raise ValueError("a color chart needs two or more colours of one kind of plastic: name them (filaments), or remember what is loaded (set_3d_print_filaments)")
+            design, prompt, text = X.chart(q["colors"]), "", ""
+            q.update(dims=[], dimensions="", size_mm=None, review=False, owned=[])
         if not (prompt or image or design or text or drawing):
             raise ValueError("say what to print (prompt), or give a picture (image) or a drawing with sizes (drawing)")
         inputs = _pictures(image, drawing)
         if design is not None:
-            design = P.normalise(design, q["colors"] or None, False, bool(image))
+            design = P.normalise(design, None if kind == "color_chart" else q["colors"] or None, False, bool(image))
         elif not S._llm_ready() and kind != "figure":
             raise ValueError("designing a print needs the prompt LLM (Settings, Language model). A figure works without it: kind=\"figure\".")
         elif kind == "figure" and not (prompt or image or drawing):
@@ -1705,8 +1984,8 @@ def register(server) -> None:
                         eta="2-10 minutes" if light else "2-10 minutes for exact shapes, 20-60 minutes for a figure")
 
     @S.mcp.tool(description=DOC_EDIT + "\n" + S.LIBRARY_NOTE + "\nseed, name: optional.\n\n" + S.MEDIA_NOTE + "\n\n" + S.REMOTE_NOTE)
-    def edit_3d_print(model: str, library: str, change: Optional[str] = None, words: Optional[str] = None, filaments: Optional[list[str]] = None,
-                      width: Size = None, depth: Size = None, height: Size = None, dimensions: Optional[str] = None, drawing: Optional[str] = None,
+    def edit_3d_print(model: str, library: str, change: Optional[str] = None, words: Optional[str] = None, filaments: Optional[list[str]] = None, mix: KMix = "keep",
+                      paint: Optional[str] = None, width: Size = None, depth: Size = None, height: Size = None, dimensions: Optional[str] = None, drawing: Optional[str] = None,
                       units: Unit = None, size_mm: Optional[float] = None, size_of: Of = "auto", image: Optional[str] = None, supports: KSup = "keep",
                       support_style: KStyle = "keep", support_use: KUse = "keep", support_angle: Optional[int] = None, material: Optional[str] = None,
                       nozzle: Optional[Noz] = None, quality: KQual = "keep", layer_mm: Optional[float] = None, strength: KStrong = "keep", infill: Optional[int] = None,
@@ -1716,6 +1995,7 @@ def register(server) -> None:
         a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         lib = S._check_library(library)
         change = S._check_text("change", change or "", 2000, required=False) or ""
+        paint = S._check_text("paint", paint or "", 600, required=False) or ""
         text = _words(words)
         path = S._media(model, "print", "model")
         m = re.fullmatch(r"([0-9a-f]{12})", model.strip())
@@ -1726,7 +2006,7 @@ def register(server) -> None:
         q = common(a, was, loaded=False)
         given = [k for k, v in a.items() if v is not None and k not in ("model", "library", "change", "words", "name", "seed", "review", "units", "size_of") and not (k == "orient" and v == "keep")]
         if not (change or text or given):
-            raise ValueError("say what to change: change, words, filaments, a size, or a print setting such as supports or strength")
+            raise ValueError("say what to change: change, words, paint, filaments, a size, or a print setting such as supports or strength")
         if (change or text or drawing) and not S._llm_ready():
             raise ValueError("working out a change needs the prompt LLM (Settings, Language model); filaments, one size and print settings work without it")
         inputs = _pictures(image, drawing)
@@ -1753,13 +2033,13 @@ def register(server) -> None:
         if old is None:
             inputs["model"] = path
         q["auto_colors"] = False
-        return S.submit(tool="edit_3d_print", workflow="print3d_edit" if change and "model" in inputs else "print3d_edit_light", kind="print3d",
+        return S.submit(tool="edit_3d_print", workflow="print3d_edit" if (change or paint) and "model" in inputs else "print3d_edit_light", kind="print3d",
                         library=lib, name=S.slug(name or (src or {}).get("name") or Path(path).stem, "print")[:48],
-                        params={"change": change, "words": text, "inputs": inputs, "old_design": old, "figure": mm, "seed": S._seed(seed), **q},
-                        model_label="manifold3d + Snapmaker Orca", eta="2-10 minutes, 20-60 minutes when a figure is sculpted again")
+                        params={"change": change, "paint": paint, "words": text, "inputs": inputs, "old_design": old, "figure": mm, "seed": S._seed(seed), **q},
+                        model_label="manifold3d + Snapmaker Orca", eta="5-10 minutes" if paint else "2-10 minutes, 20-60 minutes when a figure is sculpted again")
 
     @S.mcp.tool(description=DOC_CHECK + "\n" + S.LIBRARY_NOTE + "\nname: optional.\n\n" + S.MEDIA_NOTE)
-    def check_3d_print(model: str, library: str, filaments: Optional[list[str]] = None, width: Size = None, depth: Size = None, height: Size = None,
+    def check_3d_print(model: str, library: str, filaments: Optional[list[str]] = None, mix: Mix = "auto", width: Size = None, depth: Size = None, height: Size = None,
                        units: Unit = None, size_mm: Optional[float] = None, size_of: Of = "auto", supports: Sup = "auto", support_style: Style = "auto",
                        support_use: Use = "auto", support_angle: Optional[int] = None, material: Optional[str] = None, nozzle: Noz = 0.4,
                        quality: Qual = "standard", layer_mm: Optional[float] = None, strength: Strong = "normal", infill: Optional[int] = None,
@@ -1780,10 +2060,22 @@ def register(server) -> None:
     @S.mcp.tool(description="Remember which filaments are loaded in the user's 3D printer. Call it whenever the user says what they have loaded, e.g. \"I have red, "
                             "white, black and yellow\" or \"3 is now dissolvable support\"; do not ask them to open the Settings. It holds for every later print, in "
                             "every chat, until they say something else. filaments: all of them in order, up to 4, colours with the plastic when it is not PLA: "
-                            "[\"red\", \"white\", \"black PETG\", \"dissolvable support\"]. slot (1-4): only that one was swapped, filaments then names just the new "
+                            "[\"red\", \"white\", \"black PETG\", \"dissolvable support\"]. owned=true: it is the list of ALL filaments they have (up to 40), not what is in the printer; each "
+                            "print then picks the best four. slot (1-4): only that one was swapped, filaments then names just the new "
                             "one. An empty list forgets them. Answers at once and prints nothing.")
-    def set_3d_print_filaments(filaments: list[str] | str, slot: int | None = None) -> str:
+    def set_3d_print_filaments(filaments: list[str] | str, slot: int | None = None, owned: bool = False) -> str:
+        if owned:
+            return remember_owned(filaments)
         return remember(filaments, slot)
+
+    @S.mcp.tool(description="Which colours a set of 3D printing filaments can make, and which four of them to load. The printer mixes colours by laying thin layers of two or three "
+                            "filaments in turns. filaments: left out, all the user owns (or what is loaded). wanted: the colours an object should have, e.g. [\"olive green\", "
+                            "\"tan\", \"gun metal grey\"]; think them up from the object when the user names one. model: a job_id or 3D file whose colours are to be met. Neither: "
+                            "the four that make the most colours. Answers at once, prints nothing.")
+    def suggest_3d_print_colors(filaments: Optional[list[str]] = None, wanted: Optional[list[str]] = None, model: Optional[str] = None) -> str:
+        return suggest(filaments, wanted, S._media(model, "print", "model") if model else None)
+
+    S.suggest_3d_print_colors = suggest_3d_print_colors
 
     S.set_3d_print_filaments = set_3d_print_filaments
     S.create_3d_print, S.edit_3d_print, S.check_3d_print = create_3d_print, edit_3d_print, check_3d_print

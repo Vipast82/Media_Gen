@@ -81,7 +81,7 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
     Raises DesignError naming the part."""
     if not isinstance(design, dict):
         raise DesignError("the design must be an object with colors and parts")
-    cols = []
+    cols, mixed = [], []
     for i, c in enumerate(colours or design.get("colors") or []):
         c = c if isinstance(c, dict) else {"hex": c}
         h = hex_colour(c.get("hex"))
@@ -89,8 +89,14 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
             raise DesignError(f"color {i + 1} needs a hex value like #D02020")
         cols.append({"name": str(c.get("name") or h)[:40], "hex": h, **({"material": str(c["material"])[:20]} if c.get("material") else {}),
                      **({"slot": c["slot"]} if c.get("slot") in (1, 2, 3, 4) else {})})
-    if not 1 <= len(cols) <= 4:
+        if c.get("mix"):                               # 5.71.0: layers of two or three of the others in turns (printmix.py); they stand behind the real ones
+            mixed.append((i, [int(x) for x in c["mix"]]))
+            cols[-1] = {"name": cols[-1]["name"], "hex": h, "mix": mixed[-1][1]}
+    solid = len(cols) - len(mixed)
+    if not 1 <= solid <= 4 or len(mixed) > 12:
         raise DesignError("a design needs 1 to 4 colors, one per filament")
+    if any(i < solid or not 2 <= len(set(m)) <= 3 or not all(1 <= x <= solid for x in m) for i, m in mixed):
+        raise DesignError("a mixed color names 2 or 3 of the filaments and stands behind them in the list")
     parts, ids = [], set()
     raw = design.get("parts")
     if not isinstance(raw, list) or not raw:

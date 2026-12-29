@@ -98,11 +98,12 @@ def load(path: Path, size_mm: Optional[float] = None, axis: str = "auto") -> tup
     between 5 and 2000 mm, else millimetres."""
     path = Path(path)
     ext = path.suffix.lower()
-    label = None
+    label, mixes = None, []
     if ext == ".3mf":
         import print3mf
         got = print3mf.read(path)
         v, f, label, palette = got["vertices"], got["faces"], got["labels"], got["colors"]
+        mixes = got["mixes"]
         pal = np.array([P._rgb(c) for c in palette], np.uint8)
         rgb = lambda fi, b: pal[label[fi] - 1]                                       # noqa: E731
         coloured = len(palette) > 1
@@ -151,7 +152,7 @@ def load(path: Path, size_mm: Optional[float] = None, axis: str = "auto") -> tup
     lo, hi = v.min(0), v.max(0)
     v = v - np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
     return Surface(v, f, rgb, label), {"scale": k, "size_mm": [round(float(x), 2) for x in np.ptp(v, axis=0)],
-                                       "triangles": int(len(f)), "coloured": bool(coloured), "palette": palette}
+                                       "triangles": int(len(f)), "coloured": bool(coloured), "palette": palette, "mixes": mixes}
 
 
 # ================================================================== a closed solid
@@ -306,11 +307,11 @@ def _weighted(lab: np.ndarray) -> np.ndarray:
     return lab * np.array([L_WEIGHT, 1.0, 1.0], np.float32)
 
 
-def choose_palette(s: Surface, n: int) -> list:
+def choose_palette(s: Surface, n: int, shares: bool = False) -> list:
     """The n colours that tell the model's parts apart best, as filament suggestions, the most used first. Many small
     groups first (k-means in the weighted space), then the two groups whose joining loses least are joined until n are
     left; a group's size counts little, so the white of an eye is not given up for a second shade of the coat. Each
-    colour is taken from the lighter half of its group: the darker half is mostly shadow."""
+    colour is taken from the lighter half of its group: the darker half is mostly shadow. shares: [(colour, its share)] instead."""
     if s.points is None:
         s.sample()
     rng = np.random.default_rng(0)
@@ -337,7 +338,8 @@ def choose_palette(s: Surface, n: int) -> list:
     for g in groups:
         c = np.median(rgb[g][lab[g, 0] >= np.percentile(lab[g, 0], 55)], 0).astype(int)
         out.append((float(g.mean()), "#%02X%02X%02X" % tuple(c)))
-    return [h for _, h in sorted(out, reverse=True)]
+    out.sort(reverse=True)
+    return [(h, w) for w, h in out] if shares else [h for _, h in out]
 
 
 SHADE = 22.0                               # what a filament's shade costs: at 0.45 of its brightness 12, half of what tells black from a middle grey
@@ -409,9 +411,9 @@ def _thin_dark(pts: np.ndarray, light: np.ndarray, area: float, reach: float) ->
     return np.median(light[pick][i], 1) - light > 10.0
 
 
-def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float = 0.4) -> tuple:
+def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float = 0.4, extra: Optional[list] = None) -> tuple:
     """(filament number 1..n of every triangle, report). A model that came with filament numbers (.3mf) keeps them when
-    it is given its own palette back."""
+    it is given its own palette back. extra: what each colour costs besides (a mixed one has to be clearly nearer than a filament)."""
     from scipy import sparse
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
@@ -439,12 +441,21 @@ def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float
         cost_s = np.full((len(lab), n), 90.0, np.float32)
         line = _thin_dark(s.points, lab[:, 0] / L_WEIGHT, float(area.sum()), 4 * nozzle)
         price = np.where(np.linalg.norm(pal[:, 1:], axis=1) > 25, 1.5, 1.0) * SHADE           # dark yellow is brown: a coloured filament's shade costs more
-        for k in (1.0, 0.85, 0.7, 0.55, 0.45):
-            dark = np.array([[np.array(P._rgb(c), float) * k] for c in colours]).round().astype(np.uint8)
-            near = np.linalg.norm(lab[:, None] - _weighted(P._lab(dark)[:, 0])[None], axis=2) + price * (1 - k)
+        # 5.71.0: with mixed colours there is a grey beside the black and a white beside the tan, and highlights went to them in blotches: lighter shades count too
+        # then, and where a place has a hue, the hue counts more than how light it is
+        mixed = extra is not None and any(extra)
+        tints = (1.2, 1.45) if mixed else ()
+        less = np.where(np.linalg.norm(lab[:, 1:], axis=1) > 14, 0.5, 1.0)[:, None] if mixed else 1.0
+        for k in (1.0, 0.85, 0.7, 0.55, 0.45, *tints):
+            dark = np.array([[np.array(P._rgb(c), float) * k + max(0.0, k - 1) * 60] for c in colours]).round().clip(0, 255).astype(np.uint8)
+            gap = lab[:, None] - _weighted(P._lab(dark)[:, 0])[None]
+            gap[..., 0] *= less
+            near = np.linalg.norm(gap, axis=2) + price * abs(1 - k)
             if k < 1:                                  # not for a thin dark line on lighter ground (a mouth): that is drawn, not shade
                 near[line] = 90.0
             cost_s = np.minimum(cost_s, near)
+        if extra is not None:
+            cost_s = cost_s + np.asarray(extra, np.float32)[None]
     cost = np.zeros((len(f), n), np.float32)
     for q in probes:
         _, i = tree.query(q, k=4, workers=-1)

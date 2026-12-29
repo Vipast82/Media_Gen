@@ -6,7 +6,7 @@ export has neither. What was learned by running Snapmaker Orca 2.4.1 (2026-12-28
 
 - without a <plate> that lists the object its command line crashes;
 - "Application" must be "Snapmaker_Orca-<version>", or the project's settings are left out;
-- painted triangles: filament 1 = "4", 2 = "8", 3 = "0C", 4 = "1C".
+- painted triangles: filament 1 = "4", 2 = "8", 3 = "0C", 4 = "1C", and so on: a mixed colour (printmix.py) is filament 5 = "2C" and up.
 """
 from __future__ import annotations
 
@@ -21,11 +21,13 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
+import printmix
+
 CENTRE = (135.5, 136.0)                    # the middle of the U1's plate
 APP = "Snapmaker_Orca-2.4.1"
 CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
-PAINT = {1: "4", 2: "8", 3: "0C", 4: "1C"}
+PAINT = {1: "4", 2: "8", **{i: "%XC" % (i - 3) for i in range(3, 18)}}
 TYPES = ('<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
          '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
@@ -49,7 +51,7 @@ def _mesh_xml(oid: int, v: np.ndarray, f: np.ndarray, labels: Optional[np.ndarra
 
 
 def write(path: Path, title: str, parts: list, colours: list, spots: Optional[list] = None, settings: Optional[dict] = None,
-          thumbnail: Optional[bytes] = None) -> None:
+          thumbnail: Optional[bytes] = None, mixes: Optional[list] = None) -> None:
     """parts: [{"name", "color" (the filament's slot, 1-4), "vertices", "faces", "labels" (a filament per triangle) or None}], standing on
     z = 0 round the origin. settings: a slicer's whole project (the slicer service adds it); without it the file still
     carries the parts, their filaments and the filaments' colours. spots: where each copy stands, from the plate's middle."""
@@ -79,6 +81,8 @@ def write(path: Path, title: str, parts: list, colours: list, spots: Optional[li
     if settings is None:
         settings = {"name": "project_settings", "from": "project", "version": APP.split("-")[1],
                     "filament_colour": [q["hex"] for q in colours], "filament_type": [str(q.get("material") or "PLA").replace("Support For ", "").split()[0] for q in colours]}
+        if mixes:
+            settings["mixed_filament_definitions"] = printmix.rows(mixes)
     tmp = Path(str(path) + ".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
         z.writestr("[Content_Types].xml", TYPES)
@@ -174,11 +178,12 @@ def read(path: Path) -> dict:
                         labels_of[(oid, p.get("id"))] = m.get("value")
                 if p.get("subtype") not in (None, "normal_part"):
                     ext[(oid, p.get("id"))] = -1      # a modifier or a support blocker: not printed
-    colors = []
+    colors, mixes = [], []
     if "Metadata/project_settings.config" in names:
         try:
-            colors = [c[:7].upper() for c in json.loads(z.read(names["Metadata/project_settings.config"])).get("filament_colour") or []
-                      if re.match(r"#[0-9A-Fa-f]{6}", str(c))]
+            conf = json.loads(z.read(names["Metadata/project_settings.config"]))
+            colors = [c[:7].upper() for c in conf.get("filament_colour") or [] if re.match(r"#[0-9A-Fa-f]{6}", str(c))]
+            mixes = [t for t in printmix.turns_of(conf.get("mixed_filament_definitions")) if max(t) <= len(colors) and len(set(t)) in (2, 3)]
         except (ValueError, AttributeError):
             colors = []
     unit = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0, "inch": 25.4, "foot": 304.8, "meter": 1000.0}
@@ -236,7 +241,16 @@ def read(path: Path) -> dict:
     dflt = ["#FFFFFF", "#D02020", "#2050D0", "#202020"]
     pal = [colors[u - 1] if u <= len(colors) else dflt[(u - 1) % 4] for u in used]
     remap = {u: i + 1 for i, u in enumerate(used)}
-    if len(used) > 4:                                 # keep the four that cover most, the rest go to the nearest
+    more: list = []
+    real = [u for u in used if u <= len(colors)]
+    mixed = [u for u in used if len(colors) < u <= len(colors) + len(mixes)]
+    need = sorted(set(real) | {i for u in mixed for i in mixes[u - len(colors) - 1]})
+    if mixed and len(real) + len(mixed) == len(used) and len(need) <= 4 and len(mixed) <= printmix.MOST:       # 5.71.0: mixed colours stay mixed
+        more = [[need.index(i) + 1 for i in mixes[u - len(colors) - 1]] for u in mixed]
+        pal = [colors[u - 1] for u in need]
+        pal += [printmix.blend([pal[i - 1] for i in t]) for t in more]
+        remap = {**{u: need.index(u) + 1 for u in real}, **{u: len(need) + 1 + i for i, u in enumerate(mixed)}}
+    elif len(used) > 4:                               # keep the four that cover most, the rest go to the nearest
         import printshape as P
         cnt = sorted(used, key=lambda u: -(lab == u).sum())
         keep = sorted(cnt[:4])
@@ -244,4 +258,4 @@ def read(path: Path) -> dict:
         remap = {u: 1 + min(range(4), key=lambda i: float(np.linalg.norm(lk[u] - lk[keep[i]]))) for u in used}
         pal = [pal[used.index(u)] for u in keep]
     return {"vertices": np.concatenate(V) * scale, "faces": np.concatenate(F),
-            "labels": np.vectorize(remap.get)(lab).astype(int), "colors": pal, "parts": parts, "filaments": len(used)}
+            "labels": np.vectorize(remap.get)(lab).astype(int), "colors": pal, "mixes": more, "parts": parts, "filaments": len(used)}

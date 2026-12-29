@@ -1409,12 +1409,14 @@ Made for the Snapmaker U1 (four filaments, 270 mm cube). How it works, the limit
 Nothing is ever sent to the printer: the job returns a project to open in Snapmaker Orca.
 
 **create_3d_print**(library, prompt, words, image, drawing, filaments, width, depth, height, dimensions, units, size_mm, size_of="auto", kind="auto",
-base="auto", supports="auto", support_style="auto", support_use="auto", support_angle, material, nozzle=0.4, quality="standard", layer_mm,
+base="auto", supports="auto", support_style="auto", support_use="auto", support_angle, material, mix="auto", nozzle=0.4, quality="standard", layer_mm,
 strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, split="auto", orient="keep", simplify=true, review=true, design, seed, name).
 - `prompt` what to make; `words` the text that must be on it, spelled exactly; `image` a reference picture or a logo.
 - `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 2-10 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
-  built with generate_3d_model, made solid; 20-60 minutes), `"auto"` (the LLM decides) or `"fit_test"` (five holes and a pin: how much
-  room parts need on this printer).
+  built with generate_3d_model, made solid; 20-60 minutes), `"auto"` (the LLM decides) `"fit_test"` (five holes and a pin: how much
+  room parts need on this printer) or `"color_chart"` (a numbered block for every filament and every colour they can be mixed to).
+- `mix` (5.71): colours made from the filaments by thin layers in turns. `"auto"`: where the object needs a colour no filament has; `"off"`: never. They need layers of about
+  0.1 mm, so a print takes about twice as long, and they show on upright sides only.
 - `filaments`: up to 4 spools in the order they are loaded, by colour and kind: `["red", "white PETG", "#1A1A1A", "dissolvable support"]`. One of
   them can be the support: "dissolvable support" or "PVA", "BVOH", "support for PLA", "white PETG for supports". Left out: what the prompt says ("3
   colours and dissolvable support"), else Settings, 3D printing, else colours that suit.
@@ -1436,16 +1438,21 @@ strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fu
   the side that needs the fewest supports.
 - `design`: a design as an earlier job returned it (`print3d.design`); built as given, without the LLM.
 
-**edit_3d_print**(model, library, change, words, filaments, the same sizes and print settings, image, drawing, review, seed, name). `model` is the job_id of an
+**edit_3d_print**(model, library, change, words, paint, mix, filaments, the same sizes and print settings, image, drawing, review, seed, name). `model` is the job_id of an
 earlier print (its design is changed and built again) or any .3mf, .stl, .glb or .obj. What is left out (`"keep"`) stays as the earlier job had it.
-Filaments, one size or print settings alone need no LLM.
+Filaments, one size or print settings alone need no LLM. `paint` (5.71) colours a model that has no colours, or anew: "woodland camouflage uniform, gun metal rifle, tan boots"; its form stays.
 
 **check_3d_print**(model, library, filaments, width, depth, height, size_mm, size_of, the same print settings, review, name). Measures, test-slices and looks; changes
 nothing.
 
-**set_3d_print_filaments**(filaments, slot). Remembers what is loaded in the printer, for every later print and every chat, until it is told otherwise: `["red", "white",
+**set_3d_print_filaments**(filaments, slot, owned=false). Remembers what is loaded in the printer, for every later print and every chat, until it is told otherwise: `["red", "white",
 "black", "yellow"]`, or with a kind (`"black PETG"`, `"dissolvable support"`). `slot` 1-4 exchanges only that one; an empty list forgets them. It is the same setting as
 "Filaments loaded in the printer" on the Settings page.
+
+With `owned=true` (5.71) the list is everything the user has, up to 40 spools, not what is in the printer: each print that names no filaments picks the four that suit it best.
+
+**suggest_3d_print_colors**(filaments, wanted, model) (5.71). Read only: which colours a set of filaments can make, and which four to load for the colours an object should have (`wanted`),
+for those of a coloured model, or for the most colours. Says for each wanted colour how near it comes.
 
 **get_3d_print_guide**(). Read only: what to ask the user, what makes a print work, and which filaments, slicer and vision model are set right now.
 
