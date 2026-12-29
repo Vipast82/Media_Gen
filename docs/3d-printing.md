@@ -29,6 +29,9 @@ they work, where the limits come from, and what is not known yet.
 
 ## Filaments
 
+A print uses the spools that are loaded, each in its own slot, and its .3mf lists them all (5.70.2). A colour that is not loaded is named in the notes with the slot to put
+it in. On a job's page the print can be turned in 3D in these colours, with its supports or in pieces.
+
 Tell the chat once what is loaded ("I have red, white, black and yellow"): `set_3d_print_filaments` keeps it for every later print and chat until you say something else
 ("the yellow is now dissolvable support"). The Settings page shows and changes the same list. (5.70.1)
 

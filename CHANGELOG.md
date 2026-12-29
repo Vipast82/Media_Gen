@@ -1,7 +1,10 @@
 # Changelog
 
-## 5.70.2 (not released yet)
-Deploy: `bash deploy.sh mcp`. From the first test prints made on the server with 5.70.1.
+## 5.70.2 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first three test prints made on the server with 5.70.1; all three finished and were looked at.
+
+**What has run:** the sign and the plate were built again from given designs and sliced with the real Snapmaker Orca 2.4.1; the fox's sculpture from the server was
+painted again and looked at; the console was used in a browser (axe-core: one label finding, fixed). **Not run yet:** the three jobs again on the server.
 
 - **Sign "OPEN" with a gear (376bd244332d, 17 min 25 s):** the word, the width of 150 mm and the slicing were right, but the gear hung 0.5 mm in front of the board on
   one letter and covered part of it, and the check of the pieces called that "one piece". Now any shape can be put on a side like lettering (`on`, `face`, `offset`) and
@@ -15,6 +18,10 @@ Deploy: `bash deploy.sh mcp`. From the first test prints made on the server with
 - "In two colours" failed when four filaments were loaded; now the colours that are used count.
 - **Console: a print opens in 3D.** Its page shows the model to turn, in the filaments' colours with their slots and the size in mm, with supports and in pieces
   where there are any. Any .3mf, .stl or .obj can be viewed (`/api/view3d`). A model with a picture beside it opened as the picture; it opens as the model.
+- **Fox with RUSTY on its base (8f09720066d4, 1 h 3 min):** a good fox, the right slots, readable words, but one eye was all black and the back of its head had a black
+  patch. Both were in the sculpture's own colours: shade is painted into them, and the grey of the shaded eye (109) was nearer to black than to white. A filament now
+  counts in its darker shades too, except for thin dark lines such as a mouth. A patch in a wrong colour that the inspection names is given the colour round it when a
+  second inspection finds less to say then. Still open: smeared colours that match no filament (orange under the cheeks), and bumps in the sculpture itself.
 - Faults that are measured go back to the language model at once, not only sizes that are off.
 
 ## 5.70.1 (2026-12-29)

@@ -167,6 +167,18 @@ lab, _ = M.paint(v, f, surf, FOUR)
 u = ball.triangles_center / np.linalg.norm(ball.triangles_center, axis=1)[:, None]
 at = [int(np.bincount(lab[u @ np.array(a, float) > 0.985]).argmax()) for a, _ in SPOTS]
 check(at == [1, 2, 4, 2, 3], f"grey eye, black patch, dark red, black hair, yellow: {at}")
+# a thin dark line on light ground is drawn, not shade: the middle of the fox's mouth went white
+def mouth(p):
+    rgb = np.tile(np.array([229, 171, 161], np.uint8), (len(p), 1))
+    rgb[(np.abs(p[:, 2]) < 0.6) & (np.abs(p[:, 0]) < 14) & (p[:, 1] < 0)] = (104, 84, 80)
+    return rgb
+
+
+face = M.Surface(v, f, lambda fi, b: mouth((v[f][fi] * b[:, :, None]).sum(1)))
+two, _ = M.paint(v, f, face, FOUR)
+c = ball.triangles_center
+on = (np.abs(c[:, 2]) < 0.35) & (np.abs(c[:, 0]) < 12) & (c[:, 1] < 0)
+check((two[on] == 2).mean() > 0.9 and (two[(np.abs(c[:, 2]) > 3)] == 1).all(), f"the mouth is one line: {(two[on] == 2).mean():.2f}")
 # a stain the inspection named gets the colour round it; the same black elsewhere stays
 names = [{"name": x} for x in ("white", "black", "yellow", "red")]
 st = D.stains([{"view": "back-left", "kind": "color", "what": "There is an irregular black patch on the back of the red head"},

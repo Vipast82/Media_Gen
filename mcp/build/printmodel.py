@@ -400,6 +400,15 @@ def mesh_of(m) -> tuple:
     return np.asarray(g.vert_properties)[:, :3].astype(float), np.asarray(g.tri_verts).astype(np.int64)
 
 
+def _thin_dark(pts: np.ndarray, light: np.ndarray, area: float, reach: float) -> np.ndarray:
+    """Which points are clearly darker than most of what lies within `reach` mm of them."""
+    from scipy.spatial import cKDTree
+    pick = np.random.default_rng(1).choice(len(pts), min(80000, len(pts)), replace=False)
+    k = int(np.clip(len(pick) / max(area, 1e-9) * np.pi * reach ** 2, 8, 48))
+    _, i = cKDTree(pts[pick]).query(pts, k=k, workers=-1)
+    return np.median(light[pick][i], 1) - light > 10.0
+
+
 def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float = 0.4) -> tuple:
     """(filament number 1..n of every triangle, report). A model that came with filament numbers (.3mf) keeps them when
     it is given its own palette back."""
@@ -428,10 +437,13 @@ def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float
         # red and black: every filament counts in its darker shades too, at a price
         lab = _weighted(P._lab(s.rgb))
         cost_s = np.full((len(lab), n), 90.0, np.float32)
+        line = _thin_dark(s.points, lab[:, 0] / L_WEIGHT, float(area.sum()), 4 * nozzle)
         price = np.where(np.linalg.norm(pal[:, 1:], axis=1) > 25, 1.5, 1.0) * SHADE           # dark yellow is brown: a coloured filament's shade costs more
         for k in (1.0, 0.85, 0.7, 0.55, 0.45):
             dark = np.array([[np.array(P._rgb(c), float) * k] for c in colours]).round().astype(np.uint8)
             near = np.linalg.norm(lab[:, None] - _weighted(P._lab(dark)[:, 0])[None], axis=2) + price * (1 - k)
+            if k < 1:                                  # not for a thin dark line on lighter ground (a mouth): that is drawn, not shade
+                near[line] = 90.0
             cost_s = np.minimum(cost_s, near)
     cost = np.zeros((len(f), n), np.float32)
     for q in probes:

@@ -1449,6 +1449,8 @@ nothing.
 
 **get_3d_print_guide**(). Read only: what to ask the user, what makes a print work, and which filaments, slicer and vision model are set right now.
 
+The job's page in the console shows the print in 3D; any .3mf, .stl, .obj or .glb can be opened there.
+
 Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`, `supports_png`
 and `supports_glb` (the supports as sliced), `sizes_png` (three views with the measured sizes), `report_json` (design, measurements, supports, slice result, the
 vision model's verdict); a print in pieces has `piece2_3mf`, `piece3_3mf` ..., `pins_3mf`, `pieces_glb` and `pieces_png` (moved apart);
