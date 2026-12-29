@@ -221,12 +221,12 @@ def _measure(expr: str, design: dict, built: dict, model) -> float:
         q = parts.get(pid)
         if not q:
             raise ValueError(f"there is no part {pid}")
-        if q["shape"] in ("text", "picture"):
+        if q["shape"] in P.ON_FACE:
             b = [P._bounds(s["solid"]) for s in built["solids"] if s["of"] == pid]
             if not b:
                 raise ValueError(f"{pid} is engraved and has no size of its own")
             return np.min([x[0] for x in b], 0), np.max([x[1] for x in b], 0)
-        a, b = P._bounds(P.part_solid(q, model))
+        a, b = P._bounds(P.part_solid(q, model, built.get("picture")))
         return a + move, b + move
     m = re.fullmatch(r"(\w+)\(([\w,]+)\)", e)
     if m:

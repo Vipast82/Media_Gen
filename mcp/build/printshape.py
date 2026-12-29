@@ -20,6 +20,8 @@ from typing import Optional
 
 import numpy as np
 
+import printparts
+
 log = logging.getLogger("media-mcp.printshape")
 FONT_DIRS = [Path(__file__).with_name("fonts"), Path("/usr/local/share/fonts/media-gen")]
 FONTS = {                                  # name -> (file, weight for a variable font)
@@ -27,14 +29,15 @@ FONTS = {                                  # name -> (file, weight for a variabl
     "narrow": ("Oswald[wght].ttf", 600), "poster": ("BebasNeue-Regular.ttf", None), "comic": ("Bangers-Regular.ttf", None),
     "rounded": ("ComicNeue-Bold.ttf", None), "serif": ("DMSerifDisplay-Regular.ttf", None),
     "mono": ("JetBrainsMono[wght].ttf", 800), "tech": ("SpaceGrotesk[wght].ttf", 700)}
-SHAPES = ("box", "cylinder", "cone", "tube", "sphere", "outline", "polygon", "wedge", "revolve", "path", "hole", "text", "picture", "model")
+SHAPES = ("box", "cylinder", "cone", "tube", "sphere", "outline", "polygon", "wedge", "revolve", "path", "hole", "text", "picture", "model",
+          "qr", "relief", "thread", "gear", "gridfinity")
+ON_FACE = ("text", "picture", "qr")        # put on a side of an earlier part, and following it
 SCREWS = {                                 # free hole, countersunk head, cylinder head and its height, heat-set insert, nut across flats (mm)
     "M2": (2.4, 4.4, 4.4, 2.0, 3.2, 4.0), "M2.5": (2.9, 5.5, 5.0, 2.5, 3.8, 5.0), "M3": (3.4, 6.5, 6.0, 3.0, 4.2, 5.5), "M4": (4.5, 8.6, 7.6, 4.0, 5.6, 7.0),
     "M5": (5.5, 10.6, 9.0, 5.0, 6.4, 8.0), "M6": (6.6, 12.8, 10.6, 6.0, 8.0, 10.0), "M8": (9.0, 17.0, 13.6, 8.0, 10.2, 13.0),
     "#4": (3.2, 6.0, 5.2, 2.9, 4.4, 6.4), "#6": (3.9, 7.4, 6.3, 3.6, 5.2, 7.9), "#8": (4.6, 8.8, 7.4, 4.2, 5.8, 8.7), "#10": (5.2, 10.2, 8.4, 4.9, 6.6, 9.5),
     "1/4": (6.9, 13.4, 10.2, 6.4, 8.4, 11.1)}
 FITS = ("free", "countersunk", "cylinder_head", "insert", "nut")
-FIT_GAP = 0.3                              # added round nuts so that they slide in
 OUTLINES = ("rect", "oval", "heart", "star", "hexagon", "octagon", "shield", "triangle", "tag")
 OPS = ("add", "cut")
 FACES = {"top": ((0, 0, 1), (0, 1, 0)), "bottom": ((0, 0, -1), (0, 1, 0)), "front": ((0, -1, 0), (0, 0, 1)),
@@ -162,8 +165,45 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
             if o["fit"] not in FITS:
                 raise DesignError(f"{w}: fit must be one of {', '.join(FITS)}")
             o["h"] = _num(q.get("h"), f"{w}: h", 0.5, MAX_MM)
-        elif shape in ("text", "picture"):
-            if shape == "text":
+        elif shape == "relief":
+            if not has_picture:
+                raise DesignError(f"{w}: there is no picture to make a relief from")
+            o["mode"] = str(q.get("mode") or "relief").lower()
+            if o["mode"] not in ("relief", "lithophane"):
+                raise DesignError(f"{w}: mode must be relief or lithophane")
+            o["size"] = _vec(q.get("size"), f"{w}: size", 2, 10, MAX_MM)
+            o["thin"] = _num(q.get("thin"), f"{w}: thin", 0.4, 20, 0.8 if o["mode"] == "lithophane" else 1.6)
+            o["thick"] = _num(q.get("thick"), f"{w}: thick", o["thin"] + 0.4, 60, max(3.0, o["thin"] + 1.4))
+            o["stand"] = q.get("stand") is True
+            o["border"] = _num(q.get("border"), f"{w}: border", 0, 50, 2)
+        elif shape == "thread":
+            o["profile"] = str(q.get("profile") or "print").lower()
+            if o["profile"] not in ("print", "metric"):
+                raise DesignError(f"{w}: profile must be print or metric")
+            o["d"] = _num(q.get("d"), f"{w}: d", 5, 250)
+            o["h"] = _num(q.get("h"), f"{w}: h", 2, 250)
+            o["pitch"] = _num(q.get("pitch"), f"{w}: pitch", 0.8, 12, printparts.thread_pitch(o["d"], o["profile"] == "metric"))
+            o["gap"] = _num(q.get("gap"), f"{w}: gap", 0, 1.5, printparts.PRINT_GAP)
+        elif shape == "gear":
+            o["module"] = _num(q.get("module"), f"{w}: module", 0.8, 20)
+            o["teeth"] = int(_num(q.get("teeth"), f"{w}: teeth", 8, 200))
+            o["h"] = _num(q.get("h"), f"{w}: h", 1, MAX_MM)
+            o["hole"] = _num(q.get("hole"), f"{w}: hole", 0, max(0.1, o["module"] * (o["teeth"] - 2.5) - 2), 0)
+        elif shape == "gridfinity":
+            o["kind"] = str(q.get("kind") or "bin").lower()
+            if o["kind"] not in ("bin", "plate"):
+                raise DesignError(f"{w}: kind must be bin or plate")
+            o["units"] = [int(x) for x in _vec(q.get("units"), f"{w}: units", 2, 1, 12)]
+            o["high"] = int(_num(q.get("high"), f"{w}: high", 2, 30, 3))
+            o["divide"] = [int(x) for x in _vec(q.get("divide"), f"{w}: divide", 2, 1, 12, (1, 1))]
+            o["lip"], o["magnets"] = q.get("lip") is not False, q.get("magnets") is True
+        elif shape in ON_FACE:
+            if shape == "qr":
+                o["text"] = str(q.get("text") or "").strip()
+                if not o["text"] or len(o["text"]) > 300:
+                    raise DesignError(f"{w}: text needs 1 to 300 characters")
+                o["size"] = _num(q.get("size"), f"{w}: size", 10, 260)
+            elif shape == "text":
                 o["text"] = str(q.get("text") or "").replace("\\n", "\n").strip()
                 if not o["text"] or len(o["text"]) > 200:
                     raise DesignError(f"{w}: text needs 1 to 200 characters")
@@ -176,12 +216,12 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
                 if not has_picture:
                     raise DesignError(f"{w}: there is no picture to trace; use other shapes")
                 o["size"] = _vec(q.get("size"), f"{w}: size", 2, 2, MAX_MM)
-            o["style"] = str(q.get("style") or "raised").lower()
+            o["style"] = str(q.get("style") or ("inlay" if shape == "qr" else "raised")).lower()
             if o["style"] not in STYLES:
                 raise DesignError(f"{w}: style must be raised, inlay or engraved")
             o["depth"] = _num(q.get("depth"), f"{w}: depth", 0.2, 50, 0.8)
             o["on"] = re.sub(r"[^a-z0-9_]+", "_", str(q.get("on") or "").lower()).strip("_")
-            solid = [x["id"] for x in parts if x["shape"] not in ("text", "picture") and x["op"] == "add"]
+            solid = [x["id"] for x in parts if x["shape"] not in ON_FACE and x["op"] == "add"]
             if o["on"] not in solid:
                 raise DesignError(f"{w}: on must name an earlier solid part ({', '.join(solid) or 'none yet'})")
             o["face"] = str(q.get("face") or "top").lower()
@@ -195,7 +235,7 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
             if any(x["shape"] == "model" for x in parts):
                 raise DesignError(f"{w}: the model can be used once")
             o["scale"] = _num(q.get("scale"), f"{w}: scale", 0.01, 100, 1)
-        if q.get("repeat") and shape not in ("text", "picture", "model"):
+        if q.get("repeat") and shape not in (*ON_FACE, "model", "relief"):
             r = q["repeat"]
             if not isinstance(r, dict):
                 raise DesignError(f"{w}: repeat must be an object")
@@ -215,7 +255,8 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
         parts.append(o)
     if parts[0]["op"] == "cut":
         raise DesignError("the first part is a cut: there is nothing to cut from yet")
-    return {"title": str(design.get("title") or "print")[:80], "colors": cols, "parts": parts,
+    turn = _vec(design.get("turn"), "turn", 3, -360, 360, (0, 0, 0))              # how the finished thing lies on the plate
+    return {"title": str(design.get("title") or "print")[:80], "colors": cols, "parts": parts, **({"turn": turn} if any(turn) else {}),
             "notes": str(design.get("notes") or "")[:600],
             "measures": [{"dim": str(m.get("dim") or "")[:8], "is": str(m.get("is") or "")[:80]} for m in design.get("measures") or [] if isinstance(m, dict)][:60]}
 
@@ -549,8 +590,15 @@ def _basic(q: dict):
             deep = min(0.8 * nut * 0.6 + 0.3, h - 0.8)
             if deep <= 0.5:
                 raise DesignError(f"part {q['id']}: the plate is too thin for a {q['screw']} nut")
-            m += mf.Manifold.cylinder(deep + 0.01, (nut + FIT_GAP) / math.sqrt(3), -1, 6).translate((0, 0, h - deep))
+            m += mf.Manifold.cylinder(deep + 0.01, (nut + printparts.PRINT_GAP) / math.sqrt(3), -1, 6).translate((0, 0, h - deep))
         return m
+    if s == "thread":
+        return printparts.thread(q, q["op"] == "cut")
+    if s == "gear":
+        g = printparts.gear_outline(q["module"], q["teeth"], 0.5 * printparts.PRINT_GAP)
+        return _extrude(g.difference(Polygon(_circle(q["hole"]))) if q["hole"] else g, q["h"])
+    if s == "gridfinity":
+        return printparts.gridfinity(q)
     if s == "outline":
         return _extrude(outline(q["outline"], *q["size"], q["round"]), q["h"])
     p = Polygon(q["points"])
@@ -574,8 +622,16 @@ def _repeat(m, q: dict):
     return mf.Manifold.batch_boolean(out, mf.OpType.Add)
 
 
-def part_solid(q: dict, model=None):
+def part_solid(q: dict, model=None, picture: Optional[Path] = None):
     """One part of a design (not lettering) as it stands before other parts change it."""
+    if q["shape"] == "relief":
+        if picture is None:
+            raise DesignError(f"part {q['id']}: there is no picture to make a relief from")
+        m = printparts.relief(picture, *q["size"], q["thin"], q["thick"], q["mode"] == "lithophane", q["border"])
+        if q["stand"]:
+            m = m.rotate((90, 0, 0))
+            m = m.translate((0, 0, -m.bounding_box()[2]))
+        return _place(m, q)
     m = ((model.scale((q["scale"],) * 3) if q["scale"] != 1 else model) if q["shape"] == "model" else _basic(q))
     return _place(_repeat(m, q), q)
 
@@ -612,7 +668,7 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
     """{"solids": [{"id", "color", "solid", "model": bool}], "notes": [...], "warnings": [...]}. design: normalised.
     model: the manifold3d solid that shape "model" stands for."""
     solids: list = []
-    notes, warns = [], []
+    notes, warns, whole = [], [], {}
     want = 2 * nozzle                                # two lines side by side: the thinnest stroke that prints well
 
     def give_way(new, only=None):
@@ -623,7 +679,7 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
     for q in design["parts"]:
         w = f"part {q['id']}"
         try:
-            if q["shape"] in ("text", "picture"):
+            if q["shape"] in ON_FACE:
                 host = next((s for s in solids if s["id"] == q["on"]), None)
                 if host is None or host["solid"].is_empty():
                     raise DesignError(f"{w}: nothing is left of {q['on']} to put it on")
@@ -650,6 +706,16 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
                         else:
                             notes.append(f"the strokes of {q['text']!r} were thickened by {2 * grow:.2f} mm so that they print")
                     layers = [(q["color"], g)]
+                elif q["shape"] == "qr":
+                    g, m1 = printparts.qr_shape(q["text"], q["size"], nozzle)
+                    ink, ground = (_lab(np.array([[_rgb(design["colors"][c - 1]["hex"])]], np.uint8))[0, 0][0] for c in (q["color"], host["color"]))
+                    if q["style"] == "engraved" or ground - ink < 40:
+                        raise DesignError(f"{w}: a phone needs a dark code on a light ground, as inlay or raised: give it a dark color and put it on a light part")
+                    if min(fw, fh) < q["size"] + 8 * m1 - 0.01:
+                        raise DesignError(f"{w}: a code needs {4 * m1:.1f} mm of free light ground on every side, so {q['on']} must be at least {q['size'] + 8 * m1:.0f} mm "
+                                          f"wide and deep there, or the code smaller")
+                    notes.append(f"the QR code was read back: {q['text'] if not q['text'].upper().startswith('WIFI:') else 'your Wi-Fi'}")
+                    layers = [(q["color"], g)]
                 else:
                     if picture is None:
                         raise DesignError(f"{w}: there is no picture to trace")
@@ -664,8 +730,10 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
                         give_way(piece)
                         solids.append({"id": q["id"] + (f"_{n + 1}" if len(pieces) > 1 else ""), "of": q["id"], "color": c,
                                        "solid": piece, "model": False, "lettering": q["depth"] if q["style"] == "raised" else 0.0})
+                        if q["shape"] == "qr":
+                            whole[q["id"]] = piece.volume()
                 continue
-            m = part_solid(q, model)
+            m = part_solid(q, model, picture)
             if m.is_empty():
                 raise DesignError(f"{w} came out empty")
             if q["op"] == "cut":
@@ -675,9 +743,12 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
                     raise DesignError(f"{w}: the cut touches nothing; check where it is")
                 continue
             give_way(m)
-            solids.append({"id": q["id"], "of": q["id"], "color": q["color"], "solid": m, "model": q["shape"] == "model"})
+            solids.append({"id": q["id"], "of": q["id"], "color": q["color"], "solid": m, "model": q["shape"] == "model", **({"relief": True} if q["shape"] == "relief" else {})})
         except DesignError as exc:
             raise exc if str(exc).startswith("part ") else DesignError(f"{w}: {exc}") from exc
+    for s in solids:
+        if s["of"] in whole and s["solid"].volume() < 0.995 * whole[s["of"]]:
+            raise DesignError(f"part {s['of']}: a later part covers or cuts the QR code")
     left = [s for s in solids if not s["solid"].is_empty() and s["solid"].volume() > 0.01]
     gone = [s["id"] for s in solids if s not in left]
     if gone:
@@ -688,14 +759,17 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
 
 
 def scaled(design: dict, k: float) -> dict:
-    """A normalised design at k times its size. The depth of lettering stays (it is set by the layers), and so do screw holes."""
+    """A normalised design at k times its size. The depth of lettering stays (it is set by the layers), and so do screw holes
+    and the thickness of a relief."""
     import copy
     d = copy.deepcopy(design)
     for q in d["parts"]:
+        if q["shape"] == "gridfinity":
+            raise DesignError("a Gridfinity part has fixed sizes and cannot be scaled; change its units instead")
         for key in ("at", "size", "offset"):
             if key in q:
-                q[key] = [x * k for x in q[key]]
-        for key in ("d", "d2", "h", "hole", "round", "chamfer", "height", "arc", "scale"):
+                q[key] = [x * k for x in q[key]] if isinstance(q[key], list) else q[key] * k
+        for key in ("d", "d2", "h", "hole", "round", "chamfer", "height", "arc", "scale", "module", "pitch", "border"):
             if q.get(key):
                 q[key] *= k
         if "points" in q:

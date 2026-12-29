@@ -51,6 +51,11 @@ def thickness(m, nozzle: float, n: int = RAYS) -> dict:
                 thin.any() and (np.abs(d[thin, 2]) > 0.9).mean() > 0.9)}
 
 
+def _plain(s: dict) -> bool:
+    """Raised letters and reliefs: their small undersides print without support."""
+    return bool(s.get("relief")) or (s.get("lettering") is not None and s["lettering"] <= 1.2)
+
+
 def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, layer: float = 0.2) -> dict:
     """{"findings", "size_mm", "volume_cm3", "contact_mm2", "overhang_mm2", "supports": bool, "pieces"}. solids stand on
     z = 0 (printshape.ground)."""
@@ -120,7 +125,8 @@ def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, laye
         v, f = M.mesh_of(whole)
         a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     # overhangs; the undersides of letters that stand out by a line or two from an upright face print without support
-    flat = [s["solid"] for s in solids if not (s.get("lettering") is not None and s["lettering"] <= 1.2)]
+    # so does the skin of a photo relief, standing or lying
+    flat = [s["solid"] for s in solids if not _plain(s)]
     if 0 < len(flat) < len(solids):
         v, f = M.mesh_of(mf.Manifold.batch_boolean(flat, mf.OpType.Add) if len(flat) > 1 else flat[0])
         a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -131,6 +137,8 @@ def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, laye
     over = float((ar * -nz)[steep].sum())
     air = starts_in_air(whole if len(flat) in (0, len(solids)) else mf.Manifold.batch_boolean(flat, mf.OpType.Add) if len(flat) > 1 else flat[0], layer) \
         if size[2] < 400 else []
+    if not flat and any(s.get("relief") for s in solids):
+        over, air = 0.0, []
     supports = over > 25.0 or bool(air)
     if over > 25.0:
         out.append(_f("overhang", "info", f"{over:.0f} mm2 hang over by more than {OVERHANG:.0f} degrees"))
@@ -182,7 +190,7 @@ def supported(solids: list, air: list, spots: np.ndarray, layer: float, seed: in
     import manifold3d as mf
     import printmodel as M
     from scipy.spatial import cKDTree
-    keep = [s["solid"] for s in solids if not (s.get("lettering") is not None and s["lettering"] <= 1.2)] or [s["solid"] for s in solids]
+    keep = [s["solid"] for s in solids if not _plain(s)] or [s["solid"] for s in solids]
     v, f = M.mesh_of(mf.Manifold.batch_boolean(keep, mf.OpType.Add) if len(keep) > 1 else keep[0])
     t = v[f]
     cr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])

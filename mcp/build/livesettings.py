@@ -200,6 +200,8 @@ _s("PRINT_FILAMENTS", "print", "Filaments loaded in the printer", "list", "", "U
    "One can be the support: dissolvable support (PVA), BVOH, support for PLA. Used when a print names none; blank picks colours that suit the object.")
 _s("PRINT_MATERIAL", "print", "Usual plastic", "choice", "PLA", "For filaments that name none.",
    choices={m: m for m in ("PLA", "PLA Matte", "PLA Silk", "PETG", "PETG HF", "TPU", "ABS", "ASA")})
+_s("PRINT_GAP", "print", "Room between fitting parts", "float", "0.3", "On each side, for parts that slide into each other, threads, nuts and pins. Print the fit test (3D print, "
+   "way: fit test) and enter the number of the first hole its pin slides through.", unit="mm", min=0.05, max=1)
 
 # ------------------------------------------------------------------ access
 _s("GUI_PASSWORD", "access", "Console password", "secret", "", "Changing it signs out every other browser.")
