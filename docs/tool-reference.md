@@ -1443,6 +1443,10 @@ Filaments, one size or print settings alone need no LLM.
 **check_3d_print**(model, library, filaments, width, depth, height, size_mm, size_of, the same print settings, review, name). Measures, test-slices and looks; changes
 nothing.
 
+**set_3d_print_filaments**(filaments, slot). Remembers what is loaded in the printer, for every later print and every chat, until it is told otherwise: `["red", "white",
+"black", "yellow"]`, or with a kind (`"black PETG"`, `"dissolvable support"`). `slot` 1-4 exchanges only that one; an empty list forgets them. It is the same setting as
+"Filaments loaded in the printer" on the Settings page.
+
 **get_3d_print_guide**(). Read only: what to ask the user, what makes a print work, and which filaments, slicer and vision model are set right now.
 
 Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`, `supports_png`

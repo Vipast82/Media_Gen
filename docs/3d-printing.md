@@ -29,6 +29,9 @@ they work, where the limits come from, and what is not known yet.
 
 ## Filaments
 
+Tell the chat once what is loaded ("I have red, white, black and yellow"): `set_3d_print_filaments` keeps it for every later print and chat until you say something else
+("the yellow is now dissolvable support"). The Settings page shows and changes the same list. (5.70.1)
+
 A spool is a colour with its plastic ("red", "white PETG") or the support ("dissolvable support", "BVOH", "support for PLA", "white PETG for supports"). Designs only
 see the colours; the .3mf puts each on its own slot. What does not go together is said:
 

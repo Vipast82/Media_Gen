@@ -197,7 +197,7 @@ for _n, _l, _d, _h in (("COMFY_URL", "ComfyUI", "http://comfyui:8188", ""),
 
 # ------------------------------------------------------------------ 3D printing
 _s("PRINT_FILAMENTS", "print", "Filaments loaded in the printer", "list", "", "Up to four, in order, by colour and kind: white, black, red PETG, #1F4FC4. "
-   "One can be the support: dissolvable support (PVA), BVOH, support for PLA. Used when a print names none; blank picks colours that suit the object.")
+   "One can be the support: dissolvable support (PVA), BVOH, support for PLA. A chat can set this too: say what is loaded. Used when a print names none; blank picks colours that suit the object.")
 _s("PRINT_MATERIAL", "print", "Usual plastic", "choice", "PLA", "For filaments that name none.",
    choices={m: m for m in ("PLA", "PLA Matte", "PLA Silk", "PETG", "PETG HF", "TPU", "ABS", "ASA")})
 _s("PRINT_GAP", "print", "Room between fitting parts", "float", "0.3", "On each side, for parts that slide into each other, threads, nuts and pins. Print the fit test (3D print, "
@@ -383,7 +383,7 @@ def _apply(names: set) -> list:
     try:
         for mod in list(sys.modules.values()):
             file = getattr(mod, "__file__", None)
-            if not file or Path(file).parent != HERE or not str(file).endswith(".py") or mod is sys.modules[__name__]:
+            if not file or Path(file).resolve().parent != HERE or not str(file).endswith(".py") or mod is sys.modules[__name__]:
                 continue
             fresh: set = set()
             for node, words, reads, sets in _env_lines(file):

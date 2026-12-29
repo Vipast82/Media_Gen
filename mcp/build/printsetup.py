@@ -119,7 +119,7 @@ def _mat(t: str) -> str:
 def filaments(v) -> tuple:
     """(colours, support or None) from a list or a text separated by commas, each with its place in the printer."""
     if isinstance(v, str):
-        v = [x for x in re.split(r"[,;\n]", v) if x.strip()]
+        v = [x for x in re.split(r"[,;\n&]|\band\b", v, flags=re.I) if x.strip()]         # "red, white, black, and yellow"
     got = [filament(x) for x in v or []]
     if len(got) > 4:
         raise ValueError(f"filaments: {len(got)} given; the printer holds 4")
@@ -131,6 +131,41 @@ def filaments(v) -> tuple:
     if len(sup) > 1:
         raise ValueError("filaments: only one of them can be the support")
     return [q for q in got if q["use"] == "color"], (sup[0] if sup else None)
+
+
+def spool_text(q: dict) -> str:
+    """A spool as the setting keeps it: filament() reads the same spool back from it."""
+    if q["use"] == "support":
+        mat = q["material"]
+        return mat if mat in ("PVA", "BVOH") else "support for PLA" if mat == "Support For PLA" else f"{mat} for supports"
+    name = re.sub(r"[,;&\n]", " ", q["name"])
+    if colour_hex(name) != q["hex"] and q["hex"].lower() not in name.lower():
+        name = f"{name} {q['hex']}"
+    kind = q.get("material") or ""
+    if kind.lower() in name.lower():
+        kind = ""
+    return " ".join(f"{name} {kind}".split())
+
+
+def colour_hex(name: str) -> Optional[str]:
+    try:
+        return colour(name)["hex"]
+    except ValueError:
+        return None
+
+
+def swap(now: str, slot: int, new) -> list:
+    """The spools of the setting with the one in this place exchanged, or one put behind the last."""
+    cols, sup = filaments(now)
+    rows = sorted([*cols, *([sup] if sup else [])], key=lambda q: q["slot"])
+    if isinstance(new, (list, tuple)):
+        if len(new) != 1:
+            raise ValueError("filaments: with slot, name the one spool that is in it now")
+        new = new[0]
+    if slot > len(rows) + 1:
+        raise ValueError(f"slot {slot}: only {len(rows)} filaments are remembered; name all that are loaded, in order")
+    one = {**filament(new), "slot": slot}
+    return [q for q in rows if q["slot"] != slot][:slot - 1] + [one] + [q for q in rows if q["slot"] > slot]
 
 
 def place(cols: list, sup: Optional[dict]) -> tuple:

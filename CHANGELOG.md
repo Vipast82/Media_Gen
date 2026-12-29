@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.70.1 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged.
+
+- **Tell the chat which filaments are loaded.** "I have red, white, black and yellow" is enough: the new tool `set_3d_print_filaments` remembers it for every later
+  print and every chat, until something else is said. Kinds work the same way ("black PETG", "dissolvable support"), and one spool can be swapped by its slot. It
+  writes the setting that the Settings page shows. The guide for chat programs says to use it and not to ask again.
+- A list written as a sentence ("red, white, black, and yellow") is understood wherever filaments are named, on the Settings page too.
+
+**Not run:** a real chat program calling the new tool on the server. Chat programs may have to reload the tool list once to see it.
+
 ## 5.70.0 (2026-12-29)
 Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of the other services: Slicer = `http://slicer:8196`. Contains all of 5.69.0, which
 was never deployed (two packages had that number: use neither), and the pending fixes of `generate_3d_model`.

@@ -1350,7 +1350,8 @@ def run_check(client, jid: str) -> None:
 COMMON = """filaments: the spools in the printer, in the order they are loaded, up to 4. Colours as names or hex values, with the plastic when it is not PLA:
     ["white", "matte black", "red PETG", "#1F4FC4"]. One of them can be the support: "dissolvable support" (PVA), "BVOH", "support for PLA" (snaps off)
     or "white PETG for supports" (under PLA). "3 colours and dissolvable support" is ["red", "white", "black", "dissolvable support"]. Left out: what the
-    request says, else the filaments set in the console's Settings, else colours that suit the object.
+    request says, else the remembered ones (set_3d_print_filaments), else colours that suit the object. For this print only: what the user says is LOADED in the
+    printer goes to set_3d_print_filaments, once, and is left out here from then on.
 width, depth, height: the overall size, as 90, "90 mm", "9 cm" or "3 1/2 in". dimensions: any other sizes in words ("hole 5 mm, 12 mm from the left edge,
     wall 3 mm"). drawing: a picture of a technical drawing or a sketch with sizes written on it; every size is read twice and measured on the result.
 units: what a bare number means: "mm" (default), "cm" or "in". size_mm with size_of ("height", "width", "depth", "auto" = longest side) scales the whole thing.
@@ -1398,7 +1399,9 @@ slice with print time, filament and supports, and a look at it by the vision mod
 GUIDE = """How to get a good 3D print out of create_3d_print, edit_3d_print and check_3d_print (Snapmaker U1, 270 x 270 x 270 mm, 4 filaments).
 
 ASK THE USER, when they have not said (one short question, not a list; else go on with the defaults):
-- which filaments are loaded, colours AND kinds. One can be a support: dissolvable (PVA or BVOH) or snap-off.
+- which filaments are loaded, colours AND kinds, but only when none are remembered (see RIGHT NOW). One can be a support: dissolvable (PVA or BVOH) or
+  snap-off. As soon as they say what is loaded ("I have red, white, black and yellow"), call set_3d_print_filaments: it is remembered for every later
+  print and chat. "I swapped the yellow for blue" is slot=4, filaments=["blue"]. Never ask for them again.
 - how large it should be, and which sizes have to be exact (it must fit something, hold something, take a screw).
 - what it is for: something to look at, or something that carries weight.
 PASS ON everything they said: the prompt in their own words, words for lettering, filaments as a list, width / depth / height, dimensions for the other
@@ -1431,15 +1434,42 @@ Tell the user the size, time, filaments to load by number and any warning, show 
 the .3mf in Snapmaker Orca, look at the preview and start the print themselves. Never promise that a print will succeed: say what was checked."""
 
 
+def loaded_text() -> str:
+    cols, sup = U.filaments(PRINT_FILAMENTS)
+    return ", ".join(f"{q['slot']} {q['name']} {q.get('material') or PRINT_MATERIAL}" + (" (support)" if q["use"] == "support" else "")
+                     for q in sorted([*cols, *([sup] if sup else [])], key=lambda q: q["slot"]))
+
+
+def remember(filaments, slot: Optional[int] = None) -> str:
+    """5.70.1: what the user told a chat about the spools in the printer, kept in the same setting as the Settings page's."""
+    import livesettings
+    if slot is not None:
+        slot = int(S._check_range("slot", slot, 1, 4))
+        if not filaments:
+            raise ValueError("filaments: name the spool that is in that slot now")
+        filaments = U.swap(PRINT_FILAMENTS, slot, filaments)
+    cols, sup = U.filaments(filaments)
+    rows = sorted([*cols, *([sup] if sup else [])], key=lambda q: q["slot"])
+    if [q["slot"] for q in rows] != list(range(1, len(rows) + 1)):
+        raise ValueError("filaments: name every loaded spool in order, without an empty place between them")
+    said = [t for lvl, t in U.problems(cols, sup, PRINT_MATERIAL, 0.4)] if rows else []
+    livesettings.change({"PRINT_FILAMENTS": ", ".join(U.spool_text(q) for q in rows)})
+    if not rows:
+        return "No filaments are remembered now. Prints get colours that suit the object until the user says what is loaded."
+    return "\n".join([f"Remembered for every print from now on, until the user names others: {loaded_text()}.",
+                      "Leave filaments out of create_3d_print, edit_3d_print and check_3d_print. Tell the user the list with its slot numbers, so they can "
+                      "see that the spools sit in that order.", *(f"Note: {t}" for t in said)])
+
+
 def guide_text() -> str:
     rows = [GUIDE, "", "RIGHT NOW"]
     try:
         cols, sup = U.filaments(PRINT_FILAMENTS)
-        rows.append("- filaments set in the console: " + ", ".join(f"{q['slot']} {q['name']} {q.get('material') or PRINT_MATERIAL}" + (" (support)" if q["use"] == "support" else "")
+        rows.append("- filaments loaded in the printer, remembered: " + ", ".join(f"{q['slot']} {q['name']} {q.get('material') or PRINT_MATERIAL}" + (" (support)" if q["use"] == "support" else "")
                                                                  for q in U.loaded(cols, sup, PRINT_MATERIAL)) if cols or sup else
-                    "- no filaments are set in the console (Settings, 3D printing): ask which are loaded")
+                    "- no filaments are remembered: ask which are loaded and call set_3d_print_filaments")
     except ValueError as exc:
-        rows.append(f"- the filaments in the console's Settings cannot be read: {exc}")
+        rows.append(f"- the remembered filaments cannot be read: {exc}")
     rows.append("- " + status_line())
     rows.append("- the vision model " + ("looks at every print" if can_look() else "is not set, so nobody looks at the prints before they are handed over"))
     return "\n".join(rows)
@@ -1659,4 +1689,13 @@ def register(server) -> None:
     def get_3d_print_guide() -> str:
         return guide_text()
 
+    @S.mcp.tool(description="Remember which filaments are loaded in the user's 3D printer. Call it whenever the user says what they have loaded, e.g. \"I have red, "
+                            "white, black and yellow\" or \"3 is now dissolvable support\"; do not ask them to open the Settings. It holds for every later print, in "
+                            "every chat, until they say something else. filaments: all of them in order, up to 4, colours with the plastic when it is not PLA: "
+                            "[\"red\", \"white\", \"black PETG\", \"dissolvable support\"]. slot (1-4): only that one was swapped, filaments then names just the new "
+                            "one. An empty list forgets them. Answers at once and prints nothing.")
+    def set_3d_print_filaments(filaments: list[str] | str, slot: int | None = None) -> str:
+        return remember(filaments, slot)
+
+    S.set_3d_print_filaments = set_3d_print_filaments
     S.create_3d_print, S.edit_3d_print, S.check_3d_print = create_3d_print, edit_3d_print, check_3d_print
