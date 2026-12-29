@@ -14,7 +14,7 @@ known = set(re.findall(r"^([A-Z_]+)=", envx, re.M))
 assert used - known == {"TORCH_INDEX", "COMFY_ARGS"}, used - known
 assert known - used == {"COMPOSE_PROFILES"}, known - used
 # both installers set only names that exist, and the same ones
-s1, s2 = set(re.findall(r"set_env ([A-Z_]+)", sh)), set(re.findall(r"Set-Setting '([A-Z_]+)'", ps)) | {"LEVO_URL", "SINGER_URL", "RIG_URL", "PUPPET_URL"}
+s1, s2 = set(re.findall(r"set_env ([A-Z_]+)", sh)), set(re.findall(r"Set-Setting '([A-Z_]+)'", ps)) | {"LEVO_URL", "SINGER_URL", "RIG_URL", "PUPPET_URL", "SLICER_URL"}
 assert s1 - {"MODELS_DIR"} == s2 and s1 <= known, (s1 ^ s2, s1 - known)
 # nothing without a login is open to the network by default
 assert "BIND_ADDRESS=127.0.0.1\n" in envx and "- 127.0.0.1:${COMFYUI_PORT:-8188}:8188" in compose

@@ -1,0 +1,621 @@
+"""5.69.0: exact shapes and lettering for 3D printing (print3d.py is the tool side).
+
+A design is plain data: up to four filament colours and a list of parts (boxes, cylinders, outlines, words, traced
+pictures, an existing model), each added, cut out or let in, worked off in order. The language model writes the data;
+this module builds the solids with manifold3d, so what comes out is always closed and the letters are the font's own.
+No generated code is run anywhere.
+
+Millimetres. X to the right, Y away from the viewer, Z up; the front of an object looks towards -Y. A shape is centred
+on X and Y and stands on z = 0 before `rotate` (degrees about X, Y, Z) and `at` move it.
+
+Every solid belongs to one colour and they never overlap: a later part takes the room from the earlier ones.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import re
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+log = logging.getLogger("media-mcp.printshape")
+FONT_DIRS = [Path(__file__).with_name("fonts"), Path("/usr/local/share/fonts/media-gen")]
+FONTS = {                                  # name -> (file, weight for a variable font)
+    "bold": ("Montserrat[wght].ttf", 800), "sans": ("Inter[opsz,wght].ttf", 700), "heavy": ("ArchivoBlack-Regular.ttf", None),
+    "narrow": ("Oswald[wght].ttf", 600), "poster": ("BebasNeue-Regular.ttf", None), "comic": ("Bangers-Regular.ttf", None),
+    "rounded": ("ComicNeue-Bold.ttf", None), "serif": ("DMSerifDisplay-Regular.ttf", None),
+    "mono": ("JetBrainsMono[wght].ttf", 800), "tech": ("SpaceGrotesk[wght].ttf", 700)}
+SHAPES = ("box", "cylinder", "cone", "tube", "sphere", "outline", "polygon", "wedge", "text", "picture", "model")
+OUTLINES = ("rect", "oval", "heart", "star", "hexagon", "octagon", "shield", "triangle", "tag")
+OPS = ("add", "cut")
+FACES = {"top": ((0, 0, 1), (0, 1, 0)), "bottom": ((0, 0, -1), (0, 1, 0)), "front": ((0, -1, 0), (0, 0, 1)),
+         "back": ((0, 1, 0), (0, 0, 1)), "left": ((-1, 0, 0), (0, 0, 1)), "right": ((1, 0, 0), (0, 0, 1))}
+STYLES = ("raised", "inlay", "engraved")
+MAX_PARTS = 80
+MAX_MM = 1000.0
+SEG = 96                                   # sides of a full circle
+
+
+class DesignError(ValueError):
+    """The design cannot be built as written; the text says which part and why (the language model gets it back)."""
+
+
+# ================================================================== checking a design
+def _num(v, what: str, lo: float, hi: float, dflt: Optional[float] = None) -> float:
+    if v is None and dflt is not None:
+        return float(dflt)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise DesignError(f"{what} must be a number")
+    if not lo <= v <= hi:
+        raise DesignError(f"{what} is {v:g}; it must be between {lo:g} and {hi:g}")
+    return float(v)
+
+
+def _vec(v, what: str, n: int, lo: float, hi: float, dflt=None) -> list:
+    if v is None and dflt is not None:
+        return list(dflt)
+    if not isinstance(v, (list, tuple)) or len(v) != n:
+        raise DesignError(f"{what} must be a list of {n} numbers")
+    return [_num(x, what, lo, hi) for x in v]
+
+
+def hex_colour(v) -> Optional[str]:
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(v or "").strip())
+    return "#" + m[1].upper() if m else None
+
+
+def normalise(design: dict, colours: Optional[list] = None, has_model: bool = False, has_picture: bool = False) -> dict:
+    """The design with every value checked and every default filled in. colours: the user's own list, which wins.
+    Raises DesignError naming the part."""
+    if not isinstance(design, dict):
+        raise DesignError("the design must be an object with colors and parts")
+    cols = []
+    for i, c in enumerate(colours or design.get("colors") or []):
+        c = c if isinstance(c, dict) else {"hex": c}
+        h = hex_colour(c.get("hex"))
+        if not h:
+            raise DesignError(f"color {i + 1} needs a hex value like #D02020")
+        cols.append({"name": str(c.get("name") or h)[:40], "hex": h, **({"material": str(c["material"])[:20]} if c.get("material") else {})})
+    if not 1 <= len(cols) <= 4:
+        raise DesignError("a design needs 1 to 4 colors, one per filament")
+    parts, ids = [], set()
+    raw = design.get("parts")
+    if not isinstance(raw, list) or not raw:
+        raise DesignError("the design has no parts")
+    if len(raw) > MAX_PARTS:
+        raise DesignError(f"{len(raw)} parts; at most {MAX_PARTS}")
+    for i, q in enumerate(raw):
+        if not isinstance(q, dict):
+            raise DesignError(f"part {i + 1} is not an object")
+        pid = re.sub(r"[^a-z0-9_]+", "_", str(q.get("id") or f"part{i + 1}").lower()).strip("_")[:32] or f"part{i + 1}"
+        while pid in ids:
+            pid += "_"
+        ids.add(pid)
+        w = f"part {pid}"
+        shape = str(q.get("shape") or "").lower()
+        if shape not in SHAPES:
+            raise DesignError(f"{w}: shape must be one of {', '.join(SHAPES)}")
+        op = str(q.get("op") or "add").lower()
+        if op not in OPS:
+            raise DesignError(f"{w}: op must be add or cut")
+        col = q.get("color", 1)
+        if isinstance(col, bool) or not isinstance(col, int) or not 1 <= col <= len(cols):
+            raise DesignError(f"{w}: color must be a whole number from 1 to {len(cols)}")
+        o = {"id": pid, "shape": shape, "op": op, "color": col, "at": _vec(q.get("at"), f"{w}: at", 3, -MAX_MM, MAX_MM, (0, 0, 0)),
+             "rotate": _vec(q.get("rotate"), f"{w}: rotate", 3, -360, 360, (0, 0, 0))}
+        if shape in ("box", "wedge"):
+            o["size"] = _vec(q.get("size"), f"{w}: size", 3, 0.1, MAX_MM)
+            if shape == "box":
+                o["round"] = _num(q.get("round"), f"{w}: round", 0, min(o["size"][:2]) / 2, 0)
+                o["chamfer"] = _num(q.get("chamfer"), f"{w}: chamfer", 0, min(o["size"]) / 2.01, 0)
+        elif shape in ("cylinder", "cone", "tube"):
+            o["d"] = _num(q.get("d"), f"{w}: d", 0.2, MAX_MM)
+            o["h"] = _num(q.get("h"), f"{w}: h", 0.1, MAX_MM)
+            if shape == "cone":
+                o["d2"] = _num(q.get("d2"), f"{w}: d2", 0, MAX_MM, 0)
+            if shape == "tube":
+                o["hole"] = _num(q.get("hole"), f"{w}: hole", 0.1, o["d"] - 0.1)
+            if shape == "cylinder":
+                o["chamfer"] = _num(q.get("chamfer"), f"{w}: chamfer", 0, min(o["d"], o["h"]) / 2.01, 0)
+        elif shape == "sphere":
+            o["d"] = _num(q.get("d"), f"{w}: d", 0.2, MAX_MM)
+        elif shape == "outline":
+            o["outline"] = str(q.get("outline") or "").lower()
+            if o["outline"] not in OUTLINES:
+                raise DesignError(f"{w}: outline must be one of {', '.join(OUTLINES)}")
+            o["size"] = _vec(q.get("size"), f"{w}: size", 2, 0.5, MAX_MM)
+            o["h"] = _num(q.get("h"), f"{w}: h", 0.1, MAX_MM)
+            o["round"] = _num(q.get("round"), f"{w}: round", 0, min(o["size"]) / 2.01, 0)
+        elif shape == "polygon":
+            pts = q.get("points")
+            if not isinstance(pts, list) or not 3 <= len(pts) <= 400:
+                raise DesignError(f"{w}: points needs 3 to 400 [x, y] pairs")
+            o["points"] = [_vec(p, f"{w}: points", 2, -MAX_MM, MAX_MM) for p in pts]
+            o["h"] = _num(q.get("h"), f"{w}: h", 0.1, MAX_MM)
+        elif shape in ("text", "picture"):
+            if shape == "text":
+                o["text"] = str(q.get("text") or "").replace("\\n", "\n").strip()
+                if not o["text"] or len(o["text"]) > 200:
+                    raise DesignError(f"{w}: text needs 1 to 200 characters")
+                o["height"] = _num(q.get("height"), f"{w}: height", 1, 300)       # of a capital letter
+                o["font"] = str(q.get("font") or "bold").lower()
+                if o["font"] not in FONTS:
+                    raise DesignError(f"{w}: font must be one of {', '.join(FONTS)}")
+                o["arc"] = _num(q.get("arc"), f"{w}: arc", -MAX_MM, MAX_MM, 0)     # radius; + curves over, - under
+            else:
+                if not has_picture:
+                    raise DesignError(f"{w}: there is no picture to trace; use other shapes")
+                o["size"] = _vec(q.get("size"), f"{w}: size", 2, 2, MAX_MM)
+            o["style"] = str(q.get("style") or "raised").lower()
+            if o["style"] not in STYLES:
+                raise DesignError(f"{w}: style must be raised, inlay or engraved")
+            o["depth"] = _num(q.get("depth"), f"{w}: depth", 0.2, 50, 0.8)
+            o["on"] = re.sub(r"[^a-z0-9_]+", "_", str(q.get("on") or "").lower()).strip("_")
+            solid = [x["id"] for x in parts if x["shape"] not in ("text", "picture") and x["op"] == "add"]
+            if o["on"] not in solid:
+                raise DesignError(f"{w}: on must name an earlier solid part ({', '.join(solid) or 'none yet'})")
+            o["face"] = str(q.get("face") or "top").lower()
+            if o["face"] not in FACES:
+                raise DesignError(f"{w}: face must be one of {', '.join(FACES)}")
+            o["offset"] = _vec(q.get("offset"), f"{w}: offset", 2, -MAX_MM, MAX_MM, (0, 0))
+            o["turn"] = _num(q.get("turn"), f"{w}: turn", -360, 360, 0)
+        elif shape == "model":
+            if not has_model:
+                raise DesignError(f"{w}: there is no model to use")
+            if any(x["shape"] == "model" for x in parts):
+                raise DesignError(f"{w}: the model can be used once")
+            o["scale"] = _num(q.get("scale"), f"{w}: scale", 0.01, 100, 1)
+        if op == "cut":
+            f = q.get("from")
+            o["from"] = [re.sub(r"[^a-z0-9_]+", "_", str(x).lower()).strip("_") for x in (f if isinstance(f, list) else [f] if f else [])]
+            unknown = [x for x in o["from"] if x not in ids or x == pid]
+            if unknown:
+                raise DesignError(f"{w}: from names no earlier part ({', '.join(unknown)})")
+        parts.append(o)
+    if parts[0]["op"] == "cut":
+        raise DesignError("the first part is a cut: there is nothing to cut from yet")
+    return {"title": str(design.get("title") or "print")[:80], "colors": cols, "parts": parts,
+            "notes": str(design.get("notes") or "")[:600]}
+
+
+# ================================================================== flat outlines (shapely)
+def _circle(d: float, n: int = SEG) -> list:
+    return [(d / 2 * math.cos(2 * math.pi * i / n), d / 2 * math.sin(2 * math.pi * i / n)) for i in range(n)]
+
+
+def outline(kind: str, w: float, h: float, r: float = 0):
+    from shapely import affinity
+    from shapely.geometry import Point, Polygon, box
+    if kind == "rect":
+        p = box(-w / 2, -h / 2, w / 2, h / 2)
+    elif kind == "oval":
+        return Polygon([(x * w, y * h) for x, y in _circle(1)])
+    elif kind == "heart":
+        t = np.linspace(0, 2 * math.pi, 200, endpoint=False)
+        p = Polygon(np.c_[16 * np.sin(t) ** 3, 13 * np.cos(t) - 5 * np.cos(2 * t) - 2 * np.cos(3 * t) - np.cos(4 * t)]).buffer(0)
+    elif kind == "star":
+        p = Polygon([((1 if i % 2 == 0 else 0.45) * math.sin(math.pi * i / 5), (1 if i % 2 == 0 else 0.45) * math.cos(math.pi * i / 5))
+                     for i in range(10)])
+    elif kind in ("hexagon", "octagon", "triangle"):
+        n = {"hexagon": 6, "octagon": 8, "triangle": 3}[kind]
+        a0 = 0 if kind == "triangle" else math.pi / n
+        p = Polygon([(math.sin(a0 + 2 * math.pi * i / n), math.cos(a0 + 2 * math.pi * i / n)) for i in range(n)])
+    elif kind == "shield":
+        t = np.linspace(0, math.pi / 2, 24)
+        side = np.c_[0.5 * np.cos(t), -0.05 - 0.55 * np.sin(t)]
+        p = Polygon([(-0.5, 0.5), *[(-x, y) for x, y in side], *side[::-1], (0.5, 0.5)]).buffer(0)
+    else:                                            # tag: a rectangle with one end pointed towards the ring
+        p = Polygon([(-w / 2, -h / 4), (-w / 2 + h / 4, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2 + h / 4, h / 2), (-w / 2, h / 4)])
+    x0, y0, x1, y1 = p.bounds
+    p = affinity.translate(p, -(x0 + x1) / 2, -(y0 + y1) / 2)
+    p = affinity.scale(p, w / (x1 - x0), h / (y1 - y0), origin=(0, 0))
+    return p.buffer(-r).buffer(r, quad_segs=16) if r > 0 else p
+
+
+_font_cache: dict = {}
+
+
+def _font(name: str):
+    """(glyph set, character map, units per em, capital height, kerning is not read)."""
+    if name in _font_cache:
+        return _font_cache[name]
+    from fontTools.ttLib import TTFont
+    file, wght = FONTS[name]
+    path = next((d / file for d in FONT_DIRS if (d / file).is_file()), None)
+    if path is None:
+        raise RuntimeError(f"font file {file} is missing")
+    f = TTFont(str(path))
+    gs = f.getGlyphSet(location={"wght": wght}) if wght and "fvar" in f else f.getGlyphSet()
+    cap = getattr(f["OS/2"], "sCapHeight", 0) or 0.7 * f["head"].unitsPerEm
+    _font_cache[name] = (gs, f.getBestCmap(), f["head"].unitsPerEm, float(cap))
+    return _font_cache[name]
+
+
+def _glyph(gs, gname: str, tol: float):
+    """One letter as a polygon (font units). Contours are combined by the non-zero rule: overlapping strokes of a
+    variable font stay filled and the counters stay open."""
+    from fontTools.pens.recordingPen import DecomposingRecordingPen
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    pen = DecomposingRecordingPen(gs)
+    gs[gname].draw(pen)
+    rings, cur = [], []
+
+    def bez(pts):
+        n = max(3, min(24, int(math.sqrt(sum(math.dist(a, b) for a, b in zip(pts, pts[1:])) / max(tol, 1e-6)) + 1)))
+        for i in range(1, n + 1):
+            t, q = i / n, [np.array(p, float) for p in pts]
+            while len(q) > 1:
+                q = [a * (1 - t) + b * t for a, b in zip(q, q[1:])]
+            cur.append(tuple(q[0]))
+    for op, args in pen.value:
+        if op == "moveTo":
+            cur = [args[0]]
+        elif op == "lineTo":
+            cur.append(args[0])
+        elif op == "curveTo":
+            bez([cur[-1], *args])
+        elif op == "qCurveTo":
+            if args[-1] is None:                       # a closed contour with no point on the curve
+                a = list(args[:-1])
+                start = tuple((np.array(a[-1]) + np.array(a[0])) / 2)
+                cur, args = [start], (*a, start)
+            offs, end = list(args[:-1]), args[-1]
+            for i, c in enumerate(offs):
+                to = end if i == len(offs) - 1 else tuple((np.array(c) + np.array(offs[i + 1])) / 2)
+                bez([cur[-1], c, to])
+            if not offs:
+                cur.append(end)
+        elif op in ("closePath", "endPath"):
+            if len(cur) >= 3:
+                rings.append(cur)
+            cur = []
+    solid, holes = [], []
+    area = lambda r: 0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(r, r[1:] + r[:1]))      # noqa: E731
+    if not rings:
+        return None
+    main = max(rings, key=lambda r: abs(area(r)))
+    sign = math.copysign(1, area(main))
+    for r in rings:
+        (solid if math.copysign(1, area(r)) == sign else holes).append(Polygon(r).buffer(0))
+    g = unary_union(solid)
+    return g.difference(unary_union(holes)) if holes else g
+
+
+def text_shape(text: str, height: float, font: str = "bold", arc: float = 0):
+    """(outline centred on the origin, characters the font lacks). height: a capital letter's, in mm. Under 8 mm the
+    letters stand 7% further apart so that they do not close up."""
+    from shapely import affinity
+    from shapely.ops import unary_union
+    gs, cmap, upm, cap = _font(font)
+    k = height / cap
+    gap = 0.07 * height * 0.7 if height < 8 else 0.0
+    missing, lines = [], []
+    for line in text.split("\n"):
+        x, glyphs = 0.0, []
+        for ch in line:
+            name = cmap.get(ord(ch))
+            if name is None:
+                missing.append(ch)
+                continue
+            g = _glyph(gs, name, 0.05 / k)
+            adv = gs[name].width * k
+            if g is not None and not g.is_empty:
+                glyphs.append((affinity.scale(g, k, k, origin=(0, 0)), x, adv))
+            x += adv + gap
+        lines.append((glyphs, x - gap if line else 0.0))
+    out = []
+    pitch = height * 1.45
+    for n, (glyphs, width) in enumerate(lines):
+        y = -n * pitch
+        for g, x, adv in glyphs:
+            if arc:
+                r = abs(arc) + (y if arc > 0 else -y)
+                a = (x + adv / 2 - width / 2) / max(r, 1.0)
+                g = affinity.translate(g, -adv / 2, 0)
+                if arc > 0:
+                    g = affinity.rotate(affinity.translate(g, 0, r), -math.degrees(a), origin=(0, 0))
+                else:
+                    g = affinity.rotate(affinity.translate(g, 0, -r), math.degrees(a), origin=(0, 0))
+            else:
+                g = affinity.translate(g, x - width / 2, y)
+            out.append(g)
+    if not out:
+        raise DesignError(f"the font has none of the letters in {text!r}")
+    s = unary_union(out)
+    x0, y0, x1, y1 = s.bounds
+    return affinity.translate(s, -(x0 + x1) / 2, -(y0 + y1) / 2), "".join(dict.fromkeys(missing))
+
+
+def min_stroke(shape, hi: float = 3.0) -> float:
+    """The width below which strokes of the outline vanish: the widest opening that keeps 97% of the area."""
+    if shape.area <= 0:
+        return 0.0
+    lo = 0.0
+    for _ in range(8):
+        mid = (lo + hi) / 2
+        kept = shape.buffer(-mid / 2, join_style=2).buffer(mid / 2 * 1.02, join_style=2).intersection(shape).area
+        lo, hi = (mid, hi) if kept >= 0.97 * shape.area else (lo, mid)
+    return lo
+
+
+def picture_shapes(path: Path, w: float, h: float, colours: list, nozzle: float = 0.4) -> list:
+    """[(colour number, outline)] of a logo or drawing traced for printing: the background (transparent, or the colour
+    of the border) is left out, every other pixel goes to the nearest filament, specks under about 1.5 lines are
+    dropped and the edges are smoothed to what the nozzle can follow."""
+    import cv2
+    from PIL import Image
+    from shapely import affinity
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    im = Image.open(path).convert("RGBA")
+    k = min(w / im.width, h / im.height)
+    px = 0.08                                        # mm per pixel worked at
+    im = im.resize((max(8, round(im.width * k / px)), max(8, round(im.height * k / px))), Image.LANCZOS)
+    a = np.asarray(im)
+    rgb, alpha = a[..., :3], a[..., 3]
+    lab = _lab(rgb)
+    pal = np.array([_lab(np.array([[_rgb(c["hex"])]], np.uint8))[0, 0] for c in colours])
+    if (alpha < 128).mean() > 0.02:
+        fg = alpha >= 128
+    else:
+        edge = np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])
+        bg = np.median(edge, 0)
+        if np.median(np.linalg.norm(edge - bg, axis=1)) > 12:      # no plain border: the whole picture counts
+            fg = np.ones(alpha.shape, bool)
+        else:
+            near = (np.linalg.norm(lab - bg, axis=2) < 14).astype(np.uint8)
+            n, comp = cv2.connectedComponents(near)
+            touch = np.unique(np.concatenate([comp[0], comp[-1], comp[:, 0], comp[:, -1]]))
+            fg = ~np.isin(comp, touch[touch > 0])
+    label = np.argmin(((lab[:, :, None] - pal[None, None]) ** 2).sum(-1), -1)
+    k5 = max(3, int(nozzle / px) | 1)
+    votes = np.stack([cv2.GaussianBlur((fg & (label == i)).astype(np.float32), (k5, k5), 0) for i in range(len(colours))]
+                     + [cv2.GaussianBlur((~fg).astype(np.float32), (k5, k5), 0)], -1)
+    label = votes.argmax(-1)
+    out = []
+    H, W = label.shape
+    for i in range(len(colours)):
+        cs, hier = cv2.findContours((label == i).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        solid, holes = [], []
+        for n, c in enumerate(cs):
+            if len(c) < 4:
+                continue
+            p = Polygon(((c[:, 0] + 0.5 - [W / 2, H / 2]) * [px, -px])).buffer(0)
+            p = p.buffer(px / 2) if hier[0][n][3] < 0 else p.buffer(-px / 2)
+            (solid if hier[0][n][3] < 0 else holes).append(p)
+        if not solid:
+            continue
+        g = unary_union(solid).difference(unary_union(holes)) if holes else unary_union(solid)
+        g = g.buffer(-0.4 * nozzle).buffer(0.4 * nozzle).simplify(0.03)      # a line thinner than the nozzle goes
+        g = unary_union([p for p in getattr(g, "geoms", [g]) if p.area > (1.5 * nozzle) ** 2])
+        if not g.is_empty:
+            out.append((i + 1, affinity.translate(g, 0, 0)))
+    if not out:
+        raise DesignError("nothing in the picture stands out from its background at this size")
+    # neighbours were grown towards each other by a hair: the earlier colour gives way
+    done = []
+    for n, (c, g) in enumerate(out):
+        for _, later in out[n + 1:]:
+            g = g.difference(later)
+        done.append((c, g.buffer(0)))
+    return [(c, g) for c, g in done if not g.is_empty]
+
+
+# ================================================================== colour helpers
+def _rgb(h: str) -> tuple:
+    return tuple(int(h.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _lab(rgb: np.ndarray) -> np.ndarray:
+    """CIELAB (D65) of an 8-bit RGB array of any shape."""
+    c = np.asarray(rgb, np.float32) / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    xyz = c @ np.array([[0.4124, 0.2126, 0.0193], [0.3576, 0.7152, 0.1192], [0.1805, 0.0722, 0.9505]], np.float32)
+    xyz = xyz / np.array([0.95047, 1.0, 1.08883], np.float32)
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+# ================================================================== solids
+def _extrude(shape, h: float):
+    import manifold3d as mf
+    rings = []
+    for p in getattr(shape, "geoms", [shape]):
+        if p.geom_type != "Polygon" or p.area < 1e-4:
+            continue
+        rings.append(np.array(p.exterior.coords[:-1]) if p.exterior.is_ccw else np.array(p.exterior.coords[:-1])[::-1])
+        rings += [np.array(r.coords[:-1]) if not r.is_ccw else np.array(r.coords[:-1])[::-1] for r in p.interiors]
+    if not rings:
+        raise DesignError("an outline is empty")
+    return mf.CrossSection(rings).extrude(h)
+
+
+def _frustum(shape, h: float, c: float):
+    """An extruded outline whose bottom and top edges are bevelled by c."""
+    import manifold3d as mf
+    if c <= 0:
+        return _extrude(shape, h)
+    steps = [_extrude(shape, h - 2 * c).translate((0, 0, c))]
+    inner = shape.buffer(-c, join_style=1)
+    if inner.is_empty:
+        raise DesignError("the chamfer is larger than the shape")
+    for z0, z1 in ((0, c), (h, h - c)):              # a hull is right for a convex outline, which boxes and discs are
+        a = _extrude(inner, 0.01).translate((0, 0, min(z0, h - 0.01)))
+        b = _extrude(shape, 0.01).translate((0, 0, z1 - 0.005))
+        steps.append(mf.Manifold.batch_hull([a, b]))
+    return mf.Manifold.batch_boolean(steps, mf.OpType.Add)
+
+
+def _place(m, q: dict):
+    r = q["rotate"]
+    if any(r):
+        m = m.rotate(tuple(r))
+    return m.translate(tuple(q["at"])) if any(q["at"]) else m
+
+
+def _bounds(m) -> tuple:
+    b = m.bounding_box()
+    return np.array(b[:3]), np.array(b[3:])
+
+
+def _basic(q: dict):
+    import manifold3d as mf
+    from shapely.geometry import Polygon, box
+    s = q["shape"]
+    if s == "box":
+        w, d, h = q["size"]
+        g = outline("rect", w, d, q["round"]) if q["round"] else box(-w / 2, -d / 2, w / 2, d / 2)
+        return _frustum(g, h, q["chamfer"])
+    if s == "wedge":                                 # full height at the back, nothing at the front
+        w, d, h = q["size"]
+        return mf.Manifold.hull_points(np.array([(x, y, z) for x in (-w / 2, w / 2) for y, z in ((-d / 2, 0), (d / 2, 0), (d / 2, h))]))
+    if s == "cylinder":
+        return _frustum(Polygon(_circle(q["d"])), q["h"], q["chamfer"])
+    if s == "cone":
+        return mf.Manifold.cylinder(q["h"], q["d"] / 2, q["d2"] / 2, SEG)
+    if s == "tube":
+        return _extrude(Polygon(_circle(q["d"]), [_circle(q["hole"])]), q["h"])
+    if s == "sphere":
+        return mf.Manifold.sphere(q["d"] / 2, SEG).translate((0, 0, q["d"] / 2))
+    if s == "outline":
+        return _extrude(outline(q["outline"], *q["size"], q["round"]), q["h"])
+    p = Polygon(q["points"])
+    if not p.is_valid:
+        raise DesignError(f"part {q['id']}: its points cross each other")
+    return _extrude(p, q["h"])
+
+
+def _on_face(m, face: str, shape, offset: list, turn: float, depth: float, style: str):
+    """The solid of a flat outline put on one side of a solid, following its surface where that is curved. Raised: what
+    the outline covers of the solid moved out by `depth`, without the solid itself. Inlay and engraved: what it covers of
+    the solid down to `depth` below the surface."""
+    import manifold3d as mf
+    n, up = (np.array(v, float) for v in FACES[face])
+    right = np.cross(up, n)
+    lo, hi = _bounds(m)
+    mid = (lo + hi) / 2
+    far = float(max(np.dot(lo, n), np.dot(hi, n)))
+    reach = far - float(np.dot(mid, n))              # from the outside to the middle: the far side is never touched
+    prism = _extrude(shape, reach + depth + 1.0)
+    if turn:
+        prism = prism.rotate((0, 0, turn))
+    org = mid + right * offset[0] + up * offset[1]
+    org = org - n * np.dot(mid, n) + n * (far - reach)
+    prism = prism.transform(np.c_[right, up, n, org])
+    if style == "raised":
+        return (prism ^ m.translate(tuple(n * depth))) - m, prism
+    return (prism ^ m) - m.translate(tuple(-n * depth)), prism
+
+
+def face_size(m, face: str) -> tuple:
+    lo, hi = _bounds(m)
+    d = hi - lo
+    return {"top": (d[0], d[1]), "bottom": (d[0], d[1]), "front": (d[0], d[2]), "back": (d[0], d[2])}.get(face, (d[1], d[2]))
+
+
+def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: float = 0.4) -> dict:
+    """{"solids": [{"id", "color", "solid", "model": bool}], "notes": [...], "warnings": [...]}. design: normalised.
+    model: the manifold3d solid that shape "model" stands for."""
+    solids: list = []
+    notes, warns = [], []
+    want = 2 * nozzle                                # two lines side by side: the thinnest stroke that prints well
+
+    def give_way(new, only=None):
+        for s in solids:
+            if only is None or s["id"] in only or s["of"] in only:
+                s["solid"] = s["solid"] - new
+
+    for q in design["parts"]:
+        w = f"part {q['id']}"
+        try:
+            if q["shape"] in ("text", "picture"):
+                host = next((s for s in solids if s["id"] == q["on"]), None)
+                if host is None or host["solid"].is_empty():
+                    raise DesignError(f"{w}: nothing is left of {q['on']} to put it on")
+                fw, fh = face_size(host["solid"], q["face"])
+                if q["shape"] == "text":
+                    g, missing = text_shape(q["text"], q["height"], q["font"], q["arc"])
+                    if missing:
+                        warns.append(f"the font has no {' '.join(missing)}: left out of {q['text']!r}")
+                    x0, y0, x1, y1 = g.bounds
+                    rot = abs(q["turn"]) % 180 > 45 and abs(q["turn"]) % 180 < 135
+                    aw, ah = (fh, fw) if rot else (fw, fh)
+                    k = min(1.0, 0.94 * aw / (x1 - x0), 0.94 * ah / (y1 - y0))
+                    if k < 0.999:
+                        from shapely import affinity
+                        g = affinity.scale(g, k, k, origin=(0, 0))
+                        notes.append(f"{q['text']!r} was made {q['height'] * k:.1f} mm high instead of {q['height']:g} mm to fit its place")
+                    st = min_stroke(g)
+                    if st < want:
+                        grow = min((want - st) / 2, 0.15 * nozzle / 0.4)
+                        g = g.buffer(grow, join_style=1)
+                        if st + 2 * grow < want - 0.06:
+                            warns.append(f"the letters of {q['text']!r} have strokes of about {st:.2f} mm; a {nozzle:g} mm nozzle needs "
+                                         f"{want:g} mm. Make them about {want / max(st, 0.05) * q['height'] * k:.0f} mm high, or use a heavier font")
+                        else:
+                            notes.append(f"the strokes of {q['text']!r} were thickened by {2 * grow:.2f} mm so that they print")
+                    layers = [(q["color"], g)]
+                else:
+                    if picture is None:
+                        raise DesignError(f"{w}: there is no picture to trace")
+                    layers = picture_shapes(picture, min(q["size"][0], fw), min(q["size"][1], fh), design["colors"], nozzle)
+                pieces = [(c, *_on_face(host["solid"], q["face"], g, q["offset"], q["turn"], q["depth"], q["style"])) for c, g in layers]
+                for n, (c, piece, _) in enumerate(pieces):
+                    if piece.is_empty() or piece.volume() < 0.01:
+                        raise DesignError(f"{w}: it misses {q['on']}; its place is off the {q['face']} side")
+                    if q["style"] != "raised":
+                        host["solid"] = host["solid"] - piece
+                    if q["style"] != "engraved":
+                        give_way(piece)
+                        solids.append({"id": q["id"] + (f"_{n + 1}" if len(pieces) > 1 else ""), "of": q["id"], "color": c,
+                                       "solid": piece, "model": False, "lettering": q["depth"] if q["style"] == "raised" else 0.0})
+                continue
+            m = _place((model.scale((q["scale"],) * 3) if q["scale"] != 1 else model) if q["shape"] == "model" else _basic(q), q)
+            if m.is_empty():
+                raise DesignError(f"{w} came out empty")
+            if q["op"] == "cut":
+                before = sum(s["solid"].volume() for s in solids)
+                give_way(m, set(q["from"]) or None)
+                if before - sum(s["solid"].volume() for s in solids) < 0.01:
+                    raise DesignError(f"{w}: the cut touches nothing; check where it is")
+                continue
+            give_way(m)
+            solids.append({"id": q["id"], "of": q["id"], "color": q["color"], "solid": m, "model": q["shape"] == "model"})
+        except DesignError as exc:
+            raise exc if str(exc).startswith("part ") else DesignError(f"{w}: {exc}") from exc
+    left = [s for s in solids if not s["solid"].is_empty() and s["solid"].volume() > 0.01]
+    gone = [s["id"] for s in solids if s not in left]
+    if gone:
+        warns.append(f"nothing is left of {', '.join(gone)}: later parts cover it completely")
+    if not left:
+        raise DesignError("the design came out empty")
+    return {"solids": left, "notes": notes, "warnings": warns}
+
+
+def scaled(design: dict, k: float) -> dict:
+    """A normalised design at k times its size. The depth of lettering stays: it is set by the layers, not by the size."""
+    import copy
+    d = copy.deepcopy(design)
+    for q in d["parts"]:
+        for key in ("at", "size", "offset"):
+            if key in q:
+                q[key] = [x * k for x in q[key]]
+        for key in ("d", "d2", "h", "hole", "round", "chamfer", "height", "arc", "scale"):
+            if q.get(key):
+                q[key] *= k
+        if "points" in q:
+            q["points"] = [[x * k, y * k] for x, y in q["points"]]
+    return d
+
+
+def ground(solids: list) -> tuple:
+    """The whole print centred on X and Y and standing on z = 0. Returns how far it was moved."""
+    lo = np.min([_bounds(s["solid"])[0] for s in solids], 0)
+    hi = np.max([_bounds(s["solid"])[1] for s in solids], 0)
+    t = (-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2])
+    for s in solids:
+        s["solid"] = s["solid"].translate(t)
+    return t

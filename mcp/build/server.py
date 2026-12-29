@@ -62,7 +62,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.68.3"
+SERVER_VERSION = "5.69.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -1969,7 +1969,7 @@ def _ext_for(kind: str, name: str, content_type: str = "") -> str:
         guess = ".jpg"
     if guess in MEDIA_EXT[kind]:
         return guess
-    return {"image": ".png", "video": ".mp4", "audio": ".flac", "model": ".glb", "document": ".txt"}[kind]
+    return {"image": ".png", "video": ".mp4", "audio": ".flac", "model": ".glb", "document": ".txt", "print": ".stl"}[kind]
 
 
 # ---------------------------------------------------------------- uploads: one identity per file, findable by name
@@ -2210,7 +2210,7 @@ def _media(ref: Optional[str], kind: str, label: str) -> str:
 # host names) lets chosen inside hosts through, e.g. a NAS share with pictures.
 FETCH_ALLOW_HOSTS = {h.strip().lower() for h in os.environ.get("FETCH_ALLOW_HOSTS", "").split(",") if h.strip()}
 FETCH_TOTAL_SECONDS = float(os.environ.get("FETCH_TOTAL_SECONDS", "300"))
-_FETCH_BLOCKED_NAMES = {"localhost", "comfyui", "media-mcp", "singer", "levo", "puppet", "rig", "host.docker.internal"}
+_FETCH_BLOCKED_NAMES = {"localhost", "comfyui", "media-mcp", "singer", "levo", "puppet", "rig", "slicer", "host.docker.internal"}
 
 
 def _fetch_host_ok(url: str) -> tuple[bool, str]:
@@ -8392,6 +8392,9 @@ def _describe(job: dict) -> str:
                                 "wheels and a Roblox driving script)" if mesh_tools.RIG_URL else "")
                              + (", animate_3d_model (rigs and animates it from a motion prompt or a video; personal "
                                 "libraries)" if animate3d is not None and animate3d.PUPPET_URL else "") + ".")
+        elif job["kind"] == "print3d" and (job.get("print3d") or {}).get("size_mm"):
+            lines.append("size: " + " x ".join(f"{x:g}" for x in job["print3d"]["size_mm"]) + " mm. To change it: edit_3d_print with "
+                         f"model '{job['id']}' and what to change.")
         elif job.get("video"):
             v = job["video"]
             lines.append(f"video: {v.get('width')}x{v.get('height')}, {v.get('fps')} fps, {v.get('duration')} s, "
@@ -8403,7 +8406,7 @@ def _describe(job: dict) -> str:
             lines.append(f"verdict: {job['verdict']}" + (f" (failed checks: {names})" if names else ""))
         if job.get("warning"):
             lines.append(f"WARNING: {job['warning']}")
-        if job.get("kind") not in ("model3d", "model3d_check") and (not files or any(not _file_gone(u) for u in files.values())):
+        if job.get("kind") not in ("model3d", "model3d_check", "print3d") and (not files or any(not _file_gone(u) for u in files.values())):
             lines.append(f"To use this result in another tool, pass job_id '{job['id']}'.")   # model3d: its own Next line
     if job["status"] == "failed":
         lines.append(f"error: {job.get('error')}")
@@ -9210,6 +9213,14 @@ except ImportError as exc:
     mesh_tools = None
     log.warning("mesh_tools.py not loaded (%s); check_3d_model, preview_3d_model, convert_3d_model and rig_3d_model "
                 "are off", exc)
+
+# ---------------------------------------------------------------- things to print in four colours (print3d.py, 5.69.0)
+try:
+    import print3d  # noqa: E402
+    print3d.register(sys.modules[__name__])
+except ImportError as exc:
+    print3d = None
+    log.warning("print3d.py not loaded (%s); create_3d_print, edit_3d_print and check_3d_print are off", exc)
 
 # ---------------------------------------------------------------- 3D animation from a video (animate3d.py, Puppeteer)
 try:

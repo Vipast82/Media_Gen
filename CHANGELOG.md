@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.69.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of the other services: Slicer = `http://slicer:8196`. New: things to
+3D print in up to four filament colours, made for the Snapmaker U1. How it works and its limits: docs/3d-printing.md. Contains 5.68.3.
+
+**What has run (not on the server).** The slicer service itself, with the real Snapmaker Orca 2.4.1, on files these tools wrote:
+- a 60 mm name tag with white letters let into blue: 11 min, 4.6 g, 4 filament changes;
+- a 120 mm desk sign with two lines of raised letters in three colours: 1 h 38 min, 41 g, 128 changes;
+- the crow detective from the showcase, 110 mm high in four colours on a base that says CASE CLOSED: 12 h 51 min, 216 g (84 g of it the prime
+  tower), 986 changes. Its pictures from ten sides were looked at: right colours, readable words; two similar browns leave a patch on the cap.
+
+**Not run yet:** the design step with the real language model, a figure made from a new picture, the containers' builds, and a print on a real U1.
+
+**Added**
+- `create_3d_print`: from words, a picture or both. Signs, tags, stands and logos are built from exact parts; characters and objects are drawn in
+  plain colours, built with generate_3d_model and made solid. Words are always the font's own letters.
+- `edit_3d_print`: changes an earlier print (its design is kept) or any .3mf, .stl, .glb or .obj: holes, bases, words, colours, size.
+- `check_3d_print`: size, loose pieces, thin walls, overhangs, how it stands, and a test slice with time and filament.
+- `slicer`: a new, optional container without a graphics card or an open port. `deploy.sh slicer` starts it beside the app when the app's YAML
+  does not list it.
+- Settings, 3D printing: the filaments that are loaded, and the usual material.
+- Never sent to the printer: the job returns a project to open, look at and start by hand.
+
 ## 5.68.3 (2026-12-28)
 Deploy: `bash deploy.sh mcp`. Fixes how a character sheet is read, and `generate_3d_model`. Contains 5.68.0 to 5.68.2.
 

@@ -510,7 +510,7 @@ check(BM._first_singing(_sil) is None, "a silent vocal split has no singing")
 import re as _re, glob as _gl
 _bdir = Path(S.__file__).parent
 _image_ok = {"PIL", "cv2", "docx", "faster_whisper", "httpx", "mapbox_earcut", "mcp", "numpy", "playwright", "pypdf",
-             "rapidocr_onnxruntime", "scipy", "shapely", "trimesh", "vtracer", "anyio", "pydantic", "starlette",
+             "rapidocr_onnxruntime", "scipy", "shapely", "trimesh", "vtracer", "manifold3d", "fontTools", "skimage", "anyio", "pydantic", "starlette",
              "uvicorn", "multipart"}
 _local = {Path(f).stem for f in _gl.glob(str(_bdir / "*.py"))}
 _bad = set()

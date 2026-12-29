@@ -972,6 +972,7 @@ const TOOL_LABEL = {
   create_private_image:"Picture (best of several, refined)", create_private_video:"Video (opening picture, then animated)",
   private_image:"Picture, single render", private_video:"Video, single render", private_job:"Private",
   generate_3d_model:"3D model from a picture", check_3d_model:"Check a 3D model (Roblox, printing)",
+  create_3d_print:"3D print in up to 4 colours", edit_3d_print:"Change a 3D print", check_3d_print:"Check a 3D print (test slice)",
   preview_3d_model:"Turntable preview", convert_3d_model:"Convert a 3D model (FBX, OBJ, STL)",
   rig_3d_model:"Rig a 3D model (add a skeleton)", build_vehicle:"Build a vehicle (wheels + Roblox setup)", animate_3d_model:"Animate a 3D model (Puppeteer)",
   transcribe_media:"Transcribe audio or video", media_info:"Scenes, key frames and file details",
@@ -991,6 +992,7 @@ const GROUPS = [
   ["Songs and parody", ["separate_stems","isolate_voice","find_beats","analyze_song","generate_parody_song","make_duet_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
   ["3D", ["generate_3d_model","create_3d_assembly","repaint_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model","build_vehicle","animate_3d_model"]],
+  ["3D printing", ["create_3d_print","edit_3d_print","check_3d_print"]],
   ["Read and find", ["transcribe_media","media_info","review_playthrough","list_recordings","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
@@ -1716,7 +1718,7 @@ const MEDIA = {image:"image", singer_image:"image", style_image:"image", mask:"i
 // parameters that take the job ID of an earlier job of one tool: a list of those jobs is offered
 const JOB_FIELDS = {analysis: "analyze_song", parody_job: "generate_parody_song", reuse_job: "review_playthrough", reuse_from: "create_3d_assembly"};
 const SHORT_TEXT = new Set(["style"]);
-const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle", "animate_3d_model", "repaint_3d_model", "create_3d_assembly"]);
+const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle", "animate_3d_model", "repaint_3d_model", "create_3d_assembly", "edit_3d_print", "check_3d_print"]);
 let uidN = 0;
 const uid = p => p + (++uidN);
 /* '"klein" (default; best prompt following), "krea" (stronger illustrative looks) or "qwen".' -> the words about each
@@ -1824,6 +1826,7 @@ async function pgCreate(main, [toolArg]) {
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
     "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","likeness_consent","voice_consent","voice_b","dance_video","music","song","audio","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k)
+      || (["image","prompt","words","colors","size_mm","kind","change"].includes(k) && /_3d_print$/.test(name))
       || (k === "image" && name === "create_3d_assembly"));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
@@ -3304,7 +3307,7 @@ function readyPanel(fields, tool, getArgs) {
 }
 
 /* ------------------------------------------------------------------ files */
-const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac", ".glb", ".fbx", ".obj", ".stl"];
+const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac", ".glb", ".fbx", ".obj", ".3mf", ".stl"];
 function groupFiles(files) {
   // one card per result: name.flac / name.mp3 / name.ogg are the same sound in three formats
   const groups = new Map();
@@ -3518,7 +3521,7 @@ async function pgUploads(main) {
     });
   };
   // files and whole folders: sent in small batches with their folder path, so each keeps a findable name
-  const MEDIA = /\.(png|jpe?g|webp|bmp|gif|tiff?|mp4|mov|webm|mkv|avi|m4v|wav|mp3|flac|ogg|m4a|opus|aac|glb|gltf|fbx|obj|stl|pdf|txt|md|docx|html?)$/i;
+  const MEDIA = /\.(png|jpe?g|webp|bmp|gif|tiff?|mp4|mov|webm|mkv|avi|m4v|wav|mp3|flac|ogg|m4a|opus|aac|glb|gltf|fbx|obj|stl|3mf|pdf|txt|md|docx|html?)$/i;
   const sendAll = async list => {
     const files = list.filter(x => MEDIA.test(x.path || x.file.name));
     if (!files.length) { toast("No pictures, video, audio, 3D or document files there", true); return; }
@@ -4931,7 +4934,7 @@ async function pgSettings(main, rest) {
 async function pgHealth(main, rest = [], focusId = "") {
   const d = await api("/api/health");
   if (!main.isConnected) return;
-  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, pp = d.puppet || {}, p = d.prompt_llm || {}, srv = d.server || {};
+  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, pp = d.puppet || {}, sl = d.slicer || {}, p = d.prompt_llm || {}, srv = d.server || {};
   const okc = v => v ? "ok-c" : "bad-c";
   const wf = Object.entries(s.workflows || {});
   const wfBad = wf.filter(([, v]) => v !== "ok");
@@ -4965,6 +4968,9 @@ async function pgHealth(main, rest = [], focusId = "") {
         ${!pp.configured ? `<p class="muted">Not configured (PUPPET_URL is empty). animate_3d_model is off.</p>` : pp.error ? `<div class="err">${esc(pp.error)}</div><p class="muted" style="font-size:13px">Is the media-puppet container running? animate_3d_model is refused until it answers.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${pp.latency_ms} ms</dd><dt>Busy</dt><dd>${pp.busy ? `job <span class="mono">${esc(pp.busy)}</span>` : "no"}</dd>
           ${Object.entries(pp.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on the first job</span>'}</dd>`).join("")}
           <dt>Puppeteer commit</dt><dd class="mono">${esc(String(pp.puppeteer || "?").slice(0, 10))}</dd></dl>`}</section>
+      <section class="panel"><h2><span class="dot ${sl.configured ? okc(sl.ok) : "off-c"}"></span>Slicer (3D prints)</h2>
+        ${!sl.configured ? `<p class="muted">Not configured (SLICER_URL is empty). 3D prints are made without the printer's settings and without a test slice.</p>` : sl.error ? `<div class="err">${esc(sl.error)}</div><p class="muted" style="font-size:13px">Is the media-slicer container running? Prints are still made, without a test slice.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${sl.latency_ms} ms</dd><dt>Busy</dt><dd>${sl.busy ? "yes" : "no"}</dd>
+          <dt>Snapmaker Orca</dt><dd>${esc(sl.version || "?")}</dd><dt>Printer</dt><dd>${esc((sl.printers || []).join(", "))}</dd></dl>`}</section>
       <section class="panel"><h2><span class="dot ${p.configured ? okc(!p.error) : "off-c"}"></span>Language model</h2>
         ${!p.configured ? `<p class="muted">Not set up. Video prompts fall back to LTX's own enhancer.</p>` : `<dl class="kv"><dt>Address</dt><dd>${esc(p.url)}</dd><dt>Model</dt><dd>${esc(p.model)}</dd>${p.vision_model ? `<dt>For pictures</dt><dd>${esc(p.vision_model)}</dd>` : ""}
           ${[["text", "Last answer"], ["pictures", "Last look at a picture"]].map(([k, t]) => (p.last || {})[k] ? `<dt>${t}</dt><dd>${ago(p.last[k].at)}${p.last[k].served_by ? ", by " + esc(p.last[k].served_by) : ""}</dd>` : "").join("")}
@@ -5172,6 +5178,7 @@ How they work:
 - Reuse: dub_video (translate and re-voice a video; the speaker's own voice only with their consent), create_podcast (two hosts discussing a topic or documents), image_to_svg (vector logos and icons), paint_image (repaint a masked area or extend the picture).
 - Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video (SeedVR2, or RelayVSR when installed).
 - 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it). build_vehicle turns a car model into separate wheels plus a Roblox driving script. animate_3d_model rigs a model and animates it from a motion prompt or a guide video (personal libraries only; slow).
+- Things to 3D print in up to 4 filament colours: create_3d_print (from words, a picture or both; text that must be on it goes in words; colors are the filaments), edit_3d_print (change an earlier print or any 3D file) and check_3d_print. They return a .3mf for Snapmaker Orca and never start the printer: the user opens it, checks the preview and prints.
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
 - Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}

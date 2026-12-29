@@ -42,6 +42,7 @@ GROUPS = [
     ("sound", "Loudness", "The levels finished sound is brought to."),
     ("queue", "Queue and waiting", "How many jobs wait, and how long a step may take."),
     ("memory", "Memory and speed", "How the graphics card and the server's memory are used."),
+    ("print", "3D printing", "What is loaded in the printer, for prints that do not say."),
     ("uploads", "Uploads and links", "What may be uploaded, and the addresses in download links."),
     ("cleanup", "Clean-up", "How long deleted and unfinished files are kept."),
     ("services", "Addresses of the other services", "Where ComfyUI and the helper containers answer. These can only change while no job runs."),
@@ -190,8 +191,15 @@ for _n, _l, _d, _h in (("COMFY_URL", "ComfyUI", "http://comfyui:8188", ""),
                        ("LEVO_URL", "LeVo (songs)", "", "Blank turns its tools off."),
                        ("SINGER_URL", "Singer (stems, covers, parody)", "", "Blank turns its tools off."),
                        ("RIG_URL", "Rig (UniRig and Blender)", "", "Blank turns its tools off."),
-                       ("PUPPET_URL", "Puppet (animation)", "", "Blank turns its tools off.")):
+                       ("PUPPET_URL", "Puppet (animation)", "", "Blank turns its tools off."),
+                       ("SLICER_URL", "Slicer (3D prints)", "", "Blank: prints are made without the printer's settings and a test slice.")):
     _s(_n, "services", _l, "url", _d, _h, idle=True, private=True, required=_n == "COMFY_URL")
+
+# ------------------------------------------------------------------ 3D printing
+_s("PRINT_COLORS", "print", "Filaments loaded in the printer", "list", "", "Up to four, in order, as names or hex values: black, white, #D02020. "
+   "Used when a print names no colours; blank picks colours that suit the object.")
+_s("PRINT_MATERIAL", "print", "Usual filament", "choice", "PLA", "",
+   choices={m: m for m in ("PLA", "PLA Matte", "PLA Silk", "PETG", "PETG HF", "TPU", "ABS", "ASA")})
 
 # ------------------------------------------------------------------ access
 _s("GUI_PASSWORD", "access", "Console password", "secret", "", "Changing it signs out every other browser.")

@@ -1,7 +1,7 @@
 # Media_Gen: working notes for Claude Code
 
-Self-hosted media generator: one MCP server and web console (`media-mcp`) that queue jobs for ComfyUI and four helper
-services (LeVo, singer, rig, puppet) on a single 16 GB NVIDIA card. README.md says what it makes; this file says how
+Self-hosted media generator: one MCP server and web console (`media-mcp`) that queue jobs for ComfyUI and five helper
+services (LeVo, singer, rig, puppet, slicer) on a single 16 GB NVIDIA card. README.md says what it makes; this file says how
 to work on it. `docs/HANDOFF.md` holds the current state and the open items. Host details that must not be in git
 (addresses, paths, hardware) are in `CLAUDE.local.md`, which is not tracked: read it at the start of a session.
 
@@ -13,8 +13,8 @@ to work on it. `docs/HANDOFF.md` holds the current state and the open items. Hos
 | `mcp/workflows/` | ComfyUI graphs kept as JSON. Most graphs are built in Python (`build_*` functions). |
 | `mcp/tests/` | `check_*.py`: plain scripts, no pytest, no GPU. Each prints a last line ending in "passed". |
 | `comfyui/` | ComfyUI image, entrypoint, and `addons/ComfyUI-MediaGen` (our own nodes and patches). |
-| `singer/`, `levo/`, `rig/`, `puppet/` | Helper services, each its own image. |
-| `deploy.sh` | Rebuilds and restarts parts on the server: `mcp comfyui levo singer rig puppet addons all`. |
+| `singer/`, `levo/`, `rig/`, `puppet/`, `slicer/` | Helper services, each its own image. |
+| `deploy.sh` | Rebuilds and restarts parts on the server: `mcp comfyui levo singer rig puppet slicer addons all`. |
 | `install.sh`, `install.ps1` (`install.bat`), `compose.yaml`, `.env.example` | New installs on Linux and Windows; the two scripts do the same, change both. `docs/INSTALL.md` is their guide. |
 | `docs/tool-reference.md` | The tool reference for people and LLM clients. Update it when a tool's arguments change. |
 

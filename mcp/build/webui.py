@@ -68,7 +68,7 @@ EXT_KIND = {
     **{e: "image" for e in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")},
     **{e: "audio" for e in (".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac")},
     **{e: "video" for e in (".mp4", ".webm", ".mov", ".mkv")},
-    ".glb": "model", ".fbx": "model", ".obj": "model", ".stl": "model",
+    ".glb": "model", ".fbx": "model", ".obj": "model", ".stl": "model", ".3mf": "model",
     **{e: "document" for e in (".txt", ".md", ".pdf", ".docx", ".html", ".htm")},
 }
 
@@ -2011,6 +2011,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             r, ms, err = await _probe_get(f"{pup_url}/health")
             puppet.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
             puppet["latency_ms"] = ms
+        sl_url = getattr(S.print3d, "SLICER_URL", "") if getattr(S, "print3d", None) else ""
+        slicer: dict = {"configured": bool(sl_url)}
+        if sl_url:
+            r, ms, err = await _probe_get(f"{sl_url}/health")
+            slicer.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
+            slicer["latency_ms"] = ms
         tg, see = S.llm_target(), S.llm_target(pictures=True)["model"]
         llm: dict = {"configured": bool(tg["url"]), "url": tg["url"], "model": tg["model"],
                      "vision_model": see if see != tg["model"] else "", "last": dict(S.LLM_LAST)}
@@ -2044,7 +2050,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         except md.PackageNotFoundError:
             mcp_version = "?"
         return {
-            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "puppet": puppet, "prompt_llm": llm, "disks": uniq,
+            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "puppet": puppet, "slicer": slicer, "prompt_llm": llm, "disks": uniq,
             "memory": _host_memory(),
             "library_bytes": await _thread(_library_sizes), "containers": containers,
             "server": {"version": S.SERVER_VERSION, "python": platform.python_version(), "mcp": mcp_version,
@@ -2190,6 +2196,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                                       or "(not set)",
             "Puppet (Puppeteer)": (getattr(S.animate3d, "PUPPET_URL", "") if getattr(S, "animate3d", None) else "")
                                   or "(not set)",
+            "Slicer (3D prints)": (getattr(S.print3d, "SLICER_URL", "") if getattr(S, "print3d", None) else "") or "(not set)",
             "Release ComfyUI RAM when idle": (f"after {S.COMFY_IDLE_FREE_SECONDS // 60} min" if S.COMFY_IDLE_FREE_SECONDS
                                               else "off (COMFY_IDLE_FREE_SECONDS=0)"),
         }

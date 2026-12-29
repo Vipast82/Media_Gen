@@ -1,0 +1,163 @@
+"""5.69.0: is a print worth starting? Measured on the solids, before any slicer runs.
+
+Each finding is {"check", "level": "fail" | "warn" | "info", "what"}, "what" being a plain sentence with the measurement.
+The limits come from the maker guides and from the U1's own profile (docs/3d-printing.md lists where each one is from).
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+import printshape as P
+
+PRINTERS = {"snapmaker_u1": {"name": "Snapmaker U1", "bed": (270.0, 270.0, 270.0), "origin": (0.5, 1.0), "filaments": 4,
+                             "nozzles": (0.2, 0.4, 0.6, 0.8)}}
+OVERHANG = 45.0                            # degrees from upright that print without support
+LEAST_CONTACT = 20.0                       # mm2 on the plate; under this a print comes loose
+RAYS = 2500
+
+
+def _f(check: str, level: str, what: str, **kw) -> dict:
+    return {"check": check, "level": level, "what": what, **kw}
+
+
+def thickness(m, nozzle: float, n: int = RAYS) -> dict:
+    """How thick the solid is behind its skin: a ray inwards from points spread over the surface; only a hit on a face
+    that looks the other way counts as a wall (near an edge the ray meets the next side, which is no thin wall)."""
+    import printmodel as M
+    v, f = M.mesh_of(m)
+    tri = v[f]
+    cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = np.linalg.norm(cr, axis=1) / 2
+    if area.sum() <= 0:
+        return {"thin_share": 0.0, "thinnest": 0.0, "at": None}
+    rng = np.random.default_rng(3)
+    pick = np.searchsorted(np.cumsum(area) / area.sum(), rng.random(n)).clip(0, len(f) - 1)
+    r, s = np.sqrt(rng.random(n)), rng.random(n)
+    o = (tri[pick] * np.c_[1 - r, r * (1 - s), r * s][:, :, None]).sum(1)
+    d = -cr[pick] / np.maximum(2 * area[pick], 1e-12)[:, None]
+    t = np.full(n, np.inf)
+    reach = 4.0
+    for i in range(n):
+        a = o[i] + d[i] * 1e-3
+        for h in m.ray_cast(tuple(a), tuple(o[i] + d[i] * reach)):
+            if float(np.dot(np.asarray(h.normal, float), d[i])) > 0.7:
+                t[i] = float(np.linalg.norm(np.asarray(h.position, float) - o[i]))
+                break
+    thin = t < 2 * nozzle - 0.05
+    return {"thin_share": float(thin.mean()), "thinnest": float(np.percentile(t[thin], 20)) if thin.any() else reach,
+            "at": [round(float(x), 1) for x in np.median(o[thin], 0)] if thin.any() else None, "z_only": bool(
+                thin.any() and (np.abs(d[thin, 2]) > 0.9).mean() > 0.9)}
+
+
+def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, layer: float = 0.2) -> dict:
+    """{"findings", "size_mm", "volume_cm3", "contact_mm2", "overhang_mm2", "supports": bool, "pieces"}. solids stand on
+    z = 0 (printshape.ground)."""
+    import manifold3d as mf
+    import printmodel as M
+    pr = PRINTERS[printer]
+    out = []
+    whole = mf.Manifold.batch_boolean([s["solid"] for s in solids], mf.OpType.Add) if len(solids) > 1 else solids[0]["solid"]
+    lo, hi = P._bounds(whole)
+    size = hi - lo
+    if any(size[i] > pr["bed"][i] for i in range(3)):
+        k = min(pr["bed"][i] / size[i] for i in range(3))
+        out.append(_f("size", "fail", f"it is {size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} mm and the {pr['name']} prints "
+                      f"{pr['bed'][0]:.0f} x {pr['bed'][1]:.0f} x {pr['bed'][2]:.0f} mm; at {100 * k:.0f}% it fits"))
+    # pieces: what does not touch the rest and does not stand on the plate would be printed in the air
+    # two solids that share a face can come out as separate bodies: closed up by a hair before counting
+    bits = whole.decompose()
+    boxes = [P._bounds(b) for b in bits]
+    root = list(range(len(bits)))
+
+    def find(i):
+        while root[i] != i:
+            i = root[i]
+        return i
+    if len(bits) <= 200:
+        for i in range(len(bits)):
+            for j in range(i):
+                if find(i) != find(j) and (boxes[i][0] <= boxes[j][1] + 0.02).all() and (boxes[j][0] <= boxes[i][1] + 0.02).all() \
+                        and bits[i].min_gap(bits[j], 0.05) < 0.02:
+                    root[find(i)] = find(j)
+    groups: dict = {}
+    for i in range(len(bits)):
+        groups.setdefault(find(i), []).append(i)
+    floating = [g for g in groups.values() if min(boxes[i][0][2] for i in g) > max(layer, 0.05) + 0.05]
+    if floating:
+        vol = sum(bits[i].volume() for g in floating for i in g)
+        where = np.mean([(boxes[g[0]][0] + boxes[g[0]][1]) / 2 for g in floating], 0)
+        out.append(_f("floating", "fail", f"{len(floating)} piece{'s' if len(floating) != 1 else ''} ({vol / 1000:.2f} cm3) hang in the air, "
+                      f"joined to nothing, near x {where[0]:.0f}, y {where[1]:.0f}, z {where[2]:.0f} mm", pieces=len(floating)))
+    pieces = len(groups) - len(floating)
+    if pieces > 1:
+        out.append(_f("pieces", "info", f"it prints as {pieces} separate pieces on one plate"))
+    # on the plate
+    foot = whole.slice(min(0.1, layer / 2))
+    contact = float(foot.area())
+    if contact < LEAST_CONTACT:
+        out.append(_f("contact", "fail" if contact < 5 else "warn", f"only {contact:.0f} mm2 touch the plate; it can come loose. A flat base "
+                      "or a brim holds it"))
+    if contact > 0:
+        from shapely.geometry import MultiPoint, Point
+        hull = MultiPoint(np.concatenate([np.asarray(p) for p in foot.to_polygons()])).convex_hull
+        v, f = M.mesh_of(whole)
+        a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+        vol = np.einsum("ij,ij->i", a, np.cross(b, c)) / 6
+        com = ((a + b + c) / 4 * vol[:, None]).sum(0) / max(vol.sum(), 1e-9)
+        spot = Point(com[0], com[1])
+        inside = hull.exterior.distance(spot) if hull.geom_type == "Polygon" and hull.contains(spot) else -hull.distance(spot)
+        if inside < 0:
+            out.append(_f("balance", "warn", f"its weight lies {-inside:.0f} mm outside the area it stands on: it tips over once it is off the "
+                          "plate. A wider base fixes that"))
+        elif inside > 0 and com[2] / inside > 8:
+            out.append(_f("balance", "warn", f"it is tall for its foot (weight {com[2]:.0f} mm up, {inside:.0f} mm from the edge): it falls over easily"))
+        slim = size[2] / max(min(hull.bounds[2] - hull.bounds[0], hull.bounds[3] - hull.bounds[1]), 0.1)
+        if slim > 10:
+            out.append(_f("slender", "warn", f"it is {slim:.0f} times as high as its foot is wide; it may wobble while it prints. Use a brim"))
+    else:
+        v, f = M.mesh_of(whole)
+        a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    # overhangs; the undersides of letters that stand out by a line or two from an upright face print without support
+    flat = [s["solid"] for s in solids if not (s.get("lettering") is not None and s["lettering"] <= 1.2)]
+    if 0 < len(flat) < len(solids):
+        v, f = M.mesh_of(mf.Manifold.batch_boolean(flat, mf.OpType.Add) if len(flat) > 1 else flat[0])
+        a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    cr = np.cross(b - a, c - a)
+    ar = np.linalg.norm(cr, axis=1) / 2
+    nz = cr[:, 2] / np.maximum(2 * ar, 1e-12)
+    steep = (nz < -math.sin(math.radians(OVERHANG + 3))) & ((a[:, 2] + b[:, 2] + c[:, 2]) / 3 > layer + 0.1)
+    over = float((ar * -nz)[steep].sum())
+    supports = over > 25.0
+    if supports:
+        out.append(_f("overhang", "info", f"{over:.0f} mm2 hang over by more than {OVERHANG:.0f} degrees: supports are switched on in the project"))
+    # thin walls
+    t = thickness(whole, nozzle)
+    if t["thin_share"] > 0.004:
+        lvl = "warn" if t["thin_share"] > 0.03 or t["thinnest"] < nozzle else "info"
+        if not (t["z_only"] and t["thinnest"] >= 2 * layer):
+            out.append(_f("thin", lvl, f"{100 * t['thin_share']:.1f}% of the surface has under {2 * nozzle:g} mm behind it (about "
+                          f"{t['thinnest']:.2f} mm), around x {t['at'][0]:g}, y {t['at'][1]:g}, z {t['at'][2]:g}: that breaks easily or is left out"))
+    vol = float(whole.volume())
+    return {"findings": out, "size_mm": [round(float(x), 1) for x in size], "volume_cm3": round(vol / 1000, 2),
+            "contact_mm2": round(contact, 1), "overhang_mm2": round(over, 1), "supports": bool(supports), "pieces": pieces}
+
+
+def small_colours(parts: list, colours: list, nozzle: float) -> list:
+    """A colour that is on the model only in specks: it costs tool changes on every layer it is on and barely shows."""
+    out = []
+    for i, c in enumerate(colours):
+        area = 0.0
+        for q in parts:
+            f = q["faces"] if q.get("labels") is None else q["faces"][q["labels"] == i + 1]
+            if q.get("labels") is None and q["color"] != i + 1:
+                continue
+            if len(f):
+                t = q["vertices"][f]
+                area += float(np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1).sum() / 2)
+        if area <= 0:
+            out.append(_f("colour", "info", f"filament {i + 1} ({c['name']}) is not used"))
+        elif area < (8 * nozzle) ** 2:
+            out.append(_f("colour", "warn", f"filament {i + 1} ({c['name']}) covers only {area:.0f} mm2; it adds tool changes for very little"))
+    return out

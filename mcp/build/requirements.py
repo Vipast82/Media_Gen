@@ -308,6 +308,12 @@ def needs(tool: str, args: dict) -> Optional[dict]:
             opt.append(rv)
             notes.append("RelayVSR (one step, much quicker; needs a ComfyUI newer than 0.42) is used by itself once its "
                          "files are installed and ComfyUI has its nodes.")
+    elif tool == "create_3d_print":
+        if a.get("kind") != "shape" and not a.get("design"):
+            opt.append("klein")
+            notes.append("Signs, tags and other exact shapes need only the prompt LLM. A figure is drawn with FLUX Klein and "
+                         "built with generate_3d_model: see that tool for its files. The slicer service (optional) adds the "
+                         "printer's settings and a test slice.")
     elif tool == "create_3d_assembly":
         req.append("klein")
         segp = _pack_missing(["GeomPackLoadMeshPath", "P3SAMSegmentMesh", "XPartGenerateParts"])

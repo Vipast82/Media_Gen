@@ -113,6 +113,7 @@ bash install.sh rig singer          # Linux
 | `singer` | Parody and cover songs, stems, song checks | 12.5 GB |
 | `levo` | LeVo 2 songs (personal use only) | several GB |
 | `puppet` | Animating a 3D model from a prompt or a video (also installs `rig`) | 9.5 GB |
+| `slicer` | The printer's settings and a test slice for 3D prints (Snapmaker Orca, for the Snapmaker U1); no graphics card needed | none |
 
 `rig` and `puppet` use PyTorch versions from before the RTX 50 cards and are not expected to work on those. `puppet` also draws with
 the card's OpenGL (EGL), which Docker on Windows may not offer.

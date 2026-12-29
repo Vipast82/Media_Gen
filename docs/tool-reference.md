@@ -1403,6 +1403,31 @@ Setup: build `rig/` as `foundry/rig:local` (Python 3.11, torch 2.5.1 + CUDA 12.4
 
 Licences: UniRig code and weights MIT; Blender (bpy) GPL, used as a separate program, so its output files are yours; model-viewer Apache-2.0; trimesh MIT.
 
+### 3D printing in up to 4 colours (server v5.69)
+
+Made for the Snapmaker U1 (four filaments, 270 mm cube). How it works, the limits and where the numbers come from: [3d-printing.md](3d-printing.md).
+Nothing is ever sent to the printer: the job returns a project to open in Snapmaker Orca.
+
+**create_3d_print**(library, prompt, words, image, colors, size_mm, size_of="auto", kind="auto", base="auto", material, nozzle=0.4, layer_mm, infill,
+walls, simplify=true, review=true, design, seed, name).
+- `prompt` what to make; `words` the text that must be on it, spelled exactly; `image` a reference picture or a logo.
+- `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 1-6 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
+  built with generate_3d_model, made solid; 20-60 minutes) or `"auto"` (the LLM decides).
+- `colors`: up to 4 names or hex values, in the order they are loaded. Left out: the filaments under Settings, 3D printing, else colours that suit.
+- `design`: a design as an earlier job returned it (`print3d.design`); built as given, without the LLM.
+
+**edit_3d_print**(model, library, change, words, colors, size_mm, size_of, image, material, nozzle, layer_mm, infill, walls, review, seed, name). `model` is
+the job_id of an earlier print (its design is changed and built again) or any .3mf, .stl, .glb or .obj. `colors` or `size_mm` alone need no LLM.
+
+**check_3d_print**(model, library, size_mm, size_of, colors, material, nozzle, layer_mm, infill, walls, name). Measures and test-slices; changes nothing.
+
+Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`,
+`report_json` (design, measurements, slice result); a figure also has `sculpt_glb` and `picture_png`, which a later change starts from.
+
+Setup: `bash deploy.sh mcp slicer`, then set Settings, Addresses of the other services, Slicer to `http://slicer:8196`. Without it prints are made, but
+without the printer's settings and a test slice, and the notes say so. Licences: Snapmaker Orca AGPL-3.0, used unchanged as a separate program;
+manifold3d Apache-2.0; fontTools MIT; scikit-image BSD.
+
 ### Game assets (server v5.25)
 
 All five are GPU-lane jobs that run several ComfyUI prompts in a row; each finished step is remembered, so a restart of media-mcp resumes the job where it was.

@@ -2,7 +2,7 @@
 # Install Media_Gen from scratch on Linux (or inside WSL), or update it. Windows without WSL: install.bat.
 #
 #   bash install.sh                       the console, ComfyUI and the node packs
-#   bash install.sh rig singer            also these optional parts: levo singer rig puppet
+#   bash install.sh rig singer            also these optional parts: levo singer rig puppet slicer
 #   bash install.sh --lan                 open it to the network, with a password and a token made for you
 #   bash install.sh --models /mnt/big/models      keep the model files in this folder (new installs only)
 #   bash install.sh --check               only look at this computer; install and start nothing
@@ -21,14 +21,14 @@ die()  { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
 parts=(); lan=0; check=0; gpucheck=1; models=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        levo|singer|rig) parts+=("$1") ;;
+        levo|singer|rig|slicer) parts+=("$1") ;;
         puppet) parts+=(rig puppet) ;;          # Blender in the rig part writes puppet's results
         --lan) lan=1 ;;
         --check) check=1 ;;
         --no-gpu-check) gpucheck=0 ;;
         --models) models="${2:-}"; [ -n "$models" ] || die "--models needs a folder"; shift ;;
         -h|--help) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 0 ;;
-        *) die "unknown option: $1 (parts: levo singer rig puppet; options: --lan --models FOLDER --check --no-gpu-check)" ;;
+        *) die "unknown option: $1 (parts: levo singer rig puppet slicer; options: --lan --models FOLDER --check --no-gpu-check)" ;;
     esac
     shift
 done
@@ -118,6 +118,7 @@ for p in ${parts[@]+"${parts[@]}"}; do
         singer) set_env SINGER_URL http://singer:8197 ;;
         rig)    set_env RIG_URL http://rig:8198 ;;
         puppet) set_env PUPPET_URL http://puppet:8199 ;;
+        slicer) set_env SLICER_URL http://slicer:8196 ;;
     esac
 done
 say "  optional parts: $(get_env COMPOSE_PROFILES | grep . || echo none)"
