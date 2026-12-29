@@ -1410,7 +1410,7 @@ Nothing is ever sent to the printer: the job returns a project to open in Snapma
 
 **create_3d_print**(library, prompt, words, image, drawing, filaments, width, depth, height, dimensions, units, size_mm, size_of="auto", kind="auto",
 base="auto", supports="auto", support_style="auto", support_use="auto", support_angle, material, mix="auto", nozzle=0.4, quality="standard", layer_mm,
-strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, split="auto", orient="keep", simplify=true, review=true, design, seed, name).
+strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, split="auto", orient="keep", simplify=true, review=true, compare=true, design, seed, name).
 - `prompt` what to make; `words` the text that must be on it, spelled exactly; `image` a reference picture or a logo.
 - `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 2-10 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
   built with generate_3d_model, made solid; 20-60 minutes), `"auto"` (the LLM decides) `"fit_test"` (five holes and a pin: how much
@@ -1431,6 +1431,8 @@ strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fu
   asked again on its own picture before it counts. A design is repaired and inspected again (twice at most); a sculpture with a serious fault is made once
   more. Then it looks at the sliced print with its supports. The first note and `print3d.ready` are the verdict: ready, not ready (with the reasons), or not
   fully checked.
+- `compare` (5.72, default true): the finished print is also sliced in 1, 2, 3 and 4 plain colours. `print3d.options` and the notes give for each the time, the grams of every
+  filament, the waste for filament changes and the number of changes; each has its own .3mf and picture. Mixed colours are the last row. A figure needs a few minutes more for it.
 - `quality` sets the layer height (0.7, 0.5 or 0.3 of the nozzle), `strength` infill and walls; `layer_mm`, `infill`, `walls` win over them.
 - Ready-made parts, asked for in the prompt or written in a design: `qr`, `relief` (also a lithophane; takes `image`), `thread`, `gear`, `gridfinity`,
   `hole` (screws, inserts, nuts). A QR code is read back before it is used.
@@ -1438,11 +1440,11 @@ strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fu
   the side that needs the fewest supports.
 - `design`: a design as an earlier job returned it (`print3d.design`); built as given, without the LLM.
 
-**edit_3d_print**(model, library, change, words, paint, mix, filaments, the same sizes and print settings, image, drawing, review, seed, name). `model` is the job_id of an
+**edit_3d_print**(model, library, change, words, paint, mix, filaments, the same sizes and print settings, image, drawing, review, compare, seed, name). `model` is the job_id of an
 earlier print (its design is changed and built again) or any .3mf, .stl, .glb or .obj. What is left out (`"keep"`) stays as the earlier job had it.
 Filaments, one size or print settings alone need no LLM. `paint` (5.71) colours a model that has no colours, or anew: "woodland camouflage uniform, gun metal rifle, tan boots"; its form stays.
 
-**check_3d_print**(model, library, filaments, width, depth, height, size_mm, size_of, the same print settings, review, name). Measures, test-slices and looks; changes
+**check_3d_print**(model, library, filaments, width, depth, height, size_mm, size_of, the same print settings, review, compare, name). Measures, test-slices and looks; changes
 nothing.
 
 **set_3d_print_filaments**(filaments, slot, owned=false). Remembers what is loaded in the printer, for every later print and every chat, until it is told otherwise: `["red", "white",

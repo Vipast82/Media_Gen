@@ -35,6 +35,7 @@ import printmodel
 import printparts
 import printreview as R
 import printmix as X
+import printoptions as O
 import printsetup as U
 import printshape as P
 import printsize
@@ -668,16 +669,71 @@ def spots_for(n: int, size: list, tower: bool) -> list:
     return [(round((i % cols - (cols - 1) / 2) * w, 2), round((i // cols - (rows - 1) / 2) * d - (31 if tower else 0), 2)) for i in range(n)]
 
 
-def slice_checked(jid: str, proj: Path, p: dict, built: dict, cols: list, sup: Optional[dict], work: Path, at: tuple, first: int = 0) -> tuple:
-    """(slice result, support plan, what printcheck.supported found): sliced, and once more with other supports when
-    something still hangs in the air in the sliced file. first=1 starts with the second kind."""
-    c, best = built["check"], None
+def slice_spec(p: dict, c: dict, cols: list, sup: Optional[dict], layer: Optional[float] = None) -> dict:
+    """What the slicer is told, without the supports."""
     brim = p.get("brim") or "auto"
-    base = {"nozzle": float(p["nozzle"]), "layer": float(p["layer"]), "infill": p.get("infill"), "walls": p.get("walls"), "pattern": p.get("pattern"),
+    return {"nozzle": float(p["nozzle"]), "layer": float(layer or p["layer"]), "infill": p.get("infill"), "walls": p.get("walls"), "pattern": p.get("pattern"),
             "ironing": bool(p.get("ironing")), "fuzzy": bool(p.get("fuzzy_skin")),
             "brim": True if brim == "on" else False if brim == "off" else (True if any(f["check"] in ("contact", "slender") for f in c["findings"]) else None),
             "filaments": [{"material": q["material"], "hex": q["hex"]} for q in U.loaded(cols, sup, p["material"], p.get("rack"))],
             **({"mixes": X.rows(U.turns(cols))} if U.turns(cols) else {})}
+
+
+def compare(jid: str, job: dict, plates: list, cols: list, sup: Optional[dict], work: Path, folder: Path, stem: str, title: str, notes: list) -> tuple:
+    """(options for the job, their files): the print in fewer colours, sliced for time and filament. plates: [{"key", "parts", "shift", "check", "plan", "at", "slice"}]."""
+    import mesh_tools
+    p = job["params"]
+    if not (SLICER_URL and p.get("slice", True) and p.get("compare", True) and p.get("kind") not in ("color_chart", "fit_test") and all(q["slice"].get("ok") for q in plates)):
+        return [], {}
+    mat, base = p["material"], X.real(cols)
+    slot = np.array([0] + [q["slot"] for q in cols])
+    spools = U.loaded(base, sup, mat, p.get("rack"))
+    # mixed colours made the layers thin; without them they need not be
+    layer = float(p["layer"]) if p.get("layer_given") or not U.turns(cols) else round(float(p["nozzle"]) * U.QUALITY[p.get("quality") or "standard"], 2)
+
+    def write_one(i: int, parts: list, plan: dict, key: str) -> Path:
+        q = plates[i]
+        f = folder / f"{stem}_{key}{q['key']}.3mf"
+        print3mf.write(f, f"{title}, {O.in_count(plan)}", [{**x, "vertices": x["vertices"] + q["shift"], "color": int(slot[x["color"]]), "labels": None if x["labels"] is None else slot[x["labels"]]}
+                                                          for x in parts], spools, spots=q["at"])
+        return f
+
+    def slice_one(i: int, f: Path) -> dict:
+        q = plates[i]
+        res = slice_project(f, {**slice_spec(p, q["check"], base, sup, layer), "supports": q["plan"] if q["plan"].get("on") else False}, work / "option.3mf")
+        res.pop("spots", None)
+        if res.get("ok"):
+            shutil.copyfile(work / "option.3mf", f)
+        return res
+
+    def draw(to, key: str) -> Optional[Path]:
+        g = work / f"{key}.glb"
+        write_glb([{**x, "color": int(to[x["color"]]), "labels": None if x["labels"] is None else to[x["labels"]]} for q in plates for x in q["parts"]], cols, g)
+        return mesh_tools.thumbnail(g, work, folder / f"{stem}_{key}.png", bg="#d9dcdf")
+    try:
+        options, left = O.compare([q["parts"] for q in plates], cols, [q["slice"] for q in plates], slice_one, write_one, draw, lambda s: S._update(jid, progress=s))
+    except S.JobCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001               the print is there without the comparison
+        log.warning("job %s: options not compared: %s", jid, exc)
+        notes.append("time and filament for fewer colors could not be worked out")
+        return [], {}
+    files = {}
+    for o in O.named(options, spools):
+        for n, f in enumerate(o.pop("_files")):
+            files[f"{o['key']}{f'_plate{n + 1}' if n else ''}_3mf"] = S._url(f)
+        if pic := o.pop("_picture"):
+            files[f"{o['key']}_png"] = S._url(pic)
+            S._sidecar(pic, job, part=f"{o['key']}_png")
+    notes += O.in_words(options, _time) + [f"not compared: {x}" for x in left]
+    return options if len(options) > 1 else [], files
+
+
+def slice_checked(jid: str, proj: Path, p: dict, built: dict, cols: list, sup: Optional[dict], work: Path, at: tuple, first: int = 0) -> tuple:
+    """(slice result, support plan, what printcheck.supported found): sliced, and once more with other supports when
+    something still hangs in the air in the sliced file. first=1 starts with the second kind."""
+    c, best = built["check"], None
+    base = slice_spec(p, c, cols, sup)
     for step in (0, 1):
         if step < first:
             continue
@@ -909,6 +965,9 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
                 log.info("job %s: second slice failed: %s", jid, exc)
                 sliced, plan, cov, sup_sheet, sup_glb = before
                 shutil.copyfile(work / f"sliced{plan['step']}.3mf", proj)
+    compared: list = []
+    options, option_files = compare(jid, job, [{"key": "", "parts": parts, "shift": np.zeros(3), "check": c, "plan": plan, "at": at, "slice": sliced or {}}], cols, sup, work, folder,
+                                    stem, design["title"], compared)
     # what a person needs to know, the most important first
     gaps = _gaps(cov)
     fails = [f["what"] for f in finds if f["level"] == "fail"] + ([gaps] if gaps else []) + ([f"the slicer refused it: {sliced.get('error')}"] if sliced and not sliced.get("ok") and not
@@ -981,7 +1040,7 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
     rep = folder / f"{stem}_report.json"
     cov.pop("spots", None)
     rep.write_text(json.dumps({"design": design, "filaments": spools, "check": {**c, "findings": finds}, "dimensions": rows, "supports": {"plan": plan, "found": cov},
-                               "slice": sliced, "look": seen, "inspection": ins, "ready": ready, "paint": built.get("paint"), "warnings": built["warnings"]}, indent=1))
+                               "slice": sliced, "options": options, "look": seen, "inspection": ins, "ready": ready, "paint": built.get("paint"), "warnings": built["warnings"]}, indent=1))
     files = {"print_3mf": S._url(proj), "glb": S._url(glb), "stl": S._url(stl)}
     for key, f in (("preview_png", png), ("angles_png", sheet), ("supports_png", sup_sheet), ("inspection_png", sixteen), ("sizes_png", drawing), ("supports_glb", sup_glb)):
         if f:
@@ -989,11 +1048,12 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
             if key.endswith("_png") and key != "preview_png":
                 S._sidecar(f, job, part=key)
     files.update(extra_files or {})
+    files.update(option_files)
     files["report_json"] = S._url(rep)
     warn += built["warnings"]
-    keep = {"ready": ready, "design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": rows, **({"figure": fig.args} if fig else {}),
+    keep = {"ready": ready, "design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": rows, **({"options": options} if options else {}), **({"figure": fig.args} if fig else {}),
             **({"slice": sliced} if sliced else {}), **({"look": seen} if seen else {})}
-    studio._done(jid, job, files, proj, notes=head + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
+    studio._done(jid, job, files, proj, notes=head + compared + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
 
 
 def _keep_sheet(ins: Optional[dict], dest: Path) -> Optional[Path]:
@@ -1029,7 +1089,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     if pins:
         jobs.append((f"{len(cut['pins'])} pins", "pins", pins, pins, None))
     totals = {"seconds": 0.0, "grams": 0.0, "support_grams": 0.0, "tower_grams": 0.0, "changes": 0}
-    unsliced = []
+    unsliced, plates = [], []
     for n, (label, key, solids, plain, off) in enumerate(jobs):
         S._update(jid, progress=f"{label}: writing and slicing it ({n + 1} of {len(jobs)})")
         parts = coloured(design, {**built, "solids": solids}, fig, nozzle, own_colours)
@@ -1059,6 +1119,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
                 log.warning("job %s: %s not sliced: %s", jid, label, exc)
                 res, cov = {"ok": False, "error": str(exc)[:200]}, {}
             row["slice"] = res
+            plates.append({"key": f"_{key}", "parts": parts, "shift": by, "check": chk, "plan": plan if res.get("ok") else {}, "at": at, "slice": res})
             if res.get("ok"):
                 for k in totals:
                     totals[k] += res.get(k) or 0
@@ -1068,6 +1129,8 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
                     warn.append(f"{label}: the slicer says it does not fit on the plate beside the prime tower")
             else:
                 unsliced.append(f"{label}: {res.get('error')}")
+    compared: list = []
+    options, option_files = compare(jid, job, plates, cols, sup, work, folder, stem, title, compared) if plates else ([], {})
     glb, stl = folder / f"{stem}.glb", folder / f"{stem}.stl"
     write_glb(whole, cols, glb)
     write_stl(whole, stl)
@@ -1123,11 +1186,13 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
             if key != "preview_png":
                 S._sidecar(f, job, part=key)
     files.update(extra_files or {})
+    files.update(option_files)
     files["report_json"] = S._url(rep)
     warn += built["warnings"]
     keep = {"ready": ready, "design": design, "size_mm": c["size_mm"], "colors": cols, "support": sup, "dimensions": built.get("dims") or [], "pieces": rows,
+            **({"options": options} if options else {}),
             **({"figure": fig.args} if fig else {}), **({"look": seen} if seen else {})}
-    studio._done(jid, job, files, main, notes=head + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
+    studio._done(jid, job, files, main, notes=head + compared + notes + built["notes"] + info, print3d=keep, **({"warning": "; ".join(warn)[:1200]} if warn else {}))
 
 
 # ================================================================== runners
@@ -1657,6 +1722,8 @@ strength: "light", "normal", "strong" or "solid"; infill (percent), walls (lines
 ironing: smooth top faces. fuzzy_skin: a rough, matte outside that hides layers. copies: how many on one plate (they share the prime tower).
 split: "auto" (default): what is larger than 270 mm is cut into pieces with pin holes, a file for each and one for the pins, up to 800 mm; "off": refused.
 orient: "keep" (default) or "best": lay it on the side that needs the fewest supports (for files that come lying wrongly; a figure's face prints best upright).
+compare: also slice the print in 1, 2, 3 and 4 plain colors and give time, grams of every filament and waste for each, with a .3mf and a picture of each (default
+    true; a few minutes more for a figure). false when the user has decided.
 review: the complete check before the print is handed over (default true): the vision model inspects it from 16 sides and close up for holes, broken, missing or
     floating parts, wrong colours and words; faults are repaired and looked at again. The first note then says READY TO PRINT, NOT READY TO PRINT with
     the reasons, or NOT FULLY CHECKED (no slicer or no vision model).
@@ -1717,6 +1784,11 @@ WHAT WORKS
 - When parts have to fit each other for the first time: kind="fit_test" is a small piece (under an hour) that shows how much room this printer needs.
 - Few colours at few heights: each layer with several colours costs changes and prime tower.
 
+TIME AND FILAMENT
+- More colours take longer and waste more, and mixed colours most of all: a figure can take twice as long or more. Say so when the user asks for many or mixed colours.
+- Every sliced print comes with the measured comparison (notes and print3d.options): one line for each number of colours with the time, the grams of every filament and the
+  waste. Show the user all of it as a small table and ask which they want; each option has its own .3mf and picture in the files. Never guess such numbers.
+
 COLOURS
 - Four filaments make more than four colours: thin layers of two or three take turns and the eye blends them (Snapmaker calls it Full Spectrum). White, black, yellow and red
   also give orange, olive green, browns, greys, pinks. Blue, purple and a bright green need a blue or cyan spool.
@@ -1735,7 +1807,7 @@ SETTINGS BY PURPOSE
 - a quick try: quality="draft". Tiny lettering: nozzle=0.2. Several: copies=n shares the prime tower.
 
 AFTER THE JOB: the first note is the verdict. Pass it on word for word; with NOT READY TO PRINT name the reasons and offer to repair them before anything is printed.
-Tell the user the size, time, filaments to load by number and any warning, show the picture from ten sides, and offer edit_3d_print for changes. They open
+Tell the user the size, the table of time and grams by number of colours, filaments to load by number and any warning, show the picture from ten sides, and offer edit_3d_print for changes. They open
 the .3mf in Snapmaker Orca, look at the preview and start the print themselves. Never promise that a print will succeed: say what was checked."""
 
 
@@ -1865,7 +1937,7 @@ Split, KSplit, Lie = Literal["auto", "off"], Literal["keep", "auto", "off"], Lit
 Mix, KMix = Literal["auto", "on", "off"], Literal["keep", "auto", "on", "off"]
 KQual, KStrong, KBrim = Literal["keep", "draft", "standard", "fine"], Literal["keep", "light", "normal", "strong", "solid"], Literal["keep", "auto", "on", "off"]
 DEFAULTS = {"supports": "auto", "support_style": "auto", "support_use": "auto", "support_angle": None, "brim": "auto", "ironing": False, "fuzzy_skin": False,
-            "copies": 1, "split": "auto", "mix": "auto", "infill": None, "walls": None, "pattern": None, "nozzle": 0.4, "layer": None}
+            "copies": 1, "split": "auto", "mix": "auto", "infill": None, "walls": None, "pattern": None, "nozzle": 0.4, "layer": None, "compare": True}
 
 
 def register(server) -> None:
@@ -1982,7 +2054,7 @@ def register(server) -> None:
                         material: Optional[str] = None, nozzle: Noz = 0.4, quality: Qual = "standard", layer_mm: Optional[float] = None,
                         strength: Strong = "normal", infill: Optional[int] = None, walls: Optional[int] = None, infill_pattern: Fill = None,
                         brim: Brim = "auto", ironing: bool = False, fuzzy_skin: bool = False, copies: int = 1, split: Split = "auto", orient: Lie = "keep", simplify: bool = True,
-                        review: bool = True, design: Optional[dict] = None, seed: Optional[int] = None, name: Optional[str] = None) -> str:
+                        review: bool = True, compare: bool = True, design: Optional[dict] = None, seed: Optional[int] = None, name: Optional[str] = None) -> str:
         a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         lib = S._check_library(library)
         prompt = S._check_text("prompt", prompt or "", 3000, required=False) or ""
@@ -2022,7 +2094,7 @@ def register(server) -> None:
                       support_style: KStyle = "keep", support_use: KUse = "keep", support_angle: Optional[int] = None, material: Optional[str] = None,
                       nozzle: Optional[Noz] = None, quality: KQual = "keep", layer_mm: Optional[float] = None, strength: KStrong = "keep", infill: Optional[int] = None,
                       walls: Optional[int] = None, infill_pattern: Fill = None, brim: KBrim = "keep", ironing: Optional[bool] = None,
-                      fuzzy_skin: Optional[bool] = None, copies: Optional[int] = None, split: KSplit = "keep", orient: Lie = "keep", review: bool = True, seed: Optional[int] = None,
+                      fuzzy_skin: Optional[bool] = None, copies: Optional[int] = None, split: KSplit = "keep", orient: Lie = "keep", review: bool = True, compare: bool = True, seed: Optional[int] = None,
                       name: Optional[str] = None) -> str:
         a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         lib = S._check_library(library)
@@ -2036,7 +2108,7 @@ def register(server) -> None:
         was = {**((src or {}).get("params") or {}), "support": keep.get("support")} if keep else None
         # the console's filaments must not recolour a print that has its own
         q = common(a, was, loaded=False)
-        given = [k for k, v in a.items() if v is not None and k not in ("model", "library", "change", "words", "name", "seed", "review", "units", "size_of") and not (k == "orient" and v == "keep")]
+        given = [k for k, v in a.items() if v is not None and k not in ("model", "library", "change", "words", "name", "seed", "review", "compare", "units", "size_of") and not (k == "orient" and v == "keep")]
         if not (change or text or given):
             raise ValueError("say what to change: change, words, paint, filaments, a size, or a print setting such as supports or strength")
         if (change or text or drawing) and not S._llm_ready():
@@ -2076,7 +2148,7 @@ def register(server) -> None:
                        support_use: Use = "auto", support_angle: Optional[int] = None, material: Optional[str] = None, nozzle: Noz = 0.4,
                        quality: Qual = "standard", layer_mm: Optional[float] = None, strength: Strong = "normal", infill: Optional[int] = None,
                        walls: Optional[int] = None, infill_pattern: Fill = None, brim: Brim = "auto", ironing: bool = False, fuzzy_skin: bool = False,
-                       copies: int = 1, split: Split = "auto", orient: Lie = "keep", review: bool = True, name: Optional[str] = None) -> str:
+                       copies: int = 1, split: Split = "auto", orient: Lie = "keep", review: bool = True, compare: bool = True, name: Optional[str] = None) -> str:
         a = {k: v for k, v in locals().items() if not callable(v) and v != "keep"}
         path = S._media(model, "print", "model")
         q = common(a, loaded=False)

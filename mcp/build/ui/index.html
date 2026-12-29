@@ -254,6 +254,8 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .hero-3d model-viewer{width:100%;height:100%;display:block;--poster-color:transparent}
 .hero-3d .muted{color:#4a5260}
 .spools{gap:12px}.spool{display:inline-flex;align-items:center;gap:6px;font-size:13px}
+.po{margin-top:14px}.po h2{margin:0 0 4px}.po th[scope=row]{color:inherit;font-size:14px;background:none}.po td{vertical-align:middle}.po .num{white-space:nowrap;font-variant-numeric:tabular-nums}.po img{border-radius:8px;object-fit:cover}
+.po-bar{height:6px;border-radius:3px;background:var(--line);margin:5px 0;min-width:110px}.po-bar i{display:block;height:100%;border-radius:3px;background:var(--molten)}
 .spool i{width:16px;height:16px;border-radius:50%;border:1px solid var(--line2);display:inline-block}
 .hero-bar [aria-pressed="true"]{border-color:var(--molten);color:var(--text)}
 .hero-bar{padding:10px 14px;border-top:1px solid var(--line);gap:8px;background:var(--panel)}
@@ -3211,7 +3213,29 @@ function printResult(j, files) {
     <div class="row hero-bar"><div class="row spools" aria-label="Filaments">${chips}</div><span class="p3d-size muted"></span><span class="grow"></span>
       ${views.length > 1 ? views.map(([t, f], i) => `<button class="btn ghost sm" type="button" data-p3dv="${esc(f.url)}" aria-pressed="${i === 0}">${t}</button>`).join("") : ""}
       <button class="btn sm" type="button" data-view="${esc(glb.url)}" data-view-kind="model" data-view-name="${esc(j.name)}">Open larger</button>
-      ${proj ? `<a class="btn sm" href="${esc(proj.url)}" download>${apart ? "Download piece 1 (.3mf)" : "Download .3mf"}</a>` : ""}</div></section>`;
+      ${proj ? `<a class="btn sm" href="${esc(proj.url)}" download>${apart ? "Download piece 1 (.3mf)" : "Download .3mf"}</a>` : ""}</div></section>${printOptions(p, all, proj)}`;
+}
+function printOptions(p, all, proj) {
+  // 5.72.0: the same print in fewer colours, each really sliced: time, every filament's grams and the waste, to choose from
+  const o = p.options || [];
+  if (o.length < 2) return "";
+  const own = o.find(x => x.design), most = Math.max(...o.map(x => x.seconds)), g = n => `${+Number(n).toFixed(1)} g`;
+  const time = s => { const m = Math.round(s / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+  const slots = [...new Map(o.flatMap(x => x.filaments).map(f => [f.slot, f])).values()].sort((a, b) => a.slot - b.slot);
+  const file = n => all.find(f => f.name === n), rows = o.map(x => {
+    const pic = file(x.picture) || (x.design ? all.find(f => /_[0-9a-f]{8}\.png$/i.test(f.name)) : null), dl = x.design ? (proj && !p.pieces ? [proj] : []) : x.files.map(file).filter(Boolean);
+    const name = x.mixed ? `Mixed colors (${x.colors} to see)` : `${x.colors} color${x.colors > 1 ? "s" : ""}`;
+    const d = own && !x.design ? own.seconds - x.seconds : 0;
+    return `<tr><th scope="row"><div class="row" style="gap:10px;flex-wrap:nowrap">${pic ? `<img src="${esc(thumbUrl(pic.url))}" alt="The print in ${esc(name.toLowerCase())}" loading="lazy" width="72" height="72">` : ""}<span>${esc(name)}${x.design ? `<br><span class="muted">as designed</span>` : ""}</span></div></th>
+      <td><b>${time(x.seconds)}</b><div class="po-bar" aria-hidden="true"><i style="width:${Math.max(2, 100 * x.seconds / (most || 1)).toFixed(0)}%"></i></div>${Math.abs(d) >= 60 ? `<span class="muted">${time(Math.abs(d))} ${d > 0 ? "less" : "more"}</span>` : ""}</td>
+      ${slots.map(s => { const f = x.filaments.find(q => q.slot === s.slot); return `<td class="num">${f ? g(f.grams) : `<span class="muted">none</span>`}</td>`; }).join("")}
+      <td class="num"><b>${g(x.grams)}</b></td><td class="num">${x.tower_grams >= 0.05 ? g(x.tower_grams) : "none"}</td>
+      <td>${dl.map((f, i) => `<a class="btn ghost sm" href="${esc(f.url)}" download>Download${dl.length > 1 ? ` ${i + 1}` : ""}<span class="vh"> ${esc(name.toLowerCase())} (.3mf)</span></a>`).join(" ")}</td></tr>`;
+  }).join("");
+  return `<section class="panel po" aria-label="Time and filament by number of colors"><h2>Time and filament by number of colors</h2>
+    <p class="muted">Estimates from the slicer for the same print in each number of colors. Pick one and open its .3mf. Waste is the filament used for changing colors; it is part of the total.</p>
+    <div class="tw" tabindex="0" role="region" aria-label="Comparison table"><table><thead><tr><th scope="col">Colors</th><th scope="col">Print time</th>${slots.map(s => `<th scope="col" class="num"><span class="spool"><i style="background:${esc(s.hex || "#999")}"></i>${esc(s.name)}${s.support ? " (supports)" : ""}</span></th>`).join("")}
+      <th scope="col" class="num">Total</th><th scope="col" class="num">Waste</th><th scope="col">File</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 function bindPrint(root) {
   const stage = $("[data-p3d]", root);

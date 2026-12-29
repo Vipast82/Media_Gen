@@ -29,6 +29,13 @@ they work, where the limits come from, and what is not known yet.
 
 ## Filaments
 
+### Time and filament by number of colours (5.72.0)
+
+What a print costs hangs on how many layers change filament, not on how many colours there are, so it is not guessed: the finished print is sliced again in 1, 2, 3 and 4 plain colours,
+with the mixed one beside them. The filaments kept are those that change the look least; a name or an eye counts for more than its surface. A crow of 80 mm: one colour 3 h 43 min and 49 g, two
+4 h 34 min and 64 g, mixed colours 15 h 16 min and 119 g, 61 g of it waste. Without mixes the layers are 0.2 mm again, which is a good part of the difference. The job's page shows the table with
+a picture and a .3mf for each. Calculated by the slicer; a real print can differ by some minutes.
+
 ### Mixed colours (5.71.0)
 
 Snapmaker calls it Full Spectrum: whole layers of two or three filaments take turns, and the eye blends them. Nothing is melted together, so it shows on upright sides; a flat top shows the

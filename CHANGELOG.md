@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.72.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. Contains 5.71.1.
+
+- **Time and filament by number of colours.** Every sliced print is also sliced in 1, 2, 3 and 4 plain colours. The notes, `print3d.options` and a table on the job's page give for each the time,
+  the grams of every filament and the waste for filament changes, beside the print as designed (mixed colours included). Each has its own .3mf and picture, so one can simply be picked.
+- The filaments kept are those that change the look least. Without mixed colours the layers go back from 0.12 to 0.2 mm. A number of colours that no loaded filament suits is named, not sliced.
+- `compare=false` on the three print tools goes without. It takes a few minutes more for a figure; after 15 minutes no further slice is started.
+- The guide for chat programs says to show this table and ask which one the user wants, and to warn that mixed colours take longest.
+
+**What ran:** a crow of 80 mm with the real Snapmaker Orca 2.4.1 away from the server. **Not run:** this version on the server; a real print, to compare the times.
+
 ## 5.71.1 (2026-12-29)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first blank model coloured on the server (the bare .stl of the test fox, job 05ba9ac80bde, 6 min 14 s).
 

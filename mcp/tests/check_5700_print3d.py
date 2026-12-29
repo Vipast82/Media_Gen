@@ -183,6 +183,7 @@ class Slicer(BaseHTTPRequestHandler):
 
 srv = HTTPServer(("127.0.0.1", 0), Slicer)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
+D.compare = lambda *a: ([], {})                    # 5.72.0: these count the slices of the print itself; the comparison is check_5720_options
 D.SLICER_URL = f"http://127.0.0.1:{srv.server_port}"
 D.PRINT_FILAMENTS = ""
 asked, answers, finals, looked = [], [], [], []
