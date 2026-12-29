@@ -95,4 +95,55 @@ def ask(system, content, tokens):
 views = ["front", "left", "back", "right"]
 out = R.closely(ask, lambda p, s: str(p), {"groups": [(views, "g")], "one": {v: v for v in views}, "sheet": "ALL"}, "a sign", "none")
 check(out["problems"] == [] and len(asked) == 2 and asked[1][0] == R.MISSING_SYSTEM and asked[1][1][0] == "ALL", f"{out} {len(asked)}")
+# a sheet without an answer is shown once more, then its pictures one by one
+calls = []
+
+
+def shy(system, content, tokens):
+    names = content[-1]["text"].split("The pictures: ")[1].split(".")[0].split(", ")
+    calls.append(names)
+    if len(names) > 1:
+        raise RuntimeError("no answer")
+    return {"views": [{"view": "", "problems": []}]}
+
+
+out = R.closely(shy, lambda p, s: str(p), {"groups": [(views, "g")], "one": {v: v for v in views}, "sheet": "ALL"}, "a sign", "none")
+check(out["views"] == out["of"] == 4 and [len(c) for c in calls] == [4, 4, 1, 1, 1, 1], f"{out} {calls}")
+# colours keep the place their spool has in the printer
+import printsetup as U  # noqa: E402
+rack = U.filaments("white, black, yellow, red")[0]
+put = lambda *c, r=rack: [(x["name"], x["slot"]) for x in U.onto(r, [{k: v for k, v in q.items() if k != "slot"} for q in U.filaments(list(c))[0]])[0]]             # noqa: E731
+check(put("black") == [("black", 2)] and put("red", "white") == [("red", 4), ("white", 1)], f"{put('black')} {put('red', 'white')}")
+cols, sup, new = U.onto(rack, [{k: v for k, v in U.filaments(["blue"])[0][0].items() if k != "slot"}])
+check(cols[0]["slot"] == 4 and "slot 4 in place of red" in new[0], f"{cols} {new}")
+check(put("blue", r=rack[:2]) == [("blue", 3)] and put("black PETG")[0][1] == 4, "an empty place is taken first; another plastic is another spool")
+c4, s4 = U.filaments("white, black, red, dissolvable support")
+_, sup, new = U.onto([*c4, s4], [{"name": "black", "hex": "#1A1A1A", "use": "color"}], {k: v for k, v in s4.items() if k != "slot"})
+check(sup["slot"] == 4 and not new, f"{sup} {new}")
+D.PRINT_FILAMENTS = "white, black, yellow, red"
+PLATE = {"title": "p", "parts": [{"id": "p", "shape": "box", "size": [30, 20, 4]}]}
+lib = S.library_names("personal")[0]
+par = S.capture_job("create_3d_print", library=lib, design=PLATE, filaments=["black"])["params"]
+check([c["slot"] for c in par["colors"]] == [2] and [q["slot"] for q in par["rack"]] == [1, 2, 3, 4], f"{par['colors']}")
+full = U.loaded(par["colors"], None, "PLA", par["rack"])
+check([q["name"] for q in full] == ["white", "black", "yellow", "red"], f"the file lists what is loaded: {full}")
+check(D.needs({"parts": [{"shape": "box", "op": "add", "color": 1}]}, par["colors"], None) == {2}, "only black is needed")
+# "in two colours" with four loaded: the colours used count, not the list
+check(D.used(made(base=SIGN)[0]) == 2, "two of three are used")
+# captions of a drawing are not words for the thing
+import printsize as Z  # noqa: E402
+check(Z.lettering("TOP VIEW, SIDE VIEW, 2x \u00d85 through, Mounting plate. All sizes in mm.") == "" and Z.lettering("OPEN") == "OPEN" and Z.lettering("Viewpoint Cafe") == "Viewpoint Cafe", "captions")
+# a .3mf and a .stl for the console's viewer
+import trimesh  # noqa: E402
+from pathlib import Path  # noqa: E402
+import print3mf  # noqa: E402
+x, b = made(GEAR | {"on": "sign", "face": "front", "offset": [60, 20], "module": 0.9})
+parts = D.coloured(x, b, None, 0.4)
+print3mf.write(Path(d) / "a.3mf", "t", parts, U.loaded([{**c, "slot": i + 1, "material": "PLA", "use": "color"} for i, c in enumerate(COLS)], None, "PLA"))
+D.write_stl(parts, Path(d) / "a.stl")
+for ext, many in ((".3mf", 3), (".stl", 1)):
+    D.view_glb(Path(d) / ("a" + ext), Path(d) / "v.glb")
+    sc = trimesh.load(str(Path(d) / "v.glb"))
+    size = sorted(1000 * sc.extents)
+    check(len({tuple(g.visual.material.baseColorFactor) for g in sc.geometry.values()}) == many and abs(size[2] - 150) < 0.1, f"{ext}: {size} {len(sc.geometry)}")
 print(f"check_5702_joined: {n} checks passed")

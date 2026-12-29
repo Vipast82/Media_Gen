@@ -172,21 +172,31 @@ def closely(ask: Callable, img: Callable, pics: dict, wish: str, belongs_: str, 
     answer for any of the pictures. ask(system, content, tokens) -> dict; img(path, side) -> the picture as a message part."""
     seen, claims = 0, []
     own = [img(Path(x), 1024) for x in (shown or [])[:1]]
-    for i, (names, f) in enumerate(pics["groups"]):
-        say(f"the vision model inspects the print: pictures {4 * i + 1} to {4 * i + len(names)} of {len(pics['one'])}")
+    # 5.70.2: a sheet without an answer (one of five, on the first plate) is shown once more, then its pictures one by one
+    todo = [(i, names, f, 0) for i, (names, f) in enumerate(pics["groups"])]
+    while todo:
+        i, names, f, tries = todo.pop(0)
+        say(f"the vision model inspects the print: pictures {4 * i + 1} to {4 * i + 4} of {len(pics['one'])}")
         text = f"Asked for: {wish}\nOpenings that belong to it: {belongs_}\nThe pictures: {', '.join(n.replace('-', ' ') for n in names)}." \
             + (" The last picture is the user's own, to compare with." if own else "")
         try:
             ans = ask(REVIEW_SYSTEM, [img(f, 1604), *own, {"type": "text", "text": text}], 1800)
         except Exception as exc:  # noqa: BLE001
             log.info("inspection of %s failed: %s", names, exc)
-            continue
+            ans = {}
         rows = [q for q in ans.get("views") or [] if isinstance(q, dict)]
         judged = {}
         for q in rows:
             name = str(q.get("view") or "").strip().lower().replace(" ", "-")
             if name in names:
                 judged[name] = q
+        if len(names) == 1 and not judged and len(rows) == 1:                    # one picture, one answer: its name does not matter
+            judged[names[0]] = rows[0]
+        miss = [n for n in names if n not in judged]
+        if miss and tries == 0 and len(miss) == len(names):
+            todo.append((i, names, f, 1))
+        elif miss and tries < 2:
+            todo += [(i, [n], pics["one"][n], 2) for n in miss]
         seen += len(judged)
         for name, q in judged.items():
             for x in (q.get("problems") or [])[:4]:

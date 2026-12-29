@@ -184,9 +184,47 @@ def place(cols: list, sup: Optional[dict]) -> tuple:
     return cols, sup
 
 
-def loaded(cols: list, sup: Optional[dict], mat: str) -> list:
-    """Every slot up to the last one in use, for the slicer: an empty one in between is written as white of the usual kind."""
-    by = {q["slot"]: q for q in [*cols, *([sup] if sup else [])]}
+def onto(rack: list, cols: list, sup: Optional[dict] = None) -> tuple:
+    """(colours, support, what has to be loaded first) with the places of the spools that are in the printer (rack). 5.70.2: "in black" was put on
+    filament 1, where the user has white. A colour that is not loaded gets a free place, else that of a spool this print does not use."""
+    if not rack or any(c.get("said_slot") for c in cols):
+        return cols, sup, []
+    left = {q["slot"]: q for q in rack}
+    out, new, odd = [None] * len(cols), [], []
+    last = lambda q: str(q.get("name") or "").lower().split()[-1:]                                      # noqa: E731
+    for i, c in enumerate(cols):
+        fits = [(0 if last(q) == last(c) else contrast(q["hex"], c["hex"]), s) for s, q in left.items() if q["use"] == "color"
+                and (not c.get("material") or family(c["material"]) == family(q.get("material") or "PLA"))]
+        best = min(fits, default=(99, 0))
+        if best[0] < 15:
+            q = left.pop(best[1])
+            out[i] = {**c, "name": q["name"], "hex": q["hex"], "slot": q["slot"], **({"material": q["material"]} if q.get("material") else {})}
+        else:
+            odd.append(i)
+    if sup:
+        s = next((s for s, q in left.items() if q["use"] == "support" and q["material"] == sup["material"]), None)
+        if s:
+            left.pop(s)
+            sup = {**sup, "slot": s}
+        else:
+            odd.append(-1)
+    free = [s for s in (1, 2, 3, 4) if s not in {q["slot"] for q in rack}] + sorted((s for s, q in left.items() if q["use"] == "color"), reverse=True) \
+        + [s for s, q in left.items() if q["use"] != "color"]
+    for i in odd:
+        c, s = sup if i < 0 else cols[i], free.pop(0)
+        c = {**c, "slot": s}
+        new.append(f"{c['name']}{' ' + c['material'] if c.get('material') else ''} is not one of the filaments you have loaded: put it in slot {s}"
+                   + (f" in place of {left[s]['name']}" if s in left else ""))
+        if i < 0:
+            sup = c
+        else:
+            out[i] = c
+    return out, sup, new
+
+
+def loaded(cols: list, sup: Optional[dict], mat: str, rack: Optional[list] = None) -> list:
+    """Every slot up to the last one in use, for the slicer: one this print does not use is written as what is loaded there (rack), else as white."""
+    by = {**{q["slot"]: q for q in rack or []}, **{q["slot"]: q for q in [*cols, *([sup] if sup else [])]}}
     return [{"slot": i, "material": by.get(i, {}).get("material") or mat, "hex": by.get(i, {}).get("hex", "#FFFFFF"), "name": by.get(i, {}).get("name", "empty"),
              "use": by.get(i, {}).get("use") or "color"} for i in range(1, max(by) + 1)]
 

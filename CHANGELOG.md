@@ -9,6 +9,12 @@ Deploy: `bash deploy.sh mcp`. From the first test prints made on the server with
   that a later part covers are a fault too, and both are put side by side when that is all it takes. Letters pushed over the edge of their side come back onto it.
 - A gear alone and without an axle hole is drawn with blunt teeth and a hole: the pointed teeth of a working gear read as a sun.
 - The inspection asks once, with all 16 sides in view, whether something is really missing. "OPEN is not visible" had been said of the sign's side.
+- **Plate from a drawing (b62172f12116, 9 min 15 s):** all six sizes were exact, but "in black" put black on filament 1, where white is loaded. A colour that is
+  loaded now keeps its own slot, the .3mf lists all loaded spools, and one that is not loaded is named with the slot to put it in. The drawing's captions ("TOP VIEW")
+  were taken for words that must be on the plate; they are left out. Four of the 20 pictures had no answer: such a sheet is asked again, then picture by picture.
+- "In two colours" failed when four filaments were loaded; now the colours that are used count.
+- **Console: a print opens in 3D.** Its page shows the model to turn, in the filaments' colours with their slots and the size in mm, with supports and in pieces
+  where there are any. Any .3mf, .stl or .obj can be viewed (`/api/view3d`). A model with a picture beside it opened as the picture; it opens as the model.
 - Faults that are measured go back to the language model at once, not only sizes that are off.
 
 ## 5.70.1 (2026-12-29)

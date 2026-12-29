@@ -242,6 +242,18 @@ def _sys(text: str) -> str:
     return text.replace("@GAP@", f"{printparts.PRINT_GAP:g}")
 
 
+def needs(design: dict, cols: list, sup: Optional[dict]) -> set:
+    """The slots this print takes filament from; a sculpture is painted with all its colours."""
+    if any(q["shape"] == "model" for q in design["parts"]):
+        return {q["slot"] for q in [*cols, *([sup] if sup else [])]}
+    return {cols[q["color"] - 1]["slot"] for q in design["parts"] if q["op"] == "add" and q.get("style") != "engraved"} | ({sup["slot"]} if sup else set())
+
+
+def used(design: dict) -> int:
+    """How many colours its parts have; the list holds all that are loaded."""
+    return len({q["color"] for q in design["parts"] if q["op"] == "add" and q.get("style") != "engraved"})
+
+
 def make_design(jid: str, system: str, content, colours: list, has_model: bool, has_picture: bool, trial, most: int = 4) -> tuple:
     """(design, what trial() returned, the raw answer). trial builds it: a DesignError goes back to the model with the
     reason, twice. So does one whose sizes are off; after the third try it is taken and the notes say what is off."""
@@ -250,8 +262,8 @@ def make_design(jid: str, system: str, content, colours: list, has_model: bool, 
         raw = _ask(jid, system, text)
         try:
             d = P.normalise(raw, colours or None, has_model, has_picture)
-            if len(d["colors"]) > most:
-                raise P.DesignError(f"it uses {len(d['colors'])} colors and only {most} are to be had")
+            if used(d) > most:
+                raise P.DesignError(f"it uses {used(d)} colors and only {most} are to be had")
             d, b = tidy(d, trial(d), trial)
             off = [f["what"] for f in b["check"]["findings"] if f["check"] == "dimension" or f["level"] == "fail" and f["check"] != "size"]
             if best is None or len(off) < best[0]:
@@ -421,6 +433,14 @@ def write_glb(parts: list, colours: list, dest: Path, supports: Optional[list] =
     sc.export(str(dest))
 
 
+def view_glb(src: Path, dest: Path) -> None:
+    """5.70.2: a .3mf, .stl or .obj as a GLB, so that the console can show it: a .3mf in the colours of its filaments, the others in plain grey."""
+    s, info = printmodel.load(src)
+    pal = info.get("palette") or ["#C9CDD2"]
+    write_glb([{"name": "print", "color": 1, "vertices": s.vertices, "faces": s.faces, "labels": None if s.face_label is None else np.asarray(s.face_label)}],
+              [{"name": h, "hex": h} for h in pal], dest)
+
+
 def write_stl(parts: list, dest: Path) -> None:
     import trimesh
     trimesh.util.concatenate([trimesh.Trimesh(q["vertices"], q["faces"], process=False) for q in parts]).export(str(dest))
@@ -464,7 +484,7 @@ def look(jid: str, design: dict, built: dict, wish: str, fig, picture, nozzle: f
         why = "; ".join(str(x) for x in (ans.get("problems") or [])[:4])[:400]
         try:
             d2 = P.normalise(ans["design"], colours or None, fig is not None, picture is not None)
-            if len(d2["colors"]) > most:
+            if used(d2) > most:
                 raise P.DesignError("it uses more colours than there are")
             d2, b2 = tidy(d2, build_all(d2, fig, picture, nozzle, layer, dims), lambda d: build_all(d, fig, picture, nozzle, layer, dims))
         except P.DesignError as exc:
@@ -519,7 +539,7 @@ def slice_checked(jid: str, proj: Path, p: dict, built: dict, cols: list, sup: O
     base = {"nozzle": float(p["nozzle"]), "layer": float(p["layer"]), "infill": p.get("infill"), "walls": p.get("walls"), "pattern": p.get("pattern"),
             "ironing": bool(p.get("ironing")), "fuzzy": bool(p.get("fuzzy_skin")),
             "brim": True if brim == "on" else False if brim == "off" else (True if any(f["check"] in ("contact", "slender") for f in c["findings"]) else None),
-            "filaments": [{"material": q["material"], "hex": q["hex"]} for q in U.loaded(cols, sup, p["material"])]}
+            "filaments": [{"material": q["material"], "hex": q["hex"]} for q in U.loaded(cols, sup, p["material"], p.get("rack"))]}
     for step in (0, 1):
         if step < first:
             continue
@@ -668,9 +688,10 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
     c = built["check"]
     proj = folder / f"{stem}.3mf"
     slot = np.array([0] + [q["slot"] for q in cols])            # the design counts its colours, the printer its spools
-    spools = U.loaded(cols, sup, mat)
+    spools = U.loaded(cols, sup, mat, p.get("rack"))
     want = int(p.get("copies") or 1)
-    at = spots_for(want, c["size_mm"], len(spools) > 1)
+    need = needs(design, cols, sup)
+    at = spots_for(want, c["size_mm"], len(need) > 1)
     print3mf.write(proj, design["title"], [{**q, "color": int(slot[q["color"]]), "labels": None if q["labels"] is None else slot[q["labels"]]} for q in parts],
                    spools, spots=at, thumbnail=thumb)
     stl = folder / f"{stem}.stl"
@@ -723,7 +744,7 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
     head = [says, f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm. Load: " + "; ".join(
         f"filament {q['slot']} {q['name']} {q['material']}" + (f" {q['hex']}" if q["name"] != q["hex"] and q["use"] == "color" else "")
         + (f" (nearest from Snapmaker: {near})" if p.get("auto_colors") and q["use"] == "color" and (near := nearest_filament(q["hex"], q["material"])) else "")
-        for q in spools)]
+        for q in spools if q["slot"] in need), *(p.get("to_load") or [])]
     warn = [f["what"] for f in finds if f["level"] == "fail"]
     info = [f["what"] for f in finds if f["level"] != "fail" and f["check"] not in ("overhang", "starts_in_air")]
     if sliced and sliced.get("ok"):
@@ -817,10 +838,10 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     import studio
     p, cols, title = job["params"], design["colors"], design["title"]
     nozzle, layer, mat = float(p["nozzle"]), float(p["layer"]), p["material"]
-    spools = U.loaded(cols, sup, mat)
+    spools = U.loaded(cols, sup, mat, p.get("rack"))
     c = built["check"]
     S._update(jid, progress="cutting it into pieces that fit the printer")
-    cut = printsplit.split(built["solids"], (262.0, 198.0 if len(spools) > 1 else 262.0, 262.0))
+    cut = printsplit.split(built["solids"], (262.0, 198.0 if len(need) > 1 else 262.0, 262.0))
     pieces = cut["pieces"]
     folder, stem = S._dest(job["library"], "3d"), f"{job['name']}_{jid[:8]}"
     slot = np.array([0] + [q["slot"] for q in cols])
@@ -889,7 +910,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     ready, says = verdict(built, seen, fails, bool(SLICER_URL and p.get("slice", True) and not unsliced), p.get("review", True))
     head = [says, f"{c['size_mm'][0]:g} x {c['size_mm'][1]:g} x {c['size_mm'][2]:g} mm, more than fits on the plate at once, so it is cut into {len(pieces)} pieces: "
             + "; ".join(f"{i + 1} {q['name']}" for i, q in enumerate(pieces)),
-            "Load: " + "; ".join(f"filament {q['slot']} {q['name']} {q['material']}" for q in spools)]
+            "Load: " + "; ".join(f"filament {q['slot']} {q['name']} {q['material']}" for q in spools if q["slot"] in need), *(p.get("to_load") or [])]
     if cut["pins"]:
         kinds = sorted({(q["d"], q["h"]) for q in cut["pins"]}, reverse=True)
         head.append(f"every joint has holes for pins; the {len(cut['pins'])} pins ({', '.join(f'{d:g} mm thick, {h:g} long' for d, h in kinds)}) have a file of their own. "
@@ -1042,7 +1063,9 @@ def _brief(jid: str, p: dict, pic: Optional[str], notes: list) -> dict:
             except ValueError as exc:
                 cols, sup = [], None
                 notes.append(f"the filaments named in the request were not used: {exc}")
-            if cols:
+            if cols:                                   # the support that is loaded stays; the colours keep the places they have in the printer
+                cols, sup, new = U.onto(p.get("rack") or [], [{k: v for k, v in c.items() if k != "slot"} for c in cols], sup or p.get("support"))
+                p["to_load"] = new
                 p.update(colors=cols, support=sup, auto_colors=False)
             elif sup:
                 p["support"] = {k: v for k, v in sup.items() if k != "slot"}
@@ -1120,7 +1143,7 @@ def run_create(client, jid: str) -> None:
         else:
             b = _brief(jid, p, pic, notes)
         dims, read = _dims(jid, p, notes, work, printsize.from_text(p.get("dimensions") or "", p.get("units") or "mm"), b["dims"])
-        words = b["words"] or read["words"]
+        words = b["words"] or printsize.lettering(read["words"])
         size = p.get("size_mm") or b["longest"]
         overall = any(d["of"] in printsize.OVERALL for d in dims)
         p["size_mm"] = None if overall else size
@@ -1551,7 +1574,14 @@ def register(server) -> None:
         cols, sup = U.filaments(a.get("filaments"))
         if sup and not cols:                             # "dissolvable support" alone: it goes behind the colours
             sup.pop("slot", None)
+        try:
+            c2, s2 = U.filaments(PRINT_FILAMENTS)
+        except ValueError:                               # an old setting that cannot be read: said where it is used
+            c2, s2 = [], None
+        q["rack"] = sorted([*c2, *([s2] if s2 else [])], key=lambda x: x["slot"])
         q["filaments_from"] = "given" if cols else None
+        if cols and not any(isinstance(x, dict) and x.get("slot") for x in a.get("filaments") or []):
+            cols, sup, q["to_load"] = U.onto(q["rack"], [{k: v for k, v in c.items() if k != "slot"} for c in cols], sup)
         if not cols and loaded:
             c2, s2 = U.filaments(PRINT_FILAMENTS)
             if sup and len(c2) > 3:

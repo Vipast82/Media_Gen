@@ -250,6 +250,12 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .hero-media{display:grid;place-items:center;padding:10px;min-height:160px}
 .hero-media video,.hero-media img{display:block;max-width:100%;max-height:min(70vh,820px);width:auto;height:auto;object-fit:contain;border-radius:6px}
 .hero-media video{background:#000}
+.hero-3d{height:min(58vh,560px);display:grid;place-items:center;background:#d9dcdf}
+.hero-3d model-viewer{width:100%;height:100%;display:block;--poster-color:transparent}
+.hero-3d .muted{color:#4a5260}
+.spools{gap:12px}.spool{display:inline-flex;align-items:center;gap:6px;font-size:13px}
+.spool i{width:16px;height:16px;border-radius:50%;border:1px solid var(--line2);display:inline-block}
+.hero-bar [aria-pressed="true"]{border-color:var(--molten);color:var(--text)}
 .hero-bar{padding:10px 14px;border-top:1px solid var(--line);gap:8px;background:var(--panel)}
 .hero-bar b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .card .pv>img,.card .pv>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
@@ -1160,6 +1166,11 @@ function confirmBox(title, text, action = "Delete", danger = true, cancel = "Can
 }
 // GLB viewer: Google's <model-viewer>, loaded the first time a 3D model is opened
 let mvLoad = null;
+// a 3D file the viewer can show: a .glb as it is; .3mf, .stl and .obj are turned into one by the server
+const CAN3D = /\.(glb|3mf|stl|obj)$/i;
+const src3d = u => /\.glb$/i.test(u) ? u : "/api/view3d?u=" + encodeURIComponent(u);
+const mmText = d => { const big = Math.max(d.x, d.y, d.z) < 1, k = big ? 1000 : 1, n = big ? 1 : 2;
+  return `${[d.x, d.z, d.y].map(v => (v * k).toFixed(n)).join(" × ")} ${big ? "mm" : "m"} (width × depth × height)`; };
 const loadModelViewer = () => mvLoad || (mvLoad = new Promise((ok, bad) => {
   if (customElements.get("model-viewer")) return ok();
   const s = document.createElement("script");
@@ -1246,12 +1257,12 @@ function lightbox(item, items, index = 0) {
       fitTo(1100, 780);                                   // a roomy 4:3-ish stage to turn the model in
       loadModelViewer().then(() => {
         if (list[at] !== it) return;
-        stage.innerHTML = `<model-viewer src="${esc(it.url)}" camera-controls touch-action="none" shadow-intensity="1" exposure="1"
+        stage.innerHTML = `<model-viewer src="${esc(src3d(it.url))}" camera-controls touch-action="none" shadow-intensity="1" exposure="1"
           environment-image="neutral" interaction-prompt="none" alt="${esc(it.name || "3D model")}"></model-viewer>`;
         const mv = stage.querySelector("model-viewer");
         mv.addEventListener("load", () => {
           const d = mv.getDimensions ? mv.getDimensions() : null;
-          info((d ? `${d.x.toFixed(2)} × ${d.y.toFixed(2)} × ${d.z.toFixed(2)} m · ` : "") + "drag to turn, right-drag to move, scroll to zoom");
+          info((d ? mmText(d) + " · " : "") + "drag to turn, right-drag to move, scroll to zoom");
         });
         mv.addEventListener("error", () => info("this model could not be shown here; download it to open it in Blender or Roblox Studio"));
       }).catch(err => { stage.innerHTML = `<p class="muted">${esc(err.message)}</p>`; });
@@ -3116,7 +3127,7 @@ async function pgJob(main, [jid]) {
       ${j.tool === "review_playthrough" && j.status === "done" ? `<div class="panel" style="margin-bottom:18px"><a class="btn primary" href="#/playthrough/${esc(j.id)}">Open the review page</a> <span class="muted">check and fix the issues before handing the report to a coding agent</span></div>` : ""}
       ${j.status === "running" ? `<section class="pour" style="margin-bottom:18px" aria-label="Progress"><div class="what">Running</div><div class="clock"><b ${clockAttrs(s.run_s)}>${fmtClock(s.run_s)}</b><span>elapsed${j.eta ? " of about " + fmtDur(j.eta) : ""}</span></div><div class="progress-line" style="margin-top:4px;max-width:70%">${esc(progText(j) || "Working on it")}</div>${j.eta_text ? `<div class="meta" style="margin-top:4px">Usually takes ${esc(j.eta_text)}.</div>` : ""}${meterHtml(j, s.run_s)}</section>` : ""}
       ${j.status === "queued" ? `<div class="panel" style="margin-bottom:18px">Waiting in the queue at position <b>${s.position}</b> for ${fmtDur(s.wait_s)}.${j.eta_text ? ` Once it starts it usually takes ${esc(j.eta_text)}.` : ""}</div>` : ""}
-      ${heroResult(j, groups)}
+      ${heroResult(j, groups, d.files)}
       <section style="margin-bottom:18px"><h2>Files</h2>${d.files.length ? `<div class="cards">${groups.map(f => fileCard(f, false)).join("")}</div>` : `<div class="empty">${active ? "Files appear when the job finishes." : "This job has no files."}</div>`}</section>
       ${(j.notes || []).length ? `<section class="panel" style="margin-bottom:18px"><h2>Notes</h2><ul style="margin:0;padding-left:20px">${j.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></section>` : ""}
       ${qualityPanel(j)}
@@ -3136,6 +3147,7 @@ async function pgJob(main, [jid]) {
       </div>
       <section class="panel" style="margin-top:18px"><details id="rawrec" ${openRaw ? "open" : ""}><summary style="cursor:pointer;font-weight:600">Parameters and raw job record</summary><pre class="json" tabindex="0" role="region" aria-label="Raw job record" style="margin-top:12px">${esc(JSON.stringify(j, null, 2))}</pre></details></section>`;
     bindCards(main);
+    bindPrint(main);
     $("#cp").onclick = () => copyText(j.id, "job ID " + j.id);
     const qre = $("#qcre"); qre && (qre.onclick = async () => { qre.disabled = true; qre.textContent = "Checking…"; try { await api(`/api/jobs/${j.id}/checks`, {method: "POST", body: {}}); toast("Checks done"); draw(); } catch (err) { toast("The checks couldn't run: " + err.message, true); qre.disabled = false; qre.textContent = "Run the checks again"; } });
     const on = (id, fn) => { const b = $("#" + id); b && (b.onclick = fn); };
@@ -3181,10 +3193,42 @@ async function pgJob(main, [jid]) {
 }
 // a pipeline's own step plus what that step is doing right now ("re-syncing the lips · rendering window 2 of 5")
 const progText = o => o ? [o.progress, o.step_progress].filter(Boolean).join(" · ") : "";
+function printResult(j, files) {
+  // 5.70.2: a 3D print stands on its page as a model to turn, in its filaments' colours
+  const all = files.filter(f => f.exists !== false), by = re => all.find(f => re.test(f.name));
+  const glb = all.find(f => /_[0-9a-f]{8}\.glb$/i.test(f.name)), sup = by(/_supports\.glb$/i), apart = by(/_pieces\.glb$/i), proj = by(/\.3mf$/i);
+  if (!glb) return "";
+  const p = j.print3d, uses = new Set(((p.design || {}).parts || []).filter(q => q.op !== "cut").map(q => q.color));
+  const fig = ((p.design || {}).parts || []).some(q => q.shape === "model");
+  const chips = (p.colors || []).filter((c, i) => fig || uses.has(i + 1)).map(c => `<span class="spool"><i style="background:${esc(c.hex)}"></i>${c.slot ? `Slot ${c.slot}: ` : ""}${esc(c.name)}</span>`).join("");
+  const views = [["As printed", glb], ...(sup ? [["With supports", sup]] : []), ...(apart ? [["In pieces", apart]] : [])];
+  return `<section class="hero-res print3d" aria-label="The print in 3D">
+    <div class="hero-3d" data-p3d="${esc(glb.url)}"><p class="muted">Loading the 3D view…</p></div>
+    <div class="row hero-bar"><div class="row spools" aria-label="Filaments">${chips}</div><span class="p3d-size muted"></span><span class="grow"></span>
+      ${views.length > 1 ? views.map(([t, f], i) => `<button class="btn ghost sm" type="button" data-p3dv="${esc(f.url)}" aria-pressed="${i === 0}">${t}</button>`).join("") : ""}
+      <button class="btn sm" type="button" data-view="${esc(glb.url)}" data-view-kind="model" data-view-name="${esc(j.name)}">Open larger</button>
+      ${proj ? `<a class="btn sm" href="${esc(proj.url)}" download>${apart ? "Download piece 1 (.3mf)" : "Download .3mf"}</a>` : ""}</div></section>`;
+}
+function bindPrint(root) {
+  const stage = $("[data-p3d]", root);
+  if (!stage) return;
+  const show = url => loadModelViewer().then(() => {
+    if (!stage.isConnected) return;
+    stage.innerHTML = `<model-viewer src="${esc(url)}" camera-controls disable-zoom touch-action="pan-y" shadow-intensity="1" environment-image="neutral" interaction-prompt="none"
+      camera-orbit="-25deg 68deg auto" alt="The print in 3D: drag to turn it"></model-viewer>`;
+    const mv = $("model-viewer", stage), size = $(".p3d-size", root);
+    mv.addEventListener("load", () => { const d = mv.getDimensions(); if (size && !/_(supports|pieces)\.glb$/i.test(url)) size.textContent = mmText(d); });
+    mv.addEventListener("error", () => { stage.innerHTML = `<p class="muted">The 3D view could not be loaded. The pictures below show the print.</p>`; });
+  }).catch(err => { stage.innerHTML = `<p class="muted">${esc(err.message)}</p>`; });
+  $$("[data-p3dv]", root).forEach(b => b.onclick = () => { $$("[data-p3dv]", root).forEach(x => x.setAttribute("aria-pressed", String(x === b))); show(b.dataset.p3dv); });
+  show(stage.dataset.p3d);
+}
 // the job's main result, shown large at the top of a finished job: the first video, else picture, else 3D model;
 // it keeps its own shape (a portrait clip is tall, not cropped) and opens in the resizable viewer
-function heroResult(j, groups) {
+function heroResult(j, groups, files) {
   if (j.status !== "done") return "";
+  const print = j.print3d && files ? printResult(j, files) : "";
+  if (print) return print;
   const pick = ["video", "image", "model"].map(k => groups.find(f => f.kind === k && f.exists !== false
     && (k !== "model" || /\.glb$/i.test(f.url)) && !/_contact\.|contact_sheet/.test(f.url))).find(Boolean);
   if (!pick) return "";
@@ -3321,7 +3365,8 @@ function groupFiles(files) {
   return [...groups.values()].map(list => {
     const rank = f => { const i = PREF.indexOf(f.name.slice(f.name.lastIndexOf(".")).toLowerCase()); return i < 0 ? 99 : i; };
     list.sort((a, b) => rank(a) - rank(b));
-    const main = list[0];
+    // 5.70.2: a 3D model with a picture of itself beside it opens as the model, not as the picture
+    const main = list.find(f => /\.glb$/i.test(f.name) && f.exists !== false) || list[0];
     return {...main, name: main.name.replace(/\.[^.]+$/, ""), formats: list, size: list.reduce((a, b) => a + (b.size || 0), 0),
             job_id: list.find(x => x.job_id)?.job_id || null, paths: list.map(x => x.path)};
   });
@@ -3331,7 +3376,8 @@ function fileCard(f, selectable = true) {
   const pv = f.kind === "image" ? `<div class="pv" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "video" ? `<div class="pv is-video" data-lb tabindex="0" role="button" aria-label="Play ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "audio" ? `<div class="pv audio">${audio(f.url, f.name)}</div>`
-    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)} in 3D" title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
+    : f.kind === "model" && CAN3D.test(f.url) && !/\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View in 3D (.${esc(f.url.split(".").pop().toLowerCase())}): ${esc(f.name)}" title="View the 3D file">${ICON.cube}<span>View in 3D (.${esc(f.url.split(".").pop().toLowerCase())})</span></div>`
+    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View in 3D (.${esc(f.url.split(".").pop().toLowerCase())}): ${esc(f.name)}" title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
     : f.kind === "model" ? `<div class="pv model" title="Open it in Blender, Roblox Studio or a slicer">${ICON.cube}<span>${esc((f.url.match(/\.(\w+)$/) || ["", "3D"])[1].toUpperCase())} file</span></div>`
     : `<div class="pv audio">${ICON.file}</div>`;
   const ck = selectable ? `<input type="checkbox" class="ck" aria-label="Select ${esc(f.name)}">` : "";

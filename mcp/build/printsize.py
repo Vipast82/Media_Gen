@@ -125,9 +125,22 @@ Width goes left to right in the front view, height goes up in the front view, de
 Answer with JSON only: {"unit": "mm"|"cm"|"in" (as noted on the drawing, else null), "shape": "the object in three or four plain sentences: its
 parts, where they sit, what is a hole and what sticks out", "dimensions": [{"name": "what it measures, e.g. hole diameter, plate thickness, hole
 to left edge", "value": number as written (fractions as text, "3 1/2"), "unit": unit written beside it or null, "of": "width"|"depth"|"height" ONLY for
-the overall size of the whole object, else "other", "kind": "length"|"diameter"|"radius"|"angle"}], "words": "lettering that belongs on the object, or
-empty", "unclear": ["what you cannot read or is missing"]}
+the overall size of the whole object, else "other", "kind": "length"|"diameter"|"radius"|"angle"}], "words": "lettering that is to be ON the object itself (a name, a logo's text), or
+empty: titles, names of views, notes, sizes and units describe the drawing and never belong here", "unclear": ["what you cannot read or is missing"]}
 Never guess a number: one you cannot read goes into "unclear"."""
+
+
+CAPTION = re.compile(r"""(?ix) \d | [\u00d8\u2300\u00b0"] | \b(?: views? | section | detail | elevation | plan | isometric | scale | sizes? | dimensions? | units? | mm | cm | inch(?:es)? |
+    millimet(?:er|re)s? | thro?u(?:gh)? | holes? | title | drawn | date | sheet | rev | material | tolerances? | drawing | not\s+to )\b
+    | ^\s*(?:top|front|side|back|rear|left|right|bottom)\s*$""")
+
+
+def lettering(words: str) -> str:
+    """The words a drawing wants on the thing, without the drawing's own captions: a plate was found "not ready" because "TOP VIEW" was not on it (5.70.2)."""
+    rows = [x.strip() for x in re.split(r"[,;\n]", str(words or ""))]
+    if any(CAPTION.search(x) for x in rows):                                    # a sheet with captions: the rest of its text is its title and notes
+        return ""
+    return ", ".join(x for x in rows if x)
 
 
 def pages(path: Path, side: int = 1024) -> list:

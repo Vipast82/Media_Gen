@@ -1055,6 +1055,38 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         return None
 
     _render_one = threading.Lock()
+    _view_one = threading.Lock()
+
+    def _view_glb(src: Path) -> Optional[Path]:
+        st = src.stat()
+        out = _thumb_home(src) / (hashlib.sha1(f"{src}:{st.st_mtime_ns}:{st.st_size}:view".encode()).hexdigest()[:24] + ".glb")
+        with _view_one:                                    # one conversion at a time; the second to ask finds it made
+            if not out.is_file():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out.with_suffix(".tmp.glb")
+                try:
+                    import print3d
+                    print3d.view_glb(src, tmp)
+                    tmp.replace(out)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        return out
+
+    @api("/api/view3d")
+    async def view3d(request: Request):
+        """5.70.2: a .3mf, .stl or .obj as a GLB for the console's 3D viewer, made once and kept with the previews."""
+        src = _thumb_source(request.query_params.get("u", ""))
+        if not src or not src.is_file() or src.suffix.lower() not in (".3mf", ".stl", ".obj"):
+            raise ApiError("not found", 404)
+        if src.stat().st_size > 200_000_000:
+            raise ApiError("this file is too large to show here; open it in the slicer")
+        try:
+            out = await _thread(_view_glb, src)
+        except Exception as exc:  # noqa: BLE001
+            S.log.info("3D view of %s failed: %s", src.name, exc)
+            raise ApiError(f"this file could not be shown: {str(exc)[:160]}")
+        priv = S.is_private(S._path_library(src)) if src.is_relative_to(S.OUTPUT_ROOT) else False
+        return FileResponse(out, media_type="model/gltf-binary", headers={"Cache-Control": "private, no-store" if priv else "private, max-age=86400"})
 
     @api("/api/thumb")
     async def thumb(request: Request):
