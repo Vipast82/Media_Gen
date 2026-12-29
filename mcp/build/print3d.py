@@ -215,6 +215,7 @@ LOOK_SYSTEM = """You check the design of a 3D print. You see it from ten sides (
 if there is one, its design and what was measured. Say what is really wrong for the user: something asked for that is missing or misspelt, a part in the wrong
 place, letters running over an edge or hidden, parts that float, letters that cannot be told from their ground.
 Do not ask for more decoration. The pictures have no layer lines and no supports; that is normal.
+Lettering that is part of the user's own 3D model is as they want it: never correct its spelling.
 Answer with JSON only: {"ok": true} when it does what was asked, else {"ok": false, "problems": ["..."], "design": {the WHOLE
 corrected design}}.\n""" + SCHEMA + RULES + "\n" + printsize.MEASURES
 FINAL_SYSTEM = """You are the last look at a 3D print before a person starts it. You see:
@@ -224,7 +225,8 @@ FINAL_SYSTEM = """You are the last look at a 3D print before a person starts it.
 You also get what was asked for and what was measured. Look for what is really wrong: something asked for that is missing, a wrong or misspelt
 word, parts broken off, holes, a face or limb that is deformed, colors in the wrong place, something that hangs in the air with no
 support under it, supports that would be locked inside, a foot too small to stand on. Measured numbers are right: do not doubt them.
-Layer lines, plain surfaces and the plain look of a print are normal. Answer with JSON only:
+Layer lines, plain surfaces and the plain look of a print are normal. Lettering that is part of the user's own 3D model is as they want it: never ask for another
+spelling. Answer with JSON only:
 {"ok": true|false, "summary": "one plain sentence on what you see", "problems": ["each in one plain sentence, with where it is"],
 "supports": "fine"|"more"|"none needed", "change": "one instruction that would repair the print, or empty"}"""
 
@@ -510,7 +512,35 @@ def settle(design: dict, p: dict) -> dict:
     return design
 
 
-def paint_it(client, jid: str, job: dict, fig: Figure, how: str, only: Optional[list], work: Path, notes: list) -> tuple:
+PAINT_SYSTEM = """You plan how a plain, unpainted 3D model gets its colors. You see it from six sides on one sheet (front, right side, back; left side, top, underside) and get the
+user's wish. Answer with JSON only: {"colors": [2 to 8 plain colors, everything the wish names, each once: {"name":"fox orange","hex":"#EC6A1E"}],
+"painting": "for a painter, part by part, which of these colors goes where. Say every part you can see, those the wish does not name too (give them a fitting color of the list), and which
+part is NOT touched by a color next to it. Name colors by their names in the list. Do not say what letters or words are on it."}"""
+
+
+def paint_plan(jid: str, how: str, picture: Path) -> tuple:
+    """(what the picture editor is told, [hex of every colour]): from the user's words, and from a look at the model."""
+    import mesh3d
+    if S._llm_ready():
+        try:
+            text = f"The wish: {how}"
+            ans = _ask(jid, PAINT_SYSTEM, [mesh3d._img_part(picture, 1600), {"type": "text", "text": text}] if can_look() else text, 1500, 0.1)
+            rows = [(str(q.get("name") or "")[:40], P.hex_colour(q.get("hex"))) for q in ans.get("colors") or [] if isinstance(q, dict)]
+            rows = [(n, h) for n, h in rows if n and h][:8]
+            if len(rows) >= 2 and str(ans.get("painting") or "").strip():
+                return f"{how.strip().rstrip('.')}. In detail: {str(ans['painting']).strip()[:1500]}", rows
+        except Exception as exc:  # noqa: BLE001          the user's own words are enough to paint
+            log.info("job %s: no paint plan: %s", jid, exc)
+    said = f" {how.lower()} "
+    rows = []
+    for name in sorted(X.NAMES, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(name)}\b", said):
+            rows.append((said.find(name), name, "#" + X.NAMES[name]))
+            said = re.sub(rf"\b{re.escape(name)}\b", lambda m: "_" * len(m[0]), said)
+    return how, [(n, h) for _, n, h in sorted(rows)]
+
+
+def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, notes: list) -> tuple:
     """(the model in colours as a .glb, the painted sheet): for a file that has none, or to paint it anew (printpaint.py)."""
     import assembly3d
     import printpaint
@@ -523,8 +553,11 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, only: Optional[
     plain = work / "sheet.png"
     Image.fromarray(im).save(plain)
     ref = reuse._as_upload(plain, f"{jid}_sheet.png")
+    words, rows = paint_plan(jid, how, plain)
+    if len(rows) < 2:
+        raise RuntimeError("no colours were understood in what the model should look like; name them by part, for example \"olive green uniform, black boots, tan helmet\"")
     for n in range(3):
-        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(how, only), images=[ref], library=job["library"],
+        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(words, [f"{n} ({h})" for n, h in rows]), images=[ref], library=job["library"],
                                name=f"{job['name']}_colours", seed=int(p.get("seed") or 0) + n, enhance_prompt=False, quality_level="standard", aspect_ratio="3:2", megapixels=2.0)
         got = assembly3d._file(cj, "png")
         a = np.asarray(Image.open(got).convert("RGB").resize((im.shape[1], im.shape[0]), Image.LANCZOS))
@@ -537,10 +570,11 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, only: Optional[
     if same < 0.85:
         raise RuntimeError(f"the picture editor changed the model's shape while colouring it (only {100 * same:.0f}% of the outline was kept, three tries); say more simply which part has which colour")
     out = work / "painted.glb"
-    seen = printpaint.painted(fig.solid, a, info, out)
+    did = printpaint.painted(fig.solid, a, info, out, [h for _, h in rows])
     keep = S._dest(job["library"], "3d") / f"{job['name']}_{jid[:8]}_coloured.glb"
     shutil.copyfile(out, keep)
-    notes.append(f"it was coloured on a sheet of six sides ({how[:200]}); {100 * (1 - seen):.0f}% of its surface is not seen from any of them and took the colour beside it")
+    notes.append(f"it was coloured on a sheet of six sides in {', '.join(n for n, _ in rows)}; {100 * (1 - did['seen']):.0f}% of its surface is not seen from any of them and took the colour beside it"
+                 + (f"; its {did['letters']} raised letters or marks were coloured by their shape" if did["letters"] else ""))
     return keep, got
 
 
@@ -1438,9 +1472,7 @@ text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,"of":"width"|"depth"|"height" ONLY 
 def painted_fig(client, jid: str, job: dict, fig: Figure, how: str, cols: list, work: Path, notes: list) -> tuple:
     """(the Figure in its new colours, the job's files for it)."""
     p = job["params"]
-    base = X.real(cols) or ([] if p.get("owned") else p.get("rack_colors") or [])
-    only = list(dict.fromkeys(c["name"].split(" #")[0] for c in with_mixes(p, base) if not c["name"].startswith("#")))
-    glb, plain = paint_it(client, jid, job, fig, how, only, work, notes)
+    glb, plain = paint_it(client, jid, job, fig, how, work, notes)
     out = Figure(glb, foot=False)
     p["figure"] = out.args
     return out, {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}

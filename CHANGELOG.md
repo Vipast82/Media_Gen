@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.71.1 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first blank model coloured on the server (the bare .stl of the test fox, job 05ba9ac80bde, 6 min 14 s).
+
+**What it showed:** colouring and mixing work from start to end (three mixes, sliced at 0.12 mm: 15 h 9 min), but the editor had written COKNE over the raised RUSTY, the white tail tip came out
+olive, the thighs red beside orange, and the top of the base had splashes.
+
+- The colours are fixed before anything is painted: the prompt LLM looks at the plain model and lists them with a plan by part; without it the colour names in the user's words are used. What
+  comes back is sorted into those colours, hue before brightness: cream is the white that was asked for, a redder orange is still the orange.
+- Every side votes on a place; the views from above and below count a third, because the editor guesses more there.
+- Raised letters are coloured by their shape, not by the picture; a flat top gets one colour when most of it has it, and a flat side loses its specks (stripes and signs stay).
+- The last look no longer asks for another spelling of lettering that is part of the user's own model (it had proposed COKE).
+- An orange that is asked for by name is mixed from yellow and red (#E96720); the shaded orange of the picture had led to one with white in it.
+
 ## 5.71.0 (2026-12-29)
 Deploy: `bash deploy.sh mcp slicer`. The slicer service has to be rebuilt too; until it is, colours are not mixed and the notes say so.
 

@@ -204,6 +204,45 @@ side = np.hypot(c[:, 0], c[:, 1]) > 7
 check(gap(real(side & (c[:, 2] > 0.25 * h) & (c[:, 2] < 0.6 * h)), "#5C5A2A") < 14, f"the uniform is olive: {names}")
 check(gap(real(side & (c[:, 2] < 0.08 * h)), "#1A1A1A") < 8 and gap(real(c[:, 2] > 0.9 * h), "#F4F4F0") < 8, "boots and helmet")
 check("sculpt_glb" in j["files"] and M.load(Path(S._url_to_path(j["files"]["sculpt_glb"])))[1]["coloured"], "a later change starts from the coloured model")
+# ---------------------------------------------------------------- 5.71.1: the first blank model on the server got COKNE painted over its raised RUSTY
+board = P.normalise({"title": "b", "colors": RACK, "parts": [{"id": "b", "shape": "box", "size": [70, 16, 24], "color": 1}, {"id": "w", "shape": "text", "text": "RUSTY", "color": 1, "on": "b", "face": "front",
+                                                                                                         "height": 11, "style": "raised", "depth": 0.8}]})
+solid = D.build_all(board, None, None, 0.4, 0.2)["solids"]
+whole = solid[0]["solid"]
+for q in solid[1:]:
+    whole = whole + q["solid"]
+v, f = M.mesh_of(whole)
+im, info = Q.sheet(v, f)
+on = np.zeros(im.shape[:2], bool)
+for i, m in enumerate(info["masks"]):
+    on[(i // 3) * Q.CELL:(i // 3 + 1) * Q.CELL, (i % 3) * Q.CELL:(i % 3 + 1) * Q.CELL] = m
+im[on] = (96, 92, 48)
+from PIL import ImageDraw, ImageFont
+g = Image.fromarray(im)
+ImageDraw.Draw(g).text((320, 320), "COKNE", fill=(246, 238, 214), font=ImageFont.load_default(90), anchor="mm")      # cream, and the wrong word
+ImageDraw.Draw(g).rectangle((640 * 2 + 40, 300, 640 * 3 - 40, 330), fill=(230, 110, 50))                                    # a stripe over the back
+ImageDraw.Draw(g).ellipse((900, 940, 930, 970), fill=(230, 110, 50))                                                 # a splash on the top
+hues = ["#5C5A2A", "#F4F4F0", "#EC6A1E"]
+did = Q.painted(whole, np.asarray(g), info, Path(d) / "board.glb", hues)
+s4, i4 = M.load(Path(d) / "board.glb")
+tri = s4.vertices[s4.faces]
+mid, nn = tri.mean(1), np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+area = np.linalg.norm(nn, axis=1)
+nn = nn / np.maximum(area, 1e-12)[:, None]
+rgb4 = s4._rgb(np.arange(len(tri)), np.full((len(tri), 3), 1 / 3)).astype(int)
+white = rgb4.min(1) > 200
+yy = mid[:, 1]
+ink, ground = (nn[:, 1] < -0.99) & (yy < yy.min() + 0.1), (nn[:, 1] < -0.99) & (np.abs(yy - yy.min() - 0.8) < 0.1)
+check(did["letters"] >= 4 and white[ink].all() and not white[ground].any(), f"RUSTY is white, all of it, and nothing beside it: {did} {white[ink].mean():.2f} {white[ground].mean():.2f}")
+back = nn[:, 1] > 0.99
+check(0.05 < area[back & (rgb4[:, 0] > 200)].sum() / area[back].sum() < 0.3, "a stripe on a flat side stays")
+check((rgb4[(nn[:, 2] > 0.99) & (yy > yy.min() + 1)] == [92, 90, 42]).all(), "a splash on a flat top is painted over")
+num = Q.flat(np.full_like(im, (240, 226, 190)), info, hues)
+check((num[on] == 1).all(), "cream is white, not olive")
+num = Q.flat(np.full_like(im, (190, 62, 30)), info, ["#5C5A2A", "#F4F4F0", "#EC6A1E", "#402A22", "#1A1A1A"])
+check((num[on] == 2).all(), "a redder orange is still the orange that was asked for")
+words, rows_ = D.paint_plan("x", "olive green uniform, dark brown boots, white helmet", plain)
+check([n for n, _ in rows_] == ["olive green", "dark brown", "white"], f"the colours in the user's words: {rows_}")
 # ---------------------------------------------------------------- suggestions in words
 t = S.suggest_3d_print_colors(filaments=["white", "black", "yellow", "red"], wanted=["olive green", "blue"])
 check("olive green" in t and "NOT close" in t and "Swap" not in t, t)
