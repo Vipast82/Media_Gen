@@ -176,6 +176,19 @@ def gear_outline(module: float, teeth: int, slack: float):
     return unary_union([Point(0, 0).buffer(rf, quad_segs=48)] + [affinity.rotate(tooth, 360 * i / teeth, origin=(0, 0)) for i in range(teeth)])
 
 
+def gear_picture(module: float, teeth: int):
+    """A gear to look at, of the same size: blunt teeth with gaps as wide as themselves, as on a drawing."""
+    from shapely import affinity
+    from shapely.geometry import Point, Polygon
+    from shapely.ops import unary_union
+    ra = module * (teeth + 2) / 2
+    n = min(teeth, 16)                                                         # more teeth than that blur into a rough edge
+    rf, step = ra * (0.76 if n <= 12 else 0.82), 2 * math.pi / n
+    pts = [(rf * 0.95, -0.29 * step), (ra, -0.19 * step), (ra, 0.19 * step), (rf * 0.95, 0.29 * step)]
+    tooth = Polygon([(r * math.cos(a), r * math.sin(a)) for r, a in pts])
+    return unary_union([Point(0, 0).buffer(rf, quad_segs=48)] + [affinity.rotate(tooth, 360 * i / n, origin=(0, 0)) for i in range(n)])
+
+
 # ================================================================== Gridfinity
 def _sq(w: float, d: float, r: float):
     from printshape import outline

@@ -145,10 +145,12 @@ Shapes:
             high) or "lithophane" (dark is thick, seen with light behind it: white, thin 0.8, thick 3). "stand": true sets it upright on its lower edge, facing the front; put a foot of 25 mm or more under it, overlapping by 1 mm)
   thread    a screw thread: "d" outside, "h", "pitch", "profile": "print" (steep flanks, for jars, caps and knobs) or "metric" (fits a bought screw or
             nut). op add = the screw; op cut = the thread in a nut or lid, with the SAME d and pitch: the room between them is added by itself
-  gear      "module","teeth","h","hole". Outside = module*(teeth+2); two gears of one module mesh at module*(teeth+teeth)/2 between their middles
+  gear      "module","teeth","h","hole". One gear without a hole is drawn to look at, with blunt teeth. Outside = module*(teeth+2); two gears of one module mesh at module*(teeth+teeth)/2 between their middles
   gridfinity  a storage part to that standard: "kind": bin|plate, "units":[x,y] of 42 mm, "high": units of 7 mm, "divide":[x,y] compartments,
             "lip": true|false, "magnets": true|false. Its sizes are fixed. Text can go on its front
   model     the given 3D model, used once: "at","rotate","scale". Its own colors are kept.
+Any shape but model, relief and gridfinity can be put ON a side like text: give "on", "face", "offset":[right, up], "turn" INSTEAD of "at" and "rotate". It then stands
+on that side, joined to it, facing outward ("h" is how far it stands out; a cut goes that deep in). Always do this for things beside or under lettering.
 "op":"cut" removes the shape; "from":["id",...] limits it to some parts.
 "repeat" on any shape but text, picture, qr, relief and model: {"count":[nx,ny],"step":[dx,dy]} a grid round its place, or {"count":n,"ring":diameter} a ring.
 """
@@ -158,6 +160,9 @@ RULES = """Rules for a print that works:
 - Walls and plates at least 1.6 mm thick, better 2.4 to 4. Pins and posts at least 4 mm thick.
 - Bold capital letters at least 6 mm high; "raised" 0.8 deep, "inlay" (flush, a second color) 0.8 deep, "engraved" 0.6 deep.
 - Text must fit its face with 2 mm or more around it: bold letters are about 0.75 times as wide as they are high.
+- What stands beside words (a gear, a star, a logo) goes "on" the same part and "face" as the words, and must not cover them: add up the widths, leave 3 mm between
+  and 4 mm to the edges, and choose the offsets from that. Middle the whole group.
+- "round" of a box is seen from above. An upright panel with rounded corners is an "outline" rect with "round", rotated [90,0,0].
 - Letters need a color that stands out from the part they are on. Engraved letters have no color of their own.
 - A key ring hole is 5 mm wide with 3.5 mm of material around it. A tag is 3.2 thick or more.
 - Avoid overhangs steeper than 45 degrees: use wedges, chamfers, or turn the part.
@@ -247,8 +252,8 @@ def make_design(jid: str, system: str, content, colours: list, has_model: bool, 
             d = P.normalise(raw, colours or None, has_model, has_picture)
             if len(d["colors"]) > most:
                 raise P.DesignError(f"it uses {len(d['colors'])} colors and only {most} are to be had")
-            b = trial(d)
-            off = [f["what"] for f in b["check"]["findings"] if f["check"] == "dimension"]
+            d, b = tidy(d, trial(d), trial)
+            off = [f["what"] for f in b["check"]["findings"] if f["check"] == "dimension" or f["level"] == "fail" and f["check"] != "size"]
             if best is None or len(off) < best[0]:
                 best = (len(off), d, b, raw)
             if not off:
@@ -347,8 +352,27 @@ def build_all(design: dict, fig: Optional[Figure], picture: Optional[Path], nozz
     got["check"] = printcheck.check(got["solids"], PRINTER, nozzle, layer)
     if fig:                                            # a model keeps its proportions: only the size that sets its scale can be exact
         finds = []
-    got["check"]["findings"] += finds
+    got["check"]["findings"] += finds + [printcheck._f("covered", "fail", P.said_covered(c)) for c in got["covered"]]
     return got
+
+
+def tidy(design: dict, built: dict, build) -> tuple:
+    """5.70.2: (design, built) with words that a later part covers and that part put side by side, when that is all it takes."""
+    d, b = design, built
+    for _ in range(3):
+        if not b.get("covered"):
+            break
+        d = P.side_by_side(d, b["covered"])
+        try:
+            b = build(d) if d else None
+        except P.DesignError:
+            b = None
+        if b is None:
+            return design, built
+    if b is built or b["covered"] or _bad(b) >= _bad(built):
+        return design, built
+    b["notes"].append("the words and what covered them were put side by side")
+    return d, b
 
 
 def coloured(design: dict, built: dict, fig: Optional[Figure], nozzle: float, own_colours: bool = False) -> list:
@@ -442,7 +466,7 @@ def look(jid: str, design: dict, built: dict, wish: str, fig, picture, nozzle: f
             d2 = P.normalise(ans["design"], colours or None, fig is not None, picture is not None)
             if len(d2["colors"]) > most:
                 raise P.DesignError("it uses more colours than there are")
-            b2 = build_all(d2, fig, picture, nozzle, layer, dims)
+            d2, b2 = tidy(d2, build_all(d2, fig, picture, nozzle, layer, dims), lambda d: build_all(d, fig, picture, nozzle, layer, dims))
         except P.DesignError as exc:
             log.info("job %s: the correction could not be built: %s", jid, exc)
             return design, built, notes + [f"the check of the pictures says: {why}; its correction could not be built"]
@@ -569,6 +593,7 @@ def inspected(jid: str, p: dict, design: dict, built: dict, fig, picture, work: 
             raw = _ask(jid, EDIT_SYSTEM, text)
             d2 = P.normalise({**raw, **({"turn": design["turn"]} if design.get("turn") else {})}, colours or design["colors"], fig is not None, picture is not None)
             b2 = build_all(d2, fig, picture, nozzle, layer, p.get("dims_used") or [])
+            d2, b2 = tidy(d2, b2, lambda d: build_all(d, fig, picture, nozzle, layer, p.get("dims_used") or []))
         except (P.DesignError, RuntimeError, ValueError) as exc:
             log.info("job %s: repair not possible: %s", jid, exc)
             break

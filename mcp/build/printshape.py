@@ -189,6 +189,9 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
             o["teeth"] = int(_num(q.get("teeth"), f"{w}: teeth", 8, 200))
             o["h"] = _num(q.get("h"), f"{w}: h", 1, MAX_MM)
             o["hole"] = _num(q.get("hole"), f"{w}: hole", 0, max(0.1, o["module"] * (o["teeth"] - 2.5) - 2), 0)
+            # 5.70.2: a gear alone and without an axle is there to be looked at. Teeth that mesh are pointed and read as a sun: this one gets blunt teeth and a hole
+            if q.get("look") is True or not o["hole"] and op == "add" and sum(isinstance(x, dict) and str(x.get("shape")).lower() == "gear" for x in raw) == 1:
+                o["look"], o["hole"] = True, o["hole"] or round(0.36 * o["module"] * (o["teeth"] + 2), 2)
         elif shape == "gridfinity":
             o["kind"] = str(q.get("kind") or "bin").lower()
             if o["kind"] not in ("bin", "plate"):
@@ -235,6 +238,17 @@ def normalise(design: dict, colours: Optional[list] = None, has_model: bool = Fa
             if any(x["shape"] == "model" for x in parts):
                 raise DesignError(f"{w}: the model can be used once")
             o["scale"] = _num(q.get("scale"), f"{w}: scale", 0.01, 100, 1)
+        if q.get("on") and shape not in (*ON_FACE, "model", "relief", "gridfinity"):     # 5.70.2: any shape can be put on a side, like lettering
+            o["on"] = re.sub(r"[^a-z0-9_]+", "_", str(q["on"]).lower()).strip("_")
+            solid = [x["id"] for x in parts if x["shape"] not in ON_FACE and x["op"] == "add"]
+            if o["on"] not in solid:
+                raise DesignError(f"{w}: on must name an earlier solid part ({', '.join(solid) or 'none yet'})")
+            o["face"] = str(q.get("face") or "top").lower()
+            if o["face"] not in FACES:
+                raise DesignError(f"{w}: face must be one of {', '.join(FACES)}")
+            o["offset"] = _vec(q.get("offset"), f"{w}: offset", 2, -MAX_MM, MAX_MM, (0, 0))
+            o["turn"] = _num(q.get("turn"), f"{w}: turn", -360, 360, 0)
+            o["at"], o["rotate"] = [0.0] * 3, [0.0] * 3
         if q.get("repeat") and shape not in (*ON_FACE, "model", "relief"):
             r = q["repeat"]
             if not isinstance(r, dict):
@@ -595,7 +609,7 @@ def _basic(q: dict):
     if s == "thread":
         return printparts.thread(q, q["op"] == "cut")
     if s == "gear":
-        g = printparts.gear_outline(q["module"], q["teeth"], 0.5 * printparts.PRINT_GAP)
+        g = printparts.gear_picture(q["module"], q["teeth"]) if q.get("look") else printparts.gear_outline(q["module"], q["teeth"], 0.5 * printparts.PRINT_GAP)
         return _extrude(g.difference(Polygon(_circle(q["hole"]))) if q["hole"] else g, q["h"])
     if s == "gridfinity":
         return printparts.gridfinity(q)
@@ -658,6 +672,56 @@ def _on_face(m, face: str, shape, offset: list, turn: float, depth: float, style
     return (prism ^ m) - m.translate(tuple(-n * depth)), prism
 
 
+SINK = 0.6                                  # mm: how deep a part put on a side goes into it, so that the two are one
+
+
+def _stand_on(host, m, q: dict):
+    """A part (as built: standing on z = 0) put on a side of a solid, its foot SINK deep in the surface, also where that is curved. A cut goes in from the surface."""
+    n, up = (np.array(v, float) for v in FACES[q["face"]])
+    right = np.cross(up, n)
+    lo, hi = _bounds(host)
+    mid = (lo + hi) / 2
+    far = float(max(np.dot(lo, n), np.dot(hi, n)))
+    org = mid - n * np.dot(mid, n) + n * far + right * q["offset"][0] + up * q["offset"][1]
+    m = m.rotate((0, 0, q["turn"])) if q["turn"] else m
+    turn = np.c_[right, up, n]
+    if q["op"] == "cut":
+        return m.translate((0, 0, 0.02 - _bounds(m)[1][2])).transform(np.c_[turn, org])
+    there = host.transform(np.c_[turn.T, -turn.T @ org])                        # the solid as the side sees it: the surface at z = 0
+    foot = m.slice(_bounds(m)[0][2] + 0.01) ^ there.project()
+    if not foot.is_empty():
+        import manifold3d as mf
+        reach = float(np.dot(hi - lo, np.abs(n))) / 2
+        m = m + (mf.Manifold.extrude(foot, reach + 0.01).translate((0, 0, -reach)) - there.translate((0, 0, -SINK)))
+    return m.transform(np.c_[turn, org])
+
+
+NEAR = 1.2                                  # mm: a part this close beside another was meant to touch it
+
+
+def _closed_up(m, others: list):
+    """(the part moved against what it stands beside, how far), or (m, 0): a part placed by numbers that misses the surface it belongs on by a hair hangs in
+    the air (the sign of 5.70.1: a gear 0.5 mm in front of its board). Not one with the same room on both sides (an axle), nor one on the plate or above."""
+    import manifold3d as mf
+    if not others:
+        return m, 0.0
+    rest = mf.Manifold.batch_boolean(others, mf.OpType.Add) if len(others) > 1 else others[0]
+    lo, hi = _bounds(m)
+    if abs(lo[2] - _bounds(rest)[0][2]) < 0.05 or (m ^ rest).volume() > 0.01:
+        return m, 0.0
+    face = lambda d, by: (m.translate(tuple(np.array(d, float) * by)) ^ rest).volume() / by                                   # noqa: E731
+    best = None
+    for d in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)):
+        a = face(d, NEAR)
+        across = m.volume() / max(float(np.dot(hi - lo, np.abs(d))), 0.1)
+        if a > max(15.0 * 0.1, 0.1 * across) and (best is None or a > best[0]):
+            best = (a, d)
+    if best is None or face(best[1], 0.05) > 1.0 or face([-x for x in best[1]], NEAR) > 0.1 * best[0]:
+        return m, 0.0
+    by = float(m.min_gap(rest, NEAR + 0.1)) + SINK
+    return m.translate(tuple(np.array(best[1], float) * by)), by
+
+
 def face_size(m, face: str) -> tuple:
     lo, hi = _bounds(m)
     d = hi - lo
@@ -668,7 +732,7 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
     """{"solids": [{"id", "color", "solid", "model": bool}], "notes": [...], "warnings": [...]}. design: normalised.
     model: the manifold3d solid that shape "model" stands for."""
     solids: list = []
-    notes, warns, whole = [], [], {}
+    notes, warns, whole, words, covered = [], [], {}, {}, []
     want = 2 * nozzle                                # two lines side by side: the thinnest stroke that prints well
 
     def give_way(new, only=None):
@@ -696,13 +760,22 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
                         from shapely import affinity
                         g = affinity.scale(g, k, k, origin=(0, 0))
                         notes.append(f"{q['text']!r} was made {q['height'] * k:.1f} mm high instead of {q['height']:g} mm to fit its place")
+                        x0, y0, x1, y1 = g.bounds
+                    if not q["turn"]:                      # 5.70.2: letters pushed over the edge were cut off there
+                        far = [max(0.0, (side - 1.0 - (b - a)) / 2) for side, a, b in ((fw, x0, x1), (fh, y0, y1))]
+                        mids = ((x0 + x1) / 2, (y0 + y1) / 2)
+                        put = [min(max(o + c, -f), f) - c for o, c, f in zip(q["offset"], mids, far)]
+                        if max(abs(a - b) for a, b in zip(put, q["offset"])) > 0.05:
+                            notes.append(f"{q['text']!r} was moved so that it does not run over the edge")
+                            q = {**q, "offset": put}
+                    q = {**q, "height": q["height"] * k}
                     st = min_stroke(g)
                     if st < want:
                         grow = min((want - st) / 2, 0.15 * nozzle / 0.4)
                         g = g.buffer(grow, join_style=1)
                         if st + 2 * grow < want - 0.06:
                             warns.append(f"the letters of {q['text']!r} have strokes of about {st:.2f} mm; a {nozzle:g} mm nozzle needs "
-                                         f"{want:g} mm. Make them about {want / max(st, 0.05) * q['height'] * k:.0f} mm high, or use a heavier font")
+                                         f"{want:g} mm. Make them about {want / max(st, 0.05) * q['height']:.0f} mm high, or use a heavier font")
                         else:
                             notes.append(f"the strokes of {q['text']!r} were thickened by {2 * grow:.2f} mm so that they print")
                     layers = [(q["color"], g)]
@@ -732,10 +805,31 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
                                        "solid": piece, "model": False, "lettering": q["depth"] if q["style"] == "raised" else 0.0})
                         if q["shape"] == "qr":
                             whole[q["id"]] = piece.volume()
+                        elif q["style"] == "raised" and q["shape"] == "text":
+                            words[q["id"]] = (q, piece, host["solid"], g.bounds)
                 continue
             m = part_solid(q, model, picture)
             if m.is_empty():
                 raise DesignError(f"{w} came out empty")
+            if q.get("face"):
+                host = next((s for s in solids if s["id"] == q["on"]), None)
+                if host is None or host["solid"].is_empty():
+                    raise DesignError(f"{w}: nothing is left of {q['on']} to put it on")
+                m = _stand_on(host["solid"], m, q)
+            elif q["op"] == "add" and q["shape"] != "model" and not any(s["model"] for s in solids):
+                m, by = _closed_up(m, [s["solid"] for s in solids if "lettering" not in s and not s["solid"].is_empty()])
+                if by:
+                    notes.append(f"{q['id']} was moved {by:.1f} mm so that it is joined to what it stood beside")
+            for t, piece, board, gb in words.values():        # what comes later must not hide the user's words
+                n = np.array(FACES[t["face"]][0], float)
+                front = piece.translate(tuple(n * 0.2)) + piece
+                if (front ^ m).volume() > 0.02 * front.volume():
+                    right = np.cross(np.array(FACES[t["face"]][1], float), n)
+                    ends = [sorted((float(np.dot(b[0], right)), float(np.dot(b[1], right)))) for b in (_bounds(piece), _bounds(m), _bounds(board))]
+                    if not t["turn"]:
+                        at = (ends[2][0] + ends[2][1]) / 2 + t["offset"][0]
+                        ends[0] = [at + gb[0], at + gb[2]]
+                    covered.append({"height": t["height"], "text": t["id"], "words": t["text"], "part": q["id"], "right": right.tolist(), "ends": ends})
             if q["op"] == "cut":
                 before = sum(s["solid"].volume() for s in solids)
                 give_way(m, set(q["from"]) or None)
@@ -755,7 +849,44 @@ def build(design: dict, model=None, picture: Optional[Path] = None, nozzle: floa
         warns.append(f"nothing is left of {', '.join(gone)}: later parts cover it completely")
     if not left:
         raise DesignError("the design came out empty")
-    return {"solids": left, "notes": notes, "warnings": warns}
+    return {"solids": left, "notes": notes, "warnings": warns, "covered": covered}
+
+
+def said_covered(c: dict) -> str:
+    (a, b), (d, e), (g, h) = c["ends"]
+    mid = (g + h) / 2
+    return (f"part {c['part']} covers a part of the words {c['words']!r}: seen from that side the words reach from {a - mid:.0f} to {b - mid:.0f} mm and it from "
+            f"{d - mid:.0f} to {e - mid:.0f} mm of the middle; put them side by side or make them smaller")
+
+
+def side_by_side(design: dict, covered: list) -> Optional[dict]:
+    """The design with a part that covers words moved beside them, both centred, the words made smaller where there is no room; None when that cannot work."""
+    import copy
+    if not covered:
+        return None
+    c, d = covered[0], copy.deepcopy(design)
+    t, q = (next(x for x in d["parts"] if x["id"] == c[k]) for k in ("text", "part"))
+    if t["turn"] or t["arc"] or q["op"] == "cut":
+        return None
+    (a, b), (e, f), (g, h) = c["ends"]
+    room, gap = 0.92 * (h - g), max(2.0, 0.03 * (h - g))
+    k = min(1.0, (room - gap - (f - e)) / (b - a))
+    if k < 0.4:
+        return None
+    wt, wq = k * (b - a), f - e
+    left = (g + h - (wt + gap + wq)) / 2
+    first = (e + f) < (a + b)                                                    # which of them was more to the left stays there
+    dt = left + (wq + gap if first else 0) + wt / 2 - (a + b) / 2
+    dq = left + (0 if first else wt + gap) + wq / 2 - (e + f) / 2
+    t["height"] = round(c["height"] * k, 2)
+    t["offset"][0] = round((a + b) / 2 + dt - (g + h) / 2, 2)
+    if q.get("face"):
+        if FACES[q["face"]] != FACES[t["face"]]:
+            return None
+        q["offset"][0] = round(q["offset"][0] + dq, 2)
+    else:
+        q["at"] = [round(x + dq * r, 2) for x, r in zip(q["at"], c["right"])]
+    return d
 
 
 def scaled(design: dict, k: float) -> dict:

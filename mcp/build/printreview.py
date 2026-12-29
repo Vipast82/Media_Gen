@@ -23,6 +23,7 @@ REVIEW_SYSTEM = """You inspect a 3D print before it is made. You see it from fou
 top to bottom of each, and report every real fault:
 "hole": an opening or dent through the surface that does not belong to the thing (openings that belong to it are named below: they are right);
 "broken": a part that is cut off, split, torn or joined at a thread; "missing": something asked for that is not there;
+Something asked for is only missing when none of the pictures shows it: words on the front cannot be seen from the side, the back or below, and that is right.
 "floating": a piece that touches nothing; "deformed": a face, limb or edge that is melted, doubled or bent out of shape;
 "color": a color patch in the wrong place; "text": a wrong, misspelt, cut-off or mirrored word (writing seen from behind or below is not mirrored).
 Pictures named "upper" and "lower" are enlargements: what is cut off at the edge of such a picture is no fault.
@@ -31,6 +32,11 @@ Answer with JSON only: {"views": [{"view": "the picture's name", "seen": "one sh
 with one entry for each of the pictures, and "problems": [] where there is nothing wrong."""
 SURE_SYSTEM = """You see one picture of a 3D print, and what an inspector reported in it. Look at that place. Is it really there, and is it a fault of the thing
 rather than a shadow, an edge, a part of its design or something cut off only by the edge of the picture? Answer with JSON only: {"real": true|false, "why": "one short sentence"}"""
+
+
+MISSING_SYSTEM = """You see a 3D print from 16 sides in one picture. An inspector who saw only some of the sides reported that something is missing. Look for it on all of
+them. Words count when they can be read from one side; a thing counts when one side shows it, however simply it is made. Answer with JSON only:
+{"real": true when no side shows it, else false, "why": "one short sentence"}"""
 
 
 # ================================================================== holes nobody asked for
@@ -190,7 +196,20 @@ def closely(ask: Callable, img: Callable, pics: dict, wish: str, belongs_: str, 
     if not seen:
         return None
     real, dropped = [], []
-    for c in sorted(claims, key=lambda c: KINDS.index(c["kind"]))[:10]:
+    # what is missing is missing from all sides: asked once, with all sides in view (the sign of 5.70.1: "OPEN is not visible", said of its side)
+    gone = [c for c in claims if c["kind"] == "missing"]
+    if gone:
+        rows = list(dict.fromkeys(c["what"] for c in gone))[:4]
+        for what in rows[:2]:
+            same = [c for c in gone if c["what"] == what][0]
+            say(f"looking for it on all sides: {what[:80]}")
+            try:
+                a = ask(MISSING_SYSTEM, [img(Path(pics["sheet"]), 2048), {"type": "text", "text": f"The thing: {wish}\nReported missing: {what}"}], 400)
+                (real if a.get("real") is not False else dropped).append(same)
+            except Exception as exc:  # noqa: BLE001
+                log.info("second look failed: %s", exc)
+                real.append(same)
+    for c in sorted((c for c in claims if c["kind"] != "missing"), key=lambda c: KINDS.index(c["kind"]))[:10]:
         say(f"looking again at the {c['view'].replace('-', ' ')}: {c['what'][:80]}")
         try:
             a = ask(SURE_SYSTEM, [img(pics["one"][c["view"]], 1024), {"type": "text", "text":

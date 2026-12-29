@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.70.2 (not released yet)
+Deploy: `bash deploy.sh mcp`. From the first test prints made on the server with 5.70.1.
+
+- **Sign "OPEN" with a gear (376bd244332d, 17 min 25 s):** the word, the width of 150 mm and the slicing were right, but the gear hung 0.5 mm in front of the board on
+  one letter and covered part of it, and the check of the pieces called that "one piece". Now any shape can be put on a side like lettering (`on`, `face`, `offset`) and
+  is joined to it; a part placed by numbers that misses the surface beside it by up to 1.2 mm is moved against it; a part joined by next to nothing is a fault; words
+  that a later part covers are a fault too, and both are put side by side when that is all it takes. Letters pushed over the edge of their side come back onto it.
+- A gear alone and without an axle hole is drawn with blunt teeth and a hole: the pointed teeth of a working gear read as a sun.
+- The inspection asks once, with all 16 sides in view, whether something is really missing. "OPEN is not visible" had been said of the sign's side.
+- Faults that are measured go back to the language model at once, not only sizes that are off.
+
 ## 5.70.1 (2026-12-29)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged.
 

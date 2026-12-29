@@ -51,6 +51,26 @@ def thickness(m, nozzle: float, n: int = RAYS) -> dict:
                 thin.any() and (np.abs(d[thin, 2]) > 0.9).mean() > 0.9)}
 
 
+def loose(solids: list) -> list:
+    """5.70.2: parts that do not stand on the plate and hold on to the rest by next to nothing. "One piece" is not enough: a gear can hang on one letter."""
+    import manifold3d as mf
+    body = [s for s in solids if "lettering" not in s and not s.get("model")]
+    if len(body) < 2 or len(body) > 60 or any(s.get("model") for s in solids):
+        return []
+    out, e = [], 0.2
+    for s in body:
+        m = s["solid"]
+        if P._bounds(m)[0][2] < 0.06 or m.volume() < 50:
+            continue
+        rest = [x["solid"] for x in body if x is not s]
+        rest = mf.Manifold.batch_boolean(rest, mf.OpType.Add) if len(rest) > 1 else rest[0]
+        held = sum((m.translate(d) ^ rest).volume() / e for d in ((e, 0, 0), (-e, 0, 0), (0, e, 0), (0, -e, 0), (0, 0, e), (0, 0, -e)))
+        if held < 3 or held < 12 and m.volume() > 1000:
+            out.append(_f("joint", "fail" if held < 3 else "warn", f"{s['id']} is joined to the rest by {'next to nothing' if held < 3 else f'only {held:.0f} mm2'}: it breaks "
+                          "off. Let it overlap what carries it by 0.5 mm or more"))
+    return out
+
+
 def _plain(s: dict) -> bool:
     """Raised letters and reliefs: their small undersides print without support."""
     return bool(s.get("relief")) or (s.get("lettering") is not None and s["lettering"] <= 1.2)
@@ -98,6 +118,7 @@ def check(solids: list, printer: str = "snapmaker_u1", nozzle: float = 0.4, laye
     pieces = len(groups) - len(floating)
     if pieces > 1:
         out.append(_f("pieces", "info", f"it prints as {pieces} separate pieces on one plate"))
+    out += loose(solids)
     # on the plate
     foot = whole.slice(min(0.1, layer / 2))
     contact = float(foot.area())
