@@ -839,6 +839,7 @@ def finish_pieces(jid: str, job: dict, design: dict, built: dict, fig, work: Pat
     p, cols, title = job["params"], design["colors"], design["title"]
     nozzle, layer, mat = float(p["nozzle"]), float(p["layer"]), p["material"]
     spools = U.loaded(cols, sup, mat, p.get("rack"))
+    need = needs(design, cols, sup)
     c = built["check"]
     S._update(jid, progress="cutting it into pieces that fit the printer")
     cut = printsplit.split(built["solids"], (262.0, 198.0 if len(need) > 1 else 262.0, 262.0))
