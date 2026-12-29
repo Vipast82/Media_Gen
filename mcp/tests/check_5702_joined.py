@@ -146,4 +146,33 @@ for ext, many in ((".3mf", 3), (".stl", 1)):
     sc = trimesh.load(str(Path(d) / "v.glb"))
     size = sorted(1000 * sc.extents)
     check(len({tuple(g.visual.material.baseColorFactor) for g in sc.geometry.values()}) == many and abs(size[2] - 150) < 0.1, f"{ext}: {size} {len(sc.geometry)}")
+# the fox of 8f09720066d4: a grey eye in the shade is white, dark red is red, black hair and brown stay as they were
+import printmodel as M  # noqa: E402
+ball = trimesh.creation.icosphere(subdivisions=6, radius=30)
+SPOTS = [((0, -1, 0), (109, 112, 112)), ((0, 1, 0), (43, 41, 41)), ((0, 0, 1), (97, 5, 7)), ((1, 0, 0), (60, 60, 66)), ((0, 0, -1), (234, 188, 30))]
+
+
+def painted(pts):
+    rgb = np.tile(np.array([189, 59, 51], np.uint8), (len(pts), 1))
+    u = pts / np.linalg.norm(pts, axis=1)[:, None]
+    for at, c in SPOTS:
+        rgb[u @ np.array(at, float) > 0.97] = c
+    return rgb
+
+
+v, f = np.asarray(ball.vertices), np.asarray(ball.faces)
+surf = M.Surface(v, f, lambda fi, b: painted((v[f][fi] * b[:, :, None]).sum(1)))
+FOUR = ["#F4F4F0", "#1A1A1A", "#F6CF1C", "#D02020"]
+lab, _ = M.paint(v, f, surf, FOUR)
+u = ball.triangles_center / np.linalg.norm(ball.triangles_center, axis=1)[:, None]
+at = [int(np.bincount(lab[u @ np.array(a, float) > 0.985]).argmax()) for a, _ in SPOTS]
+check(at == [1, 2, 4, 2, 3], f"grey eye, black patch, dark red, black hair, yellow: {at}")
+# a stain the inspection named gets the colour round it; the same black elsewhere stays
+names = [{"name": x} for x in ("white", "black", "yellow", "red")]
+st = D.stains([{"view": "back-left", "kind": "color", "what": "There is an irregular black patch on the back of the red head"},
+               {"view": "back-upper", "kind": "color", "what": "a black patch that does not belong there"}, {"view": "front", "kind": "broken", "what": "the black ear is torn"}], names)
+check([(q["from"], q["to"]) for q in st] == [(2, 4), (2, None)] and st[1]["seen"][0][1] > 0.9, f"{st}")
+lab2, k = M.cover(v, f, lab, st[1:])
+check(k == 1 and [int(np.bincount(lab2[u @ np.array(a, float) > 0.985]).argmax()) for a, _ in SPOTS] == [1, 4, 4, 2, 3], f"only the patch at the back: {k}")
+check(M.cover(v, f, lab, [])[1] == 0, "nothing named, nothing done")
 print(f"check_5702_joined: {n} checks passed")

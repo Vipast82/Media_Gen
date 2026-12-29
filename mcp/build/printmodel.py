@@ -340,6 +340,54 @@ def choose_palette(s: Surface, n: int) -> list:
     return [h for _, h in sorted(out, reverse=True)]
 
 
+SHADE = 22.0                               # what a filament's shade costs: at 0.45 of its brightness 12, half of what tells black from a middle grey
+
+
+def islands(v: np.ndarray, f: np.ndarray, lab: np.ndarray) -> list:
+    """The patches of one colour on a painted model, the largest first: {"faces", "label", "area", "round": {label: share of its border}, "normal", "at"}."""
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
+    tri = v[f]
+    cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]) / 2
+    area = np.linalg.norm(cr, axis=1)
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), 1)
+    owner = np.tile(np.arange(len(f)), 3)
+    order = np.lexsort((e[:, 1], e[:, 0]))
+    e, owner = e[order], owner[order]
+    pair = np.flatnonzero((e[1:] == e[:-1]).all(1))
+    a, b, ln = owner[pair], owner[pair + 1], np.linalg.norm(v[e[pair, 0]] - v[e[pair, 1]], axis=1)
+    same = lab[a] == lab[b]
+    k, comp = connected_components(sparse.coo_matrix((np.ones(same.sum()), (a[same], b[same])), shape=(len(f),) * 2), directed=False)
+    size = np.bincount(comp, area, k)
+    out = []
+    for c in np.argsort(-size)[:200]:
+        own = np.flatnonzero(comp == c)
+        x, y = ~same & (comp[a] == c), ~same & (comp[b] == c)
+        edge = np.bincount(np.r_[lab[b[x]], lab[a[y]]], np.r_[ln[x], ln[y]], int(lab.max()) + 1)
+        nrm = cr[own].sum(0)
+        out.append({"faces": own, "label": int(lab[own[0]]), "area": float(size[c]), "round": {int(i): float(w / max(edge.sum(), 1e-9)) for i, w in enumerate(edge) if w > 0},
+                    "normal": nrm / max(float(np.linalg.norm(nrm)), 1e-9), "at": tri[own].mean((0, 1))})
+    return out
+
+
+def cover(v: np.ndarray, f: np.ndarray, lab: np.ndarray, stains: list) -> tuple:
+    """(labels, how many patches): the patches an inspection called stains, given the colour round them. stains: [{"from", "to" (or None: what is round it), "seen": [directions]}]. Only a
+    small patch, enclosed by that one colour, that faces a side the fault was seen from: the pupil of an eye looks the other way."""
+    lab, n = lab.copy(), 0
+    if not stains:
+        return lab, 0
+    rows = islands(v, f, lab)
+    whole = sum(r["area"] for r in rows)
+    for r in rows:
+        for q in stains:
+            to = q["to"] or max(r["round"], key=r["round"].get, default=0)
+            if r["label"] == q["from"] and r["area"] < 0.05 * whole and r["round"].get(to, 0) > 0.8 and max(float(np.dot(r["normal"], d)) for d in q["seen"]) > 0.35:
+                lab[r["faces"]] = to
+                n += 1
+                break
+    return lab, n
+
+
 def fine(m, longest: float = 0.7):
     """The solid cut into triangles small enough for a clean colour border."""
     area = m.surface_area()
@@ -376,8 +424,15 @@ def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float
         slab[np.arange(len(s.label)), np.minimum(s.label, n) - 1] = 1
         cost_s = 60.0 * (1 - slab)
     else:
+        # 5.70.2: shade is painted into a sculpture's colours. The grey of a shaded eye (109) was nearer to black than to white, and dark red flipped between
+        # red and black: every filament counts in its darker shades too, at a price
         lab = _weighted(P._lab(s.rgb))
-        cost_s = np.minimum(np.linalg.norm(lab[:, None] - pal[None], axis=2), 90.0)
+        cost_s = np.full((len(lab), n), 90.0, np.float32)
+        price = np.where(np.linalg.norm(pal[:, 1:], axis=1) > 25, 1.5, 1.0) * SHADE           # dark yellow is brown: a coloured filament's shade costs more
+        for k in (1.0, 0.85, 0.7, 0.55, 0.45):
+            dark = np.array([[np.array(P._rgb(c), float) * k] for c in colours]).round().astype(np.uint8)
+            near = np.linalg.norm(lab[:, None] - _weighted(P._lab(dark)[:, 0])[None], axis=2) + price * (1 - k)
+            cost_s = np.minimum(cost_s, near)
     cost = np.zeros((len(f), n), np.float32)
     for q in probes:
         _, i = tree.query(q, k=4, workers=-1)

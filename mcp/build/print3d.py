@@ -290,7 +290,7 @@ class Figure:
         self.args = {"mm": size_mm, "axis": axis}          # to read it again at the same size for a later change
         self.surface, self.info = printmodel.load(path, size_mm, axis)
         self.solid, self.how = printmodel.solid(self.surface)
-        self.notes = []
+        self.notes, self.stains = [], []                  # stains: patches in a wrong colour the inspection found (printmodel.cover)
         if self.how == "rebuilt":
             self.notes.append("the model's surface was not closed, so a closed skin was built round it; the finest details are softer")
         elif self.how == "holes closed":
@@ -399,6 +399,7 @@ def coloured(design: dict, built: dict, fig: Optional[Figure], nozzle: float, ow
                 surf.label = None
             v, f = printmodel.mesh_of(printmodel.fine(s["solid"]))
             labels, rep = printmodel.paint(v, f, surf, [c["hex"] for c in design["colors"]], nozzle)
+            labels, rep["covered"] = printmodel.cover(v, f, labels, fig.stains)
             built["paint"] = rep
             parts.append({"name": s["id"], "color": int(np.bincount(labels).argmax()), "vertices": v, "faces": f, "labels": labels})
         else:
@@ -594,6 +595,25 @@ def inspect(jid: str, design: dict, built: dict, fig, work: Path, wish: str, sho
         return None
 
 
+def stains(problems: list, colours: list) -> list:
+    """What an inspection said about patches in a wrong colour, for printmodel.cover: "a black patch on the red head", seen from the back."""
+    import math
+    import mesh_tools
+    out: dict = {}
+    names = [str(c["name"]).lower().split()[-1] for c in colours]
+    where = {n: (math.sin(math.radians(az)) * math.sin(math.radians(pol)), -math.cos(math.radians(az)) * math.sin(math.radians(pol)), math.cos(math.radians(pol)))
+             for n, az, pol, _ in mesh_tools.REVIEW_VIEWS}
+    for q in problems:
+        if q["kind"] != "color":
+            continue
+        said = re.findall(r"[a-z]+", q["what"].lower())
+        hit = list(dict.fromkeys(names.index(w) + 1 for w in said if w in names))
+        see = where.get(q["view"]) or where.get(q["view"].rsplit("-", 1)[0])
+        if hit and see:
+            out.setdefault((hit[0], hit[1] if len(hit) > 1 else None), []).append([round(x, 3) for x in see])
+    return [{"from": a, "to": b, "seen": s} for (a, b), s in out.items()]
+
+
 def inspected(jid: str, p: dict, design: dict, built: dict, fig, picture, work: Path, wish: str, shown: Optional[list], colours: list, notes: list,
               own_colours: bool = False) -> tuple:
     """(design, built): inspected, and what is built from parts repaired and inspected again, twice at most. The result is in built["inspection"]."""
@@ -601,6 +621,16 @@ def inspected(jid: str, p: dict, design: dict, built: dict, fig, picture, work: 
         return design, built
     nozzle, layer = float(p["nozzle"]), float(p["layer"])
     seen = inspect(jid, design, built, fig, work, wish, shown, nozzle, own_colours)
+    if fig and seen and not own_colours and len(design["colors"]) > 1 and (spots := stains(seen["problems"], design["colors"])):
+        # 5.70.2: the sculpture itself can be painted wrong; a stain gets the colour round it, when a second inspection finds less to say then
+        fig.stains = spots
+        coloured(design, built, fig, nozzle)
+        s2 = inspect(jid, design, built, fig, work, wish, shown, nozzle) if built["paint"]["covered"] else None
+        if s2 and len(s2["problems"]) < len(seen["problems"]):
+            notes.append("a patch in a wrong color was given the color round it: " + "; ".join(R.in_words([q for q in seen["problems"] if q["kind"] == "color"]))[:300])
+            seen, fig.args["stains"] = s2, spots
+        else:
+            fig.stains = []
     for n in range(LOOKS):
         if not seen or not seen["problems"] or not S._llm_ready() or all(q["shape"] == "model" for q in design["parts"]):
             break
@@ -1296,6 +1326,8 @@ def run_edit(client, jid: str) -> None:
             S._update(jid, progress="making the model solid")
             fa = p.get("figure") or {}
             fig = Figure(Path(model), fa.get("mm"), fa.get("axis") or "auto", thick=fa.get("thick") or 0.0)
+            if fa.get("stains") and not cols:            # the same colours: what was covered stays covered
+                fig.stains = fig.args["stains"] = fa["stains"]
             notes += fig.notes if not old else []
         if not old:
             pal = fig.info.get("palette")
