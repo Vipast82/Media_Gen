@@ -10,6 +10,10 @@ under the chin was read as dark brown, a band of 100 mm2. The inspection found n
 - The colour plan names 4 to 12 parts with one colour each. The vision model is asked which colour each has on the painted picture, without being told the plan, and what differs is painted again
   (three tries at most, the best is used). What still differs is said in the notes.
 
+**What ran:** the painted pictures of all three jobs on the same fox on a PC, up to the print colours. The band under the chin went from 100 to 1 mm2, pupils and nose are unchanged. Left: a brown spot
+of 25 mm2 under one side of the jaw on one of them, a white patch of 22 mm2 low on the tail on another, black among the brown of the paws. **Not run:** the comparison of the painted picture with the
+plan by the real vision model; this version on the server; a real print.
+
 
 ## 5.72.1 (2026-12-29)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the second blank fox coloured on the server with 5.72.0 (job 659ffe826802, 9 min 46 s of work, about 1.5 min of it the comparison).
