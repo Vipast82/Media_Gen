@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.72.4 (2026-12-30)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the fifth blank fox coloured on the server, with 5.72.3 (job 381b7f6278f6, 8 min 40 s): good enough to print, scarf in one colour, nothing
+brown under the chin, the name clean.
+
+- The colour plan has a field for the hair and one for clothes: the hair had been left out again and came out with white flecks. Ears are asked about front and back, eyes as white and pupils.
+- No colour codes in what the picture editor is told: it wrote "#5C5A2A" on the base.
+- On a model painted by plan the inspection is told that the shape is the user's own: it called sculpted hair a melted blob.
+- What the check found on each painted picture is kept with the job (print3d.figure.sheets).
+
+**Not run:** any of this with the real models; a real print.
+
 ## 5.72.3 (2026-12-30)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the fourth blank fox coloured on the server, with 5.72.2 (job 23735806a454, 7 min 58 s), the first that is good enough to print.
 

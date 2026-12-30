@@ -274,6 +274,15 @@ g.save(Path(d) / "sheet_seen.png")
 was_look, was_ask = D.can_look, D._ask
 D.can_look = lambda: True
 D._ask = lambda jid, system, content, *k: {"parts": [{"part": "Tail tip", "color": "fox orange"}, {"part": "the tail", "color": "differs"}, {"part": "nose", "color": "black"}, {"part": "ears", "color": "not seen"}]}
+was_ready = S._llm_ready
+S._llm_ready = lambda: True
+look_ = D._ask
+D._ask = lambda *k: {"colors": [{"name": "fox orange", "hex": "#EC6A1E"}, {"name": "white", "hex": "#FFFFFF"}], "painting": "the body fox orange", "hair": "Fox orange",
+                     "clothes": [{"part": "scarf", "color": "white"}], "parts": [{"part": "tail tip", "color": "white"}, {"part": "Scarf", "color": "fox orange"}, {"part": "paws", "color": "blue"}]}
+w_, r_, p_ = D.paint_plan("x", "an orange fox", Path(d) / "sheet_seen.png")
+check([(q["part"], q["color"]) for q in p_] == [("hair on the head", "fox orange"), ("scarf", "white"), ("tail tip", "white")] and "scarf white" in w_ and "#" not in w_ and r_[1][1] == "#F4F4F0",
+      f"hair and clothes are always in the plan, one colour each, and no colour code for the editor to write on the model: {p_} {w_}")
+D._ask, S._llm_ready = look_, was_ready
 bad = D.sheet_faults("x", Path(d) / "sheet_seen.png", [{"part": "tail tip", "color": "white"}, {"part": "the tail", "color": "fox orange"}, {"part": "nose", "color": "black"}, {"part": "ears", "color": "white"}],
                      ["fox orange", "white", "black"])
 check([q[0] for q in bad] == ["tail tip", "the tail"], f"what is painted otherwise than planned is found, what is not seen is no fault: {bad}")

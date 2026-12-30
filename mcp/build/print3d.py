@@ -535,7 +535,9 @@ user's wish. Answer with JSON only: {"colors": [2 to 8 plain colors, everything 
 "painting": "for a painter, part by part, which of these colors goes where. Say every part you can see, those the wish does not name too (give them a fitting color of the list), and which
 part is NOT touched by a color next to it. Every piece of clothing (a scarf, a belt), hair, ears, tips and undersides are parts too: give each ONE color, the same from all
 sides. Bumps, tufts and folds have the color of the part they are on. Name colors by their names in the list. Do not say what letters or words are on it.",
-"parts": [4 to 12 rows, the parts that are easy to see, clothes and hair always among them, one color each: {"part":"where and what it is, in a few words","color":"its name in the list"}]}"""
+"hair": "color of its hair, mane, crest or tuft, or null when it has none",
+"clothes": [{"part":"scarf","color":"its color"}, one row for each piece it wears, or an empty list],
+"parts": [4 to 12 rows, the parts that are easy to see, one color each, the white of the eyes and the pupils as two rows, front and back of the ears as two rows: {"part":"where and what it is, in a few words","color":"its name in the list"}]}"""
 SHEET_SYSTEM = """You see one painted 3D model from six sides on one sheet (front, right side, back; left side, top, underside). For each part you are asked about, look at every side that
 shows it and say which color of the list it really has there. Do not guess what it should be: say what you see. Answer with JSON only:
 {"parts": [{"part": "as asked", "color": "name from the list, or: differs, when the sides disagree or it is half one and half another, or: not seen"}]}"""
@@ -573,10 +575,16 @@ def paint_plan(jid: str, how: str, picture: Path) -> tuple:
             # a plain colour by its plain name is ours: one plan had olive green as #808000, which no spool or mix comes near
             rows = [(n, "#" + X.NAMES[n.lower()] if n.lower() in X.NAMES and h.lower() not in how.lower() else h) for n, h in rows if n and h][:8]
             names = {n.lower(): n for n, _ in rows}
-            parts = [{"part": str(q["part"])[:80], "color": names[str(q.get("color")).lower()]} for q in ans.get("parts") or []
-                     if isinstance(q, dict) and q.get("part") and str(q.get("color")).lower() in names][:12]
+            # 5.72.4: asked for in so many words, the hair was still left out: it has a field of its own, and clothes too
+            more = [{"part": "hair on the head", "color": ans.get("hair")}, *(ans.get("clothes") if isinstance(ans.get("clothes"), list) else [])]
+            parts = []
+            for q in [*more, *(ans.get("parts") if isinstance(ans.get("parts"), list) else [])]:
+                if isinstance(q, dict) and q.get("part") and str(q.get("color")).lower() in names and not any(str(q["part"]).lower() == x["part"].lower() for x in parts):
+                    parts.append({"part": str(q["part"])[:80], "color": names[str(q["color"]).lower()]})
+            parts = parts[:14]
             if len(rows) >= 2 and str(ans.get("painting") or "").strip():
-                return f"{how.strip().rstrip('.')}. In detail: {str(ans['painting']).strip()[:1500]}", rows, parts
+                return f"{how.strip().rstrip('.')}. In detail: {str(ans['painting']).strip()[:1500]}" \
+                    + (" Each in one colour, from all sides: " + "; ".join(f"{q['part']} {q['color']}" for q in parts) + "." if parts else ""), rows, parts
         except Exception as exc:  # noqa: BLE001          the user's own words are enough to paint
             log.info("job %s: no paint plan: %s", jid, exc)
     said = f" {how.lower()} "
@@ -604,15 +612,16 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
     words, rows, parts = paint_plan(jid, how, plain)
     if len(rows) < 2:
         raise RuntimeError("no colours were understood in what the model should look like; name them by part, for example \"olive green uniform, black boots, tan helmet\"")
-    again = ""
+    again, seen = "", []
     for n in range(3):
-        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(words + again, [f"{n} ({h})" for n, h in rows]), images=[ref], library=job["library"],
+        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(words + again, [n for n, _ in rows]), images=[ref], library=job["library"],
                                name=f"{job['name']}_colours", seed=int(p.get("seed") or 0) + n, enhance_prompt=False, quality_level="standard", aspect_ratio="3:2", megapixels=2.0)
         got = assembly3d._file(cj, "png")
         a = np.asarray(Image.open(got).convert("RGB").resize((im.shape[1], im.shape[0]), Image.LANCZOS))
         same = printpaint.kept(a, info)
         S._update(jid, progress="comparing the painted picture with the colour plan")
         wrong = sheet_faults(jid, Path(got), parts, [n for n, _ in rows]) if same >= 0.85 else []
+        seen.append({"kept": round(float(same), 3), "wrong": [list(q) for q in wrong]})
         if best is None or (same >= 0.85, -len(wrong), same) > best[0]:
             best = ((same >= 0.85, -len(wrong), same), a, got, wrong)
         if same > 0.95 and not wrong:
@@ -630,7 +639,7 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
     if wrong:
         notes.append("the painted picture still differs from the color plan: " + "; ".join(f"{q} should be {c}, " + ("but its sides differ" if s == "differs" else f"looks {s}") for q, c, s in wrong[:5])
                      + ". Look at it before printing; edit_3d_print with paint, naming these parts, paints it anew")
-    return keep, got, [h for _, h in rows], [f"{q['part']}: {q['color']}" for q in parts]
+    return keep, got, [h for _, h in rows], {"parts": [f"{q['part']}: {q['color']}" for q in parts], "sheets": seen}
 
 
 def write_stl(parts: list, dest: Path) -> None:
@@ -833,7 +842,8 @@ def inspect(jid: str, design: dict, built: dict, fig, work: Path, wish: str, sho
         write_glb(coloured(design, built, fig, nozzle, own_colours), design["colors"], glb)
         pics = R.pictures(glb, work)
         if fig and fig.args.get("parts"):                # 5.72.3: a white tuft of hair was called a hole in the head
-            wish += ". Its colors were planned by part: " + "; ".join(fig.args["parts"]) + ". A part in its planned color is right, however sharp its border: no hole, dent, tear or patch"
+            wish += ". Its colors were planned by part: " + "; ".join(fig.args["parts"]) + ". A part in its planned color is right, however sharp its border: no hole, dent, tear or patch. " \
+                    "Its shape is the user's own model and was not changed: hair, tufts, folds and bumps are meant. Report colors that differ from the plan, not the shape"
         out = R.closely(lambda system, content, tokens: S.with_llm(jid, lambda: S._llm_json(system, content, tokens, 0.1, timeout=420)), mesh3d._img_part, pics, wish,
                         R.belongs(design), lambda t: S._update(jid, progress=t), [x for x in shown or [] if x])
         if out:
@@ -1598,7 +1608,7 @@ def painted_fig(client, jid: str, job: dict, fig: Figure, how: str, cols: list, 
     glb, plain, hues, parts = paint_it(client, jid, job, fig, how, work, notes)
     out = Figure(glb, foot=False)
     out.painted = out.args["painted"] = hues
-    out.args["parts"] = parts
+    out.args.update(parts)
     p["figure"] = out.args
     return out, {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
 
