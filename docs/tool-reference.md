@@ -1403,6 +1403,72 @@ Setup: build `rig/` as `foundry/rig:local` (Python 3.11, torch 2.5.1 + CUDA 12.4
 
 Licences: UniRig code and weights MIT; Blender (bpy) GPL, used as a separate program, so its output files are yours; model-viewer Apache-2.0; trimesh MIT.
 
+### 3D printing in up to 4 colours (server v5.69)
+
+Made for the Snapmaker U1 (four filaments, 270 mm cube). How it works, the limits and where the numbers come from: [3d-printing.md](3d-printing.md).
+Nothing is ever sent to the printer: the job returns a project to open in Snapmaker Orca.
+
+**create_3d_print**(library, prompt, words, image, drawing, filaments, width, depth, height, dimensions, units, size_mm, size_of="auto", kind="auto",
+base="auto", supports="auto", support_style="auto", support_use="auto", support_angle, material, mix="auto", nozzle=0.4, quality="standard", layer_mm,
+strength="normal", infill, walls, infill_pattern, brim="auto", ironing=false, fuzzy_skin=false, copies=1, split="auto", orient="keep", simplify=true, review=true, compare=true, design, seed, name).
+- `prompt` what to make; `words` the text that must be on it, spelled exactly; `image` a reference picture or a logo.
+- `kind`: `"shape"` (exact parts, lettering, traced logos; the CPU lane, 2-10 minutes with the prompt LLM), `"figure"` (drawn in plain colours,
+  built with generate_3d_model, made solid; 20-60 minutes), `"auto"` (the LLM decides) `"fit_test"` (five holes and a pin: how much
+  room parts need on this printer) or `"color_chart"` (a numbered block for every filament and every colour they can be mixed to).
+- `mix` (5.71): colours made from the filaments by thin layers in turns. `"auto"`: where the object needs a colour no filament has; `"off"`: never. They need layers of about
+  0.1 mm, so a print takes about twice as long, and they show on upright sides only.
+- `filaments`: up to 4 spools in the order they are loaded, by colour and kind: `["red", "white PETG", "#1A1A1A", "dissolvable support"]`. One of
+  them can be the support: "dissolvable support" or "PVA", "BVOH", "support for PLA", "white PETG for supports". Left out: what the prompt says ("3
+  colours and dissolvable support"), else Settings, 3D printing, else colours that suit.
+- Sizes: `width`, `depth`, `height` as `90`, `"90 mm"` or `"3 1/2 in"`; `dimensions` for the others in words ("hole 5 mm, 12 mm from the left edge");
+  `drawing` for a picture of a drawing or sketch with sizes on it (read twice; what only one reading found is named). Each size is measured on the
+  finished design; one that is off goes back to the LLM. A sculpted figure keeps its proportions and is scaled to fit.
+- `supports`: `"auto"`, `"none"`, `"everywhere"`, `"plate_only"`. `support_use`: `"all"` (everything from the support filament; what auto does with one that
+  dissolves) or `"interface"` (only where it touches the print). The sliced file is read back: a place that hangs without a support under it has
+  the print sliced again with other supports, and is a warning if it stays.
+- `review`: the complete check before the print is handed over. The vision model (Settings, Language model; the local one or whatever Foundry-Router serves)
+  inspects the print from 16 sides and four close-ups, four large pictures at a time, for holes, broken, missing or floating parts, colours and words. Each fault is
+  asked again on its own picture before it counts. A design is repaired and inspected again (twice at most); a sculpture with a serious fault is made once
+  more. Then it looks at the sliced print with its supports. The first note and `print3d.ready` are the verdict: ready, not ready (with the reasons), or not
+  fully checked.
+- `compare` (5.72, default true): the finished print is also sliced in 1, 2, 3 and 4 plain colours. `print3d.options` and the notes give for each the time, the grams of every
+  filament, the waste for filament changes and the number of changes; each has its own .3mf and picture. Mixed colours are the last row. A figure needs a few minutes more for it.
+- `quality` sets the layer height (0.7, 0.5 or 0.3 of the nozzle), `strength` infill and walls; `layer_mm`, `infill`, `walls` win over them.
+- Ready-made parts, asked for in the prompt or written in a design: `qr`, `relief` (also a lithophane; takes `image`), `thread`, `gear`, `gridfinity`,
+  `hole` (screws, inserts, nuts). A QR code is read back before it is used.
+- `split`: what is larger than the plate is cut into at most 12 pieces with pin holes, up to 800 mm (`"off"`: refused). `orient="best"` lays the print on
+  the side that needs the fewest supports.
+- `design`: a design as an earlier job returned it (`print3d.design`); built as given, without the LLM.
+
+**edit_3d_print**(model, library, change, words, paint, mix, filaments, the same sizes and print settings, image, drawing, review, compare, seed, name). `model` is the job_id of an
+earlier print (its design is changed and built again) or any .3mf, .stl, .glb or .obj. What is left out (`"keep"`) stays as the earlier job had it.
+Filaments, one size or print settings alone need no LLM. `paint` (5.71) colours a model that has no colours, or anew: "woodland camouflage uniform, gun metal rifle, tan boots"; its form stays.
+
+**check_3d_print**(model, library, filaments, width, depth, height, size_mm, size_of, the same print settings, review, compare, name). Measures, test-slices and looks; changes
+nothing.
+
+**set_3d_print_filaments**(filaments, slot, owned=false). Remembers what is loaded in the printer, for every later print and every chat, until it is told otherwise: `["red", "white",
+"black", "yellow"]`, or with a kind (`"black PETG"`, `"dissolvable support"`). `slot` 1-4 exchanges only that one; an empty list forgets them. It is the same setting as
+"Filaments loaded in the printer" on the Settings page.
+
+With `owned=true` (5.71) the list is everything the user has, up to 40 spools, not what is in the printer: each print that names no filaments picks the four that suit it best.
+
+**suggest_3d_print_colors**(filaments, wanted, model) (5.71). Read only: which colours a set of filaments can make, and which four to load for the colours an object should have (`wanted`),
+for those of a coloured model, or for the most colours. Says for each wanted colour how near it comes.
+
+**get_3d_print_guide**(). Read only: what to ask the user, what makes a print work, and which filaments, slicer and vision model are set right now.
+
+The job's page in the console shows the print in 3D; any .3mf, .stl, .obj or .glb can be opened there.
+
+Files: `print_3mf` (parts, a filament for every part or triangle, the printer's settings), `glb` (the colours), `stl`, `preview_png`, `angles_png`, `supports_png`
+and `supports_glb` (the supports as sliced), `sizes_png` (three views with the measured sizes), `report_json` (design, measurements, supports, slice result, the
+vision model's verdict); a print in pieces has `piece2_3mf`, `piece3_3mf` ..., `pins_3mf`, `pieces_glb` and `pieces_png` (moved apart);
+a figure also has `sculpt_glb` and `picture_png`, which a later change starts from.
+
+Setup: `bash deploy.sh mcp slicer`, then set Settings, Addresses of the other services, Slicer to `http://slicer:8196`. Without it prints are made, but
+without the printer's settings and a test slice, and the notes say so. Licences: Snapmaker Orca AGPL-3.0, used unchanged as a separate program;
+manifold3d Apache-2.0; fontTools MIT; scikit-image BSD.
+
 ### Game assets (server v5.25)
 
 All five are GPU-lane jobs that run several ComfyUI prompts in a row; each finished step is remembered, so a restart of media-mcp resumes the job where it was.

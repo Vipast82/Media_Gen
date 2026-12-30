@@ -76,6 +76,7 @@ services:
       RIG_DIR: /rig
       PUPPET_URL: http://puppet:8199
       PUPPET_DIR: /puppet
+      SLICER_URL: http://slicer:8196
       CAPTION_MODEL: small
       CAPTION_THREADS: '8'
       NUMPY_MADVISE_HUGEPAGE: '0'        # 5.62.3: also set in the image; NumPy work does not wait on memory compaction
@@ -173,6 +174,14 @@ services:
       PORT: '8198'
     volumes:
       - /mnt/POOL/media-gen/rig-data:/rig
+
+  # create_3d_print, edit_3d_print, check_3d_print (5.69.0): Snapmaker Orca without a screen puts the printer's settings into the
+  # project file and slices it as a test. Optional, no GPU, keeps nothing. "bash deploy.sh slicer" also runs it without this entry.
+  slicer:
+    container_name: media-slicer
+    image: foundry/slicer:local
+    pull_policy: never
+    restart: unless-stopped
 
   # animate_3d_model (Puppeteer: skeleton, skin weights and video-guided animation). Optional: without it (no
   # PUPPET_URL) the other 3D tools work. Needs the rig service too (Blender writes the animated .glb/.fbx). The first

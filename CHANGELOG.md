@@ -1,5 +1,209 @@
 # Changelog
 
+## 5.72.4 (2026-12-30)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the fifth blank fox coloured on the server, with 5.72.3 (job 381b7f6278f6, 8 min 40 s): good enough to print, scarf in one colour, nothing
+brown under the chin, the name clean.
+
+- The colour plan has a field for the hair and one for clothes: the hair had been left out again and came out with white flecks. Ears are asked about front and back, eyes as white and pupils.
+- No colour codes in what the picture editor is told: it wrote "#5C5A2A" on the base.
+- On a model painted by plan the inspection is told that the shape is the user's own: it called sculpted hair a melted blob.
+- What the check found on each painted picture is kept with the job (print3d.figure.sheets).
+
+**Not run:** any of this with the real models; a real print.
+
+## 5.72.3 (2026-12-30)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the fourth blank fox coloured on the server, with 5.72.2 (job 23735806a454, 7 min 58 s), the first that is good enough to print.
+
+**What it showed:** tail, eyes, base and name right. The check of the painted picture had it painted three times and took the best, but was never asked about the scarf, which is white in front and
+orange behind; told that the ear tips are brown, the editor made whole ears brown. A deep shadow under the chin was still read as brown (55 mm2). The inspection took white hair for a hole.
+
+- Dark as painted and white without the model's own shadow: that is white.
+- The colour plan always lists clothes and hair, one colour each, so the check asks about them. A repaint is told that only that part has the colour.
+- The inspection knows the plan by part: a part in its planned colour is no hole or patch.
+- The ground inside an R or an O has the ground's colour.
+
+**What ran:** the rule for deep shadows on six saved painted pictures on a PC: brown under the chin 55 to 0 mm2, pupils unchanged. **Not run:** the new wording of the plan, the repaint and the
+inspection with the real models; a real print.
+
+## 5.72.2 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the third blank fox coloured on the server, with 5.72.1 (job c315fed93a2c, 6 min 29 s).
+
+**What it showed:** eyes, nose, olive base, name and the choices in fewer colours are right. But the editor painted the tail the wrong way round (white with an orange tip), and white in shadow
+under the chin was read as dark brown, a band of 100 mm2. The inspection found neither.
+
+- The shadows of the plain model are known, so the painted picture is read with and without them. White in shadow is white.
+- The colour plan names 4 to 12 parts with one colour each. The vision model is asked which colour each has on the painted picture, without being told the plan, and what differs is painted again
+  (three tries at most, the best is used). What still differs is said in the notes.
+
+**What ran:** the painted pictures of all three jobs on the same fox on a PC, up to the print colours. The band under the chin went from 100 to 1 mm2, pupils and nose are unchanged. Left: a brown spot
+of 25 mm2 under one side of the jaw on one of them, a white patch of 22 mm2 low on the tail on another, black among the brown of the paws. **Not run:** the comparison of the painted picture with the
+plan by the real vision model; this version on the server; a real print.
+
+
+## 5.72.1 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the second blank fox coloured on the server with 5.72.0 (job 659ffe826802, 9 min 46 s of work, about 1.5 min of it the comparison).
+
+**What it showed:** letters, fur and tail tip right, the comparison complete (2 h 10 min and 51 g in one colour, 6 h 10 min and 113 g in four, 13 h 26 min and 128 g mixed). But the nose and both
+pupils were white and the olive base yellow. The editor had painted them right; two later steps spoiled them.
+
+- A model painted by plan keeps its planned colours: each goes straight to its nearest filament or mix. They had been sorted like a sculpture's shaded colours, where olive passes for dark yellow.
+- What an inspection calls a stain is no longer painted over on such a model: "black smudges on the paws" had cost it the pupils and the nose.
+- A colour named plainly in the plan (olive green, dark brown) is the one of our own list, not whatever number the prompt LLM gives. A planned colour that is nearly gone at the end is a warning.
+- In fewer colours, parts that stood out from each other go on doing so: two colours had put eyes, pupils, name and base all in black.
+- The views from above and below count less still, so the front decides about the nose.
+
+**What ran:** the painted sheet of that job on the same fox on a PC, up to the print colours: pupils 22.8 and 22.2 mm2, nose 51 mm2 black, base olive all round, 13 patches under 3 mm2. Left: black
+blotches among the dark brown of the paws, a brown mark of 8 mm2 under the chin, a ragged border in the hair. **Not run:** this version on the server; a real print.
+
+## 5.72.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. Contains 5.71.1.
+
+- **Time and filament by number of colours.** Every sliced print is also sliced in 1, 2, 3 and 4 plain colours. The notes, `print3d.options` and a table on the job's page give for each the time,
+  the grams of every filament and the waste for filament changes, beside the print as designed (mixed colours included). Each has its own .3mf and picture, so one can simply be picked.
+- The filaments kept are those that change the look least. Without mixed colours the layers go back from 0.12 to 0.2 mm. A number of colours that no loaded filament suits is named, not sliced.
+- `compare=false` on the three print tools goes without. It takes a few minutes more for a figure; after 15 minutes no further slice is started.
+- The guide for chat programs says to show this table and ask which one the user wants, and to warn that mixed colours take longest.
+
+**What ran:** a crow of 80 mm with the real Snapmaker Orca 2.4.1 away from the server. **Not run:** this version on the server; a real print, to compare the times.
+
+## 5.71.1 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first blank model coloured on the server (the bare .stl of the test fox, job 05ba9ac80bde, 6 min 14 s).
+
+**What it showed:** colouring and mixing work from start to end (three mixes, sliced at 0.12 mm: 15 h 9 min), but the editor had written COKNE over the raised RUSTY, the white tail tip came out
+olive, the thighs red beside orange, and the top of the base had splashes.
+
+**What ran for this version:** the saved painted sheet of that job was laid on the same fox again on a PC with the new code, up to the finished print colours. RUSTY is whole and white, the tail
+tip white, the fur one orange without white in it, 1.5 mm2 of the base top off colour (708 before the last fix), 12 patches under 3 mm2. Left: the top of the nose is white, the ear backs are
+two-tone, a 20 mm2 brown patch in the hair; the editor had painted those so. Not run: the colour plan with the real prompt LLM, a new sheet from the editor, slicing this version's file, a real print.
+
+- The colours are fixed before anything is painted: the prompt LLM looks at the plain model and lists them with a plan by part; without it the colour names in the user's words are used. What
+  comes back is sorted into those colours, hue before brightness: cream is the white that was asked for, a redder orange is still the orange.
+- Each painted view is moved back into its place first (the editor had shifted them by up to 5 pixels, 1 mm), and neighbours on the surface have to agree: a shadow under
+  the chin gives way to the white round it, a pupil does not.
+- Every side votes on a place; the views from above and below count a third, because the editor guesses more there.
+- Raised letters are coloured by their shape, not by the picture; a flat top gets one colour when most of it has it, and a flat side loses its specks (stripes and signs stay).
+- The last look no longer asks for another spelling of lettering that is part of the user's own model (it had proposed COKE).
+- An orange that is asked for by name is mixed from yellow and red (#E96720); the shaded orange of the picture had led to one with white in it.
+
+## 5.71.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp slicer`. The slicer service has to be rebuilt too; until it is, colours are not mixed and the notes say so.
+
+**What has run (not on the server):** cubes and a painted figure with mixed colours sliced with the real Snapmaker Orca 2.4.1, the filament changes read back from the G-code of
+the cubes; the colour chart (12 mixes, 2 h 3 min, 21 g); a crow in a coat with three mixes, looked at from ten sides and in the console (axe-core: nothing found).
+**Not run yet:** any print of a mixed colour, colouring a model with the real picture editor (a stand-in was used), a design by the prompt LLM that uses mixes.
+
+- **Mixed colours** (Snapmaker calls it Full Spectrum): thin layers of two or three filaments take turns and the eye blends them on upright sides. White, black, yellow and red
+  also give orange, olive green, browns, greys and pinks. `mix` is `"auto"`, `"on"` or `"off"`. A mix is filament 5 and up in the .3mf. How one will look is worked out from the photos
+  of Snapmaker's 68 swatches (off by 9 on average on a scale where 10 is easily seen; a plain average of the colours is off by 33) and stays a forecast.
+- **It costs time:** layers are 0.12 mm instead of 0.2. The crow at 80 mm takes 15 h 11 min with mixes and 6 h 41 min without.
+- **`kind="color_chart"`** prints a small numbered plate with every filament and every mix, to see them with one's own spools.
+- **All filaments one owns** can be remembered (`set_3d_print_filaments` with `owned=true`, or Settings, 3D printing). Each print then picks the best four, keeps what is loaded when that is
+  about as good, and says what to put in which slot. **suggest_3d_print_colors** (new) says what a set can make and which four suit an object or a model.
+- **`edit_3d_print` with `paint`** colours a model that has no colours: drawn from six sides on one sheet, coloured by the picture editor, laid back onto the model. A sheet that lost
+  the model's outline is made again, three times at most.
+- A model with colours that is opened with edit_3d_print is now printed in the loaded filaments (and mixes), not in four colours taken from the model.
+
+## 5.70.2 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the first three test prints made on the server with 5.70.1; all three finished and were looked at.
+
+**What has run:** the sign and the plate were built again from given designs and sliced with the real Snapmaker Orca 2.4.1; the fox's sculpture from the server was
+painted again and looked at; the console was used in a browser (axe-core: one label finding, fixed). **Not run yet:** the three jobs again on the server.
+
+- **Sign "OPEN" with a gear (376bd244332d, 17 min 25 s):** the word, the width of 150 mm and the slicing were right, but the gear hung 0.5 mm in front of the board on
+  one letter and covered part of it, and the check of the pieces called that "one piece". Now any shape can be put on a side like lettering (`on`, `face`, `offset`) and
+  is joined to it; a part placed by numbers that misses the surface beside it by up to 1.2 mm is moved against it; a part joined by next to nothing is a fault; words
+  that a later part covers are a fault too, and both are put side by side when that is all it takes. Letters pushed over the edge of their side come back onto it.
+- A gear alone and without an axle hole is drawn with blunt teeth and a hole: the pointed teeth of a working gear read as a sun.
+- The inspection asks once, with all 16 sides in view, whether something is really missing. "OPEN is not visible" had been said of the sign's side.
+- **Plate from a drawing (b62172f12116, 9 min 15 s):** all six sizes were exact, but "in black" put black on filament 1, where white is loaded. A colour that is
+  loaded now keeps its own slot, the .3mf lists all loaded spools, and one that is not loaded is named with the slot to put it in. The drawing's captions ("TOP VIEW")
+  were taken for words that must be on the plate; they are left out. Four of the 20 pictures had no answer: such a sheet is asked again, then picture by picture.
+- "In two colours" failed when four filaments were loaded; now the colours that are used count.
+- **Console: a print opens in 3D.** Its page shows the model to turn, in the filaments' colours with their slots and the size in mm, with supports and in pieces
+  where there are any. Any .3mf, .stl or .obj can be viewed (`/api/view3d`). A model with a picture beside it opened as the picture; it opens as the model.
+- **Fox with RUSTY on its base (8f09720066d4, 1 h 3 min):** a good fox, the right slots, readable words, but one eye was all black and the back of its head had a black
+  patch. Both were in the sculpture's own colours: shade is painted into them, and the grey of the shaded eye (109) was nearer to black than to white. A filament now
+  counts in its darker shades too, except for thin dark lines such as a mouth. A patch in a wrong colour that the inspection names is given the colour round it when a
+  second inspection finds less to say then. Still open: smeared colours that match no filament (orange under the cheeks), and bumps in the sculpture itself.
+- Faults that are measured go back to the language model at once, not only sizes that are off.
+
+## 5.70.1 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged.
+
+- **Tell the chat which filaments are loaded.** "I have red, white, black and yellow" is enough: the new tool `set_3d_print_filaments` remembers it for every later
+  print and every chat, until something else is said. Kinds work the same way ("black PETG", "dissolvable support"), and one spool can be swapped by its slot. It
+  writes the setting that the Settings page shows. The guide for chat programs says to use it and not to ask again.
+- A list written as a sentence ("red, white, black, and yellow") is understood wherever filaments are named, on the Settings page too.
+
+**Not run:** a real chat program calling the new tool on the server. Chat programs may have to reload the tool list once to see it.
+
+## 5.70.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of the other services: Slicer = `http://slicer:8196`. Contains all of 5.69.0, which
+was never deployed (two packages had that number: use neither), and the pending fixes of `generate_3d_model`.
+
+**What has run (not on the server).** Sliced with the real Snapmaker Orca 2.4.1: a menu stand with a QR code (35 min), the fit test (26 min), a jar with a
+screw lid (1 h 29 min, no supports), a Gridfinity bin with three compartments (1 h 3 min), a photo as a lithophane (no supports), and a 500 x 330 mm sign in four
+pieces with 16 pins (14 h 24 min together). Their pictures were looked at.
+**Not run yet:** as under 5.69.0: the real language model, both containers' builds, a figure from a new picture, a print on a real U1. The two fixes of
+`generate_3d_model` have not run in a whole build.
+
+**Added to 3D printing** (docs/3d-printing.md)
+- **A complete inspection before a print is handed over.** The vision model goes through 16 sides and four close-ups for holes that should not be there, broken,
+  missing or floating parts, wrong colours and words; each fault is confirmed on its own picture. Designs are repaired and inspected again, a sculpture with
+  a serious fault is made once more (another 20-60 minutes). The first note is the verdict: READY TO PRINT, NOT READY TO PRINT with the reasons, or NOT FULLY CHECKED.
+- **Narrow holes right through a sculpture** are measured on the solid and closed (the crow detective of the showcase had 33 fine ones).
+- **Larger than the printer**: cut into pieces with pin holes, a file for each piece and one for the pins, up to 800 mm.
+- **QR codes** (read back as a check), **photos as reliefs or lithophanes**, **screw threads** for jars and caps, **gears**, **Gridfinity** bins and plates.
+- `orient="best"`: laid on the side that needs the fewest supports. Without it the notes say when that would save a lot.
+- **Thin ears, tails and straps** of a new figure are made 1.2 mm thick or more, so that they do not snap off.
+- `kind="fit_test"` and the setting **Room between fitting parts**: finds out how much room parts need on this printer; every nut, thread and pin uses it.
+
+**Fixed in 3D printing**
+- A wide print in several colours (over 160 x 134 mm) could touch the prime tower, and the slicer refused it. It stands clear of it now, or is cut.
+- Raised details of a photo and pin holes no longer switch supports on.
+
+**Fixed in `generate_3d_model`**
+- A drawing that stands beside its label keeps its top. On BS-BISONCHIEF's sheet the lawn chair was cut off flat; also BS-ALPHA and BS-CAPO. Compared on
+  31 real sheets with a different text reader than the server's. A retry keeps the old cut-outs, so these need a new job from the sheet.
+- A ringed tail that runs into a skirt gets its rings, and rings on one side only are painted all round. Compared on 25 real models: only the newest
+  BS-BARONESS changes, and her shape stays.
+
+**What 5.68.3 did on the server** (16 views each): BS-BARONESS is her best so far, with tail rings on one side; BS-MATRIARCH has the right curlers and tail and no
+white balls, but both ear tips are split (open); BS-BISONCHIEF has four legs, a straight head and clear eyes, a smeared chair seat and a bell to one side.
+
+## 5.69.0 (2026-12-29)
+Deploy: `bash deploy.sh mcp slicer`, then in the console Settings, Addresses of the other services: Slicer = `http://slicer:8196`. New: things to
+3D print in up to four filament colours, made for the Snapmaker U1. How it works and its limits: docs/3d-printing.md. Contains 5.68.3.
+
+**What has run (not on the server).** The slicer service itself, with the real Snapmaker Orca 2.4.1, on files these tools wrote:
+- a 60 mm name tag with white letters let into blue: 11 min, 4.6 g, 4 filament changes;
+- a 120 mm desk sign with two lines of raised letters in three colours: 1 h 38 min, 41 g, 128 changes;
+- the crow detective from the showcase, 110 mm high in four colours on a base that says CASE CLOSED: 12 h 51 min, 216 g (84 g of it the prime
+  tower), 986 changes. Its pictures from ten sides were looked at: right colours, readable words; two similar browns leave a patch on the cap.
+
+- a wall hook and the crow again with a dissolvable support in slot 4: PVA only in the supports, every hanging place with a support under it (read back
+  from the G-code). The crow 13 h with supports wholly of PVA, 11 h 25 min with only the skin of PVA.
+
+**Not run yet:** the design step, the reading of drawings and the look at the print with the real language model, a figure made from a new picture, the
+containers' builds, and a print on a real U1.
+
+**Added**
+- `create_3d_print`: from words, a picture or both. Signs, tags, stands and logos are built from exact parts; characters and objects are drawn in
+  plain colours, built with generate_3d_model and made solid. Words are always the font's own letters.
+- `edit_3d_print`: changes an earlier print (its design is kept) or any .3mf, .stl, .glb or .obj: holes, bases, words, colours, size.
+- `check_3d_print`: size, loose pieces, thin walls, overhangs, how it stands, and a test slice with time and filament.
+- **Four filaments, not four colours.** One can be a support that dissolves (PVA, BVOH) or snaps off; each can be another plastic. "3 colours and
+  dissolvable support" in the request is enough.
+- **Supports are chosen, then checked in the sliced file**, and made again when something is left hanging. A picture shows them.
+- **Sizes**: overall sizes, sizes in words, inches and fractions, and drawings with sizes on them. Each one is measured on the result.
+- **The vision model looks** at the design and at the finished print; the notes say which model and what it saw.
+- Print settings: quality, strength, infill, walls, pattern, brim, ironing, fuzzy skin, copies on one plate. New shapes: screw holes, turned forms, bent bars, repeats.
+- `get_3d_print_guide`: tells a chat program what to ask and what makes a print work.
+- `slicer`: a new, optional container without a graphics card or an open port. `deploy.sh slicer` starts it beside the app when the app's YAML
+  does not list it.
+- Settings, 3D printing: the filaments that are loaded, by colour and kind, and the usual plastic.
+- Never sent to the printer: the job returns a project to open, look at and start by hand.
+
 ## 5.68.3 (2026-12-28)
 Deploy: `bash deploy.sh mcp`. Fixes how a character sheet is read, and `generate_3d_model`. Contains 5.68.0 to 5.68.2.
 

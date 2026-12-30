@@ -68,7 +68,7 @@ EXT_KIND = {
     **{e: "image" for e in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")},
     **{e: "audio" for e in (".flac", ".wav", ".mp3", ".ogg", ".m4a", ".opus", ".aac")},
     **{e: "video" for e in (".mp4", ".webm", ".mov", ".mkv")},
-    ".glb": "model", ".fbx": "model", ".obj": "model", ".stl": "model",
+    ".glb": "model", ".fbx": "model", ".obj": "model", ".stl": "model", ".3mf": "model",
     **{e: "document" for e in (".txt", ".md", ".pdf", ".docx", ".html", ".htm")},
 }
 
@@ -1055,6 +1055,38 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         return None
 
     _render_one = threading.Lock()
+    _view_one = threading.Lock()
+
+    def _view_glb(src: Path) -> Optional[Path]:
+        st = src.stat()
+        out = _thumb_home(src) / (hashlib.sha1(f"{src}:{st.st_mtime_ns}:{st.st_size}:view".encode()).hexdigest()[:24] + ".glb")
+        with _view_one:                                    # one conversion at a time; the second to ask finds it made
+            if not out.is_file():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out.with_suffix(".tmp.glb")
+                try:
+                    import print3d
+                    print3d.view_glb(src, tmp)
+                    tmp.replace(out)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        return out
+
+    @api("/api/view3d")
+    async def view3d(request: Request):
+        """5.70.2: a .3mf, .stl or .obj as a GLB for the console's 3D viewer, made once and kept with the previews."""
+        src = _thumb_source(request.query_params.get("u", ""))
+        if not src or not src.is_file() or src.suffix.lower() not in (".3mf", ".stl", ".obj"):
+            raise ApiError("not found", 404)
+        if src.stat().st_size > 200_000_000:
+            raise ApiError("this file is too large to show here; open it in the slicer")
+        try:
+            out = await _thread(_view_glb, src)
+        except Exception as exc:  # noqa: BLE001
+            S.log.info("3D view of %s failed: %s", src.name, exc)
+            raise ApiError(f"this file could not be shown: {str(exc)[:160]}")
+        priv = S.is_private(S._path_library(src)) if src.is_relative_to(S.OUTPUT_ROOT) else False
+        return FileResponse(out, media_type="model/gltf-binary", headers={"Cache-Control": "private, no-store" if priv else "private, max-age=86400"})
 
     @api("/api/thumb")
     async def thumb(request: Request):
@@ -2011,6 +2043,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             r, ms, err = await _probe_get(f"{pup_url}/health")
             puppet.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
             puppet["latency_ms"] = ms
+        sl_url = getattr(S.print3d, "SLICER_URL", "") if getattr(S, "print3d", None) else ""
+        slicer: dict = {"configured": bool(sl_url)}
+        if sl_url:
+            r, ms, err = await _probe_get(f"{sl_url}/health")
+            slicer.update(r.json() if r is not None and r.status_code == 200 else {"error": err or "unreachable"})
+            slicer["latency_ms"] = ms
         tg, see = S.llm_target(), S.llm_target(pictures=True)["model"]
         llm: dict = {"configured": bool(tg["url"]), "url": tg["url"], "model": tg["model"],
                      "vision_model": see if see != tg["model"] else "", "last": dict(S.LLM_LAST)}
@@ -2044,7 +2082,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         except md.PackageNotFoundError:
             mcp_version = "?"
         return {
-            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "puppet": puppet, "prompt_llm": llm, "disks": uniq,
+            "summary": base, "comfyui": comfy, "levo": levo, "singer": singer, "rig": rig, "puppet": puppet, "slicer": slicer, "prompt_llm": llm, "disks": uniq,
             "memory": _host_memory(),
             "library_bytes": await _thread(_library_sizes), "containers": containers,
             "server": {"version": S.SERVER_VERSION, "python": platform.python_version(), "mcp": mcp_version,
@@ -2190,6 +2228,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
                                       or "(not set)",
             "Puppet (Puppeteer)": (getattr(S.animate3d, "PUPPET_URL", "") if getattr(S, "animate3d", None) else "")
                                   or "(not set)",
+            "Slicer (3D prints)": (getattr(S.print3d, "SLICER_URL", "") if getattr(S, "print3d", None) else "") or "(not set)",
             "Release ComfyUI RAM when idle": (f"after {S.COMFY_IDLE_FREE_SECONDS // 60} min" if S.COMFY_IDLE_FREE_SECONDS
                                               else "off (COMFY_IDLE_FREE_SECONDS=0)"),
         }

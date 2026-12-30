@@ -36,6 +36,7 @@ Listen: [indie pop song](docs/demos/audio/indie-pop-song.mp4) · [folk instrumen
 | Songs and parody | `separate_stems`, `isolate_voice`, `find_beats`, `analyze_song`, `generate_parody_song`, `make_duet_song` |
 | Game assets | `generate_texture` (seamless PBR material: colour, normal, roughness, metalness, height, AO), `generate_icon_set` (icon atlas + Luau module), `generate_sprite_sheet` (poses on one sheet, Roblox flipbooks), `create_character_sheet` (turnaround from one picture) |
 | 3D | `generate_3d_model` (one picture in; a detailed Hi3D mesh and a textured, game-ready GLB out), `create_3d_assembly` (a model in moving parts), `build_vehicle`, `repaint_3d_model`, `check_3d_model` (Roblox and 3D-print checks), `preview_3d_model` (turntable video), `convert_3d_model` (FBX, OBJ, STL), `rig_3d_model` (UniRig skeleton and skin weights, Roblox-ready FBX), `animate_3d_model` (Puppeteer: rig and animate from a motion prompt or video) |
+| 3D printing | `create_3d_print` (signs, tags, stands, logos and figures in up to 4 filament colours, with exact lettering and sizes, from words, a picture or a drawing; one filament can be a dissolvable support; also QR codes, photo reliefs and lithophanes, screw threads, gears, Gridfinity bins, and things larger than the printer in pieces with pins), `edit_3d_print` (change a print or any 3D file), `check_3d_print` (will it print, how long, how much filament). Made for the Snapmaker U1; returns a .3mf project ([how it works](docs/3d-printing.md)) |
 | Read and find | `transcribe_media` (word-timed transcript of any audio or video), `review_playthrough` (a playthrough recording with spoken commentary -> bug report, frames, clips, tasks), `media_info` (scene cuts, key frames, on-screen text, loudness), `search_library` and `list_assets` (find earlier results to reuse), `media_status` (what is installed, how busy the server is) |
 | Jobs | `media_check_job`, `media_list_jobs`, `media_cancel_job` |
 
@@ -64,6 +65,7 @@ MCP clients / console
         +-- singer      SoulX-Singer for parody / cover vocals
         +-- rig         UniRig + Blender: skeletons for 3D models, FBX export (optional)
         +-- puppet      Puppeteer: rigging and video-guided 3D animation (optional)
+        +-- slicer      Snapmaker Orca without a screen: settings and a test slice for 3D prints (optional, no GPU)
         +-- an OpenAI-compatible LLM (optional): writes scripts, shot plans and video prompts
 ```
 
@@ -72,7 +74,7 @@ MCP clients / console
 | `mcp/build/` | The MCP server and console (`server.py`, `webui.py`, `studio.py`, `producer.py`, `kit.py`, `story.py`, `finish.py`, `private.py`, `models.py`, `mcp_compat.py`, `ui/`, fonts) and its Dockerfile |
 | `mcp/workflows/` | ComfyUI graphs in API format, one per model |
 | `comfyui/` | A thin ComfyUI image: the code, venv, models and node packs live on a data volume |
-| `levo/`, `singer/`, `rig/`, `puppet/` | The helper services (songs, parody vocals, 3D rigging and FBX, 3D animation) |
+| `levo/`, `singer/`, `rig/`, `puppet/`, `slicer/` | The helper services (songs, parody vocals, 3D rigging and FBX, 3D animation, slicing 3D prints) |
 | `install.sh`, `install.bat`, `compose.yaml`, `.env.example` | A new install on Linux or Windows ([docs/INSTALL.md](docs/INSTALL.md)) |
 | `compose/media-gen.example.yaml` | An example compose file for a TrueNAS SCALE custom app |
 | `docs/` | Install guide, showcase and its demo files, tool reference, roadmap, and the prompt used to add chat-attachment support to a router |

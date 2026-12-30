@@ -77,6 +77,7 @@ services:
       RIG_URL: ${RIG_URL:-}
       RIG_DIR: /rig
       PUPPET_URL: ${PUPPET_URL:-}
+      SLICER_URL: ${SLICER_URL:-}
       PUPPET_DIR: /puppet
     ports:
       - ${BIND_ADDRESS:-127.0.0.1}:${MEDIA_GEN_PORT:-8190}:8190
@@ -90,7 +91,7 @@ services:
       - rig:/rig
       - puppet:/puppet
 
-  # ---- optional parts: "install.sh levo singer rig puppet" switches them on (COMPOSE_PROFILES and the *_URL lines in .env)
+  # ---- optional parts: "install.sh levo singer rig puppet slicer" switches them on (COMPOSE_PROFILES and the *_URL lines in .env)
   levo:
     profiles: [levo]
     image: foundry/levo:local
@@ -148,6 +149,12 @@ services:
       PORT: '8199'
     volumes:
       - puppet:/puppet
+
+  slicer:                              # Snapmaker Orca without a screen: settings and a test slice for 3D prints. No GPU
+    profiles: [slicer]
+    image: foundry/slicer:local
+    build: ./slicer
+    restart: unless-stopped
 
 volumes:
   comfyui-data:

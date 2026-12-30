@@ -250,6 +250,14 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .hero-media{display:grid;place-items:center;padding:10px;min-height:160px}
 .hero-media video,.hero-media img{display:block;max-width:100%;max-height:min(70vh,820px);width:auto;height:auto;object-fit:contain;border-radius:6px}
 .hero-media video{background:#000}
+.hero-3d{height:min(58vh,560px);display:grid;place-items:center;background:#d9dcdf}
+.hero-3d model-viewer{width:100%;height:100%;display:block;--poster-color:transparent}
+.hero-3d .muted{color:#4a5260}
+.spools{gap:12px}.spool{display:inline-flex;align-items:center;gap:6px;font-size:13px}
+.po{margin-top:14px}.po h2{margin:0 0 4px}.po th[scope=row]{color:inherit;font-size:14px;background:none}.po td{vertical-align:middle}.po .num{white-space:nowrap;font-variant-numeric:tabular-nums}.po img{border-radius:8px;object-fit:cover}
+.po-bar{height:6px;border-radius:3px;background:var(--line);margin:5px 0;min-width:110px}.po-bar i{display:block;height:100%;border-radius:3px;background:var(--molten)}
+.spool i{width:16px;height:16px;border-radius:50%;border:1px solid var(--line2);display:inline-block}
+.hero-bar [aria-pressed="true"]{border-color:var(--molten);color:var(--text)}
 .hero-bar{padding:10px 14px;border-top:1px solid var(--line);gap:8px;background:var(--panel)}
 .hero-bar b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .card .pv>img,.card .pv>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
@@ -780,7 +788,7 @@ const projInfo = n => (state.projects || []).find(p => p.name === n);
 const projTag = n => n ? `<a class="ptag" href="#/project/${esc(n)}" title="project">${esc((projInfo(n) || {}).title || n)}</a>` : "";
 const checkPill = c => !c || c === "ok" ? "" : `<span class="qc ${c}" title="quality checks">${c === "fail" ? "check failed" : c === "warn" ? "check warning" : c}</span>`;
 const KEY_LABEL = {loras: "LoRAs", cfg: "CFG", vae: "VAE", fps: "FPS", bpm: "BPM", qa_votes: "QA votes", d3d_guidance: "Direct3D guidance",
-  vocal_volume_db: "Vocal volume (dB)", print_size_mm: "Print size (mm)", ultratex_pass2: "UltraTex second pass", ultratex_variant: "UltraTex variant",
+  vocal_volume_db: "Vocal volume (dB)", print_size_mm: "Print size (mm)", size_mm: "Scale to (mm)", size_of: "Scale by", layer_mm: "Layer height (mm)", infill: "Infill (%)", ultratex_pass2: "UltraTex second pass", ultratex_variant: "UltraTex variant",
   job_id: "Job ID", reuse_job: "Reuse an earlier review (job ID)", reuse_from: "Reuse an earlier run (job ID)", parody_job: "Parody song (job ID)", analysis: "Song analysis (job ID)"};
 const prettyKey = k => KEY_LABEL[k] || k.replace(/_seconds$/, " (seconds)").replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 const smooth = () => matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
@@ -972,6 +980,7 @@ const TOOL_LABEL = {
   create_private_image:"Picture (best of several, refined)", create_private_video:"Video (opening picture, then animated)",
   private_image:"Picture, single render", private_video:"Video, single render", private_job:"Private",
   generate_3d_model:"3D model from a picture", check_3d_model:"Check a 3D model (Roblox, printing)",
+  create_3d_print:"3D print in up to 4 colours", edit_3d_print:"Change a 3D print", check_3d_print:"Check a 3D print (test slice)",
   preview_3d_model:"Turntable preview", convert_3d_model:"Convert a 3D model (FBX, OBJ, STL)",
   rig_3d_model:"Rig a 3D model (add a skeleton)", build_vehicle:"Build a vehicle (wheels + Roblox setup)", animate_3d_model:"Animate a 3D model (Puppeteer)",
   transcribe_media:"Transcribe audio or video", media_info:"Scenes, key frames and file details",
@@ -991,6 +1000,7 @@ const GROUPS = [
   ["Songs and parody", ["separate_stems","isolate_voice","find_beats","analyze_song","generate_parody_song","make_duet_song"]],
   ["Game assets", ["generate_texture","generate_icon_set","generate_sprite_sheet","create_character_sheet"]],
   ["3D", ["generate_3d_model","create_3d_assembly","repaint_3d_model","check_3d_model","preview_3d_model","convert_3d_model","rig_3d_model","build_vehicle","animate_3d_model"]],
+  ["3D printing", ["create_3d_print","edit_3d_print","check_3d_print"]],
   ["Read and find", ["transcribe_media","media_info","review_playthrough","list_recordings","search_library","list_assets","media_status"]],
   ["Private library", ["create_private_image","create_private_video","private_image","private_video"]],
 ];
@@ -1001,6 +1011,9 @@ const NO_FORM = new Set([
   "media_check_job",     // the job page
   "media_list_jobs",     // the Jobs page
   "media_cancel_job",    // the Cancel job button
+  "set_3d_print_filaments",  // Settings, 3D printing
+  "get_3d_print_guide",  // for chat programs; the form's own texts say the same
+  "suggest_3d_print_colors",  // the same
   "list_voices",         // the Voices and Characters pages
 ]);
 // the private tools are only offered once a private library exists and is open; a tool the server has that no group
@@ -1156,6 +1169,11 @@ function confirmBox(title, text, action = "Delete", danger = true, cancel = "Can
 }
 // GLB viewer: Google's <model-viewer>, loaded the first time a 3D model is opened
 let mvLoad = null;
+// a 3D file the viewer can show: a .glb as it is; .3mf, .stl and .obj are turned into one by the server
+const CAN3D = /\.(glb|3mf|stl|obj)$/i;
+const src3d = u => /\.glb$/i.test(u) ? u : "/api/view3d?u=" + encodeURIComponent(u);
+const mmText = d => { const big = Math.max(d.x, d.y, d.z) < 1, k = big ? 1000 : 1, n = big ? 1 : 2;
+  return `${[d.x, d.z, d.y].map(v => (v * k).toFixed(n)).join(" × ")} ${big ? "mm" : "m"} (width × depth × height)`; };
 const loadModelViewer = () => mvLoad || (mvLoad = new Promise((ok, bad) => {
   if (customElements.get("model-viewer")) return ok();
   const s = document.createElement("script");
@@ -1242,12 +1260,12 @@ function lightbox(item, items, index = 0) {
       fitTo(1100, 780);                                   // a roomy 4:3-ish stage to turn the model in
       loadModelViewer().then(() => {
         if (list[at] !== it) return;
-        stage.innerHTML = `<model-viewer src="${esc(it.url)}" camera-controls touch-action="none" shadow-intensity="1" exposure="1"
+        stage.innerHTML = `<model-viewer src="${esc(src3d(it.url))}" camera-controls touch-action="none" shadow-intensity="1" exposure="1"
           environment-image="neutral" interaction-prompt="none" alt="${esc(it.name || "3D model")}"></model-viewer>`;
         const mv = stage.querySelector("model-viewer");
         mv.addEventListener("load", () => {
           const d = mv.getDimensions ? mv.getDimensions() : null;
-          info((d ? `${d.x.toFixed(2)} × ${d.y.toFixed(2)} × ${d.z.toFixed(2)} m · ` : "") + "drag to turn, right-drag to move, scroll to zoom");
+          info((d ? mmText(d) + " · " : "") + "drag to turn, right-drag to move, scroll to zoom");
         });
         mv.addEventListener("error", () => info("this model could not be shown here; download it to open it in Blender or Roblox Studio"));
       }).catch(err => { stage.innerHTML = `<p class="muted">${esc(err.message)}</p>`; });
@@ -1716,7 +1734,7 @@ const MEDIA = {image:"image", singer_image:"image", style_image:"image", mask:"i
 // parameters that take the job ID of an earlier job of one tool: a list of those jobs is offered
 const JOB_FIELDS = {analysis: "analyze_song", parody_job: "generate_parody_song", reuse_job: "review_playthrough", reuse_from: "create_3d_assembly"};
 const SHORT_TEXT = new Set(["style"]);
-const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle", "animate_3d_model", "repaint_3d_model", "create_3d_assembly"]);
+const MESH_TOOLS = new Set(["check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle", "animate_3d_model", "repaint_3d_model", "create_3d_assembly", "edit_3d_print", "check_3d_print"]);
 let uidN = 0;
 const uid = p => p + (++uidN);
 /* '"klein" (default; best prompt following), "krea" (stronger illustrative looks) or "qwen".' -> the words about each
@@ -1824,6 +1842,7 @@ async function pgCreate(main, [toolArg]) {
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
     "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","likeness_consent","voice_consent","voice_b","dance_video","music","song","audio","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k)
+      || (["image","drawing","prompt","words","filaments","width","depth","height","dimensions","supports","kind","change","paint","mix","quality","strength"].includes(k) && /_3d_print$/.test(name))
       || (k === "image" && name === "create_3d_assembly"));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
@@ -3111,7 +3130,7 @@ async function pgJob(main, [jid]) {
       ${j.tool === "review_playthrough" && j.status === "done" ? `<div class="panel" style="margin-bottom:18px"><a class="btn primary" href="#/playthrough/${esc(j.id)}">Open the review page</a> <span class="muted">check and fix the issues before handing the report to a coding agent</span></div>` : ""}
       ${j.status === "running" ? `<section class="pour" style="margin-bottom:18px" aria-label="Progress"><div class="what">Running</div><div class="clock"><b ${clockAttrs(s.run_s)}>${fmtClock(s.run_s)}</b><span>elapsed${j.eta ? " of about " + fmtDur(j.eta) : ""}</span></div><div class="progress-line" style="margin-top:4px;max-width:70%">${esc(progText(j) || "Working on it")}</div>${j.eta_text ? `<div class="meta" style="margin-top:4px">Usually takes ${esc(j.eta_text)}.</div>` : ""}${meterHtml(j, s.run_s)}</section>` : ""}
       ${j.status === "queued" ? `<div class="panel" style="margin-bottom:18px">Waiting in the queue at position <b>${s.position}</b> for ${fmtDur(s.wait_s)}.${j.eta_text ? ` Once it starts it usually takes ${esc(j.eta_text)}.` : ""}</div>` : ""}
-      ${heroResult(j, groups)}
+      ${heroResult(j, groups, d.files)}
       <section style="margin-bottom:18px"><h2>Files</h2>${d.files.length ? `<div class="cards">${groups.map(f => fileCard(f, false)).join("")}</div>` : `<div class="empty">${active ? "Files appear when the job finishes." : "This job has no files."}</div>`}</section>
       ${(j.notes || []).length ? `<section class="panel" style="margin-bottom:18px"><h2>Notes</h2><ul style="margin:0;padding-left:20px">${j.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></section>` : ""}
       ${qualityPanel(j)}
@@ -3131,6 +3150,7 @@ async function pgJob(main, [jid]) {
       </div>
       <section class="panel" style="margin-top:18px"><details id="rawrec" ${openRaw ? "open" : ""}><summary style="cursor:pointer;font-weight:600">Parameters and raw job record</summary><pre class="json" tabindex="0" role="region" aria-label="Raw job record" style="margin-top:12px">${esc(JSON.stringify(j, null, 2))}</pre></details></section>`;
     bindCards(main);
+    bindPrint(main);
     $("#cp").onclick = () => copyText(j.id, "job ID " + j.id);
     const qre = $("#qcre"); qre && (qre.onclick = async () => { qre.disabled = true; qre.textContent = "Checking…"; try { await api(`/api/jobs/${j.id}/checks`, {method: "POST", body: {}}); toast("Checks done"); draw(); } catch (err) { toast("The checks couldn't run: " + err.message, true); qre.disabled = false; qre.textContent = "Run the checks again"; } });
     const on = (id, fn) => { const b = $("#" + id); b && (b.onclick = fn); };
@@ -3176,10 +3196,67 @@ async function pgJob(main, [jid]) {
 }
 // a pipeline's own step plus what that step is doing right now ("re-syncing the lips · rendering window 2 of 5")
 const progText = o => o ? [o.progress, o.step_progress].filter(Boolean).join(" · ") : "";
+function printResult(j, files) {
+  // 5.70.2: a 3D print stands on its page as a model to turn, in its filaments' colours
+  const all = files.filter(f => f.exists !== false), by = re => all.find(f => re.test(f.name));
+  const glb = all.find(f => /_[0-9a-f]{8}\.glb$/i.test(f.name)), sup = by(/_supports\.glb$/i), apart = by(/_pieces\.glb$/i), proj = by(/\.3mf$/i);
+  if (!glb) return "";
+  const p = j.print3d, uses = new Set(((p.design || {}).parts || []).filter(q => q.op !== "cut").map(q => q.color));
+  const fig = ((p.design || {}).parts || []).some(q => q.shape === "model");
+  const cols = p.colors || [];
+  cols.forEach((c, i) => { if (c.mix && uses.has(i + 1)) c.mix.forEach(k => uses.add(k)); });           // 5.71.0: a mixed colour uses the spools in it
+  const of = c => [...new Set(c.mix)].map(k => { const n = c.mix.filter(x => x === k).length, s = (cols[k - 1] || {}).name || k; return n > 1 ? `${n}x ${s}` : s; }).join(" + ");
+  const chips = cols.filter((c, i) => fig || uses.has(i + 1)).map(c => `<span class="spool"><i style="background:${esc(c.hex)}"></i>${c.mix ? `${esc(c.name.split(" #")[0])}, mixed: ${esc(of(c))}` : `${c.slot ? `Slot ${c.slot}: ` : ""}${esc(c.name)}`}</span>`).join("");
+  const views = [["As printed", glb], ...(sup ? [["With supports", sup]] : []), ...(apart ? [["In pieces", apart]] : [])];
+  return `<section class="hero-res print3d" aria-label="The print in 3D">
+    <div class="hero-3d" data-p3d="${esc(glb.url)}"><p class="muted">Loading the 3D view…</p></div>
+    <div class="row hero-bar"><div class="row spools" aria-label="Filaments">${chips}</div><span class="p3d-size muted"></span><span class="grow"></span>
+      ${views.length > 1 ? views.map(([t, f], i) => `<button class="btn ghost sm" type="button" data-p3dv="${esc(f.url)}" aria-pressed="${i === 0}">${t}</button>`).join("") : ""}
+      <button class="btn sm" type="button" data-view="${esc(glb.url)}" data-view-kind="model" data-view-name="${esc(j.name)}">Open larger</button>
+      ${proj ? `<a class="btn sm" href="${esc(proj.url)}" download>${apart ? "Download piece 1 (.3mf)" : "Download .3mf"}</a>` : ""}</div></section>${printOptions(p, all, proj)}`;
+}
+function printOptions(p, all, proj) {
+  // 5.72.0: the same print in fewer colours, each really sliced: time, every filament's grams and the waste, to choose from
+  const o = p.options || [];
+  if (o.length < 2) return "";
+  const own = o.find(x => x.design), most = Math.max(...o.map(x => x.seconds)), g = n => `${+Number(n).toFixed(1)} g`;
+  const time = s => { const m = Math.round(s / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+  const slots = [...new Map(o.flatMap(x => x.filaments).map(f => [f.slot, f])).values()].sort((a, b) => a.slot - b.slot);
+  const file = n => all.find(f => f.name === n), rows = o.map(x => {
+    const pic = file(x.picture) || (x.design ? all.find(f => /_[0-9a-f]{8}\.png$/i.test(f.name)) : null), dl = x.design ? (proj && !p.pieces ? [proj] : []) : x.files.map(file).filter(Boolean);
+    const name = x.mixed ? `Mixed colors (${x.colors} to see)` : `${x.colors} color${x.colors > 1 ? "s" : ""}`;
+    const d = own && !x.design ? own.seconds - x.seconds : 0;
+    return `<tr><th scope="row"><div class="row" style="gap:10px;flex-wrap:nowrap">${pic ? `<img src="${esc(thumbUrl(pic.url))}" alt="The print in ${esc(name.toLowerCase())}" loading="lazy" width="72" height="72">` : ""}<span>${esc(name)}${x.design ? `<br><span class="muted">as designed</span>` : ""}</span></div></th>
+      <td><b>${time(x.seconds)}</b><div class="po-bar" aria-hidden="true"><i style="width:${Math.max(2, 100 * x.seconds / (most || 1)).toFixed(0)}%"></i></div>${Math.abs(d) >= 60 ? `<span class="muted">${time(Math.abs(d))} ${d > 0 ? "less" : "more"}</span>` : ""}</td>
+      ${slots.map(s => { const f = x.filaments.find(q => q.slot === s.slot); return `<td class="num">${f ? g(f.grams) : `<span class="muted">none</span>`}</td>`; }).join("")}
+      <td class="num"><b>${g(x.grams)}</b></td><td class="num">${x.tower_grams >= 0.05 ? g(x.tower_grams) : "none"}</td>
+      <td>${dl.map((f, i) => `<a class="btn ghost sm" href="${esc(f.url)}" download>Download${dl.length > 1 ? ` ${i + 1}` : ""}<span class="vh"> ${esc(name.toLowerCase())} (.3mf)</span></a>`).join(" ")}</td></tr>`;
+  }).join("");
+  return `<section class="panel po" aria-label="Time and filament by number of colors"><h2>Time and filament by number of colors</h2>
+    <p class="muted">Estimates from the slicer for the same print in each number of colors. Pick one and open its .3mf. Waste is the filament used for changing colors; it is part of the total.</p>
+    <div class="tw" tabindex="0" role="region" aria-label="Comparison table"><table><thead><tr><th scope="col">Colors</th><th scope="col">Print time</th>${slots.map(s => `<th scope="col" class="num"><span class="spool"><i style="background:${esc(s.hex || "#999")}"></i>${esc(s.name)}${s.support ? " (supports)" : ""}</span></th>`).join("")}
+      <th scope="col" class="num">Total</th><th scope="col" class="num">Waste</th><th scope="col">File</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+function bindPrint(root) {
+  const stage = $("[data-p3d]", root);
+  if (!stage) return;
+  const show = url => loadModelViewer().then(() => {
+    if (!stage.isConnected) return;
+    stage.innerHTML = `<model-viewer src="${esc(url)}" camera-controls disable-zoom touch-action="pan-y" shadow-intensity="1" environment-image="neutral" interaction-prompt="none"
+      camera-orbit="-25deg 68deg auto" alt="The print in 3D: drag to turn it"></model-viewer>`;
+    const mv = $("model-viewer", stage), size = $(".p3d-size", root);
+    mv.addEventListener("load", () => { const d = mv.getDimensions(); if (size && !/_(supports|pieces)\.glb$/i.test(url)) size.textContent = mmText(d); });
+    mv.addEventListener("error", () => { stage.innerHTML = `<p class="muted">The 3D view could not be loaded. The pictures below show the print.</p>`; });
+  }).catch(err => { stage.innerHTML = `<p class="muted">${esc(err.message)}</p>`; });
+  $$("[data-p3dv]", root).forEach(b => b.onclick = () => { $$("[data-p3dv]", root).forEach(x => x.setAttribute("aria-pressed", String(x === b))); show(b.dataset.p3dv); });
+  show(stage.dataset.p3d);
+}
 // the job's main result, shown large at the top of a finished job: the first video, else picture, else 3D model;
 // it keeps its own shape (a portrait clip is tall, not cropped) and opens in the resizable viewer
-function heroResult(j, groups) {
+function heroResult(j, groups, files) {
   if (j.status !== "done") return "";
+  const print = j.print3d && files ? printResult(j, files) : "";
+  if (print) return print;
   const pick = ["video", "image", "model"].map(k => groups.find(f => f.kind === k && f.exists !== false
     && (k !== "model" || /\.glb$/i.test(f.url)) && !/_contact\.|contact_sheet/.test(f.url))).find(Boolean);
   if (!pick) return "";
@@ -3304,7 +3381,7 @@ function readyPanel(fields, tool, getArgs) {
 }
 
 /* ------------------------------------------------------------------ files */
-const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac", ".glb", ".fbx", ".obj", ".stl"];
+const PREF = [".png", ".jpg", ".webp", ".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".flac", ".glb", ".fbx", ".obj", ".3mf", ".stl"];
 function groupFiles(files) {
   // one card per result: name.flac / name.mp3 / name.ogg are the same sound in three formats
   const groups = new Map();
@@ -3316,7 +3393,8 @@ function groupFiles(files) {
   return [...groups.values()].map(list => {
     const rank = f => { const i = PREF.indexOf(f.name.slice(f.name.lastIndexOf(".")).toLowerCase()); return i < 0 ? 99 : i; };
     list.sort((a, b) => rank(a) - rank(b));
-    const main = list[0];
+    // 5.70.2: a 3D model with a picture of itself beside it opens as the model, not as the picture
+    const main = list.find(f => /\.glb$/i.test(f.name) && f.exists !== false) || list[0];
     return {...main, name: main.name.replace(/\.[^.]+$/, ""), formats: list, size: list.reduce((a, b) => a + (b.size || 0), 0),
             job_id: list.find(x => x.job_id)?.job_id || null, paths: list.map(x => x.path)};
   });
@@ -3326,7 +3404,8 @@ function fileCard(f, selectable = true) {
   const pv = f.kind === "image" ? `<div class="pv" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "video" ? `<div class="pv is-video" data-lb tabindex="0" role="button" aria-label="Play ${esc(f.name)}"><img loading="lazy" src="${esc(thumbUrl(f.url))}" alt=""></div>`
     : f.kind === "audio" ? `<div class="pv audio">${audio(f.url, f.name)}</div>`
-    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View ${esc(f.name)} in 3D" title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
+    : f.kind === "model" && CAN3D.test(f.url) && !/\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View in 3D (.${esc(f.url.split(".").pop().toLowerCase())}): ${esc(f.name)}" title="View the 3D file">${ICON.cube}<span>View in 3D (.${esc(f.url.split(".").pop().toLowerCase())})</span></div>`
+    : f.kind === "model" && /\.glb$/i.test(f.url) ? `<div class="pv model" data-lb tabindex="0" role="button" aria-label="View in 3D (.${esc(f.url.split(".").pop().toLowerCase())}): ${esc(f.name)}" title="View the 3D model">${ICON.cube}<span>View in 3D</span><img class="m3d" loading="lazy" src="${esc(thumbUrl(f.url))}" alt="" onload="this.parentNode.classList.add('has-still')" onerror="if (this.dataset.r) this.remove(); else { this.dataset.r = 1; setTimeout(() => { if (this.isConnected) this.src += '&amp;r=1'; }, 15000); }"></div>`
     : f.kind === "model" ? `<div class="pv model" title="Open it in Blender, Roblox Studio or a slicer">${ICON.cube}<span>${esc((f.url.match(/\.(\w+)$/) || ["", "3D"])[1].toUpperCase())} file</span></div>`
     : `<div class="pv audio">${ICON.file}</div>`;
   const ck = selectable ? `<input type="checkbox" class="ck" aria-label="Select ${esc(f.name)}">` : "";
@@ -3518,7 +3597,7 @@ async function pgUploads(main) {
     });
   };
   // files and whole folders: sent in small batches with their folder path, so each keeps a findable name
-  const MEDIA = /\.(png|jpe?g|webp|bmp|gif|tiff?|mp4|mov|webm|mkv|avi|m4v|wav|mp3|flac|ogg|m4a|opus|aac|glb|gltf|fbx|obj|stl|pdf|txt|md|docx|html?)$/i;
+  const MEDIA = /\.(png|jpe?g|webp|bmp|gif|tiff?|mp4|mov|webm|mkv|avi|m4v|wav|mp3|flac|ogg|m4a|opus|aac|glb|gltf|fbx|obj|stl|3mf|pdf|txt|md|docx|html?)$/i;
   const sendAll = async list => {
     const files = list.filter(x => MEDIA.test(x.path || x.file.name));
     if (!files.length) { toast("No pictures, video, audio, 3D or document files there", true); return; }
@@ -4931,7 +5010,7 @@ async function pgSettings(main, rest) {
 async function pgHealth(main, rest = [], focusId = "") {
   const d = await api("/api/health");
   if (!main.isConnected) return;
-  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, pp = d.puppet || {}, p = d.prompt_llm || {}, srv = d.server || {};
+  const s = d.summary || {}, c = d.comfyui || {}, l = d.levo || {}, sg = d.singer || {}, rg = d.rig || {}, pp = d.puppet || {}, sl = d.slicer || {}, p = d.prompt_llm || {}, srv = d.server || {};
   const okc = v => v ? "ok-c" : "bad-c";
   const wf = Object.entries(s.workflows || {});
   const wfBad = wf.filter(([, v]) => v !== "ok");
@@ -4965,6 +5044,9 @@ async function pgHealth(main, rest = [], focusId = "") {
         ${!pp.configured ? `<p class="muted">Not configured (PUPPET_URL is empty). animate_3d_model is off.</p>` : pp.error ? `<div class="err">${esc(pp.error)}</div><p class="muted" style="font-size:13px">Is the media-puppet container running? animate_3d_model is refused until it answers.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${pp.latency_ms} ms</dd><dt>Busy</dt><dd>${pp.busy ? `job <span class="mono">${esc(pp.busy)}</span>` : "no"}</dd>
           ${Object.entries(pp.models || {}).map(([m, ok]) => `<dt>${esc(m)}</dt><dd>${ok ? "downloaded" : '<span class="muted">downloads on the first job</span>'}</dd>`).join("")}
           <dt>Puppeteer commit</dt><dd class="mono">${esc(String(pp.puppeteer || "?").slice(0, 10))}</dd></dl>`}</section>
+      <section class="panel"><h2><span class="dot ${sl.configured ? okc(sl.ok) : "off-c"}"></span>Slicer (3D prints)</h2>
+        ${!sl.configured ? `<p class="muted">Not configured (SLICER_URL is empty). 3D prints are made without the printer's settings and without a test slice.</p>` : sl.error ? `<div class="err">${esc(sl.error)}</div><p class="muted" style="font-size:13px">Is the media-slicer container running? Prints are still made, without a test slice.</p>` : `<dl class="kv"><dt>Answer time</dt><dd>${sl.latency_ms} ms</dd><dt>Busy</dt><dd>${sl.busy ? "yes" : "no"}</dd>
+          <dt>Snapmaker Orca</dt><dd>${esc(sl.version || "?")}</dd><dt>Printer</dt><dd>${esc((sl.printers || []).join(", "))}</dd></dl>`}</section>
       <section class="panel"><h2><span class="dot ${p.configured ? okc(!p.error) : "off-c"}"></span>Language model</h2>
         ${!p.configured ? `<p class="muted">Not set up. Video prompts fall back to LTX's own enhancer.</p>` : `<dl class="kv"><dt>Address</dt><dd>${esc(p.url)}</dd><dt>Model</dt><dd>${esc(p.model)}</dd>${p.vision_model ? `<dt>For pictures</dt><dd>${esc(p.vision_model)}</dd>` : ""}
           ${[["text", "Last answer"], ["pictures", "Last look at a picture"]].map(([k, t]) => (p.last || {})[k] ? `<dt>${t}</dt><dd>${ago(p.last[k].at)}${p.last[k].served_by ? ", by " + esc(p.last[k].served_by) : ""}</dd>` : "").join("")}
@@ -5113,7 +5195,7 @@ const CLIENTS = [
 ];
 function connectGuide(id, d) {
   const u = d.mcp_url;
-  const ro = ["media_check_job", "media_list_jobs", "list_voices", "search_library", "list_assets", "media_status"];
+  const ro = ["media_check_job", "media_list_jobs", "list_voices", "search_library", "list_assets", "media_status", "get_3d_print_guide"];
   const g = {
     router: {
       steps: [
@@ -5172,6 +5254,7 @@ How they work:
 - Reuse: dub_video (translate and re-voice a video; the speaker's own voice only with their consent), create_podcast (two hosts discussing a topic or documents), image_to_svg (vector logos and icons), paint_image (repaint a masked area or extend the picture).
 - Game assets: generate_texture (seamless tiling texture with PBR maps for a Roblox MaterialVariant), generate_icon_set (matching icons packed into an atlas with a Luau module), generate_sprite_sheet (one character in several poses), create_character_sheet (the same character from several angles; its front view feeds generate_3d_model). upscale_video sharpens a whole video (SeedVR2, or RelayVSR when installed).
 - 3D models: generate_3d_model makes one from a picture. Pass its job_id to check_3d_model (Roblox and 3D-print checks), preview_3d_model (a turntable video to show it), convert_3d_model (FBX for Roblox Studio, OBJ, STL for printing) or rig_3d_model (adds a skeleton so it can be animated; only when media_status lists it). build_vehicle turns a car model into separate wheels plus a Roblox driving script. animate_3d_model rigs a model and animates it from a motion prompt or a guide video (personal libraries only; slow).
+- Things to 3D print with up to 4 filaments: create_3d_print (from words, a picture, a drawing with sizes, or all of them; it can mix more colours out of the loaded ones: suggest_3d_print_colors says which, and which four of the user's filaments to load), edit_3d_print (change an earlier print or any 3D file) and check_3d_print. Call get_3d_print_guide once before the first print. When the user says which filaments are loaded ("I have red, white, black and yellow"), call set_3d_print_filaments: they are remembered for every later print, so never ask again. Pass on what the user said: text that must be on it in words; filaments only when this print needs others than the loaded ones; sizes in width, depth, height and dimensions. They return a .3mf for Snapmaker Orca and never start the printer: the user opens it, checks the preview and prints.
 - To read media: transcribe_media gives the words spoken or sung in audio or video (the transcript shows in media_check_job); media_info gives scene cuts, key frames and on-screen text.
 - library is required on most tools. The libraries are: ${(state.libs || []).filter(l => l.type !== "private" || (state.priv && state.priv.chat)).map(l => `"${l.name}" (${l.type === "private" ? "private" : l.description || l.type}${l.type === "commercial" ? ", commercial" : ""})`).join(", ")}. Ask if it isn't clear which one.${state.priv && state.priv.chat ? `
 - Private libraries: create_private_image and create_private_video run the user's own models and do the rest themselves (prompt in the model's style, several candidates, the best one refined; for video an opening picture first). Pass what the user asked for as the prompt and pick the preset whose description fits. They take a saved reference (ref:name) or a private-library job id as the start picture, not uploads.` : ""}

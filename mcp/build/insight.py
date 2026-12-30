@@ -28,7 +28,7 @@ TESTED_COMFYUI = "0.42.0"            # the ComfyUI release every built-in graph 
 EXT_KIND = {".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".gif": "image",
             ".mp4": "video", ".mov": "video", ".webm": "video", ".mkv": "video",
             ".flac": "audio", ".mp3": "audio", ".ogg": "audio", ".wav": "audio", ".opus": "audio", ".m4a": "audio",
-            ".glb": "3d", ".gltf": "3d", ".fbx": "3d", ".obj": "3d", ".stl": "3d",
+            ".glb": "3d", ".gltf": "3d", ".fbx": "3d", ".obj": "3d", ".stl": "3d", ".3mf": "3d",
             ".txt": "text", ".srt": "text", ".vtt": "text"}
 KINDS = ("image", "video", "audio", "3d", "text")
 
@@ -422,9 +422,9 @@ VARIANTS = [  # (tool, args, what the option is called in chat)
 ]
 # answer at once or only read: never listed as "ready"
 NO_STATUS = {"media_check_job", "media_list_jobs", "media_cancel_job", "media_status", "list_voices", "search_library",
-             "list_assets"}
+             "list_assets", "get_3d_print_guide", "set_3d_print_filaments"}
 SERVICE_TOOLS = {"check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model", "build_vehicle",
-                 "animate_3d_model"}
+                 "animate_3d_model", "edit_3d_print", "check_3d_print"}
 
 
 def _typical(tool: str) -> Optional[dict]:
@@ -561,6 +561,8 @@ def status_text(tool: Optional[str] = None) -> str:
         elif tool in ("check_3d_model", "preview_3d_model", "convert_3d_model", "rig_3d_model",
                       "build_vehicle") and S.mesh_tools:
             lines.append(S.mesh_tools.status_line())
+        elif tool in ("edit_3d_print", "check_3d_print") and getattr(S, "print3d", None):
+            lines.append(S.print3d.status_line())
         elif tool == "animate_3d_model" and getattr(S, "animate3d", None):
             lines.append(S.animate3d.status_line())
         else:

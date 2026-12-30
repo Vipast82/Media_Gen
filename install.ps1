@@ -2,7 +2,7 @@
 # or from a terminal in this folder:
 #
 #   .\install.bat                         the console, ComfyUI and the node packs
-#   .\install.bat rig singer              also these optional parts: levo singer rig puppet
+#   .\install.bat rig singer              also these optional parts: levo singer rig puppet slicer
 #   .\install.bat -Lan                    open it to the network, with a password and a token made for you
 #   .\install.bat -Check                  only look at this computer; install and start nothing
 #   .\install.bat -NoGpuCheck             go on although the graphics card check fails
@@ -61,7 +61,8 @@ foreach ($p in $Parts) {
         'singer' { $chosen += 'singer' }
         'rig' { $chosen += 'rig' }
         'puppet' { $chosen += 'rig'; $chosen += 'puppet' }      # Blender in the rig part writes puppet's results
-        default { Die "unknown option: $p (parts: levo singer rig puppet; options: -Lan -Check -NoGpuCheck)" }
+        'slicer' { $chosen += 'slicer' }
+        default { Die "unknown option: $p (parts: levo singer rig puppet slicer; options: -Lan -Check -NoGpuCheck)" }
     }
 }
 $chosen = @($chosen | Select-Object -Unique)
@@ -143,7 +144,7 @@ if ($Lan) {
     if (-not (Get-Setting 'PUBLIC_BASE_URL')) { Set-Setting 'PUBLIC_BASE_URL' "http://${ip}:$port" }
     if (-not (Get-Setting 'ALLOWED_HOSTS')) { Set-Setting 'ALLOWED_HOSTS' "localhost:*,127.0.0.1:*,media-mcp:*,host.docker.internal:*,${ip}:*" }
 }
-$urls = @{ levo = 'http://levo:8191'; singer = 'http://singer:8197'; rig = 'http://rig:8198'; puppet = 'http://puppet:8199' }
+$urls = @{ levo = 'http://levo:8191'; singer = 'http://singer:8197'; rig = 'http://rig:8198'; puppet = 'http://puppet:8199'; slicer = 'http://slicer:8196' }
 foreach ($p in $chosen) {
     $have = @((Get-Setting 'COMPOSE_PROFILES').Split(',') | Where-Object { $_ })
     if ($have -notcontains $p) { Set-Setting 'COMPOSE_PROFILES' ((@($have) + $p) -join ',') }
