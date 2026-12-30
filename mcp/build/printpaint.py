@@ -67,7 +67,7 @@ def sheet(v: np.ndarray, f: np.ndarray) -> tuple:
         cell[full] = g[full][:, None]
         depth.append(zb)
         masks.append(full)
-    return im, {"mid": mid, "k": k, "depth": depth, "masks": masks, "size": size}
+    return im, {"mid": mid, "k": k, "depth": depth, "masks": masks, "size": size, "plain": im[..., 0].copy()}
 
 
 def kept(im: np.ndarray, info: dict) -> float:
@@ -103,6 +103,18 @@ def aligned(im: np.ndarray, info: dict) -> tuple:
     return out
 
 
+def evened(im: np.ndarray, info: dict) -> np.ndarray:
+    """The aligned sheet without the shadows of the plain one it was painted on. 5.72.2: white in shadow under a chin (94, 89, 84) was read as dark brown."""
+    if "plain" not in info:
+        return im
+    from scipy import ndimage as nd
+    light = np.clip(185.0 / np.clip(nd.grey_closing(info["plain"], 7).astype(float), 1, 185), 1, 3)          # without the thin outlines, the editor draws its own
+    for i, m in enumerate(info["masks"]):                # beside the model there is nothing to even out
+        y, x = (i // GRID[0]) * CELL, (i % GRID[0]) * CELL
+        light[y:y + CELL, x:x + CELL][~m] = 1
+    return (im * light[..., None]).clip(0, 255).round().astype(np.uint8)
+
+
 def costs(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
     """How badly each asked colour fits each pixel of the painted sheet. 5.71.1: the editor paints one part orange from the side and red from above, a white tail
     tip cream; only what was asked for is taken over: hue before brightness, and a colour's own shadow is still that colour."""
@@ -128,6 +140,12 @@ def costs(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
         for k in range(len(hues)):
             cell[..., k] = nd.gaussian_filter(cell[..., k] * m, 1.6) / inside
     return d
+
+
+def read(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
+    """costs() of the painted sheet as it is and without the plain model's shadows, both counted: the editor keeps those shadows in some places and not in others."""
+    im = aligned(im, info)
+    return (costs(im, info, hues) + costs(evened(im, info), info, hues)) / 2
 
 
 def flat(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
@@ -305,7 +323,7 @@ def painted(solid, im: np.ndarray, info: dict, dest, hues: list) -> dict:
     cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     area = np.linalg.norm(cr, axis=1)
     n, c = cr / np.maximum(area, 1e-12)[:, None], tri.mean(1)
-    cost, sure = lay(c, n, costs(aligned(im, info), info, hues), info)
+    cost, sure = lay(c, n, read(im, info, hues), info)
     lab, seen = cost.argmin(1), sure > 0.01
     if seen.any() and not seen.all():                  # an armpit: the colour of the nearest place that looks the same way
         k = 0.15 * info["size"]

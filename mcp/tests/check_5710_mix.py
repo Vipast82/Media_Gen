@@ -262,7 +262,21 @@ parts5 = D.coloured(d5, b5, pf, 0.4)
 from printoptions import shares
 got5 = shares(parts5, len(ball))
 check(got5[2] < 1 and got5[5] > 1000 and got5[0] > 50 and not b5["paint"]["lost"], f"olive is the olive mix and nothing of it yellow; the white letters stay though an inspection called them a stain: {got5.round()} {b5['paint']}")
-words, rows_ = D.paint_plan("x", "olive green uniform, dark brown boots, white helmet", plain)
+# 5.72.2: white in the plain model's own shadow; a tail painted the wrong way round
+shade = {**info, "plain": np.where(on, 90, 220).astype(np.uint8)}
+num = Q.read(np.full_like(im, (94, 89, 84)), shade, ["#EC6A1E", "#F4F4F0", "#402A22", "#1A1A1A", "#5C5A2A"]).argmin(-1)
+check((num[on] == 1).all(), "white in shadow is white, not brown")
+num = Q.read(np.full_like(im, (24, 22, 22)), shade, ["#EC6A1E", "#F4F4F0", "#402A22", "#1A1A1A", "#5C5A2A"]).argmin(-1)
+check((num[on] == 3).all(), "black in shadow stays black")
+g.save(Path(d) / "sheet_seen.png")
+was_look, was_ask = D.can_look, D._ask
+D.can_look = lambda: True
+D._ask = lambda jid, system, content, *k: {"parts": [{"part": "Tail tip", "color": "fox orange"}, {"part": "the tail", "color": "differs"}, {"part": "nose", "color": "black"}, {"part": "ears", "color": "not seen"}]}
+bad = D.sheet_faults("x", Path(d) / "sheet_seen.png", [{"part": "tail tip", "color": "white"}, {"part": "the tail", "color": "fox orange"}, {"part": "nose", "color": "black"}, {"part": "ears", "color": "white"}],
+                     ["fox orange", "white", "black"])
+check([q[0] for q in bad] == ["tail tip", "the tail"], f"what is painted otherwise than planned is found, what is not seen is no fault: {bad}")
+D.can_look, D._ask = was_look, was_ask
+words, rows_, _ = D.paint_plan("x", "olive green uniform, dark brown boots, white helmet", plain)
 check([n for n, _ in rows_] == ["olive green", "dark brown", "white"], f"the colours in the user's words: {rows_}")
 # ---------------------------------------------------------------- suggestions in words
 t = S.suggest_3d_print_colors(filaments=["white", "black", "yellow", "red"], wanted=["olive green", "blue"])

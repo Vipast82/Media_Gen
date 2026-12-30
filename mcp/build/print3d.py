@@ -533,11 +533,36 @@ def settle(design: dict, p: dict) -> dict:
 PAINT_SYSTEM = """You plan how a plain, unpainted 3D model gets its colors. You see it from six sides on one sheet (front, right side, back; left side, top, underside) and get the
 user's wish. Answer with JSON only: {"colors": [2 to 8 plain colors, everything the wish names, each once: {"name":"fox orange","hex":"#EC6A1E"}],
 "painting": "for a painter, part by part, which of these colors goes where. Say every part you can see, those the wish does not name too (give them a fitting color of the list), and which
-part is NOT touched by a color next to it. Bumps, tufts and folds have the color of the part they are on. Name colors by their names in the list. Do not say what letters or words are on it."}"""
+part is NOT touched by a color next to it. Clothes, hair, ears, tips and undersides are parts too. Bumps, tufts and folds have the color of the part they are on. Name colors by their names in the list. Do not say what letters or words are on it.",
+"parts": [4 to 12 rows, the parts that are easy to see, one color each: {"part":"where and what it is, in a few words","color":"its name in the list"}]}"""
+SHEET_SYSTEM = """You see one painted 3D model from six sides on one sheet (front, right side, back; left side, top, underside). For each part you are asked about, look at every side that
+shows it and say which color of the list it really has there. Do not guess what it should be: say what you see. Answer with JSON only:
+{"parts": [{"part": "as asked", "color": "name from the list, or: differs, when the sides disagree or it is half one and half another, or: not seen"}]}"""
+
+
+def sheet_faults(jid: str, picture: Path, parts: list, names: list) -> list:
+    """[(part, planned colour, seen colour)]: what the painted sheet has otherwise than planned. 5.72.2: a fox's tail came out white with an orange tip instead of the reverse. The
+    model is not told what was planned: it would agree. [] too when nobody can look."""
+    import mesh3d
+    if not parts or not can_look():
+        return []
+    try:
+        ans = _ask(jid, SHEET_SYSTEM, [mesh3d._img_part(picture, 1920), {"type": "text", "text": "The colors: " + ", ".join(names) + "\nThe parts: " + "; ".join(q["part"] for q in parts)}], 1200, 0.0)
+    except Exception as exc:  # noqa: BLE001              the sheet is used as it is
+        log.info("job %s: painted sheet not looked at: %s", jid, exc)
+        return []
+    flat = lambda t: re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()              # noqa: E731
+    saw = {flat(q.get("part")): flat(q.get("color")) for q in ans.get("parts") or [] if isinstance(q, dict)}
+    out = []
+    for q in parts:
+        c = saw.get(flat(q["part"]))
+        if c in {flat(n) for n in names} | {"differs"} and c != flat(q["color"]):
+            out.append((q["part"], q["color"], c))
+    return out
 
 
 def paint_plan(jid: str, how: str, picture: Path) -> tuple:
-    """(what the picture editor is told, [hex of every colour]): from the user's words, and from a look at the model."""
+    """(what the picture editor is told, [(name, hex) of every colour], [{"part", "color"}]): from the user's words, and from a look at the model."""
     import mesh3d
     if S._llm_ready():
         try:
@@ -546,8 +571,11 @@ def paint_plan(jid: str, how: str, picture: Path) -> tuple:
             rows = [(str(q.get("name") or "")[:40], P.hex_colour(q.get("hex"))) for q in ans.get("colors") or [] if isinstance(q, dict)]
             # a plain colour by its plain name is ours: one plan had olive green as #808000, which no spool or mix comes near
             rows = [(n, "#" + X.NAMES[n.lower()] if n.lower() in X.NAMES and h.lower() not in how.lower() else h) for n, h in rows if n and h][:8]
+            names = {n.lower(): n for n, _ in rows}
+            parts = [{"part": str(q["part"])[:80], "color": names[str(q.get("color")).lower()]} for q in ans.get("parts") or []
+                     if isinstance(q, dict) and q.get("part") and str(q.get("color")).lower() in names][:12]
             if len(rows) >= 2 and str(ans.get("painting") or "").strip():
-                return f"{how.strip().rstrip('.')}. In detail: {str(ans['painting']).strip()[:1500]}", rows
+                return f"{how.strip().rstrip('.')}. In detail: {str(ans['painting']).strip()[:1500]}", rows, parts
         except Exception as exc:  # noqa: BLE001          the user's own words are enough to paint
             log.info("job %s: no paint plan: %s", jid, exc)
     said = f" {how.lower()} "
@@ -556,7 +584,7 @@ def paint_plan(jid: str, how: str, picture: Path) -> tuple:
         if re.search(rf"\b{re.escape(name)}\b", said):
             rows.append((said.find(name), name, "#" + X.NAMES[name]))
             said = re.sub(rf"\b{re.escape(name)}\b", lambda m: "_" * len(m[0]), said)
-    return how, [(n, h) for _, n, h in sorted(rows)]
+    return how, [(n, h) for _, n, h in sorted(rows)], []
 
 
 def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, notes: list) -> tuple:
@@ -572,20 +600,24 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
     plain = work / "sheet.png"
     Image.fromarray(im).save(plain)
     ref = reuse._as_upload(plain, f"{jid}_sheet.png")
-    words, rows = paint_plan(jid, how, plain)
+    words, rows, parts = paint_plan(jid, how, plain)
     if len(rows) < 2:
         raise RuntimeError("no colours were understood in what the model should look like; name them by part, for example \"olive green uniform, black boots, tan helmet\"")
+    again = ""
     for n in range(3):
-        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(words, [f"{n} ({h})" for n, h in rows]), images=[ref], library=job["library"],
+        cj = assembly3d._child(client, jid, prod, f"paint_{n + 1}", "edit_image", "colouring it", prompt=printpaint.prompt(words + again, [f"{n} ({h})" for n, h in rows]), images=[ref], library=job["library"],
                                name=f"{job['name']}_colours", seed=int(p.get("seed") or 0) + n, enhance_prompt=False, quality_level="standard", aspect_ratio="3:2", megapixels=2.0)
         got = assembly3d._file(cj, "png")
         a = np.asarray(Image.open(got).convert("RGB").resize((im.shape[1], im.shape[0]), Image.LANCZOS))
         same = printpaint.kept(a, info)
-        if best is None or same > best[0]:
-            best = (same, a, got)
-        if same > 0.95:
+        S._update(jid, progress="comparing the painted picture with the colour plan")
+        wrong = sheet_faults(jid, Path(got), parts, [n for n, _ in rows]) if same >= 0.85 else []
+        if best is None or (same >= 0.85, -len(wrong), same) > best[0]:
+            best = ((same >= 0.85, -len(wrong), same), a, got, wrong)
+        if same > 0.95 and not wrong:
             break
-    same, a, got = best
+        again = ". Take special care: " + "; ".join(f"{q} is {c} all over, in every view" for q, c, _ in wrong[:4]) if wrong else ""
+    (_, _, same), a, got, wrong = best
     if same < 0.85:
         raise RuntimeError(f"the picture editor changed the model's shape while colouring it (only {100 * same:.0f}% of the outline was kept, three tries); say more simply which part has which colour")
     out = work / "painted.glb"
@@ -594,6 +626,9 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
     shutil.copyfile(out, keep)
     notes.append(f"it was coloured on a sheet of six sides in {', '.join(n for n, _ in rows)}; {100 * (1 - did['seen']):.0f}% of its surface is not seen from any of them and took the colour beside it"
                  + (f"; its {did['letters']} raised letters or marks were coloured by their shape" if did["letters"] else ""))
+    if wrong:
+        notes.append("the painted picture still differs from the color plan: " + "; ".join(f"{q} should be {c}, " + ("but its sides differ" if s == "differs" else f"looks {s}") for q, c, s in wrong[:5])
+                     + ". Look at it before printing; edit_3d_print with paint, naming these parts, paints it anew")
     return keep, got, [h for _, h in rows]
 
 
