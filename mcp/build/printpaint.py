@@ -147,7 +147,7 @@ def lay(v: np.ndarray, n: np.ndarray, cost: np.ndarray, info: dict) -> tuple:
         y = np.clip((CELL / 2 - p @ np.array(u) * info["k"]).astype(int), 0, CELL - 1)
         cell = cost[(i // GRID[0]) * CELL:(i // GRID[0] + 1) * CELL, (i % GRID[0]) * CELL:(i % GRID[0] + 1) * CELL]
         inside = nd.distance_transform_edt(info["masks"][i])
-        w = np.clip(-(n @ np.array(d)), 0, 1) ** 3 * np.clip(inside[y, x] / 5, 0, 1) * (p @ np.array(d) <= info["depth"][i][y, x] + tol) * (1.0 if i < 4 else 0.35)
+        w = np.clip(-(n @ np.array(d)), 0, 1) ** 3 * np.clip(inside[y, x] / 5, 0, 1) * (p @ np.array(d) <= info["depth"][i][y, x] + tol) * (1.0 if i < 4 else 0.05)
         total += cell[y, x] * w[:, None]
         weight += w
     return total / np.maximum(weight, 1e-6)[:, None], weight

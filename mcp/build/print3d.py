@@ -305,6 +305,7 @@ class Figure:
         self.args = {"mm": size_mm, "axis": axis}          # to read it again at the same size for a later change
         self.surface, self.info = printmodel.load(path, size_mm, axis)
         self.solid, self.how = printmodel.solid(self.surface)
+        self.painted: list = []                           # 5.72.1: the exact colours it was painted in by plan (paint_it); each goes straight to a filament or a mix
         self.notes, self.stains = [], []                  # stains: patches in a wrong colour the inspection found (printmodel.cover)
         if self.how == "rebuilt":
             self.notes.append("the model's surface was not closed, so a closed skin was built round it; the finest details are softer")
@@ -341,6 +342,15 @@ class Figure:
         self.args["thick"] = round(want / scale, 3)
         if more > 0.005:
             self.notes.append(f"parts thinner than {want:g} mm were made thicker so that they do not snap off")
+
+    def wanted(self) -> list:
+        """The colours this model should have, [(hex, weight)]."""
+        if not self.painted:
+            return wanted_of(self.surface)
+        pal = X._labs(self.painted)
+        near = np.linalg.norm(P._lab(self.surface.rgb[None].astype(np.uint8))[0][:, None] - pal[None], axis=2).argmin(1)
+        part = np.bincount(near, minlength=len(pal)) / len(near)
+        return [(h, float(w) ** 0.5) for h, w in zip(self.painted, part) if w > 0]
 
     @property
     def size(self) -> list:
@@ -414,14 +424,21 @@ def coloured(design: dict, built: dict, fig: Optional[Figure], nozzle: float, ow
                 surf.label = None
             v, f = printmodel.mesh_of(printmodel.fine(s["solid"]))
             labels, rep = printmodel.paint(v, f, surf, [c["hex"] for c in design["colors"]], nozzle,
-                                           [X.price(c) for c in design["colors"]])
-            labels, rep["covered"] = printmodel.cover(v, f, labels, fig.stains)
+                                           [X.price(c) for c in design["colors"]], planned(fig.painted, design["colors"]) if fig.painted else None)
+            # 5.72.1: an inspection that called black marks on a paw a stain had the pupils and the nose painted over
+            labels, rep["covered"] = printmodel.cover(v, f, labels, fig.stains) if not fig.painted else (labels, 0)
             built["paint"] = rep
             parts.append({"name": s["id"], "color": int(np.bincount(labels).argmax()), "vertices": v, "faces": f, "labels": labels})
         else:
             v, f = printmodel.mesh_of(s["solid"])
             parts.append({"name": s["id"], "color": s["color"], "vertices": v, "faces": f, "labels": None})
     return parts
+
+
+def planned(hues: list, colours: list) -> list:
+    """[(hex, number of the filament or mix it is printed in)]. 5.72.1: the shades that sort a sculpture's shaded colours do not belong here: they made an olive base yellow."""
+    lab = X._labs([c["hex"] for c in colours])
+    return [(h, int(np.linalg.norm(lab - x, axis=1).argmin()) + 1) for h, x in zip(hues, X._labs(hues))]
 
 
 def write_glb(parts: list, colours: list, dest: Path, supports: Optional[list] = None) -> None:
@@ -516,7 +533,7 @@ def settle(design: dict, p: dict) -> dict:
 PAINT_SYSTEM = """You plan how a plain, unpainted 3D model gets its colors. You see it from six sides on one sheet (front, right side, back; left side, top, underside) and get the
 user's wish. Answer with JSON only: {"colors": [2 to 8 plain colors, everything the wish names, each once: {"name":"fox orange","hex":"#EC6A1E"}],
 "painting": "for a painter, part by part, which of these colors goes where. Say every part you can see, those the wish does not name too (give them a fitting color of the list), and which
-part is NOT touched by a color next to it. Name colors by their names in the list. Do not say what letters or words are on it."}"""
+part is NOT touched by a color next to it. Bumps, tufts and folds have the color of the part they are on. Name colors by their names in the list. Do not say what letters or words are on it."}"""
 
 
 def paint_plan(jid: str, how: str, picture: Path) -> tuple:
@@ -527,7 +544,8 @@ def paint_plan(jid: str, how: str, picture: Path) -> tuple:
             text = f"The wish: {how}"
             ans = _ask(jid, PAINT_SYSTEM, [mesh3d._img_part(picture, 1600), {"type": "text", "text": text}] if can_look() else text, 1500, 0.1)
             rows = [(str(q.get("name") or "")[:40], P.hex_colour(q.get("hex"))) for q in ans.get("colors") or [] if isinstance(q, dict)]
-            rows = [(n, h) for n, h in rows if n and h][:8]
+            # a plain colour by its plain name is ours: one plan had olive green as #808000, which no spool or mix comes near
+            rows = [(n, "#" + X.NAMES[n.lower()] if n.lower() in X.NAMES and h.lower() not in how.lower() else h) for n, h in rows if n and h][:8]
             if len(rows) >= 2 and str(ans.get("painting") or "").strip():
                 return f"{how.strip().rstrip('.')}. In detail: {str(ans['painting']).strip()[:1500]}", rows
         except Exception as exc:  # noqa: BLE001          the user's own words are enough to paint
@@ -576,7 +594,7 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
     shutil.copyfile(out, keep)
     notes.append(f"it was coloured on a sheet of six sides in {', '.join(n for n, _ in rows)}; {100 * (1 - did['seen']):.0f}% of its surface is not seen from any of them and took the colour beside it"
                  + (f"; its {did['letters']} raised letters or marks were coloured by their shape" if did["letters"] else ""))
-    return keep, got
+    return keep, got, [h for _, h in rows]
 
 
 def write_stl(parts: list, dest: Path) -> None:
@@ -814,7 +832,7 @@ def inspected(jid: str, p: dict, design: dict, built: dict, fig, picture, work: 
         return design, built
     nozzle, layer = float(p["nozzle"]), float(p["layer"])
     seen = inspect(jid, design, built, fig, work, wish, shown, nozzle, own_colours)
-    if fig and seen and not own_colours and len(design["colors"]) > 1 and (spots := stains(seen["problems"], design["colors"])):
+    if fig and seen and not own_colours and not fig.painted and len(design["colors"]) > 1 and (spots := stains(seen["problems"], design["colors"])):
         # 5.70.2: the sculpture itself can be painted wrong; a stain gets the colour round it, when a second inspection finds less to say then
         fig.stains = spots
         coloured(design, built, fig, nozzle)
@@ -1030,6 +1048,8 @@ def finish(jid: str, job: dict, design: dict, built: dict, fig, work: Path, note
             warn.append("the vision model saw: " + "; ".join(seen["problems"]) + (f". To repair it: edit_3d_print with change=\"{seen['change']}\"" if seen["change"] else ""))
     elif p.get("review", True):
         head.append("NOT looked at by the vision model: " + ("it gave no answer" if can_look() else "no model that sees pictures is set (Settings, Language model)"))
+    if built.get("paint") and built["paint"].get("lost"):
+        warn.append("a color that was painted on it is nearly gone from the print: " + ", ".join(X.name_of(h) for h in built["paint"]["lost"]))
     if built.get("paint"):
         off = max(built["paint"]["match"])
         if off > 25:
@@ -1537,8 +1557,9 @@ text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,"of":"width"|"depth"|"height" ONLY 
 def painted_fig(client, jid: str, job: dict, fig: Figure, how: str, cols: list, work: Path, notes: list) -> tuple:
     """(the Figure in its new colours, the job's files for it)."""
     p = job["params"]
-    glb, plain = paint_it(client, jid, job, fig, how, work, notes)
+    glb, plain, hues = paint_it(client, jid, job, fig, how, work, notes)
     out = Figure(glb, foot=False)
+    out.painted = out.args["painted"] = hues
     p["figure"] = out.args
     return out, {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
 
@@ -1572,6 +1593,9 @@ def run_edit(client, jid: str) -> None:
             S._update(jid, progress="making the model solid")
             fa = p.get("figure") or {}
             fig = Figure(Path(model), fa.get("mm"), fa.get("axis") or "auto", thick=fa.get("thick") or 0.0)
+            fig.painted = fa.get("painted") or []
+            if fig.painted:
+                fig.args["painted"] = fig.painted
             if fa.get("stains") and not cols:            # the same colours: what was covered stays covered
                 fig.stains = fig.args["stains"] = fa["stains"]
             notes += fig.notes if not old else []
@@ -1582,7 +1606,7 @@ def run_edit(client, jid: str) -> None:
             own = bool(pal) and not cols
             have = palette_of(fig) if pal else [{"name": h, "hex": h} for h in (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"])]
             if not pal and fig.info["coloured"]:         # 5.71.0: in the user's filaments and what they can be mixed to, not in four colours nobody owns
-                want = wanted_of(fig.surface)
+                want = fig.wanted()
                 cols = with_mixes(p, pick(p, cols or p.get("rack_colors") or [], want, notes), want)
             old = P.normalise({"title": job["name"], "colors": cols or have, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
         elif cols:                                      # new filaments: number for number, a colour that is left out keeps its place
@@ -1590,7 +1614,7 @@ def run_edit(client, jid: str) -> None:
             old = {**old, "colors": X.refresh([*[*cols, *rest][:4], *[c for c in old["colors"] if c.get("mix")]])}
         if fig and (p.get("mix") == "on" or p.get("paint") or cols and p.get("mix") != "off") and p.get("old_design") and fig.info["coloured"] and not own \
                 and not any(old["colors"][q["color"] - 1].get("mix") for q in old["parts"]):
-            want = wanted_of(fig.surface)
+            want = fig.wanted()
             old = {**old, "colors": with_mixes(p, pick(p, old["colors"], want, notes) if p.get("paint") else old["colors"], want)}
         elif p.get("mix") == "off" and any(c.get("mix") for c in old["colors"]):
             old = {**old, "colors": X.real(old["colors"]), "parts": [{**q, "color": q["color"] if not (m := old["colors"][q["color"] - 1].get("mix")) else m[0]} for q in old["parts"]]}
@@ -1626,7 +1650,7 @@ def run_edit(client, jid: str) -> None:
             how = str(raw.get("paint") or "").strip()[:600] if isinstance(raw, dict) else ""
             if how and fig and not p.get("paint"):       # "colour it like a soldier": said as a change
                 fig, files = painted_fig(client, jid, job, fig, how, cols, work, notes)
-                want = wanted_of(fig.surface)
+                want = fig.wanted()
                 design = {**design, "colors": with_mixes(p, pick(p, X.real(cols) or p.get("rack_colors") or [], want, notes) or design["colors"], want)}
                 design["parts"] = [{**q, "color": min(q["color"], len(X.real(design["colors"])))} for q in design["parts"]]
                 design, own, cols = P.normalise(design, None, True, pic is not None), False, design["colors"]
@@ -1681,7 +1705,7 @@ def run_check(client, jid: str) -> None:
         pal = fig.info.get("palette")
         cols = p["colors"] or (palette_of(fig) if pal else [{"name": h, "hex": h} for h in (printmodel.choose_palette(fig.surface, _most(p)) if fig.info["coloured"] else ["#C8CACC"])])
         if p["colors"] and fig.info["coloured"]:
-            cols = with_mixes(p, cols, wanted_of(fig.surface))
+            cols = with_mixes(p, cols, fig.wanted())
         if len(X.real(cols)) > 4 - bool(p.get("support")):
             raise RuntimeError("the file uses 4 filaments, so there is none left for the support; name the colours to use (filaments)")
         design = settle(P.normalise({"title": job["name"], "colors": cols, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False), p)

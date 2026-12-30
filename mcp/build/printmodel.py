@@ -411,7 +411,7 @@ def _thin_dark(pts: np.ndarray, light: np.ndarray, area: float, reach: float) ->
     return np.median(light[pick][i], 1) - light > 10.0
 
 
-def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float = 0.4, extra: Optional[list] = None) -> tuple:
+def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float = 0.4, extra: Optional[list] = None, plan: Optional[list] = None) -> tuple:
     """(filament number 1..n of every triangle, report). A model that came with filament numbers (.3mf) keeps them when
     it is given its own palette back. extra: what each colour costs besides (a mixed one has to be clearly nearer than a filament)."""
     from scipy import sparse
@@ -434,6 +434,11 @@ def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float
         slab = np.zeros((len(s.label), n), np.float32)
         slab[np.arange(len(s.label)), np.minimum(s.label, n) - 1] = 1
         cost_s = 60.0 * (1 - slab)
+    elif plan:                                           # 5.72.1: painted in exactly these colours, [(hex, colour number)]: nothing is matched again
+        hue = P._lab(np.array([[P._rgb(h)] for h, _ in plan], np.uint8))[:, 0]
+        near = np.linalg.norm(P._lab(s.rgb)[:, None] - hue[None], axis=2).argmin(1)
+        cost_s = np.full((len(near), n), 60.0, np.float32)
+        cost_s[np.arange(len(near)), np.array([k - 1 for _, k in plan])[near]] = 0
     else:
         # 5.70.2: shade is painted into a sculpture's colours. The grey of a shaded eye (109) was nearer to black than to white, and dark red flipped between
         # red and black: every filament counts in its darker shades too, at a price
@@ -510,4 +515,10 @@ def paint(v: np.ndarray, f: np.ndarray, s: Surface, colours: list, nozzle: float
     share = np.bincount(lab_f, area, n) / area.sum()
     off = [float(np.average(cost[lab_f == i, i], weights=np.maximum(area[lab_f == i], 1e-9))) if (lab_f == i).any() else 0.0
            for i in range(n)]
-    return lab_f + 1, {"share": [round(float(x), 4) for x in share], "joined": joined, "match": [round(x, 1) for x in off]}
+    rep = {"share": [round(float(x), 4) for x in share], "joined": joined, "match": [round(x, 1) for x in off]}
+    if plan and s.label is None:
+        pal2 = P._lab(np.array([[P._rgb(c)] for c in colours], np.uint8))[:, 0]
+        rep["match"] = [round(max((float(np.linalg.norm(hue[i] - pal2[k - 1])) for i, (_, k) in enumerate(plan) if k == j + 1), default=0.0), 1) if share[j] else 0.0 for j in range(n)]
+        was = np.bincount(raw, area, n)                  # a planned colour that was there and is nearly gone: said, not passed over
+        rep["lost"] = [h for h, k in plan if was[k - 1] > 4 and share[k - 1] * area.sum() < 0.4 * was[k - 1]]
+    return lab_f + 1, rep

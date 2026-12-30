@@ -247,6 +247,21 @@ num = Q.flat(np.full_like(im, (240, 226, 190)), info, hues)
 check((num[on] == 1).all(), "cream is white, not olive")
 num = Q.flat(np.full_like(im, (190, 62, 30)), info, ["#5C5A2A", "#F4F4F0", "#EC6A1E", "#402A22", "#1A1A1A"])
 check((num[on] == 2).all(), "a redder orange is still the orange that was asked for")
+# 5.72.1: the second fox on the server: an olive base in #808000 was printed yellow, and pupils were covered as stains
+ball = [dict(c) for c in RACK] + [X.entry(RACK, [3, 3, 4]), X.entry(RACK, [2, 3, 3]), X.entry(RACK, [2, 3, 4])]
+to = dict(D.planned(["#EC6A1E", "#808000", "#4A3020", "#000000", "#FFFFFF"], ball))
+check(to["#808000"] == 6 and to["#EC6A1E"] == 5 and to["#4A3020"] == 7 and to["#000000"] == 2 and to["#FFFFFF"] == 1, f"every planned colour has its own filament or mix: {to}")
+pf = D.Figure(Path(d) / "board.glb", foot=False)
+pf.painted = hues
+pf.stains = [{"from": 1, "to": 5, "seen": [[0, -1, 0]]}]
+want_ = pf.wanted()
+check([h for h, _ in want_] == hues or set(h for h, _ in want_) <= set(hues), want_)
+d5 = P.normalise({"title": "b", "colors": ball, "parts": [{"id": "figure", "shape": "model", "color": 1}]}, None, True, False)
+b5 = D.build_all(d5, pf, None, 0.4, 0.2)
+parts5 = D.coloured(d5, b5, pf, 0.4)
+from printoptions import shares
+got5 = shares(parts5, len(ball))
+check(got5[2] < 1 and got5[5] > 1000 and got5[0] > 50 and not b5["paint"]["lost"], f"olive is the olive mix and nothing of it yellow; the white letters stay though an inspection called them a stain: {got5.round()} {b5['paint']}")
 words, rows_ = D.paint_plan("x", "olive green uniform, dark brown boots, white helmet", plain)
 check([n for n, _ in rows_] == ["olive green", "dark brown", "white"], f"the colours in the user's words: {rows_}")
 # ---------------------------------------------------------------- suggestions in words
