@@ -41,6 +41,10 @@ for p in got[:-1]:
     used = {p["map"][i] for i in (0, 1, 4, 5, 6)}
     check(len(used) == p["colors"] and max(used) <= 4, f"{p['colors']} colours are {p['colors']} real filaments: {p}")
 check(got[1]["map"][0] == 1, "white stays white beside black")
+fox = O.plans(rack + [X.entry(rack, t) for t in ([2, 3, 3], [3, 3, 4], [2, 4])], np.array([3080, 420, 0, 0, 8240, 7160, 1080.]))
+for q in fox[1:4]:
+    check(q["map"][0] != q["map"][1] and q["map"][0] != q["map"][4], f"5.72.1: in {q['colors']} colours the pupils stay off the white and the name off the base: {q['map']}")
+check(fox[0]["map"][0] != 2, "one colour is not black when the model is not")
 
 calls = []
 

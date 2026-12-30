@@ -34,6 +34,7 @@ def plans(cols: list, area: np.ndarray) -> list:
         return []
     lab = X._labs([c["hex"] for c in cols])
     gap = np.linalg.norm(lab[:, None] - lab[None, :len(base)], axis=2)
+    every = np.linalg.norm(lab[:, None] - lab[None], axis=2)
     weight = np.sqrt(area)
     mixed = any(cols[i].get("mix") for i in used)
     out = []
@@ -47,6 +48,11 @@ def plans(cols: list, area: np.ndarray) -> list:
                     if many:
                         to[min(many, key=lambda i: weight[i] * (gap[i, m] - gap[i, to[i]]))] = m
             cost = float((weight * gap[np.arange(len(cols)), to]).sum())
+            # 5.72.1: a white eye and its black pupil both went black. What stood out from each other has to go on doing so, whatever its size
+            for i, j in itertools.combinations(used, 2):
+                cost += 1.5 * min(weight[i], weight[j]) * max(0.0, float(every[i, j]) - 15.0 - float(every[to[i], to[j]]))
+            if k == 1 and lab[s[0], 0] < 30:             # in one colour only light and shadow show the shape: not on black
+                cost += 40.0 * float(weight.sum())
             if len({int(to[i]) for i in used}) == k and (best is None or cost < best[0] - 1e-9):
                 best = (cost, to)
         if not mixed and k >= len(used):                  # that is the design itself

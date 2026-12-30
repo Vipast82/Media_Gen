@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.72.1 (2026-12-29)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the second blank fox coloured on the server with 5.72.0 (job 659ffe826802, 9 min 46 s of work, about 1.5 min of it the comparison).
+
+**What it showed:** letters, fur and tail tip right, the comparison complete (2 h 10 min and 51 g in one colour, 6 h 10 min and 113 g in four, 13 h 26 min and 128 g mixed). But the nose and both
+pupils were white and the olive base yellow. The editor had painted them right; two later steps spoiled them.
+
+- A model painted by plan keeps its planned colours: each goes straight to its nearest filament or mix. They had been sorted like a sculpture's shaded colours, where olive passes for dark yellow.
+- What an inspection calls a stain is no longer painted over on such a model: "black smudges on the paws" had cost it the pupils and the nose.
+- A colour named plainly in the plan (olive green, dark brown) is the one of our own list, not whatever number the prompt LLM gives. A planned colour that is nearly gone at the end is a warning.
+- In fewer colours, parts that stood out from each other go on doing so: two colours had put eyes, pupils, name and base all in black.
+- The views from above and below count less still, so the front decides about the nose.
+
+**What ran:** the painted sheet of that job on the same fox on a PC, up to the print colours: pupils 22.8 and 22.2 mm2, nose 51 mm2 black, base olive all round, 13 patches under 3 mm2. Left: black
+blotches among the dark brown of the paws, a brown mark of 8 mm2 under the chin, a ragged border in the hair. **Not run:** this version on the server; a real print.
+
 ## 5.72.0 (2026-12-29)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. Contains 5.71.1.
 
