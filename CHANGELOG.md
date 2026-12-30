@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.72.3 (2026-12-30)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the fourth blank fox coloured on the server, with 5.72.2 (job 23735806a454, 7 min 58 s), the first that is good enough to print.
+
+**What it showed:** tail, eyes, base and name right. The check of the painted picture had it painted three times and took the best, but was never asked about the scarf, which is white in front and
+orange behind; told that the ear tips are brown, the editor made whole ears brown. A deep shadow under the chin was still read as brown (55 mm2). The inspection took white hair for a hole.
+
+- Dark as painted and white without the model's own shadow: that is white.
+- The colour plan always lists clothes and hair, one colour each, so the check asks about them. A repaint is told that only that part has the colour.
+- The inspection knows the plan by part: a part in its planned colour is no hole or patch.
+- The ground inside an R or an O has the ground's colour.
+
+**What ran:** the rule for deep shadows on six saved painted pictures on a PC: brown under the chin 55 to 0 mm2, pupils unchanged. **Not run:** the new wording of the plan, the repaint and the
+inspection with the real models; a real print.
+
 ## 5.72.2 (2026-12-29)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the third blank fox coloured on the server, with 5.72.1 (job c315fed93a2c, 6 min 29 s).
 

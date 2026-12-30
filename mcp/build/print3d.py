@@ -533,8 +533,9 @@ def settle(design: dict, p: dict) -> dict:
 PAINT_SYSTEM = """You plan how a plain, unpainted 3D model gets its colors. You see it from six sides on one sheet (front, right side, back; left side, top, underside) and get the
 user's wish. Answer with JSON only: {"colors": [2 to 8 plain colors, everything the wish names, each once: {"name":"fox orange","hex":"#EC6A1E"}],
 "painting": "for a painter, part by part, which of these colors goes where. Say every part you can see, those the wish does not name too (give them a fitting color of the list), and which
-part is NOT touched by a color next to it. Clothes, hair, ears, tips and undersides are parts too. Bumps, tufts and folds have the color of the part they are on. Name colors by their names in the list. Do not say what letters or words are on it.",
-"parts": [4 to 12 rows, the parts that are easy to see, one color each: {"part":"where and what it is, in a few words","color":"its name in the list"}]}"""
+part is NOT touched by a color next to it. Every piece of clothing (a scarf, a belt), hair, ears, tips and undersides are parts too: give each ONE color, the same from all
+sides. Bumps, tufts and folds have the color of the part they are on. Name colors by their names in the list. Do not say what letters or words are on it.",
+"parts": [4 to 12 rows, the parts that are easy to see, clothes and hair always among them, one color each: {"part":"where and what it is, in a few words","color":"its name in the list"}]}"""
 SHEET_SYSTEM = """You see one painted 3D model from six sides on one sheet (front, right side, back; left side, top, underside). For each part you are asked about, look at every side that
 shows it and say which color of the list it really has there. Do not guess what it should be: say what you see. Answer with JSON only:
 {"parts": [{"part": "as asked", "color": "name from the list, or: differs, when the sides disagree or it is half one and half another, or: not seen"}]}"""
@@ -616,7 +617,7 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
             best = ((same >= 0.85, -len(wrong), same), a, got, wrong)
         if same > 0.95 and not wrong:
             break
-        again = ". Take special care: " + "; ".join(f"{q} is {c} all over, in every view" for q, c, _ in wrong[:4]) if wrong else ""
+        again = ". Take special care: " + "; ".join(f"{q}: {c}, the same in every view, and only there, what is next to it keeps its own color" for q, c, _ in wrong[:4]) if wrong else ""
     (_, _, same), a, got, wrong = best
     if same < 0.85:
         raise RuntimeError(f"the picture editor changed the model's shape while colouring it (only {100 * same:.0f}% of the outline was kept, three tries); say more simply which part has which colour")
@@ -629,7 +630,7 @@ def paint_it(client, jid: str, job: dict, fig: Figure, how: str, work: Path, not
     if wrong:
         notes.append("the painted picture still differs from the color plan: " + "; ".join(f"{q} should be {c}, " + ("but its sides differ" if s == "differs" else f"looks {s}") for q, c, s in wrong[:5])
                      + ". Look at it before printing; edit_3d_print with paint, naming these parts, paints it anew")
-    return keep, got, [h for _, h in rows]
+    return keep, got, [h for _, h in rows], [f"{q['part']}: {q['color']}" for q in parts]
 
 
 def write_stl(parts: list, dest: Path) -> None:
@@ -831,6 +832,8 @@ def inspect(jid: str, design: dict, built: dict, fig, work: Path, wish: str, sho
         glb = work / "inspect.glb"
         write_glb(coloured(design, built, fig, nozzle, own_colours), design["colors"], glb)
         pics = R.pictures(glb, work)
+        if fig and fig.args.get("parts"):                # 5.72.3: a white tuft of hair was called a hole in the head
+            wish += ". Its colors were planned by part: " + "; ".join(fig.args["parts"]) + ". A part in its planned color is right, however sharp its border: no hole, dent, tear or patch"
         out = R.closely(lambda system, content, tokens: S.with_llm(jid, lambda: S._llm_json(system, content, tokens, 0.1, timeout=420)), mesh3d._img_part, pics, wish,
                         R.belongs(design), lambda t: S._update(jid, progress=t), [x for x in shown or [] if x])
         if out:
@@ -1592,9 +1595,10 @@ text, "3 1/2"),"unit":"mm"|"cm"|"in" or null,"of":"width"|"depth"|"height" ONLY 
 def painted_fig(client, jid: str, job: dict, fig: Figure, how: str, cols: list, work: Path, notes: list) -> tuple:
     """(the Figure in its new colours, the job's files for it)."""
     p = job["params"]
-    glb, plain, hues = paint_it(client, jid, job, fig, how, work, notes)
+    glb, plain, hues, parts = paint_it(client, jid, job, fig, how, work, notes)
     out = Figure(glb, foot=False)
     out.painted = out.args["painted"] = hues
+    out.args["parts"] = parts
     p["figure"] = out.args
     return out, {"sculpt_glb": S._url(glb), "picture_png": S._url(plain)}
 
@@ -1630,7 +1634,7 @@ def run_edit(client, jid: str) -> None:
             fig = Figure(Path(model), fa.get("mm"), fa.get("axis") or "auto", thick=fa.get("thick") or 0.0)
             fig.painted = fa.get("painted") or []
             if fig.painted:
-                fig.args["painted"] = fig.painted
+                fig.args.update(painted=fig.painted, parts=fa.get("parts") or [])
             if fa.get("stains") and not cols:            # the same colours: what was covered stays covered
                 fig.stains = fig.args["stains"] = fa["stains"]
             notes += fig.notes if not old else []

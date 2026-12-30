@@ -266,6 +266,8 @@ check(got5[2] < 1 and got5[5] > 1000 and got5[0] > 50 and not b5["paint"]["lost"
 shade = {**info, "plain": np.where(on, 90, 220).astype(np.uint8)}
 num = Q.read(np.full_like(im, (94, 89, 84)), shade, ["#EC6A1E", "#F4F4F0", "#402A22", "#1A1A1A", "#5C5A2A"]).argmin(-1)
 check((num[on] == 1).all(), "white in shadow is white, not brown")
+num = Q.read(np.full_like(im, (87, 70, 57)), shade, ["#EC6A1E", "#F4F4F0", "#402A22", "#1A1A1A", "#5C5A2A"]).argmin(-1)
+check((num[on] == 1).all(), "white in deep shadow is white too")
 num = Q.read(np.full_like(im, (24, 22, 22)), shade, ["#EC6A1E", "#F4F4F0", "#402A22", "#1A1A1A", "#5C5A2A"]).argmin(-1)
 check((num[on] == 3).all(), "black in shadow stays black")
 g.save(Path(d) / "sheet_seen.png")

@@ -145,7 +145,12 @@ def costs(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
 def read(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
     """costs() of the painted sheet as it is and without the plain model's shadows, both counted: the editor keeps those shadows in some places and not in others."""
     im = aligned(im, info)
-    return (costs(im, info, hues) + costs(evened(im, info), info, hues)) / 2
+    was, lit = costs(im, info, hues), costs(evened(im, info), info, hues)
+    # 5.72.3: a deep shadow (87, 70, 57) under a white chin was still brown in the average. Dark as it is and white without the shadow: it is white
+    import printshape as P
+    light = P._lab(np.array([[P._rgb(h) for h in hues]], np.uint8))[0, :, 0]
+    deep = (light[was.argmin(-1)] < 35) & (light[lit.argmin(-1)] > 80)
+    return np.where(deep[..., None], lit, (was + lit) / 2)
 
 
 def flat(im: np.ndarray, info: dict, hues: list) -> np.ndarray:
@@ -268,6 +273,9 @@ def by_shape(v: np.ndarray, f: np.ndarray, lab: np.ndarray, count: int, seen: np
         height = float(best * 0.05)
         done[near] = done[g] = True
         lab[face == g] = ground
+        hole = np.flatnonzero((nrm @ nrm[g] > 0.9995) & (np.abs(off - off[g]) < 0.05) & (size < 0.1 * size[g]) & ((mid > lo) & (mid < hi)).all(1))
+        lab[np.isin(face, hole)] = ground                # the ground inside an R or an O
+        done[hole] = True
         # the letters: their fronts, and their sides down to the ground
         fronts = np.isin(face, near)
         c = v[f].mean(1)
