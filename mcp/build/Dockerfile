@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 RUN pip install --no-cache-dir "mcp>=1.30,<2" "httpx>=0.27" "python-multipart>=0.0.9" \
         "playwright==1.56.0" "faster-whisper>=1.2,<2" "rapidocr-onnxruntime>=1.3,<2" "opencv-python-headless>=4.10,<5" \
         "numpy>=1.26,<3" "trimesh>=4.5,<5" "scipy>=1.13,<2" "pillow>=10" "shapely>=2.0,<3" "mapbox_earcut>=1.0,<3" \
-        "vtracer==0.6.15" "pypdf>=6,<7" "python-docx>=1.1,<2" "rtree>=1.2,<2" \
+        "vtracer==1.1.0" "pypdf>=6,<7" "python-docx>=1.1,<2" "rtree>=1.2,<2" \
         "manifold3d>=4.0,<5" "fonttools>=4.50,<5" "scikit-image>=0.24,<1" \
     && pip uninstall -y opencv-python opencv-contrib-python \
     && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10,<5" \

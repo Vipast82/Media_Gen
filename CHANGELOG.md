@@ -1,5 +1,23 @@
 # Changelog
 
+## 5.73.0 (2026-12-30)
+Deploy: `bash deploy.sh mcp`. The slicer is unchanged. The image installs its Python packages again (vtracer 1.1.0), so this build takes longer than usual.
+
+**Picture to SVG** (`image_to_svg`):
+
+- vtracer 0.6.15 to 1.1.0. Files are a third to a half of the size at the same look.
+- The `logo` preset picks its colours in a new way. It used median cut, which goes by the number of pixels: a small orange sun came out cream, an orange fox brown, and small text fell apart. Now the
+  even areas name the colours, thin text and lines get theirs, and a soft edge goes to one of the two shapes beside it. `illustration` with a number of colours does the same.
+- Flat pictures and line drawings are enlarged up to 4 times before tracing. The SVG keeps the size of the picture it came from, also when that is over 2048 px.
+- New preset `strokes`: a line drawing as single lines with a width, for pen plotters and engraving.
+- See-through parts count as paper in `line_art`; they came out black.
+- The job says when a picture is shaded (use `illustration`) or small (small text can be rough).
+
+**What ran:** the tracing code on a PC, pictures looked at. Closeness to the original (PSNR, dB; higher is closer) and size, 5.72.4 to 5.73.0: flat logo 24.8 to 32.1 dB, 30 to 9 KB; line drawing 23.6 to
+28.6 dB, 13 to 4 KB; fox in 8 colours 23.4 to 25.9 dB, 129 to 381 KB (it has its colours now); fox as `illustration` 28.3 to 28.0 dB, 1,887 to 820 KB; bakery in 8 colours 20.5 to 22.2 dB, 1,583 to 456 KB;
+poster in 8 colours 22.8 to 21.5 dB, 1,665 to 454 KB (the grain is gone, fine lines too). **Known limits:** text a few pixels high in a small or heavily compressed JPEG stays rough. **Not run:** any of this on
+the server.
+
 ## 5.72.4 (2026-12-30)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. From the fifth blank fox coloured on the server, with 5.72.3 (job 381b7f6278f6, 8 min 40 s): good enough to print, scarf in one colour, nothing
 brown under the chin, the name clean.
