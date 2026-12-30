@@ -8,7 +8,7 @@ dub_video     transcribe (faster-whisper) -> translate line by line with the pro
 create_podcast topic / text / documents -> outline and a two-host script with the prompt LLM -> generate_dialogue per
               segment -> intro and outro music (Stable Audio) -> one episode levelled to -16 LUFS with chapters, plus
               transcript and show notes.
-image_to_svg  vtracer (MIT) with presets for logos, illustrations, pixel art and line art; optional BiRefNet cut-out
+image_to_svg  vtracer (MIT) with presets for logos, illustrations, pixel art, line art and single strokes; optional BiRefNet cut-out
               first; a PNG preview drawn from the SVG.
 paint_image   FLUX 3 Klein repaints a masked part of a picture (inpaint) or new canvas around it (outpaint); the
               rest of the picture stays pixel for pixel."""
@@ -922,54 +922,200 @@ def run_podcast(client, jid: str) -> None:
 
 
 # ================================================================== image_to_svg
+# 5.73.0: vtracer 1.1 (a rewrite: other option names, max_colors, simplify, centre lines). "speckle" is in pixels of the
+# picture as given; a picture enlarged k times gets k times as much.
 SVG_PRESETS = {
-    "logo": dict(colormode="color", hierarchical="stacked", mode="spline", filter_speckle=8, color_precision=5,
-                 layer_difference=32, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=6),
-    "illustration": dict(colormode="color", hierarchical="stacked", mode="spline", filter_speckle=4, color_precision=6,
-                         layer_difference=16, corner_threshold=60, length_threshold=4.0, splice_threshold=45,
-                         path_precision=6),
-    "photo": dict(colormode="color", hierarchical="stacked", mode="spline", filter_speckle=6, color_precision=7,
-                  layer_difference=8, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=5),
-    "pixel_art": dict(colormode="color", hierarchical="cutout", mode="none", filter_speckle=0, color_precision=8,
-                      layer_difference=1, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=2),
-    "line_art": dict(colormode="binary", hierarchical="stacked", mode="spline", filter_speckle=6, color_precision=6,
-                     layer_difference=16, corner_threshold=60, length_threshold=4.0, splice_threshold=45, path_precision=6),
+    "logo": dict(clustering="color-cluster", hierarchical="stacked", mode="spline", simplify=1.0),
+    "illustration": dict(clustering="color-cluster", hierarchical="stacked", mode="spline", filter_speckle=4,
+                         color_precision=6, layer_difference=16, simplify=0.5),
+    "photo": dict(clustering="color-cluster", hierarchical="stacked", mode="spline", filter_speckle=6, color_precision=7,
+                  layer_difference=8, simplify=0.5),
+    "pixel_art": dict(clustering="color-cluster", hierarchical="cutout", mode="pixel", filter_speckle=0,
+                      color_precision=8, layer_difference=0),
+    "line_art": dict(clustering="bw", mode="spline", simplify=1.0),
+    "strokes": dict(clustering="bw", mode="lineart", simplify=0.5),
 }
+SVG_SIDE = 2048                  # pictures are traced at up to this size, small flat ones enlarged up to 4 times
+SVG_FLAT = 0.5                   # at least this share in even patches: flat art, not shaded or photographed
 
 
-def _quantize(path: Path, colors: int, dest: Path) -> Path:
-    """Flatten a picture to a few colours (keeps alpha): clean flat areas make clean vector shapes."""
-    im = Image.open(path).convert("RGBA")
-    alpha = im.getchannel("A")
-    rgb = im.convert("RGB").filter(ImageFilter.MedianFilter(3))
-    q = rgb.quantize(colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).convert("RGB")
-    out = q.convert("RGBA")
-    out.putalpha(alpha.point(lambda v: 255 if v >= 128 else 0))
-    out.save(dest)
-    return dest
+def _lab(rgb) -> np.ndarray:
+    import cv2
+    return cv2.cvtColor((np.asarray(rgb, np.float32) / 255).reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3)
 
 
-def vectorize(src: Path, dest: Path, preset: str, colors: Optional[int], work: Path, max_side: int = 2048) -> dict:
+def _color_bins(px: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The colours of some pixels in steps of 8: mean colour and number of pixels of each step."""
+    q = (px >> 3).astype(np.int32)
+    key = q[:, 0] << 10 | q[:, 1] << 5 | q[:, 2]
+    cnt = np.bincount(key, minlength=1 << 15)
+    tot = np.stack([np.bincount(key, weights=px[:, i], minlength=1 << 15) for i in range(3)], 1)
+    idx = np.flatnonzero(cnt)
+    return tot[idx] / cnt[idx, None], cnt[idx].astype(float)
+
+
+def _color_groups(cols: np.ndarray, cnt: np.ndarray, reach: float) -> tuple[np.ndarray, np.ndarray]:
+    """Colours that look the same (Lab distance under `reach`) taken together, the most common first."""
+    labs, left, out = _lab(cols), np.ones(len(cols), bool), []
+    while left.any():
+        i = int(np.argmax(np.where(left, cnt, -1)))
+        near = left & (np.linalg.norm(labs - labs[i], axis=1) < reach)
+        near[i] = True
+        out.append((cnt[near].sum(), (cols[near] * cnt[near, None]).sum(0) / cnt[near].sum()))
+        left &= ~near
+    out.sort(key=lambda t: -t[0])
+    return np.array([c for _, c in out]), np.array([w for w, _ in out])
+
+
+def _off_blends(cols: np.ndarray, pal: np.ndarray) -> np.ndarray:
+    """How far each colour is from the nearest blend of two palette colours. The soft edge between two shapes is such a
+    blend; a colour far from all of them is one of the picture's own."""
+    best = np.linalg.norm(cols[:, None] - pal[None], axis=2).min(1)
+    for i in range(len(pal)):
+        for j in range(i):
+            d = pal[j] - pal[i]
+            t = np.clip(((cols - pal[i]) @ d) / max(1e-6, d @ d), 0, 1)
+            best = np.minimum(best, np.linalg.norm(cols - pal[i] - t[:, None] * d, axis=1))
+    return best
+
+
+def _even_patches(rgb: np.ndarray, opaque: np.ndarray) -> np.ndarray:
+    import cv2
+    k = np.ones((3, 3), np.uint8)
+    return ((cv2.dilate(rgb, k).astype(np.int16) - cv2.erode(rgb, k)).max(axis=2) <= 10) & opaque
+
+
+def _palette(rgb: np.ndarray, opaque: np.ndarray, n: int, flat: bool) -> tuple[np.ndarray, int]:
+    """Up to n colours that stand for the picture, and how many of them fill areas (the rest are only in thin strokes).
+
+    Median cut (until 5.72) splits by how many pixels there are, so a small sun got the colour of the mountains and an
+    orange fox came out brown. Here the even patches name the colours, few pixels count for more than their number, and
+    soft edges and JPEG noise get none."""
+    total = max(1, int(opaque.sum()))
+    even = _even_patches(rgb, opaque)
+    pal, w = _color_groups(*_color_bins(rgb[even] if flat and even.any() else rgb[opaque]), 9)
+    keep = w >= max(4, total * 0.0002)
+    keep[0] = True
+    pal, w = pal[keep], w[keep]
+    if flat:
+        own = [0]
+        for i in range(1, len(pal)):
+            if w[i] >= total * 0.005 or _off_blends(pal[i:i + 1], pal[own])[0] > 40:
+                own.append(i)
+        pal, w = pal[own], w[own]
+    if len(pal) > n:
+        labs, weight, pick = _lab(pal), np.sqrt(w), [0]
+        while len(pick) < n:
+            d = np.min([np.linalg.norm(labs - labs[i], axis=1) for i in pick], axis=0)
+            pick.append(int(np.argmax(d * d * weight)))
+        cen = labs[pick]
+        for _ in range(12):
+            who = np.linalg.norm(labs[:, None] - cen[None], axis=2).argmin(1)
+            cen = np.array([np.average(labs[who == i], axis=0, weights=weight[who == i]) if (who == i).any() else cen[i]
+                            for i in range(n)])
+        pal = np.array([np.average(pal[who == i], axis=0, weights=w[who == i]) for i in range(n) if (who == i).any()])
+        return pal, len(pal)
+    solid = len(pal)
+    if flat:                     # small text and hairlines have no even patch: look for what no blend explains
+        cols, cnt = _color_bins(rgb[opaque])
+        while len(pal) < n:
+            far = _off_blends(cols, pal)
+            odd = (far > 60) & (np.linalg.norm(_lab(cols)[:, None] - _lab(pal)[None], axis=2).min(1) > 25)
+            if cnt[odd].sum() < max(12, total * 0.0002):
+                break
+            order = np.flatnonzero(odd)[np.argsort(far[odd])]
+            edge = far[order[np.searchsorted(np.cumsum(cnt[order]), 0.6 * cnt[order].sum())]]
+            sel = odd & (far >= edge)
+            pal = np.vstack([pal, _color_groups(cols[sel], cnt[sel], 15)[0][:1]])
+    return pal, solid
+
+
+def _snap(rgb: np.ndarray, opaque: np.ndarray, pal: np.ndarray, solid: int, reach: int) -> np.ndarray:
+    """The palette number of every pixel. A colour can only be given near a real patch of it, so the soft edge between
+    two shapes goes to one of the two and never to a third colour that happens to lie between them."""
+    import cv2
+    h, w = rgb.shape[:2]
+    flat = rgb.reshape(-1, 3).astype(np.float32)
+    dist = np.stack([((flat - c.astype(np.float32)) ** 2).sum(1) for c in pal]).reshape(len(pal), h, w)
+    near, sure = dist.argmin(0), (dist.min(0) < 24 ** 2) & opaque
+    k3 = np.ones((3, 3), np.uint8)
+    grow, wide = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (m * reach + 1,) * 2) for m in (2, 4))
+    for i in range(len(pal)):
+        if i < solid:
+            m = cv2.dilate(cv2.morphologyEx((sure & (near == i)).astype(np.uint8), cv2.MORPH_OPEN, k3), grow)
+        else:                    # a thin stroke is half blend: look further, and let it win a little early
+            m = cv2.dilate(cv2.morphologyEx(((dist[i] < 60 ** 2) & opaque).astype(np.uint8), cv2.MORPH_OPEN, k3), wide)
+            dist[i] *= 0.35
+        dist[i][m == 0] += 1e6
+    return dist.argmin(0)
+
+
+def _solid_edges(im: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    """RGB and the see-through mask. The colour under see-through pixels (often black) is replaced by the nearest
+    visible one, so it doesn't bleed into the edge when the picture is resized."""
+    from scipy import ndimage
+    a = np.asarray(im.convert("RGBA"))
+    rgb, alpha = a[..., :3].copy(), a[..., 3]
+    if alpha.min() < 255 and alpha.max() >= 128:
+        idx = ndimage.distance_transform_edt(alpha < 250 if (alpha >= 250).any() else alpha < 128,
+                                             return_distances=False, return_indices=True)
+        rgb = rgb[tuple(idx)]
+    return rgb, alpha
+
+
+def vectorize(src: Path, dest: Path, preset: str, colors: Optional[int], work: Path, max_side: int = SVG_SIDE) -> dict:
     import vtracer
-    im = Image.open(src)
-    if max(im.size) > max_side:
-        k = max_side / max(im.size)
-        im = im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS)
-    pre = work / "svg_in.png"
-    im.save(pre)
-    if preset == "pixel_art":
-        cfg = dict(SVG_PRESETS[preset])
-    else:
-        cfg = dict(SVG_PRESETS[preset])
-        if colors and preset in ("logo", "illustration"):
-            pre = _quantize(pre, int(colors), work / "svg_q.png")
-    vtracer.convert_image_to_svg_py(str(pre), str(dest), **cfg)
-    text = dest.read_text()
-    w, h = Image.open(pre).size
-    if "viewBox" not in text[:400]:
-        text = re.sub(r"<svg ", f'<svg viewBox="0 0 {w} {h}" ', text, count=1)
-        dest.write_text(text)
-    return {"paths": text.count("<path"), "bytes": dest.stat().st_size, "width": w, "height": h}
+    with Image.open(src) as f:
+        im = f.convert("RGBA")
+    W, H = im.size
+    cfg, k, shaded = dict(SVG_PRESETS[preset]), 1.0, False
+    if max(W, H) > max_side:
+        k = max_side / max(W, H)
+        im = im.resize((max(1, round(W * k)), max(1, round(H * k))),
+                       Image.NEAREST if preset == "pixel_art" else Image.LANCZOS)
+    if preset in ("line_art", "strokes"):        # what is see-through is paper, not ink
+        paper = Image.new("RGBA", im.size, "white")
+        paper.alpha_composite(im)
+        im = paper
+    flatten = bool(colors) and preset in ("logo", "illustration")
+    rgb, alpha = _solid_edges(im)
+    if flatten:
+        opaque = alpha >= 128
+        if not opaque.any():
+            raise RuntimeError("the picture is empty (every pixel is see-through)")
+        shaded = _even_patches(rgb, opaque).sum() < SVG_FLAT * opaque.sum()
+    if preset in ("line_art", "strokes") or (flatten and not shaded):
+        # 5.73.0: small text and thin strokes keep their shape when the picture is enlarged before it is traced
+        up = min(4, max_side // max(im.size))
+        if up > 1:
+            size = (im.width * up, im.height * up)
+            rgb = np.asarray(Image.fromarray(rgb).resize(size, Image.LANCZOS))
+            alpha = np.asarray(Image.fromarray(alpha).resize(size, Image.LANCZOS))
+            k = float(up)
+    if flatten:
+        if shaded:
+            rgb = np.asarray(Image.fromarray(rgb).filter(ImageFilter.MedianFilter(5)))
+        opaque = alpha >= 128
+        pal, solid = _palette(rgb, opaque, int(colors), not shaded)
+        pal8 = np.clip(np.round(pal), 0, 255).astype(np.uint8)
+        rgb = pal8[_snap(rgb, opaque, pal, solid, max(2, int(k) + 1))]
+        cfg.update(palette=["#%02x%02x%02x" % tuple(c) for c in pal8], filter_speckle=max(4, int(2 * k)))
+        for key in ("color_precision", "layer_difference"):
+            cfg.pop(key, None)
+    elif preset in ("line_art", "strokes"):
+        cfg["filter_speckle"] = max(6, int(4 * k)) if preset == "line_art" else max(4, int(2 * k))
+    alpha = np.where(alpha >= 128, 255, 0).astype(np.uint8)
+    h, w = alpha.shape
+    text = vtracer.convert_pixels(np.dstack([rgb, alpha]).tobytes(), w, h,
+                                  vtracer.Config(optimize=2, path_precision=1 if k > 1 else 2, **cfg))
+    # the size of the picture as given; the drawing's own units may be finer
+    text, n = re.subn(r'(<svg\b[^>]*?) width="[^"]*" height="[^"]*"',
+                      rf'\1 width="{W}" height="{H}" viewBox="0 0 {w} {h}"', text, count=1)
+    if n != 1:
+        raise RuntimeError("the tracer's file has no size (another version of vtracer?)")
+    dest.write_text(text, encoding="utf-8")
+    return {"paths": text.count("<path"), "bytes": dest.stat().st_size, "width": W, "height": H, "shaded": bool(shaded),
+            "colors": len(set(re.findall(r"#[0-9a-fA-F]{6}\b", text)))}
 
 
 def svg_preview(svg: Path, dest: Path, size: int = 1024) -> Optional[Path]:
@@ -1022,8 +1168,13 @@ def run_svg(client, jid: str) -> None:
     pv = svg_preview(svg, folder / f"{base}_preview.png")
     if pv:
         files["preview_png"] = S._url(pv)
-    notes = [f"{stats['paths']:,} shapes, {stats['bytes'] / 1024:.0f} KB, {stats['width']}x{stats['height']} canvas, preset "
-             f"\"{p['preset']}\"" + (f", {p['colors']} colours" if p.get("colors") else "")]
+    notes = [f"{stats['paths']:,} shapes, {max(1, round(stats['bytes'] / 1024))} KB, {stats['width']}x{stats['height']} canvas, "
+             f"preset \"{p['preset']}\"" + (f", {stats['colors']} colours" if p.get("colors") else "")]
+    if stats["shaded"]:
+        notes.append(f"This picture is shaded or photographed, so flattening it to {p['colors']} colours loses detail. "
+                     "Preset \"illustration\" with no number of colours keeps the shading.")
+    if min(stats["width"], stats["height"]) < 256 and p["preset"] != "pixel_art":
+        notes.append("The picture is small: tiny text and fine lines can come out rough. A larger copy gives a cleaner SVG.")
     if stats["bytes"] > 2_000_000:
         notes.append("WARNING: a large SVG (many small shapes). For a cleaner file use preset \"logo\" with fewer "
                      "colours, or a simpler picture.")
@@ -1174,8 +1325,9 @@ About 2-4 minutes of work per minute of episode."""
 DOC_SVG = """Turn a picture into a scalable vector graphic (SVG) with vtracer (MIT): logos, icons, stickers, flat
 illustrations, pixel art. Gives the .svg and a PNG preview drawn from it.
 image: a job_id, upload: or link. preset: "logo" (default: few flat colours, smooth curves), "illustration",
-"photo" (many layers, large file), "pixel_art" (exact square pixels), "line_art" (black and white).
-colors: for logo/illustration, flatten to this many colours first (2-32; default 8 for logo).
+"photo" (many layers, large file), "pixel_art" (exact square pixels), "line_art" (black and white, filled outlines),
+"strokes" (a black-and-white line drawing as single lines with a width, for pen plotters and engraving).
+colors: for logo/illustration, flatten to at most this many colours (2-32; default 8 for logo).
 remove_background: cut the subject out first (BiRefNet) so the SVG has no background.
 Seconds on the CPU (a few more with remove_background)."""
 
@@ -1200,7 +1352,7 @@ def register(server) -> None:
     S.LIGHT_WORKFLOWS.add("svg")
     for wf in ("dub", "podcast"):
         S.RUN_TIMEOUTS[wf] = 4 * 3600
-    S.MODEL_LICENSES.update({"vtracer": "MIT"})
+    S.MODEL_LICENSES.update({"vtracer": "MIT or Apache-2.0"})
     mcp = S.mcp
     lib_note = "\n" + S.LIBRARY_NOTE + "\nseed, name: optional."
 
@@ -1309,7 +1461,7 @@ def register(server) -> None:
 
     @mcp.tool(description=DOC_SVG + lib_note)
     def image_to_svg(image: str, library: str,
-                     preset: Literal["logo", "illustration", "photo", "pixel_art", "line_art"] = "logo",
+                     preset: Literal["logo", "illustration", "photo", "pixel_art", "line_art", "strokes"] = "logo",
                      colors: Optional[int] = None, remove_background: bool = False, name: Optional[str] = None) -> str:
         local = S._media(image, "image", "image")
         if colors is not None:
