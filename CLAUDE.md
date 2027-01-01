@@ -11,7 +11,7 @@ to work on it. `docs/HANDOFF.md` holds the current state and the open items. Hos
 |---|---|
 | `mcp/build/` | The server image. `server.py` (job store, queue lanes, most tools), `webui.py` (console API), `ui/index.html` (the whole console, one file), one module per feature area. |
 | `mcp/workflows/` | ComfyUI graphs kept as JSON. Most graphs are built in Python (`build_*` functions). |
-| `mcp/tests/` | `check_*.py`: plain scripts, no pytest, no GPU. Each prints a last line ending in "passed". |
+| `mcp/tests/` | `check_*.py`: plain scripts, no pytest, no GPU. Each prints a last line ending in "passed". GitHub runs them on pull requests (`.github/workflows/tests.yml`). |
 | `comfyui/` | ComfyUI image, entrypoint, and `addons/ComfyUI-MediaGen` (our own nodes and patches). |
 | `singer/`, `levo/`, `rig/`, `puppet/`, `slicer/` | Helper services, each its own image. |
 | `deploy.sh` | Rebuilds and restarts parts on the server: `mcp comfyui levo singer rig puppet slicer addons all`. |
@@ -29,6 +29,8 @@ one), its file name on the `COPY` line of `mcp/build/Dockerfile` (a test fails o
 - A runner marks its job started, does its steps, writes files under `S._dest(library, kind)`, calls `S._sidecar`
   and ends with `S._update(jid, status="done", files=..., notes=...)`. `S._sidecar(path)` writes `<path stem>.json`:
   never give it a result that is itself a `.json` file unless the details belong in that file.
+- Python packages of the server image: `mcp/build/requirements.in` and the exact versions in `requirements.lock`; `docs/HANDOFF.md` says how to renew them.
+- A new tool belongs in a group of `mcp_compat.CHAT_GROUPS` (a test fails otherwise).
 - Model files: `requirements.py` (`SOURCES`, `SETS`, `needs()`); a module adds its own in `register`.
 - A setting is an environment variable read in a module-level line (`X = os.environ.get("X", ...)`) or per call, and has an entry
   in `livesettings.py`: `LIVE` (on the Settings page; the line is run again when it changes) or `FIXED` (needs a restart, with
@@ -40,7 +42,7 @@ one), its file name on the `COPY` line of `mcp/build/Dockerfile` (a test fails o
 
 ## Tests
 
-`bash tools/run_tests.sh` runs every check with a fresh state folder and prints the failures. Two files fail on a
+`bash tools/run_tests.sh` (`JOBS=4` for four at a time) runs every check with a fresh state folder and prints the failures. Two files fail on a
 machine without PyTorch or the picture fixtures (`check_5626.py`, `check_qa3d_strict.py`); everything else must pass.
 One file: `python3 mcp/tests/check_<name>.py`. When a bug is found on the server, add the case to a test first.
 

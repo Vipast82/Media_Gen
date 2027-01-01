@@ -1,5 +1,41 @@
 # Changelog
 
+## 5.74.0 (2027-01-01)
+Deploy: `bash deploy.sh mcp levo singer rig puppet`. `bash deploy.sh mcp` alone brings everything but the fix to the four helper services, whose builds can take long when Docker's
+build cache is empty. The slicer and ComfyUI are unchanged. The server image installs its Python packages again, so its build takes longer than usual.
+From a review of the whole project.
+
+**Private libraries and safety:**
+
+- A private library keeps its PIN after it is removed from the list: jobs and files that were kept stay hidden, and only a private library can get that name again.
+- ComfyUI forgets the prompt and inputs of a private step also when the step fails or is cancelled.
+- An upload or ComfyUI input that a private job or a step of a longer job uses can't be deleted under it.
+- An empty selection in the trash empties nothing. It used to mean all of it.
+- The file with the notice address and token can be read by the server only.
+
+**Reliability:**
+
+- Every Python package of the server image has a fixed version (`requirements.lock`). A rebuild used to take whatever was newest that day.
+- Song, singer, rig and puppet services: an error while a job is being started no longer leaves the service "busy" until its next restart.
+- A job that was running at a restart is taken up again five times at most.
+- `deploy.sh` saves settings, voices and the job list first (`backups/`, without keys, the five newest stay), asks when jobs are running (`--wait`, `--now`), and keeps the image that ran
+  before: `bash deploy.sh back` starts it again.
+- 3D assemblies: a loose disc that the segmentation cut into halves is no longer left out of its wheel.
+- Playthrough review finds short freezes in small 60 fps recordings.
+- GitHub runs the tests on every pull request.
+
+**Chat and console:**
+
+- Settings, Tools for chat: switch off groups of tools that a chat does not need. All of them take about 56,000 tokens of a model's memory; 3D models and 3D printing together are about 19,500 of those.
+  Everything is on as delivered. The console keeps all tools. Chat programs see a change when they connect again.
+- The three 3D print forms have short texts for people, and the finer settings are under More options.
+- Settings, Clean-up: finished jobs can leave the job list after a number of days (off as delivered; files, projects and private libraries stay).
+- "Work here" buttons are read out with the same words they show.
+
+**What ran:** the tests away from the server (105 of 107 files pass; the other two need PyTorch or pictures that are not in the repository), among them the real web server with locked and unlocked browsers, the four helper services' request handling, `deploy.sh` with a stand-in for Docker, and every console page in a
+browser at two sizes (no accessibility findings, no script errors). Two tests that had failed for a long time (`check_5630_3d.py`, `check_glasses.py`) used test models with cracks in them; they are repaired.
+**Not run:** the image builds, a deploy, and anything on the server.
+
 ## 5.73.0 (2026-12-30)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. The image installs its Python packages again (vtracer 1.1.0), so this build takes longer than usual.
 

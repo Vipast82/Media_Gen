@@ -62,7 +62,14 @@ def write_status(jid: str, **fields):
 
 def run(jid: str):
     d = WORK / jid
-    logf = open(d / "job.log", "a")
+    try:
+        logf = open(d / "job.log", "a")
+    except OSError as exc:
+        with _lock:
+            _busy.update(id=None, proc=None)
+        log(jid, "could not start:", exc)
+        write_status(jid, state="failed", error=f"could not write the job's log: {exc}")
+        return
     try:
         try:
             with _lock:
@@ -145,12 +152,19 @@ class Handler(BaseHTTPRequestHandler):
                 if _busy["id"]:
                     return self.send_json(409, {"error": "busy", "busy": _busy["id"]})
                 _busy["id"] = j
-            d = WORK / j
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "spec.json").write_text(json.dumps(spec))
-            (d / "status.json").unlink(missing_ok=True)
-            write_status(j, state="queued", progress="queued", kind=spec["kind"])
-            threading.Thread(target=run, args=(j,), daemon=True).start()
+            try:
+                d = WORK / j
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "spec.json").write_text(json.dumps(spec))
+                (d / "status.json").unlink(missing_ok=True)
+                write_status(j, state="queued", progress="queued", kind=spec["kind"])
+                threading.Thread(target=run, args=(j,), daemon=True).start()
+            except Exception as exc:  # noqa: BLE001      5.74.0: a full disk here left the service "busy" until a restart
+                with _lock:
+                    if _busy["id"] == j:
+                        _busy.update(id=None, proc=None)
+                log(j, "could not start:", exc)
+                return self.send_json(500, {"error": f"could not start the job: {exc}"[:300]})
             log(j, "started", spec["kind"])
             return self.send_json(202, read_status(j))
         if self.path.startswith("/cancel/"):

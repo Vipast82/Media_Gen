@@ -1803,6 +1803,45 @@ async function loadVoices() {
   state.voices = (await api("/api/voices")).voices;
   return state.voices;
 }
+/* 5.74.0: the tools' own texts are written for chat models. Forms listed here have texts for the person filling them in;
+   fields not listed keep the tool's text. */
+const PRINT_TEXT = {
+  words: "Text to put on it. It is spelled exactly as you type it.",
+  drawing: "A drawing or sketch with the sizes written on it. Every size is measured on the result.",
+  filaments: "Up to 4, for this print only, for example: white, matte black, red PETG. One can be a support, such as dissolvable support. Leave empty to use what is loaded (Settings, 3D printing).",
+  width: "Overall width, for example 90, 9 cm or 3 1/2 in.", depth: "Overall depth, front to back.", height: "Overall height. For a figure this is usually the only size to give.",
+  dimensions: "Other sizes in words, for example: hole 5 mm, 12 mm from the left edge.",
+  units: "What a number without a unit means.", size_mm: "Makes the whole thing this large, in mm.", size_of: "Which side that size is. Auto is the longest side.",
+  supports: "Auto adds them where something hangs over.", support_style: "Tree is easier to remove, normal is steadier.",
+  support_use: "Only with a support filament. All makes the whole support of it; interface only where it touches the print.",
+  support_angle: "Parts that hang over flatter than this get a support. 40 degrees is usual.",
+  material: "The plastic, for filaments that don't name one.", nozzle: "0.2 gives finer lettering and takes longer.", quality: "How thin the layers are.",
+  layer_mm: "Sets the layer height exactly.", strength: "For parts that carry weight choose strong.", infill: "Percent. Overrides the strength.", walls: "Number of outlines. Overrides the strength.",
+  mix: "Makes more colours from thin layers of two or three filaments in turns. Off prints faster.", brim: "A thin rim that helps it stick to the plate.",
+  ironing: "Smoother top faces.", fuzzy_skin: "A rough, matte outside that hides the layers.", copies: "How many on one plate.",
+  split: "Auto cuts things over 270 mm into pieces that fit together with pins.", orient: "Best lays it on the side that needs the fewest supports.",
+  compare: "Also works out time and filament for 1, 2, 3 and 4 colours. Takes a few minutes more.",
+  review: "Looks at it from all sides before you get it, and repairs what it finds.", seed: "The same number gives the same result again.", name: "Name of the files.",
+};
+const FORM_TEXT = {
+  create_3d_print: {
+    intro: "Describe what you want, or add a picture or a drawing. You get a file to open in Snapmaker Orca, pictures of all its sides, the print time and the filament needed. Nothing is sent to the printer.",
+    help: {...PRINT_TEXT, prompt: "What to make, what it is for, and the sizes that matter.", image: "A picture, logo or photo to go by.",
+      kind: "Auto decides. Shape is for exact things such as signs, boxes and holders. Figure is for characters and animals and takes 20 to 60 minutes. Fit test and color chart are small test prints.",
+      base: "For a figure: what it stands on. Words go on the front of a rectangular base.", simplify: "Redraws the picture in plain colours first, which prints better.",
+      design: "Only to build a design again from an earlier job."},
+  },
+  edit_3d_print: {
+    intro: "Pick an earlier print or a 3D file and say what should be different. What you leave out stays as it was.",
+    help: {...PRINT_TEXT, model: "An earlier print, or a .3mf, .stl, .glb or .obj file.", change: "For example: add a key ring hole, or make the base round.",
+      paint: "Colours for a model that has none, by part. For example: green jacket, tan boots, light skin.", image: "A picture or logo to put on it.",
+      filaments: "New colours for this print. Leave empty to keep them."},
+  },
+  check_3d_print: {
+    intro: "Checks whether a 3D file will print well: size, holes, thin walls, loose parts and supports, with a test slice for time and filament. The shape is not changed.",
+    help: {...PRINT_TEXT, model: "An earlier print, or a .3mf, .stl, .glb or .obj file."},
+  },
+};
 async function pgCreate(main, [toolArg]) {
   const tools = await loadTools();
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
@@ -1815,7 +1854,8 @@ async function pgCreate(main, [toolArg]) {
     state.popt = await api("/api/private/options?library=" + encodeURIComponent(lib));
   }
   const t = byName[name];
-  const {help, intro} = parseHelp(t.description);
+  const own = FORM_TEXT[name], parsed = parseHelp(t.description);
+  const help = parsed.help, intro = own ? [own.intro] : parsed.intro;
   const props = t.schema.properties || {}, req = new Set(t.schema.required || []);
   let prefill = null;
   try { prefill = JSON.parse(sessionStorage.getItem("mg_prefill") || "null"); } catch {}
@@ -1842,7 +1882,7 @@ async function pgCreate(main, [toolArg]) {
     ? ["preset", ...order.filter(k => ["prompt","library","engine","model","negative_prompt","loras","reference","image","aspect_ratio","duration_seconds","resolution","candidates","picture_preset"].includes(k) && !(k === "negative_prompt" && !PRIVATE_RAW.has(name)))].filter(k => props[k])
     : order.filter(k => req.has(k) || ["project","library","shots","cast","model","engine","duration_seconds","voice","voice_description","lyrics","instrumental","resolution","aspect_ratio","transparent_background",
     "topic","script","story","scenes","steps","panels","characters","character","photo","format","output","title","singer_image","analysis","change_picture","shaded_render","query","kind","read_text","contains","tool","formats","print_size_mm","items","poses","views","material","language","voice","speaker_consent","likeness_consent","voice_consent","voice_b","dance_video","music","song","audio","topic","documents","minutes","preset","mask","region","expand_left","expand_right","expand_top","expand_bottom"].includes(k)
-      || (["image","drawing","prompt","words","filaments","width","depth","height","dimensions","supports","kind","change","paint","mix","quality","strength"].includes(k) && /_3d_print$/.test(name))
+      || (["image","drawing","prompt","words","filaments","width","depth","height","dimensions","kind","change","paint"].includes(k) && /_3d_print$/.test(name))
       || (k === "image" && name === "create_3d_assembly"));
   const extra = order.filter(k => !main1.includes(k));
   const fields = $("#fields");
@@ -1864,7 +1904,7 @@ async function pgCreate(main, [toolArg]) {
     if (one) { one.id = "f-" + k; if (req.has(k)) one.setAttribute("aria-required", "true"); }
     else { if (!c.labelled) c.el.setAttribute("role", "group"); named.setAttribute("aria-labelledby", lid); }
     wrap.append(c.el);
-    const hl = props[k].description || help[k];
+    const hl = (own && own.help[k]) || props[k].description || help[k];
     if (hl && !["shots", "cast", "library", "characters", "project"].includes(k)) {
       // 5.64.0: a help text that lists the choices ('"klein" (default; ...), "krea" (...)') is shown as the list it
       // is, one line per choice, with the chosen one lit; a bare list of the same values the control shows is dropped
@@ -3742,7 +3782,7 @@ async function pgLibraries(main) {
       ${l.locked ? `<div class="muted">Locked. Enter the PIN to open it.</div><div class="row" style="gap:6px;margin-top:auto"><button type="button" class="btn sm" data-unlock>Enter PIN</button></div></div>` : `
       <div class="muted">${esc(l.description || "No description")}</div>
       <div class="nums"><div><b>${l.files}</b><span>files</span></div><div><b>${fmtBytes(l.bytes)}</b><span>on disk</span></div><div><b>${l.jobs}</b><span>jobs</span></div><div><b>${l.voices}</b><span>voices</span></div></div>
-      <div class="row" style="gap:6px"><button type="button" class="btn sm" data-use="${esc(l.name)}" aria-pressed="${state.lib === l.name}" aria-label="Work in ${esc(l.name)}">${state.lib === l.name ? "Working here" : "Work here"}</button><button type="button" class="btn ghost sm" data-ed="${esc(l.name)}" aria-label="Edit ${esc(l.name)}">Edit</button>
+      <div class="row" style="gap:6px"><button type="button" class="btn sm" data-use="${esc(l.name)}" aria-pressed="${state.lib === l.name}" aria-label="${state.lib === l.name ? "Working here" : "Work here"}: ${esc(l.name)}">${state.lib === l.name ? "Working here" : "Work here"}</button><button type="button" class="btn ghost sm" data-ed="${esc(l.name)}" aria-label="Edit ${esc(l.name)}">Edit</button>
         ${l.protected ? '<span class="faint" style="font-size:12.5px">built in</span>' : `<button type="button" class="btn ghost sm" data-del="${esc(l.name)}" aria-label="Delete ${esc(l.name)}">Delete</button>`}</div></div>`}`).join("")}</div>
     <p class="muted" style="margin-top:18px">After adding or deleting a library, press <b>test</b> on Media_Gen in Foundry Router so chat clients see the new list.</p>`;
   $$("[data-use]").forEach(b => b.onclick = () => { setLib(state.lib === b.dataset.use ? "" : b.dataset.use); scopeChanged(); });
@@ -3777,7 +3817,7 @@ function libDelete(l, done) {
   modal({title: `Delete ${l.name}`, small: true, body: `
     <p style="margin-top:0">${l.files} file(s), ${l.jobs} job(s) and ${l.voices} voice(s) are in <b>${esc(l.name)}</b>.</p>
     <label class="toggle" style="margin-bottom:12px"><input type="checkbox" id="dfiles"><span>Also delete its files, voices and job records (can't be undone)</span></label>
-    <div class="help" style="margin-bottom:12px">Without this, the files stay on disk in the ${esc(l.name)} folder and the library can be made again later with the same name.</div>
+    <div class="help" style="margin-bottom:12px">Without this, the files stay on disk in the ${esc(l.name)} folder and the library can be made again later with the same name.${l.type === "private" ? " Its jobs and files stay hidden, and only a private library can have that name." : ""}</div>
     <label class="f"><span class="l">Type ${esc(l.name)} to confirm</span><input type="text" id="dconf" autocomplete="off"></label>`,
     foot: `<button type="button" class="btn ghost" data-x>Cancel</button><button type="button" class="btn danger" id="dgo">Delete library</button>`,
     onOpen: (el, cl) => {
@@ -4533,7 +4573,7 @@ async function pgProjects(main) {
       <div class="muted">${esc(p.description || "No description")}</div>
       <div class="row" style="gap:8px">${b ? `<span class="swatches"><i style="background:${esc(b.accent)}"></i><i style="background:${esc(b.caption_highlight || b.accent)}"></i></span><span>${esc(b.title || b.name)}</span>` : '<span class="faint">No brand kit</span>'}</div>
       <div class="nums"><div><b>${p.jobs}</b><span>jobs</span></div><div><b>${p.done}</b><span>finished</span></div><div><b>${p.active}</b><span>running</span></div><div><b>${p.last ? ago(p.last) : "–"}</b><span>last activity</span></div></div>
-      <div class="row" style="gap:6px"><a class="btn sm" href="#/project/${esc(p.name)}" aria-label="Open ${esc(p.title || p.name)}">Open</a><button type="button" class="btn sm" data-work="${esc(p.name)}" aria-pressed="${state.project === p.name}" aria-label="Work in ${esc(p.title || p.name)}">${state.project === p.name ? "Working here" : "Work here"}</button><button type="button" class="btn ghost sm" data-pe="${esc(p.name)}" aria-label="Edit ${esc(p.title || p.name)}">Edit</button><button type="button" class="btn ghost sm" data-pd="${esc(p.name)}" aria-label="Remove the project ${esc(p.title || p.name)}">Remove</button></div></div>`; }).join("")}</div>`
+      <div class="row" style="gap:6px"><a class="btn sm" href="#/project/${esc(p.name)}" aria-label="Open ${esc(p.title || p.name)}">Open</a><button type="button" class="btn sm" data-work="${esc(p.name)}" aria-pressed="${state.project === p.name}" aria-label="${state.project === p.name ? "Working here" : "Work here"}: ${esc(p.title || p.name)}">${state.project === p.name ? "Working here" : "Work here"}</button><button type="button" class="btn ghost sm" data-pe="${esc(p.name)}" aria-label="Edit ${esc(p.title || p.name)}">Edit</button><button type="button" class="btn ghost sm" data-pd="${esc(p.name)}" aria-label="Remove the project ${esc(p.title || p.name)}">Remove</button></div></div>`; }).join("")}</div>`
       : `<div class="panel"><div class="empty">No projects${state.lib ? " in " + esc(state.lib) : ""} yet. A project for a series (say "Fox Shorts") keeps its videos, thumbnails and graphics together and gives them the same look.</div></div>`}
     <p class="muted" style="margin-top:18px">After adding or removing a project, press <b>test</b> on Media_Gen in Foundry Router so chat can use the new project name.</p>`;
   $("#addp").onclick = () => projModal(null, () => { shell(); route(); });

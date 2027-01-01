@@ -50,13 +50,21 @@ def prims():
     ps.append(h)
     return ps
 
+def finer(p, most):
+    """Smaller triangles. 5.74.0: trimesh's subdivide_to_size splits a long triangle and not its short-edged neighbour, which
+    left a cylinder's ends joined to nothing; every triangle is split as often as the longest edge needs."""
+    v, f = np.asarray(p.vertices), np.asarray(p.faces)
+    while np.linalg.norm(v[f] - v[np.roll(f, 1, axis=1)], axis=2).max() > most:
+        v, f = trimesh.remesh.subdivide(v, f)
+    return v, f
+
 PRIMS = prims()
 
 def cart(yaw=0.0):
     """-> (mesh standing at `yaw` degrees, true part per face, face centres and normals before the yaw)."""
     out, lab = [], []
     for i, p in enumerate(PRIMS):
-        v, f = trimesh.remesh.subdivide_to_size(p.vertices, p.faces, 0.07 if i == 0 else 0.05)
+        v, f = finer(p, 0.07 if i == 0 else 0.05)
         out.append(trimesh.Trimesh(v, f, process=False))
         lab.append(np.full(len(f), i))
     m = trimesh.util.concatenate(out)
@@ -497,8 +505,8 @@ S._llm_json = lambda system, content, *a, **k: {"front": "left"}
 print(f"check_5630_3d (max_build, root, front): {ok} checks passed")
 
 # ------------------------------------------------------------------ A3D-05: colours without rtree
-src_df = (Path(__file__).parent.parent / "build" / "Dockerfile").read_text()
-check('"rtree>=' in src_df, "the image installs rtree")
+src_lock = (Path(__file__).parent.parent / "build" / "requirements.lock").read_text()
+check("\nrtree==" in src_lock, "the image installs rtree")
 tex = trimesh.creation.box((2.0, 2.0, 2.0))
 tex = tex.subdivide().subdivide().subdivide()
 img = Image.new("RGB", (64, 64))

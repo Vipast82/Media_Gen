@@ -26,10 +26,49 @@ from __future__ import annotations
 
 import copy
 import difflib
+import os
 import sys
 import json
 import re
 from typing import Any
+
+# 5.74.0: all 84 tools are about 56,000 tokens in the model's memory before the user has typed a word. Groups a chat does not
+# need can be switched off in Settings. The tools stay callable by name, and the console always shows them all. The tools for jobs,
+# files and the server's state are in no group: they are always listed.
+CHAT_TOOLS_FILMS = os.environ.get("CHAT_TOOLS_FILMS", "1")
+CHAT_TOOLS_PICTURES = os.environ.get("CHAT_TOOLS_PICTURES", "1")
+CHAT_TOOLS_VIDEO = os.environ.get("CHAT_TOOLS_VIDEO", "1")
+CHAT_TOOLS_VOICE = os.environ.get("CHAT_TOOLS_VOICE", "1")
+CHAT_TOOLS_MUSIC = os.environ.get("CHAT_TOOLS_MUSIC", "1")
+CHAT_TOOLS_SONGS = os.environ.get("CHAT_TOOLS_SONGS", "1")
+CHAT_TOOLS_GAME = os.environ.get("CHAT_TOOLS_GAME", "1")
+CHAT_TOOLS_MODELS3D = os.environ.get("CHAT_TOOLS_MODELS3D", "1")
+CHAT_TOOLS_PRINT = os.environ.get("CHAT_TOOLS_PRINT", "1")
+CHAT_TOOLS_READ = os.environ.get("CHAT_TOOLS_READ", "1")
+CHAT_GROUPS = {
+    "FILMS": ("create_explainer_video create_tutorial_video create_presenter_video create_short_film "
+              "create_parody_music_video create_music_video create_clone_music_video create_comic").split(),
+    "PICTURES": ("generate_image edit_image relight_image paint_image make_graphic remove_background segment_image "
+                 "split_image_layers upscale_image image_to_svg check_text").split(),
+    "VIDEO": ("generate_video generate_singing_video generate_dance_video edit_video retake_video "
+              "remove_object_from_video remove_video_background add_captions reformat_video stitch_videos "
+              "add_audio_to_video interpolate_video upscale_video dub_video").split(),
+    "VOICE": ("generate_speech generate_dialogue create_podcast convert_voice register_voice list_voices").split(),
+    "MUSIC": ("generate_music generate_song_personal repaint_music generate_bgm generate_sfx generate_foley").split(),
+    "SONGS": ("separate_stems isolate_voice find_beats analyze_song generate_parody_song make_duet_song").split(),
+    "GAME": ("generate_texture generate_icon_set generate_sprite_sheet create_character_sheet").split(),
+    "MODELS3D": ("generate_3d_model create_3d_assembly repaint_3d_model check_3d_model preview_3d_model "
+                 "convert_3d_model rig_3d_model build_vehicle animate_3d_model").split(),
+    "PRINT": ("create_3d_print edit_3d_print check_3d_print get_3d_print_guide set_3d_print_filaments "
+              "suggest_3d_print_colors").split(),
+    "READ": ("transcribe_media media_info review_playthrough list_recordings").split(),
+}
+
+
+def unlisted() -> set:
+    """Tools of the groups that are switched off for chat."""
+    return {t for k, names in CHAT_GROUPS.items() if str(globals()["CHAT_TOOLS_" + k]).strip().lower() in ("0", "off", "false", "no") for t in names}
+
 
 FULL_DOCS: dict[str, str] = {}
 FULL_SCHEMAS: dict[str, dict] = {}

@@ -62,7 +62,7 @@ except ImportError:  # pragma: no cover
     polish = None
 
 # ---------------------------------------------------------------- settings
-SERVER_VERSION = "5.73.0"
+SERVER_VERSION = "5.74.0"
 STARTED_AT = time.time()
 COMFY_URL = os.environ.get("COMFY_URL", "http://comfyui:8188").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8190").rstrip("/")
@@ -1093,6 +1093,9 @@ def _note(jid: str, text: str) -> None:
         _update(jid, notes=notes + [text])
 
 
+RESUMES_MOST = 5
+
+
 def load_state() -> None:
     (STATE_DIR / "jobs").mkdir(parents=True, exist_ok=True)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -1102,6 +1105,10 @@ def load_state() -> None:
             _jobs[job["id"]] = job
         except Exception:  # noqa: BLE001
             log.warning("skipping unreadable job file %s", path)
+    try:
+        _find_removed_private()
+    except OSError as exc:
+        log.warning("could not look for private libraries removed earlier: %s", exc)
     pending = [j for j in _jobs.values() if j["status"] in ("queued", "running")]
     pending.sort(key=lambda j: (j["status"] != "running", j["created"], j.get("seq", 0)))
     resumed = []
@@ -1114,6 +1121,12 @@ def load_state() -> None:
             continue
         if job["status"] == "running":
             job["resumed"] = True                # its run time spans a restart: not used for timing estimates
+            job["resumes"] = int(job.get("resumes") or 0) + 1
+            if job["resumes"] > RESUMES_MOST:    # 5.74.0: a job that takes the server down was started again for ever
+                job.update(status="failed", finished=now(), error=f"the server stopped {job['resumes']} times while this job ran, so "
+                           "it was not started again by itself. Retry starts it once more")
+                _save(job)
+                continue
             _save(job)
         (_light_queue if job.get("phase") == "finish" else _lane_queue(job.get("workflow", ""))).put(job["id"])
         resumed.append(job)
@@ -1221,11 +1234,51 @@ PRIVATE_OK: "contextvars.ContextVar[bool]" = contextvars.ContextVar("mg_private_
 
 def is_private(library: Optional[str]) -> bool:
     info = library_info(library) if library else None
-    return bool(info) and info["type"] == "private"
+    return info["type"] == "private" if info else bool(library) and library in _removed_private()
 
 
-def private_names() -> set:
-    return {l["name"] for l in libraries() if l["type"] == "private"}
+def private_names(removed: bool = True) -> set:
+    """The names that are to be kept from who may not see private libraries. 5.74.0: also those of private libraries
+    that were removed while files, job records or trash of theirs stayed; removed=False leaves these out."""
+    return {l["name"] for l in libraries() if l["type"] == "private"} | (_removed_private() if removed else set())
+
+
+# 5.74.0: a private library that is removed with its files kept stays private. The names are kept in a file.
+def _removed_file() -> Path:
+    return STATE_DIR / "private_removed.json"
+
+
+def _removed_private() -> set:
+    try:
+        return {str(n) for n in json.loads(_removed_file().read_text())}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, TypeError) as exc:
+        log.warning("%s can't be read: %s", _removed_file().name, exc)
+        return set()
+
+
+def _set_removed(names: set) -> None:
+    tmp = _removed_file().with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(sorted(names), f)
+    tmp.replace(_removed_file())
+
+
+def _find_removed_private() -> None:
+    """Private libraries removed by versions before 5.74.0: known by what such a library leaves behind."""
+    live = {l["name"] for l in libraries()}
+    found = {d.name for d in (STATE_DIR / "private").glob("*") if d.is_dir() and re.fullmatch(r"[a-z][a-z0-9_-]{1,23}", d.name)}
+    found |= {d.name[len("private_"):] for d in (STATE_DIR / "thumbs").glob("private_*") if d.is_dir()}
+    found |= {str(j.get("library")) for j in _jobs.values() if j.get("library") and str(j.get("tool") or "") in PRIVATE_JOB_TOOLS}
+    new = found - live - _removed_private()
+    if new:
+        _set_removed(_removed_private() | new)
+        log.info("%d private librar%s removed earlier stay private", len(new), "ies" if len(new) != 1 else "y")
+
+
+PRIVATE_JOB_TOOLS = {"private_image", "private_video", "create_private_image", "create_private_video"}
 
 
 # set by the console for a browser that hasn't entered the PIN: private libraries stay shut whatever else is allowed
@@ -1307,9 +1360,16 @@ def create_library(name: str, kind: str, description: str = "") -> dict:
             raise ValueError(f"a library named '{name}' already exists")
         if len(libs) >= 24:
             raise ValueError("at most 24 libraries")
+        gone = _removed_private()
+        if name in gone:
+            # the PIN for private libraries is asked by the console before it may be brought back
+            if kind != "private" or PRIVATE_LOCKED.get():
+                raise ValueError(f"'{name}' is reserved; pick another name")
         rec = {"name": name, "type": kind, "description": (description or "").strip()[:200], "created": now()}
         libs.append(rec)
         _write_libs(libs)
+        if name in gone:
+            _set_removed(gone - {name})
     (OUTPUT_ROOT / name).mkdir(parents=True, exist_ok=True)
     (VOICE_DIR / name).mkdir(parents=True, exist_ok=True)
     return rec
@@ -1354,6 +1414,8 @@ def delete_library(name: str, delete_files: bool = False) -> dict:
         if busy:
             raise ValueError(f"{len(busy)} job(s) in '{name}' are queued or running (a cancelled job stops at its "
                              "next step); cancel them or let them finish first")
+        if rec["type"] == "private":              # before the list changes, so there is no moment without protection
+            _set_removed(_removed_private() | {name})
         _write_libs([l for l in libs if l["name"] != name])
     removed = {"files": 0, "jobs": 0, "voices": 0, "projects": 0}
     if finisher is not None:                      # projects live in one library: they go with it
@@ -1379,6 +1441,10 @@ def delete_library(name: str, delete_files: bool = False) -> dict:
                 _jobs.pop(jid, None)
                 (STATE_DIR / "jobs" / f"{jid}.json").unlink(missing_ok=True)
                 removed["jobs"] += 1
+        if rec["type"] == "private":              # nothing is left that could show: the name is free again
+            import libtrash
+            if not any(name in libtrash.group_libraries(g) for g in libtrash._load()):
+                _set_removed(_removed_private() - {name})
     return removed
 
 
@@ -2697,11 +2763,32 @@ def _comfy_exec_once(client: httpx.Client, jid: str, key: str, make_graph) -> di
             fields.update(status="running", started=now())
         _update(jid, **fields)
         log.info("job %s step %s submitted as %s", jid, key, pid)
-    entry = _wait(client, jid, pid)
+    try:
+        entry = _wait(client, jid, pid)
+    except Exception as exc:
+        # 5.74.0: only a step that succeeded was cleared; a failed, cancelled or timed-out one left its prompt and pictures
+        if is_private(job.get("library")):
+            if not _comfy_down(exc):
+                _comfy_settled(client, pid)
+            _comfy_forget(client, jid, pid)
+        raise
     _update(jid, pending=None)
     if is_private(job.get("library")):
         _comfy_forget(client, jid, pid)
     return entry
+
+
+def _comfy_settled(client: httpx.Client, pid: str, limit: float = 30) -> None:
+    """Wait until ComfyUI is done with a prompt that is being cancelled: it writes its history entry at the very end."""
+    end = time.time() + limit
+    while time.time() < end:
+        try:
+            r = client.get(f"/api/jobs/{pid}", timeout=5)
+            if r.status_code == 404 or (r.json() or {}).get("status") not in ("pending", "in_progress"):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        time.sleep(1)
 
 
 # 5.51.3: 5, was 10. ComfyUI 0.49 caches models until only its --cache-ram headroom is left (10 GB by default on this
@@ -2960,6 +3047,33 @@ def _older_than(stamp, days: float) -> bool:
         return True
 
 
+# 5.74.0: the job list only ever grew. 0 (the default) keeps every job
+JOB_KEEP_DAYS = float(os.environ.get("JOB_KEEP_DAYS", "0") or 0)
+
+
+def drop_old_jobs() -> int:
+    """Records of jobs that ended more than JOB_KEEP_DAYS ago leave the list, their steps with them; the files stay."""
+    if JOB_KEEP_DAYS <= 0:
+        return 0
+    private = private_names()
+    with _lock:
+        old = [j["id"] for j in _jobs.values() if j.get("status") in ("done", "failed", "cancelled") and not j.get("parent")
+               and not j.get("project") and j.get("library") not in private and _older_than(j.get("finished"), JOB_KEEP_DAYS)
+               and j["id"] not in CURRENT_JOB.values()]
+        todo, gone = list(old), set()
+        while todo:
+            jid = todo.pop()
+            if jid not in gone and (jid in _jobs):
+                gone.add(jid)
+                todo += [c for c in _jobs[jid].get("children") or [] if isinstance(c, str)]
+        for jid in gone:
+            _jobs.pop(jid, None)
+            _job_file(jid).unlink(missing_ok=True)
+    if gone:
+        log.info("%d job record(s) older than %g days left the list; their files stay", len(gone), JOB_KEEP_DAYS)
+    return len(gone)
+
+
 def sweep_work() -> dict:
     """Reclaim what long runners leave behind (5.45.2): work/<job> folders of finished, deleted or long-failed jobs,
     and the frames / audio parts of the steps of jobs that failed or were cancelled more than WORK_KEEP_DAYS ago (kept
@@ -2997,6 +3111,7 @@ def work_sweep_loop() -> None:
     while True:
         try:
             sweep_work()
+            drop_old_jobs()
         except Exception as exc:  # noqa: BLE001
             log.warning("work sweep failed: %s", exc)
         try:

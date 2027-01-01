@@ -521,7 +521,7 @@ def scan_file(path, info: Optional[dict], work, opts: Optional[dict] = None) -> 
     total, dups_all = 0, 0
     step_med = 1.0 / vi["fps"]
     for c0, cd in _chunks(vi["duration"]):
-        fg = (f"[0:v]split[a][b];[a]scale=320:-2,blackdetect=d=1.0:pix_th=0.04,freezedetect=n=0.003:d=2.5,"
+        fg = (f"[0:v]split[a][b];[a]scale=320:-2,blackdetect=d=1.0:pix_th=0.04,freezedetect=n=0.005:d=2.5,"
               f"select='gt(scene\\,{o['scene_threshold']})',showinfo@cut[ao];[b]scale={tw}:{th},format=gray,"
               f"showinfo@mot[bo]")
         r = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-ss", f"{c0:.3f}", "-copyts", "-t", f"{cd:.3f}",

@@ -43,6 +43,8 @@ GROUPS = [
     ("queue", "Queue and waiting", "How many jobs wait, and how long a step may take."),
     ("memory", "Memory and speed", "How the graphics card and the server's memory are used."),
     ("print", "3D printing", "What is loaded in the printer, for prints that do not say."),
+    ("chat", "Tools for chat", "Every tool a chat program sees takes room in its model's memory: about 56,000 tokens for all of them. Switch off what you don't "
+             "use from chat; the console keeps every tool. Chat programs see a change when they connect again."),
     ("uploads", "Uploads and links", "What may be uploaded, and the addresses in download links."),
     ("cleanup", "Clean-up", "How long deleted and unfinished files are kept."),
     ("services", "Addresses of the other services", "Where ComfyUI and the helper containers answer. These can only change while no job runs."),
@@ -183,6 +185,8 @@ _s("COMFY_HOST_DIR", "uploads", "ComfyUI's folder on the server", "text", "", "O
 # ------------------------------------------------------------------ clean-up
 _s("LIB_TRASH_KEEP_DAYS", "cleanup", "Keep deleted library files", "float", "7", "0 keeps them until you empty the trash.", unit="days", min=0, max=3650)
 _s("TRASH_KEEP_DAYS", "cleanup", "Keep removed model files", "float", "7", "0 keeps them until you empty the trash.", unit="days", min=0, max=3650)
+_s("JOB_KEEP_DAYS", "cleanup", "Keep finished jobs in the list", "float", "0", "0 keeps them for good. Older jobs leave the list; their files stay. Jobs in a project "
+   "and in private libraries are always kept. A job that left the list can't be retried or edited by its id.", unit="days", min=0, max=3650)
 _s("WORK_KEEP_DAYS", "cleanup", "Keep parts of failed jobs", "float", "3", "A retry goes on from them.", unit="days", min=0, max=3650)
 _s("MIN_FREE_GB", "cleanup", "Refuse jobs below this much free disk", "float", "5", "", unit="GB", min=0, max=10000)
 
@@ -204,6 +208,19 @@ _s("PRINT_MATERIAL", "print", "Usual plastic", "choice", "PLA", "For filaments t
    choices={m: m for m in ("PLA", "PLA Matte", "PLA Silk", "PETG", "PETG HF", "TPU", "ABS", "ASA")})
 _s("PRINT_GAP", "print", "Room between fitting parts", "float", "0.3", "On each side, for parts that slide into each other, threads, nuts and pins. Print the fit test (3D print, "
    "way: fit test) and enter the number of the first hole its pin slides through.", unit="mm", min=0.05, max=1)
+
+# ------------------------------------------------------------------ tools for chat (mcp_compat.CHAT_GROUPS)
+for _n, _l, _h in (("CHAT_TOOLS_FILMS", "Finished videos", "About 6,300 tokens."),
+                   ("CHAT_TOOLS_PICTURES", "Pictures and graphics", "About 5,300 tokens."),
+                   ("CHAT_TOOLS_VIDEO", "Video clips and editing", "About 8,700 tokens."),
+                   ("CHAT_TOOLS_VOICE", "Voices and speech", "About 2,800 tokens."),
+                   ("CHAT_TOOLS_MUSIC", "Music and sound", "About 4,000 tokens."),
+                   ("CHAT_TOOLS_SONGS", "Songs and parody", "About 3,000 tokens."),
+                   ("CHAT_TOOLS_GAME", "Game assets", "About 2,000 tokens."),
+                   ("CHAT_TOOLS_MODELS3D", "3D models", "About 12,600 tokens."),
+                   ("CHAT_TOOLS_PRINT", "3D printing", "About 6,900 tokens."),
+                   ("CHAT_TOOLS_READ", "Transcribe and review", "About 2,000 tokens.")):
+    _s(_n, "chat", _l, "switch", "1", _h)
 
 # ------------------------------------------------------------------ access
 _s("GUI_PASSWORD", "access", "Console password", "secret", "", "Changing it signs out every other browser.")

@@ -328,7 +328,10 @@ def search_jobs(query: str = "", tool: Optional[str] = None, kind: Optional[str]
     hide = set() if S.private_open() else S.private_names()
     cutoff = time.time() - float(days) * 86400 if days else None
     with S._lock:
-        jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()]
+        # 5.74.0: only finished jobs that may be seen are copied, not every record on every search
+        jobs = [json.loads(json.dumps(j)) for j in S._jobs.values()
+                if j.get("status") == "done" and not j.get("parent") and j.get("library") not in hide
+                and (not library or j.get("library") == library) and (not tool or j.get("tool") == tool)]
     hits = []
     for j in jobs:
         if j.get("status") != "done" or j.get("parent") or j.get("library") in hide:
@@ -659,7 +662,12 @@ def save_notify(body: dict) -> dict:
             cfg[k] = bool(body[k])
     if "min_seconds" in body:
         cfg["min_seconds"] = max(0, min(int(float(body["min_seconds"] or 0)), 86400))
-    _notify_file().write_text(json.dumps(cfg, indent=1))
+    tmp = _notify_file().with_suffix(".tmp")         # 5.74.0: it holds a token and a secret, so only this server may read it
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(cfg, indent=1))
+    os.chmod(tmp, 0o600)
+    tmp.replace(_notify_file())
     return notify_public(cfg)
 
 
