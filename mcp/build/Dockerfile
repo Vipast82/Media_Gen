@@ -8,15 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 # textured model with it); its wheel carries libspatialindex. Without it the code falls back to the nearest vertex.
 # manifold3d, fonttools, scikit-image (5.69.0, 3D prints): exact cuts and joins of closed solids; the outlines of the
 # letters; the closed skin (marching cubes) round a model whose surface is open.
-# rapidocr pulls in opencv-python 5.x, which shadows the headless 4.x build and has no CascadeClassifier (the face
-# follow in reformat_video's smart fit): remove it and keep only opencv-python-headless 4.x
-RUN pip install --no-cache-dir "mcp>=1.30,<2" "httpx>=0.27" "python-multipart>=0.0.9" \
-        "playwright==1.56.0" "faster-whisper>=1.2,<2" "rapidocr-onnxruntime>=1.3,<2" "opencv-python-headless>=4.10,<5" \
-        "numpy>=1.26,<3" "trimesh>=4.5,<5" "scipy>=1.13,<2" "pillow>=10" "shapely>=2.0,<3" "mapbox_earcut>=1.0,<3" \
-        "vtracer==1.1.0" "pypdf>=6,<7" "python-docx>=1.1,<2" "rtree>=1.2,<2" \
-        "manifold3d>=4.0,<5" "fonttools>=4.50,<5" "scikit-image>=0.24,<1" \
-    && pip uninstall -y opencv-python opencv-contrib-python \
-    && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10,<5" \
+# 5.74.0: one version of every package (requirements.lock), so a rebuild gives the image that was tested. --no-deps: rapidocr asks for
+# opencv-python, whose 5.x hides the headless 4.x build and has no CascadeClassifier (the face follow in reformat_video's smart fit)
+COPY requirements.lock /tmp/requirements.lock
+RUN pip install --no-cache-dir --no-deps -r /tmp/requirements.lock \
     && python -c "import cv2; assert hasattr(cv2, 'CascadeClassifier'), cv2.__version__" \
     && python -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*

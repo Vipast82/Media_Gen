@@ -2,11 +2,13 @@
 
 ## Overview
 
-> **Note (5.45.2):** this page was written for server v5.12 and its 33 tools. The server now has 64 tools (3D models, games assets, comics, films, foley, playthrough reviews and more). The live, always-current descriptions are the ones the MCP server lists to the client (`tools/list`); treat the tables below as an overview of the original tools.
+> **Note (5.74.0):** the server has 84 tools, 80 of them outside the private libraries. The first tables below are an overview of the original ones; newer tools have their own sections further down. The full, always-current descriptions are the ones the MCP server lists to the client (`tools/list`).
+>
+> **Fewer tools for a chat.** All descriptions together take about 56,000 tokens of a model's memory. Settings, Tools for chat, switches off whole groups (3D printing, songs, game assets and so on). A group that is off is not listed to chat programs; its tools stay in the console and still answer when called by name. Chat programs see the change when they connect again. The tools for jobs, status and finding files are always listed.
 
 Media-Gen is a self-hosted MCP server that makes music, sound, speech, images, video and 3D models on one 16 GB NVIDIA GPU, and assembles finished videos (explainers, tutorials, Shorts). The three song tools added in v5.1 (separate\_stems, analyze\_song, generate\_parody\_song) are described under Tool reference, Songs. Every generation tool queues a job and returns a `job_id` at once; results are fetched later with `media_check_job`.
 
-The server is the `media-mcp` container. It drives three back ends: ComfyUI (`media-comfyui`, port 8188) for most models, LeVo 2 (`media-levo`) for personal songs, and the Strata LLM (port 34201) for video prompt rewriting. GPU jobs share one queue and run one at a time; quick CPU jobs run beside them.
+The server is the `media-mcp` container. It drives three back ends: ComfyUI (`media-comfyui`, port 8188) for most models, LeVo 2 (`media-levo`) for personal songs, and the language model set under Settings for scripts, plans and prompt rewriting. GPU jobs share one queue and run one at a time; quick CPU jobs run beside them.
 
 ### Quality levels (5.52)
 
@@ -110,7 +112,7 @@ Dashboard (Fast / Standard / Best) or with `POST /api/prefs {"quality": "best"}`
 
 ## Connection
 
-Connect any MCP client to `http://SERVER_IP:8190/mcp` using the streamable HTTP transport. It is stateless, needs no authentication and is reachable on the LAN only.
+Connect any MCP client to `http://SERVER_IP:8190/mcp` using the streamable HTTP transport. It is stateless. It needs a bearer token when `MCP_TOKEN` is set, and none otherwise: then keep the port on the LAN.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
@@ -1365,11 +1367,11 @@ Four tools for any 3D model: a `generate_3d_model` job_id (its game `.glb`), an 
 **check_3d_model**(model, library, print_size_mm, name): CPU, seconds. Triangles per mesh, vertices, separate parts, holes (open edges, counted after merging the vertices that UV seams split) and non-manifold edges, size, texture sizes, skeleton, bone influences and animations, plus a thumbnail and a `report_json`. Two verdicts:
 - *Game / Roblox*: 20,000 triangles per mesh, maps used at up to 1024 px, at most 4 bone influences per vertex, and the height in studs (1 stud = 0.28 m; if the units look like centimetres it says so).
 - *3D printing*: closed (watertight), consistent face directions, no non-manifold edges; with `print_size_mm`, the printed size and volume.
-- *Creature checks* (optional): `expected_legs` (legs that reach the ground), `expected_parts` (e.g. `{"tails": 1, "horns": 2}`), `other_ground_contacts` (a tail tip or wing tips that touch the ground and aren't legs) and `qa_votes` (ask the vision check twice and keep only problems seen both times).
+- *Creature checks* (optional): `expected_legs` (legs that reach the ground; 0 for an object such as a chest or a sign, which is then not checked for a head, eyes or legs unless its drawing has a head), `expected_parts` (e.g. `{"tails": 1, "horns": 2}`), `other_ground_contacts` (a tail tip or wing tips that touch the ground and aren't legs) and `qa_votes` (ask the vision check twice and keep only problems seen both times).
 
 **preview_3d_model**(model, library, seconds=6, size=720, elevation=72, background="#2b3038", name): CPU. One full turn as an MP4 (24 fps) and a three-quarter `preview_png`, drawn by headless Chromium with model-viewer on software WebGL, so the GPU stays free. About 1 s per frame at 720 px. STL files are stood up (Z-up to Y-up) first.
 
-**convert_3d_model**(model, library, formats, stl_scale=1, name): `"stl"` (3D printing, colours dropped, stood Z-up for slicers), `"obj"` (zipped with its .mtl and textures), `"glb"`, and `"fbx"` (Roblox Studio's 3D Importer, Unity, Blender; textures embedded). FBX in or out uses Blender in the rig service. `stl_scale=1000` turns metres into millimetres. For a remeshed, baked game copy, `remesh_triangles` (default 10000, Roblox allows 20000 per MeshPart) and `bake_size` (512-4096, default 1024) set its size.
+**convert_3d_model**(model, library, formats, stl_scale=1, remesh="none", remesh_triangles=10000, bake_size=1024, name): `"stl"` (3D printing, colours dropped, stood Z-up for slicers), `"obj"` (zipped with its .mtl and textures), `"glb"`, and `"fbx"` (Roblox Studio's 3D Importer, Unity, Blender; textures embedded). FBX in or out uses Blender in the rig service. `stl_scale=1000` turns metres into millimetres. `remesh="quad"` makes a game copy with an even, all-quad mesh and a newly baked texture (Blender, rig service); `remesh_triangles` (default 10000, Roblox allows 20000 per MeshPart) and `bake_size` (512-4096, default 1024) set its size.
 
 **build_vehicle**(model, library, length, front_axle, rear_axle, wheel_radius, wheel_width, cut_arches, symmetrize, flip, rim_color, tyre_color, spokes, formats, name): Blender in the rig service, about a minute, no GPU. Turns a car, kart, truck or buggy model into a Roblox vehicle: scaled to `length` studs and stood on the ground, axles found from the side profile (wheel contacts, or empty wheel arches on a body built without wheels), a clean arch cut for each wheel, and four procedural wheels (tyre, rim with spokes, hub) as their own parts with pivots at the hubs (Body, Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR). Gives .glb and .fbx, CarSetup.lua (a Script that builds springs, steering and drive from a VehicleSeat; tunable with Model attributes), a thumbnail and a JSON report. Best input: generate_3d_model with `fix_views={"all": "remove the four wheels; leave empty, dark wheel arches"}`. The axle and wheel settings override what it finds.
 

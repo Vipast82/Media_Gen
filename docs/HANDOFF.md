@@ -1,33 +1,26 @@
-# Media_Gen: state at the move to Claude Code (2026-12-23)
+# Media_Gen: where things stand
 
-Written at the end of a long chat session that took the project from 5.62 to 5.65.2. CHANGELOG.md has every
-release with what ran on the server; this file is the short version plus what is open. Update it when a release
-closes an item, or delete it once it is stale.
+CHANGELOG.md has every release with what ran on the server; this file is the short version plus what is open. Last brought up to date for
+**5.75.0** (2027-01-02). Update it when a release closes an item.
 
-## Where things stand
+## State
 
-- Repo head: version **5.65.2** on `main`. The server was still running **5.65.1** when this was written:
-  5.65.2 is packaged and waiting for a deploy (`bash deploy.sh mcp`).
-- 78 tools. Tests: 83 of 85 files pass; the two that fail need PyTorch or picture fixtures that the old workspace
-  did not have (`check_5626.py`, `check_qa3d_strict.py`). Run them once on a machine that has both.
-- ComfyUI 0.49.0. The singer image was rebuilt for 5.65.0 (Beat This! and Inworld Voice Isolator added).
+- `main` holds 5.68.3. Everything since is in pull requests, each on top of the one before: 3D printing (5.69.0 to 5.72.4), Picture to SVG (5.73.0),
+  then 5.74.0 and 5.75.0. Merge them in that order.
+- The server runs 5.74.0. 5.75.0 is packaged and has not run there.
+- 84 tools. Two test files need what is not in the repository (`check_5626.py` PyTorch, `check_qa3d_strict.py` pictures); all others pass.
 
-## What the last releases added, and how each did on the server
+## What came after 5.65
 
-| Feature | Version | On the server |
+| What | Version | On the server |
 |---|---|---|
-| `relight_image` | 5.64.0 | Works. The candle preset drew a candle into the picture; fixed in 5.65.0, not re-run. |
-| `generate_video(multi_shot=[...])` | 5.64.0 | Works: three shots, real cuts, same character. |
-| `generate_texture(maps="learned")` (Comfy Tatami) | 5.64.0 | Works. Flatter, physically truer maps than the derived ones; little fine grain in the normal map. |
-| `remove_video_background` | 5.65.0 | Works (BiRefNet per frame): 168 frames in 66 s, hair kept. |
-| `split_image_layers` (Qwen-Image-Layered) | 5.65.0 | Works with limits: lettering and frames separate cleanly, objects mostly do not; asks for more layers than it finds give plain or empty layers. |
-| `find_beats` (Beat This!) | 5.65.0, fixed 5.65.1 | Works: 9 s for a 45 s song. |
-| `isolate_voice` (Inworld Voice Isolator) | 5.65.0 | Works: on speech mixed with noise at equal level the voice track matched the clean speech (correlation 0.985, SI-SDR 15 dB). |
-| `generate_dance_video` default = copy an LTX reference dance | 5.65.1 | Works: the person really dances. Wan Dancer never did (five runs) and is by request only. |
-| `copier="scail2"`, the default copier since 5.65.2 | 5.65.0 | Works across chunk joins; about a third quicker than Wan Animate 2. |
-| Reference dance at 480p standard | 5.65.2 | **Not run.** Check time and whether the dance is still good. |
-| `create_clone_music_video(beat_cuts=true)` | 5.65.1 | **Not run** (an hour or more per minute of song). |
-| Learned time estimates, RAM-pressure cache fix (`keep_small.py`) | 5.63.5, 5.63.6 | Work. |
+| Fixes to 3D models: limbs, tails, ears, lettering, sheets with several views | 5.66.0 to 5.68.3 | Works; some figures still come out with small faults |
+| Settings without a restart, Foundry-Router as the language model | 5.67.0 | Settings work. A job that writes and looks at pictures through the router has not been reported |
+| Install scripts for Linux and Windows | 5.68.0 | A whole Windows install has not been run |
+| 3D printing for the Snapmaker U1, mixed colours, time and grams by number of colours | 5.69.0 to 5.72.4 | Works up to the sliced file. No print on the real printer has been reported |
+| Picture to SVG on vtracer 1.1 | 5.73.0 | Deployed; no picture converted there yet |
+| Privacy and reliability fixes, tool groups for chat, fixed package versions, safer deploys | 5.74.0 | Deployed; the server answers and builds 3D models and pictures |
+| 3D: a shape too large for the card is made at 512 voxels at once; objects are not checked for a head, eyes or legs | 5.75.0 | **Not run** |
 
 ## Things learned the hard way
 
@@ -46,27 +39,28 @@ closes an item, or delete it once it is stale.
 - **A test clip must contain what the tool is tested on.** The first voice-isolation test had one spoken line and
   looked like a failure; a mix with known clean speech settled it.
 
-## Settings without a restart (5.67.0)
+## Python packages
 
-`mcp/build/livesettings.py` holds the list of settings and changes them while the server runs. Not yet tried on the server:
-pointing it at Foundry-Router there, and a job that uses it for writing and for looking at pictures.
+`mcp/build/requirements.in` is what the server image asks for, `requirements.lock` the exact versions it installs. To renew them, with Python 3.12:
+
+```
+python3.12 -m venv /tmp/new && /tmp/new/bin/pip install -r mcp/build/requirements.in
+/tmp/new/bin/pip freeze | grep -vi '^opencv-python==' | sort -f > /tmp/new.lock
+```
+
+Put the result under the comment lines of `requirements.lock`, run the tests in that environment, build the image, and say in the CHANGELOG what moved.
+`opencv-python` stays out: its 5.x hides `opencv-python-headless` 4.x, which has the face finder that `reformat_video` uses.
 
 ## Open items, most useful first
 
-1. Deploy 5.65.2 and run one default music-only dance (time, and quality with the 480p reference).
-2. LTX best level: why the refine passes get no VRAM for 10 s clips, and whether a lower refine resolution or
-   shorter chunks avoids it.
-3. 3D assemblies: the cart passed once after three failed fitting rules; run it several more times. The handle
-   comes out off-centre from the shape model. Helper processes keep about 3 GB of RAM after an assembly.
-4. Tatami: blend its large-scale maps with fine grain from the picture; time a second run (the first included the
-   30 GB first load).
-5. Beat cuts: run a clone music video; then consider the same grid for `create_music_video` and `stitch_videos`.
-6. Not built from the gap research (each needs its own environment or container): speaker diarisation
-   (Nemotron 3 Diarization), AudioSR, Seed-VC. Also SAM 3.1 + MatAnyone 2 matting (custom node pack).
-7. Console: the forge skin is on every page, but only the dashboard was redesigned. `relight`, the four 5.65 tools
-   and the dance options have plain generated forms.
-8. `docs/tool-reference.md` has a "New in v5.64 and v5.65" section; the older sections were not re-read against
-   the code.
+1. Deploy 5.75.0, then build one of the props that ran out of memory (`env5_chest_mg5730`, `80f5166fcf07`) and one sign or tree, and look at both.
+2. A real print on the U1, with a photo of the result.
+3. LTX best level: why the refine passes get no VRAM for 10 s clips, and whether a lower refine resolution or shorter chunks avoids it.
+4. 3D assemblies: run the cart several more times. Helper processes keep about 3 GB of RAM after an assembly.
+5. Not reported as run: a default music-only dance (480p reference) and `create_clone_music_video(beat_cuts=true)`.
+6. Tatami: blend its large-scale maps with fine grain from the picture; time a second run.
+7. Not built (each needs its own environment or container): speaker diarisation (Nemotron 3 Diarization), AudioSR, Seed-VC, SAM 3.1 with MatAnyone 2.
+8. The repository has no licence file; that is the owner's choice.
 
 ## How live testing was done
 

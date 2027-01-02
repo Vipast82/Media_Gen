@@ -618,6 +618,12 @@ def match_segments(units: list, centres: np.ndarray, area: np.ndarray, boxes: di
                 e = surface.adj
                 oa, ob = owner[e[:, 0]], owner[e[:, 1]]
                 rim = np.r_[ob[(oa == i) & (ob != i)], oa[(ob == i) & (oa != i)]]
+                # 5.74.0: a border with another left-over segment that lies in the same place says nothing yet. A loose
+                # disc that came in two halves bordered only its other half, so both were left out of the wheel
+                lo, hi = tight[best]
+                pad = np.maximum((hi - lo) * 0.1, edge)
+                mates = {k for k in {int(o) for o in rim} & free if share_in(k, lo - pad, hi + pad) >= MERGE_INSIDE}
+                rim = np.array([o for o in rim if int(o) not in mates], int)
                 if len(rim):
                     along = sum(1 for o in rim if o >= 0 and part_of.get(int(o)) == best)
                     if along < MERGE_RIM * len(rim):

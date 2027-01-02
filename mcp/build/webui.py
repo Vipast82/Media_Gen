@@ -947,10 +947,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     async def refs(request: Request):
         """Things a media field can point at: recent finished jobs and uploads, filtered by kind."""
         kind = request.query_params.get("kind", "")
-        jobs = sorted((j for j in _jobs_snapshot() if j["status"] == "done"), key=lambda j: j.get("finished") or "", reverse=True)
+        jobs = sorted((j for j in _jobs_snapshot(deep=False) if j["status"] == "done"), key=lambda j: j.get("finished") or "", reverse=True)
         items = []
         for j in jobs:
-            urls = _all_file_urls(j.get("files") or {})
+            urls = _all_file_urls(dict(j.get("files") or {}))
             kinds = {_kind_of(Path(u)) for u in urls}
             if kind and kind not in kinds:
                 continue
@@ -1226,7 +1226,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         if ids is not None and not isinstance(ids, list):
             raise ApiError("ids must be a list, or left out to empty the whole trash")
         locked = set(_vw()["locked"])
-        return await _thread(lambda: libtrash.empty([str(x) for x in ids] if ids else None, locked))
+        return await _thread(lambda: libtrash.empty([str(x) for x in ids] if ids is not None else None, locked))
 
     # ---------------------------------------------------------------- 5.60: golden-set bench and compare page
     @api("/api/bench/cases")
@@ -1291,7 +1291,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     # ------------------------------------------------------------ uploads
     def _active_text() -> str:
-        return json.dumps([j.get("params") for j in _jobs_snapshot() if j["status"] in ("queued", "running")])
+        """What the waiting and running jobs use. 5.74.0: private ones and pipeline steps too, which _jobs_snapshot hides
+        from a browser without the PIN, so a file of theirs could be deleted under them."""
+        with S._lock:
+            return json.dumps([j.get("params") for j in S._jobs.values() if j["status"] in ("queued", "running")])
 
     def _uploads_list() -> list[dict]:
         d = S.UPLOAD_DIR
@@ -1387,7 +1390,8 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             raise ApiError("older_than_hours must be a number")
         if not COMFY_INPUT_DIR.is_dir():
             raise ApiError(f"{COMFY_INPUT_DIR} is not mounted in this container (see the YAML)")
-        active_ids = [j["id"] for j in _jobs_snapshot() if j["status"] in ("queued", "running")]
+        with S._lock:
+            active_ids = [j["id"] for j in S._jobs.values() if j["status"] in ("queued", "running")]
 
         def clean():
             removed, freed = 0, 0
@@ -1645,7 +1649,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
 
     # ------------------------------------------------------------ private libraries (private.py)
     def _private_lib(name: str) -> str:
-        if not name or not S.is_private(name) or name in _vw()["locked"]:
+        if not name or name not in S.private_names(removed=False) or name in _vw()["locked"]:
             raise ApiError("not a private library you can open", 404)
         return name
 
@@ -1655,7 +1659,7 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
             pin = _priv().pin_set()
         except ImportError:
             raise ApiError("private libraries are not available on this server", 404)
-        return {"pin": pin, "unlocked": _unlocked(request), "libraries": sorted(S.private_names()),
+        return {"pin": pin, "unlocked": _unlocked(request), "libraries": sorted(S.private_names(removed=False)),
                 "consent": _priv().CONSENT_TEXT, "chat": _priv().chat_on()}
 
     def _need_open(request: Request) -> None:
@@ -2383,10 +2387,10 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
         p = f.project(name)
         if not p:
             raise ApiError("no such project", 404)
-        jobs = [j for j in _jobs_snapshot() if j.get("project") == name and not j.get("parent")]
+        jobs = [j for j in _jobs_snapshot(deep=False) if j.get("project") == name and not j.get("parent")]
         jobs.sort(key=lambda j: j["created"], reverse=True)
         b = f.get_brand(p.get("brand"))
-        return {"project": p, "brand": _brand_out(b) if b else None, "jobs": [_summary(j) for j in jobs[:200]],
+        return {"project": p, "brand": _brand_out(b) if b else None, "jobs": [_summary(j) for j in _deep(jobs[:200])],
                 "total": len(jobs)}
 
     @api("/api/brands", methods=("GET", "POST"))
@@ -2652,10 +2656,12 @@ def register(S) -> None:  # noqa: C901 - one closure over the server module keep
     @api("/api/models/trash/empty", methods=("POST",))
     async def models_trash_empty(request: Request):
         body = await _json(request)
-        ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+        ids = body.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            raise ApiError("ids must be a list, or left out to empty the whole trash")
         rq = _req()
         try:
-            return await _thread(lambda: rq.trash_empty([str(x) for x in ids] if ids else None))
+            return await _thread(lambda: rq.trash_empty([str(x) for x in ids] if ids is not None else None))
         except Exception as exc:  # noqa: BLE001
             raise ApiError(str(exc))
 

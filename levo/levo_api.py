@@ -211,8 +211,15 @@ class Handler(BaseHTTPRequestHandler):
                 if _busy["id"]:
                     return self.send_json(409, {"error": "busy", "busy": _busy["id"]})
                 _busy["id"] = jid
-            write_status(jid, state="queued", progress="queued", request={k: v for k, v in req.items() if k != "lyrics"})
-            threading.Thread(target=worker, args=(jid, req), daemon=True).start()
+            try:
+                write_status(jid, state="queued", progress="queued", request={k: v for k, v in req.items() if k != "lyrics"})
+                threading.Thread(target=worker, args=(jid, req), daemon=True).start()
+            except Exception as exc:  # noqa: BLE001      5.74.0: a full disk here left the service "busy" until a restart
+                with _lock:
+                    if _busy["id"] == jid:
+                        _busy.update(id=None, proc=None)
+                log(jid, "could not start:", exc)
+                return self.send_json(500, {"error": f"could not start the job: {exc}"[:300]})
             return self.send_json(202, read_status(jid))
         if self.path.startswith("/cancel/"):
             jid = self.job_id("/cancel/")

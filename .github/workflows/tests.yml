@@ -1,0 +1,37 @@
+# The checks of mcp/tests on every pull request and on main. They need no graphics card, no server and no key.
+name: Tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: mcp/build/requirements.lock
+      - name: Packages of the image, and what only the tests use
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fontconfig
+          pip install --no-deps -r mcp/build/requirements.lock
+          pip install soundfile==0.14.0 xatlas==0.0.11
+          python -m playwright install --with-deps chromium
+          mkdir -p ~/.local/share/fonts && cp -r mcp/build/fonts/. ~/.local/share/fonts/ && fc-cache -f
+      - name: Checks
+        env:
+          # these two need PyTorch and pictures that are not in the repository
+          SKIP: check_5626.py check_qa3d_strict.py
+          JOBS: 4
+        run: bash tools/run_tests.sh

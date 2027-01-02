@@ -66,7 +66,10 @@ def head_glb(path: Path, extra: tuple = ()) -> int:
     """A 2 x 2 x 1 head box (its front face at z = 0.5), small triangles, plus `extra` pieces, mapped into the colour
     map's left part (the right part is free room), with a normal map. -> the head's own triangle count."""
     def fine(m):
-        v_, f_ = trimesh.remesh.subdivide_to_size(m.vertices, m.faces, max_edge=0.08)
+        # 5.74.0: every triangle is split (subdivide_to_size left a cylinder's ends joined to nothing)
+        v_, f_ = np.asarray(m.vertices), np.asarray(m.faces)
+        while np.linalg.norm(v_[f_] - v_[np.roll(f_, 1, axis=1)], axis=2).max() > 0.08:
+            v_, f_ = trimesh.remesh.subdivide(v_, f_)
         return trimesh.Trimesh(v_, f_, process=False)
     head = fine(trimesh.creation.box((2.0, 2.0, 1.0)))
     m = trimesh.util.concatenate([head] + [fine(e) for e in extra])

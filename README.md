@@ -116,7 +116,7 @@ Requirements: Docker with NVIDIA support, one NVIDIA GPU with 16 GB of VRAM (RTX
 4. Open `http://SERVER_IP:8190/`. The Health page shows what is reachable; Models fetches model files; Connect has copy-ready setup for MCP clients and a live self-test.
 5. Point your MCP client at `http://SERVER_IP:8190/mcp` (streamable HTTP; `/sse` for older clients).
 
-To update: unpack the release (or pull) and run `bash deploy.sh` from its folder. With no arguments it rebuilds and restarts `media-mcp` only, which is all most releases need. Name the other parts when the changelog says they changed: `bash deploy.sh mcp rig`, `bash deploy.sh mcp comfyui`, `bash deploy.sh addons` (installs the ComfyUI add-on node packs), or `bash deploy.sh all`. Set `MG_COMPOSE` and `MG_PROJECT` if your compose file or project name differ from the TrueNAS app's.
+To update: unpack the release (or pull) and run `bash deploy.sh` from its folder. With no arguments it rebuilds and restarts `media-mcp` only, which is all most releases need. Name the other parts when the changelog says they changed: `bash deploy.sh mcp rig`, `bash deploy.sh mcp comfyui`, `bash deploy.sh addons` (installs the ComfyUI add-on node packs), or `bash deploy.sh all`. Before it restarts anything it saves the settings, voices and job list to `backups/` (keys are left out), and with jobs running it asks: `--wait` waits for them, `--now` restarts at once. `bash deploy.sh back` starts the image that ran before. Set `MG_COMPOSE` and `MG_PROJECT` if your compose file or project name differ from the TrueNAS app's.
 
 ### Main settings (environment variables of `media-mcp`)
 
@@ -132,6 +132,8 @@ under "Needs a restart" on that page stay in the compose file.
 | `PROMPT_LLM_URL`, `PROMPT_LLM_MODEL`, `PROMPT_LLM_KEY` | empty | OpenAI-compatible LLM for scripts, plans and prompt rewriting. With Foundry-Router: `http://ROUTER_IP:11435/v1`, a persona's name as the model, and a client key made there; the model behind the persona is then chosen in Foundry-Router |
 | `PROMPT_LLM_VISION_MODEL` | empty | Another model for looking at pictures. Empty: the same one |
 | `GUI_PASSWORD` | empty | Console password. Empty means anyone who can reach the port can use the console |
+| `CHAT_TOOLS_PRINT`, `CHAT_TOOLS_SONGS` ... | `1` | `0` hides that group of tools from chat programs (the console keeps them). Settings, Tools for chat, lists them all |
+| `JOB_KEEP_DAYS` | `0` | Finished jobs leave the job list after this many days; files, projects and private libraries stay. 0 keeps them all |
 | `MCP_TOKEN` | empty | Bearer token for `/mcp`. With a token and no `GUI_PASSWORD`, the console asks for the token as its password, and scripts send it to `/api/*` as `Authorization: Bearer` (otherwise the console API would run the same tools without it). `CONSOLE_OPEN=1` leaves the console open anyway |
 | `UI_HOSTS` | empty | Extra host names the console answers on (for a reverse proxy) |
 | `TRUSTED_PROXY` | empty | Address(es) or network(s) of your reverse proxy, comma-separated. When set, the wrong-password limits take the client's address from `X-Real-IP` only when the request comes from there |

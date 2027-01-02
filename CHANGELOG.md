@@ -1,5 +1,61 @@
 # Changelog
 
+## 5.75.0 (2027-01-02)
+Deploy: `bash deploy.sh mcp`. Nothing else changed. Two fixes to `generate_3d_model`, from the jobs of 2026-12-28 to 2027-01-02 on the server.
+
+**Out of GPU memory.** Seven builds did not fit the card when the shape was decoded at 1024 voxels (`VaeDecodeShapeTrellis`). Six of them were on their way to Direct3D-V3: the job took that for a fault of
+the refiner, ran the same shape again for Hi3D, failed with the same numbers and gave up. The seventh had no refiner, tried twice at 1024 and then came out at 512 voxels.
+
+- Such a shape is now made at 512 voxels at once, with the refiner it was meant for. That also saves the second try, which took 2 to 8 minutes and could not succeed.
+- When Hi3D has to step in and runs out of memory, it gets the smaller shape too. Notes of earlier steps (the clay picture) are kept.
+- The job says so: less fine detail. Running out of memory anywhere else is handled as before.
+
+**False warnings on objects.** `expected_legs=0` was read as a creature without legs, so 14 of 14 props (trees, signs, chests, flowers, coins) were said to lack a head, a face and two eyes.
+
+- With no legs asked for and no head in the drawing, the check looks at an object: no head, face or eyes, and no question about a second face. A snake or a ghost has a head in its drawing and is checked as before.
+- Feet of a chest or posts of a gate are no longer "4 legs where 0 are expected", and no longer start a second build.
+- "With an arm" on a sign and the "crown" of a tree are not parts of a body. More coins, rocks or stones than the front drawing shows are not a fault. A part that is missing, or there twice, still is.
+- Flat boards with a face painted on both sides are still reported.
+
+**What ran:** the tests, with those jobs' descriptions, counts and error texts. **Not run:** a build on the server. A shape of 512 voxels has been finished there without a refiner (`e85e15371ab7`), not yet with
+Direct3D-V3 or Hi3D.
+
+## 5.74.0 (2027-01-01)
+Deploy: `bash deploy.sh mcp levo singer rig puppet`. `bash deploy.sh mcp` alone brings everything but the fix to the four helper services, whose builds can take long when Docker's
+build cache is empty. The slicer and ComfyUI are unchanged. The server image installs its Python packages again, so its build takes longer than usual.
+From a review of the whole project.
+
+**Private libraries and safety:**
+
+- A private library keeps its PIN after it is removed from the list: jobs and files that were kept stay hidden, and only a private library can get that name again.
+- ComfyUI forgets the prompt and inputs of a private step also when the step fails or is cancelled.
+- An upload or ComfyUI input that a private job or a step of a longer job uses can't be deleted under it.
+- An empty selection in the trash empties nothing. It used to mean all of it.
+- The file with the notice address and token can be read by the server only.
+
+**Reliability:**
+
+- Every Python package of the server image has a fixed version (`requirements.lock`). A rebuild used to take whatever was newest that day.
+- Song, singer, rig and puppet services: an error while a job is being started no longer leaves the service "busy" until its next restart.
+- A job that was running at a restart is taken up again five times at most.
+- `deploy.sh` saves settings, voices and the job list first (`backups/`, without keys, the five newest stay), asks when jobs are running (`--wait`, `--now`), and keeps the image that ran
+  before: `bash deploy.sh back` starts it again.
+- 3D assemblies: a loose disc that the segmentation cut into halves is no longer left out of its wheel.
+- Playthrough review finds short freezes in small 60 fps recordings.
+- GitHub runs the tests on every pull request.
+
+**Chat and console:**
+
+- Settings, Tools for chat: switch off groups of tools that a chat does not need. All of them take about 56,000 tokens of a model's memory; 3D models and 3D printing together are about 19,500 of those.
+  Everything is on as delivered. The console keeps all tools. Chat programs see a change when they connect again.
+- The three 3D print forms have short texts for people, and the finer settings are under More options.
+- Settings, Clean-up: finished jobs can leave the job list after a number of days (off as delivered; files, projects and private libraries stay).
+- "Work here" buttons are read out with the same words they show.
+
+**What ran:** the tests away from the server (105 of 107 files pass; the other two need PyTorch or pictures that are not in the repository), among them the real web server with locked and unlocked browsers, the four helper services' request handling, `deploy.sh` with a stand-in for Docker, and every console page in a
+browser at two sizes (no accessibility findings, no script errors). Two tests that had failed for a long time (`check_5630_3d.py`, `check_glasses.py`) used test models with cracks in them; they are repaired.
+**Not run:** the image builds, a deploy, and anything on the server.
+
 ## 5.73.0 (2026-12-30)
 Deploy: `bash deploy.sh mcp`. The slicer is unchanged. The image installs its Python packages again (vtracer 1.1.0), so this build takes longer than usual.
 

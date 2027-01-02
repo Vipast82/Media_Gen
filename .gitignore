@@ -10,3 +10,6 @@ outputs/
 CLAUDE.local.md
 scan-patterns.txt
 dist/
+
+# deploy.sh's copies of settings and the job list
+backups/

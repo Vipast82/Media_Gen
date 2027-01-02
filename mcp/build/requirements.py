@@ -1196,7 +1196,7 @@ def trash_restore(ids: list[str]) -> dict:
 def trash_empty(ids: Optional[list[str]] = None) -> dict:
     """Delete files in the trash for good (all of them, or the given ones). This frees the space."""
     freed, n = 0, 0
-    targets = [_trash_file(t) for t in ids] if ids else [f for f in _trash_root().rglob("*") if f.is_file()] if _trash_root().is_dir() else []
+    targets = [_trash_file(t) for t in ids] if ids is not None else [f for f in _trash_root().rglob("*") if f.is_file()] if _trash_root().is_dir() else []
     for f in targets:
         try:
             freed += f.stat().st_size

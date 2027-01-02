@@ -452,7 +452,7 @@ def refresh_listing() -> None:
     except Exception as exc:  # noqa: BLE001
         log.warning("could not refresh the tool listing: %s", exc)
         return
-    priv = sorted(S.private_names())
+    priv = sorted(S.private_names(removed=False))
     for tool in S.mcp._tool_manager.list_tools():
         if tool.name not in PRIVATE_TOOLS:
             continue
@@ -1000,7 +1000,7 @@ def _negative(text: Optional[str]) -> str:
 def _private_library(library: str) -> str:
     lib = S._check_library(library)
     if not S.is_private(lib):
-        names = sorted(S.private_names())
+        names = sorted(S.private_names(removed=False))
         raise ValueError("this tool only works in a private library" + (f" ({', '.join(names)})" if names else
                          ": create one on the Libraries page (type private)"))
     return lib
@@ -1924,6 +1924,8 @@ def register(server) -> None:
     # the MCP tool list shows the private tools only while chat access is on (the console lists tools itself)
     async def public_tools():
         hide = RAW_TOOLS if chat_on() else PRIVATE_TOOLS       # chat gets the two pipelines; single renders stay callable
-        return [t for t in await mcp.list_tools() if t.name not in hide]
+        mc = sys.modules.get("mcp_compat")
+        off = mc.unlisted() if mc is not None else set()       # 5.74.0: groups switched off in Settings
+        return [t for t in await mcp.list_tools() if t.name not in hide and t.name not in off]
     mcp._mcp_server.list_tools()(public_tools)
-    log.info("private libraries: %s; chat access %s", ", ".join(sorted(S.private_names())) or "none yet", "on" if chat_on() else "off")
+    log.info("private libraries: %s; chat access %s", ", ".join(sorted(S.private_names(removed=False))) or "none yet", "on" if chat_on() else "off")
