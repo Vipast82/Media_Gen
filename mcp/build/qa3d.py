@@ -166,6 +166,7 @@ def parse_expected(expected_parts: Optional[dict], description: Optional[str] = 
         exp["held_props"] = list(dict.fromkeys(held + given_items.get("worn", [])))
     if expected_legs is not None:
         exp["legs"] = int(expected_legs)
+    if expected_legs:                             # 5.75.0: not for 0, which is what an object has (see is_object)
         # a creature: one head and one face unless said otherwise (MG-15: a face at both ends), and on four legs no
         # paws held up besides them (MG-14: a second pair folded under the chest)
         exp.setdefault("heads", 1)
@@ -173,6 +174,22 @@ def parse_expected(expected_parts: Optional[dict], description: Optional[str] = 
         if int(expected_legs) >= 4:
             exp.setdefault("arms", 0)
     return exp
+
+
+def is_object(exp: dict, drawn: dict, built: list) -> bool:
+    """5.75.0: nothing that lives: no legs asked for, and no head or face named, drawn or (when the drawing does not say) built.
+    expected_legs=0 was read as a creature without legs, so 14 trees, signs, chests and lanterns were each reported to
+    lack a head, a face and two eyes. A snake or a ghost has a head in its drawing and is still checked for one."""
+    if exp.get("legs") != 0 or any(exp.get(k) for k in ("heads", "faces", "eyes")):
+        return False
+    said = [drawn.get(k) for k in ("heads", "faces") if drawn.get(k) is not None]
+    return not any(said) if said else not any((c or {}).get(k) for c in built for k in ("heads", "faces"))
+
+
+def _several(name: str) -> bool:
+    """A name for more than one ("rocks", "gold coins"), which a drawing that gives no number leaves open."""
+    last = name.strip().lower().split()[-1:] or [""]
+    return last[0].endswith("s") and not last[0].endswith(("ss", "us", "is"))
 
 
 SYSTEM = ("You inspect a 3D game model, or the concept drawing it was made from, and count its parts one by one. "
@@ -1271,12 +1288,27 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
     if not passes:
         return _empty(exp, "the model check got no answer from the vision model", rec.raw, ref["kind"])
     dcounts = {k: v for k, v in ((dr or {}).get("counts") or {}).items() if k not in (dr or {}).get("unsure", [])}
+    thing = is_object(exp, dcounts, [g["counts"] for gs in passes for g in gs])
+    if thing:
+        # words that name a part of a body mean something else here: a sign's arm, a tree's crown
+        own = parse_expected(expected_parts)
+        for k in [k for k in exp if k in PARTS and k not in own and (k == "legs" or not dcounts.get(k))]:
+            exp.pop(k)
+        mine = own.get("held_props") or []
+        props = [x for x in props if x in mine or x in item_n or dcounts.get(x)]
+        exp.pop("held_props", None)
+        if mine:
+            exp["held_props"] = mine
+        keys = list(PARTS) + props
+    elif expected_legs == 0:
+        exp.setdefault("heads", 1)
+        exp.setdefault("faces", exp["heads"])
 
     # --- a part doubled on opposite sides (audit B9): one question per single item, left and right view together
     def single(part):
         return exp.get(part) == 1 if part in exp else dcounts.get(part) == 1
     singles = [("tails", "tail")] if single("tails") else []
-    singles += [(p, p) for p in props if item_n.get(p, 1) == 1]
+    singles += [(p, p) for p in props if item_n.get(p, 1) == 1 and not (thing and _several(p))]
     if single("horns"):
         singles.append(("horns", "horn"))
     sides: dict = {}                               # part key -> the both-sides reading
@@ -1367,6 +1399,9 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
                 if (k in props or k == "ears") and 0 < m < ref_n:
                     continue        # fewer items seen than drawn: views hide them (the goose's second shoulder
                     #                 pad); missing (0) or extra items still count
+                if thing and m > ref_n and ((k in props and (ref_n > 1 or _several(k))) or k == "legs"):
+                    continue        # 5.75.0: "12 gold coins where the expected has 11", "10 rocks where it has 1": one
+                    #                 drawing hides those at the back
                 both = (sides.get(k) or {}).get("doubled") and views.get(k) == "left + right"
                 why = (" (one on each side: the left and the right view each show one)" if both else
                        " (a head or face at both ends?)" if k in ("heads", "faces") and m > ref_n else
@@ -1476,8 +1511,8 @@ def review(tiles: list, drawing: Optional[Path], *, expected_parts: Optional[dic
     # --- eyes: the head enlarged, from five sides, beside the drawing's head
     known_face = [n for n in (exp.get("faces"), exp.get("heads"), dcounts.get("faces"), dcounts.get("heads"))
                   if n is not None]
-    creature = max(known_face) >= 1 if known_face else any(
-        (exp.get(k) or dcounts.get(k) or 0) > 0 for k in ("legs", "tails", "ears", "wings", "horns", "eyes"))
+    creature = not thing and (max(known_face) >= 1 if known_face else any(
+        (exp.get(k) or dcounts.get(k) or 0) > 0 for k in ("legs", "tails", "ears", "wings", "horns", "eyes")))
     eyes: dict = {"asked": False, "verdict": None}
     if "eyes" in checks and creature:
         want_eyes = exp.get("eyes") if exp.get("eyes") is not None else 2

@@ -1491,6 +1491,11 @@ def build_checks(job: dict, glb: Path) -> dict:
     except Exception as exc:  # noqa: BLE001
         log.warning("surface check failed: %s", exc)
     seated = bool(_SEATED.search(str(p.get("description") or "")))
+    if lc and want == 0 and not picked_character(p.get("description")):
+        # 5.75.0: a chest's four feet and a gate's two posts were reported as "4 legs where 0 are expected". An object may
+        # stand on whatever it likes
+        lc = dict(lc, problems=[x for x in lc.get("problems") or [] if "other parts touch the ground" in x], note="",
+                  legs=0, reaching=0, stubs=0, extra=0)
     if lc:
         notes.append(lc.get("note") or "")
         if want is not None:
@@ -1931,6 +1936,33 @@ def _is_oom(exc) -> bool:
     return "OutOfMemory" in t or "out of memory" in t.lower() or "CUDA error: out of memory" in t
 
 
+def _decode_oom(exc) -> bool:
+    """5.75.0: the shape itself is too large for the card at 1024 voxels. The size of the decode follows from the picture and
+    the seed, and the card is cleared right before it, so the same build fails again with the same numbers (seven builds on
+    the server, 2026-12-28 to 2027-01-01, each lost 2 to 8 minutes that way)."""
+    import freevram
+    return _is_oom(exc) and "VaeDecodeShapeTrellis" in str(exc) and freevram.enabled()
+
+
+def _refiner_note(jid: str, text: str) -> None:
+    job = S._get(jid) or {}
+    had = list(job.get("refiner_notes") or (job.get("params") or {}).get("refiner_notes") or [])
+    S._update(jid, refiner_notes=had + [text])
+
+
+def _shape_at_512(client, jid: str) -> None:
+    """Free the card and set the job to a shape of 512 voxels for its next run."""
+    job = S._get(jid) or {}
+    if job.get("status") == "cancelled":
+        raise S.JobCancelled()
+    S._update(jid, progress="the shape is too large for the GPU's memory: making it at 512 voxels", pending=None,
+              params={**(job.get("params") or {}), "shape_512": True})
+    _refiner_note(jid, "the shape needed more memory than the GPU has at 1024 voxels, so it was made at 512 voxels (less fine "
+                       "detail)")
+    S._comfy_free(client)
+    S._wait_vram(client, timeout=180, slack_gb=1.0)
+
+
 CLAY_PROMPT = ("Turn this picture into a sculpted clay model render of exactly the same character or object: the same "
                "pose, proportions, outline, size and position in the frame, every part, fold, seam, strap, scale and "
                "surface detail kept as sculpted relief. All colours, patterns, painted markings, printed text and logos "
@@ -2044,6 +2076,18 @@ def run_mesh3d_safe(client, jid: str) -> None:
         job = S._get(jid) or {}
         if job.get("status") == "cancelled":
             raise S.JobCancelled()
+        if _decode_oom(exc) and job.get("workflow") == "mesh3d" and not (job.get("params") or {}).get("shape_512"):
+            log.warning("job %s: the shape does not fit the GPU at 1024 voxels (%s); making it at 512", jid, str(exc)[:200])
+            _shape_at_512(client, jid)
+            try:
+                return S.run_comfy_job(client, jid)
+            except S.JobCancelled:
+                raise
+            except Exception as exc2:  # noqa: BLE001
+                if _is_oom(exc2):
+                    raise RuntimeError("the GPU ran out of memory, also with the shape at 512 voxels (it is very detailed); try "
+                                       "another seed or a simpler picture. " + str(exc2)[:300]) from exc2
+                raise
         log.warning("job %s: out of GPU memory (%s); freeing everything and running it once more", jid, str(exc)[:200])
         S._update(jid, progress="out of GPU memory: freeing it and running the model once more", pending=None)
         S._comfy_free(client)
@@ -2107,8 +2151,22 @@ def run_mesh3d_d3d(client, jid: str) -> None:
         job = S._get(jid) or {}
         if job.get("status") == "cancelled":
             raise S.JobCancelled()
+        if _decode_oom(exc) and not (job.get("params") or {}).get("shape_512"):
+            # 5.75.0: this fails before any refiner starts, so another refiner does not help. Six builds were run again with
+            # Hi3D, at the same size, and failed the same way
+            log.warning("job %s: the shape does not fit the GPU at 1024 voxels (%s); making it at 512", jid, str(exc)[:200])
+            _shape_at_512(client, jid)
+            try:
+                return S.run_comfy_job(client, jid)
+            except S.JobCancelled:
+                raise
+            except Exception as exc2:  # noqa: BLE001
+                exc = exc2
+            job = S._get(jid) or {}
+            if job.get("status") == "cancelled":
+                raise S.JobCancelled()
         p = dict(job["params"])
-        if _is_oom(exc) and clean_res(p) > CLEAN_FALLBACK:
+        if _is_oom(exc) and not _decode_oom(exc) and not p.get("shape_512") and clean_res(p) > CLEAN_FALLBACK:
             # 5.62.0: the 1536 clean-up is the heaviest step on the 16 GB card: once more at 1024
             log.warning("job %s: out of GPU memory at the %s clean-up; once more at %s", jid, clean_res(p), CLEAN_FALLBACK)
             S._update(jid, params={**p, "clean_resolution": CLEAN_FALLBACK}, pending=None,
@@ -2122,7 +2180,7 @@ def run_mesh3d_d3d(client, jid: str) -> None:
                 f"{CLEAN_FALLBACK} (a little less fine relief in the bakes)"])
             return out
         if p.get("refiner_forced"):
-            raise
+            raise exc
         hst = status(p["model"], bool(p.get("texture")), "hi3d", p.get("detail", "1024"))
         if not hst["ready"]:
             raise RuntimeError(f"Direct3D-V3 failed ({str(exc)[:300]}), and Hi3D isn't installed to fall back on") from exc
@@ -2132,7 +2190,8 @@ def run_mesh3d_d3d(client, jid: str) -> None:
         note = (f"Direct3D-V3 failed ({str(exc)[:200]}), so the shape was refined with Hi3D from the front view "
                 "instead; the back and sides follow Pixal3D's multi-view shape")
         S._update(jid, params=p, pending=None, progress="Direct3D-V3 failed: refining with Hi3D instead",
-                  refiner_notes=[note], model=_label(p["model"], "hi3d"))
+                  model=_label(p["model"], "hi3d"))
+        _refiner_note(jid, note)
         with httpx.Client(base_url=S.COMFY_URL, timeout=30) as c:
             S._comfy_free(c)
 
@@ -2140,7 +2199,22 @@ def run_mesh3d_d3d(client, jid: str) -> None:
             names = {k: S._comfy_upload(client, v, f"mcp_{jid}_{k}{Path(v).suffix.lower()}")
                      for k, v in (p.get("inputs") or {}).items()}
             return build_mesh3d(p, f"mcp/{jid}/model3d", names)
-        entry = S._comfy_exec(client, jid, "hi3d", graph)
+        try:
+            try:
+                entry = S._comfy_exec(client, jid, "hi3d", graph)
+            except Exception as exc2:  # noqa: BLE001
+                if not _is_oom(exc2) or p.get("shape_512"):
+                    raise
+                _shape_at_512(client, jid)       # 5.75.0: Direct3D-V3 failed over something else, Hi3D over the memory
+                p["shape_512"] = True
+                entry = S._comfy_exec(client, jid, "hi3d_512", graph)
+        except S.JobCancelled:
+            raise
+        except Exception as exc2:  # noqa: BLE001
+            if not _is_oom(exc2):
+                raise
+            raise RuntimeError("the GPU ran out of memory with Direct3D-V3 and with Hi3D, also with the shape at 512 voxels (it is "
+                               "very detailed); try another seed or a simpler picture. " + str(exc2)[:300]) from exc2
         finish_mesh3d(jid, entry)
 
 
@@ -2927,7 +3001,8 @@ part_check: (default true) before building, named parts are placed in each drawi
 in code: a part seen past the body (horns beside a hump from behind, a tail beside the body in front) or on the
 wrong side leaves that drawing out or redraws it first.
 other_ground_contacts: parts that touch the ground but aren't legs (wing tips, a tail tip, a cape hem); never
-counted as legs. expected_legs counts real legs only.
+counted as legs. expected_legs counts real legs only; 0 for an object (a chest, a sign): then no head, eyes or legs
+are looked for either, unless its drawing has a head.
 turnaround: with a sheet or views, FLUX 3 Klein redraws front, left and back as one consistent set from all the
 drawings (characters in a neutral standing pose, legs straight and the tail straight back; props upright and at
 rest) to match the real front drawing, which is kept as it is, and the model is built from those; use it when the sheet's drawings disagree (a mid-stride side view, a tail

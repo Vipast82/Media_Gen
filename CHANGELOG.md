@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.75.0 (2027-01-02)
+Deploy: `bash deploy.sh mcp`. Nothing else changed. Two fixes to `generate_3d_model`, from the jobs of 2026-12-28 to 2027-01-02 on the server.
+
+**Out of GPU memory.** Seven builds did not fit the card when the shape was decoded at 1024 voxels (`VaeDecodeShapeTrellis`). Six of them were on their way to Direct3D-V3: the job took that for a fault of
+the refiner, ran the same shape again for Hi3D, failed with the same numbers and gave up. The seventh had no refiner, tried twice at 1024 and then came out at 512 voxels.
+
+- Such a shape is now made at 512 voxels at once, with the refiner it was meant for. That also saves the second try, which took 2 to 8 minutes and could not succeed.
+- When Hi3D has to step in and runs out of memory, it gets the smaller shape too. Notes of earlier steps (the clay picture) are kept.
+- The job says so: less fine detail. Running out of memory anywhere else is handled as before.
+
+**False warnings on objects.** `expected_legs=0` was read as a creature without legs, so 14 of 14 props (trees, signs, chests, flowers, coins) were said to lack a head, a face and two eyes.
+
+- With no legs asked for and no head in the drawing, the check looks at an object: no head, face or eyes, and no question about a second face. A snake or a ghost has a head in its drawing and is checked as before.
+- Feet of a chest or posts of a gate are no longer "4 legs where 0 are expected", and no longer start a second build.
+- "With an arm" on a sign and the "crown" of a tree are not parts of a body. More coins, rocks or stones than the front drawing shows are not a fault. A part that is missing, or there twice, still is.
+- Flat boards with a face painted on both sides are still reported.
+
+**What ran:** the tests, with those jobs' descriptions, counts and error texts. **Not run:** a build on the server. A shape of 512 voxels has been finished there without a refiner (`e85e15371ab7`), not yet with
+Direct3D-V3 or Hi3D.
+
 ## 5.74.0 (2027-01-01)
 Deploy: `bash deploy.sh mcp levo singer rig puppet`. `bash deploy.sh mcp` alone brings everything but the fix to the four helper services, whose builds can take long when Docker's
 build cache is empty. The slicer and ComfyUI are unchanged. The server image installs its Python packages again, so its build takes longer than usual.

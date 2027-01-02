@@ -1,13 +1,13 @@
 # Media_Gen: where things stand
 
 CHANGELOG.md has every release with what ran on the server; this file is the short version plus what is open. Last brought up to date for
-**5.74.0** (2027-01-01). Update it when a release closes an item.
+**5.75.0** (2027-01-02). Update it when a release closes an item.
 
 ## State
 
 - `main` holds 5.68.3. Everything since is in pull requests, each on top of the one before: 3D printing (5.69.0 to 5.72.4), Picture to SVG (5.73.0),
-  and 5.74.0. Merge them in that order.
-- The server runs 5.73.0. 5.74.0 is packaged and has not run there.
+  then 5.74.0 and 5.75.0. Merge them in that order.
+- The server runs 5.74.0. 5.75.0 is packaged and has not run there.
 - 84 tools. Two test files need what is not in the repository (`check_5626.py` PyTorch, `check_qa3d_strict.py` pictures); all others pass.
 
 ## What came after 5.65
@@ -19,7 +19,8 @@ CHANGELOG.md has every release with what ran on the server; this file is the sho
 | Install scripts for Linux and Windows | 5.68.0 | A whole Windows install has not been run |
 | 3D printing for the Snapmaker U1, mixed colours, time and grams by number of colours | 5.69.0 to 5.72.4 | Works up to the sliced file. No print on the real printer has been reported |
 | Picture to SVG on vtracer 1.1 | 5.73.0 | Deployed; no picture converted there yet |
-| Privacy and reliability fixes, tool groups for chat, fixed package versions, safer deploys | 5.74.0 | **Not run** |
+| Privacy and reliability fixes, tool groups for chat, fixed package versions, safer deploys | 5.74.0 | Deployed; the server answers and builds 3D models and pictures |
+| 3D: a shape too large for the card is made at 512 voxels at once; objects are not checked for a head, eyes or legs | 5.75.0 | **Not run** |
 
 ## Things learned the hard way
 
@@ -52,7 +53,7 @@ Put the result under the comment lines of `requirements.lock`, run the tests in 
 
 ## Open items, most useful first
 
-1. Deploy 5.74.0, then look at one job of each helper service (song, rig) and at a private library with its PIN.
+1. Deploy 5.75.0, then build one of the props that ran out of memory (`env5_chest_mg5730`, `80f5166fcf07`) and one sign or tree, and look at both.
 2. A real print on the U1, with a photo of the result.
 3. LTX best level: why the refine passes get no VRAM for 10 s clips, and whether a lower refine resolution or shorter chunks avoids it.
 4. 3D assemblies: run the cart several more times. Helper processes keep about 3 GB of RAM after an assembly.
